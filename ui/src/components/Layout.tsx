@@ -27,6 +27,7 @@ import { StandaloneBrowserControls } from "./StandaloneBrowserControls";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
+import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
@@ -194,9 +195,12 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     if (coordinatorWorkspaceEnabled) setPanelVisible(false);
   }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
+  const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
   const desktopAgentChat = !isMobile && isAgentChatRoute;
-  const measureChatSpace = desktopAgentChat && panelVisible && panelContent != null && panelShowsArtifact;
+  const useDecChatTopNav = desktopAgentChat && experimentalDecChatLayout;
+  const showDesktopAgentChatSidebar = desktopAgentChat && !experimentalDecChatLayout;
+  const measureChatSpace = showDesktopAgentChatSidebar && panelVisible && panelContent != null && panelShowsArtifact;
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const [chatListTooWide, setChatListTooWide] = useState(false);
   const chatListCollapsed = measureChatSpace && chatListTooWide;
@@ -312,7 +316,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = isAgentChatRoute ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  const secondarySidebar = isAgentChatRoute && !useDecChatTopNav ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
@@ -502,48 +506,55 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     onGoToInbox: () => navigate("/inbox"),
   });
 
-  // Swipe gesture to open/close sidebar on mobile
+  // Swipe gesture to close sidebar on mobile.
+  // Left-edge swipe-right is intentionally not intercepted because mobile
+  // browsers use it for back navigation.
   useEffect(() => {
-    if (!isMobile) return;
+    if (!isMobile || !sidebarOpen) return;
 
-    const EDGE_ZONE = 30; // px from left edge to start open-swipe
     const MIN_DISTANCE = 50; // minimum horizontal swipe distance
     const MAX_VERTICAL = 75; // max vertical drift before we ignore
 
     let startX = 0;
     let startY = 0;
+    let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
-      const t = e.touches[0]!;
+      const t = e.touches[0];
+      if (!t) return;
       startX = t.clientX;
       startY = t.clientY;
+      tracking = true;
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      const t = e.changedTouches[0]!;
+      if (!tracking) return;
+      tracking = false;
+      const t = e.changedTouches[0];
+      if (!t) return;
       const dx = t.clientX - startX;
       const dy = Math.abs(t.clientY - startY);
 
       if (dy > MAX_VERTICAL) return; // vertical scroll, ignore
 
-      // Swipe right from left edge → open
-      if (!sidebarOpen && startX < EDGE_ZONE && dx > MIN_DISTANCE) {
-        setSidebarOpen(true);
-        return;
-      }
-
       // Swipe left when open → close
-      if (sidebarOpen && dx < -MIN_DISTANCE) {
+      if (dx < -MIN_DISTANCE) {
         setSidebarOpen(false);
       }
     };
 
+    const onTouchCancel = () => {
+      tracking = false;
+    };
+
     document.addEventListener("touchstart", onTouchStart, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: true });
+    document.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
       document.removeEventListener("touchstart", onTouchStart);
       document.removeEventListener("touchend", onTouchEnd);
+      document.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [isMobile, sidebarOpen, setSidebarOpen]);
 
@@ -695,7 +706,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             )}
           >
             <StandaloneBrowserControls mobile={isMobile} />
-            <BreadcrumbBar showPropertiesToggle={isAgentChatRoute} toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined} />
+            <BreadcrumbBar
+              showPropertiesToggle={isAgentChatRoute}
+              titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+              toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined}
+            />
             {mobileContextualNav}
           </div>
           <div className={cn(
@@ -712,7 +727,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               ref={desktopAgentChat ? chatAreaRef : undefined}
               className={cn(desktopAgentChat ? "flex min-w-0 flex-1" : !isMobile && useStreamlinedTaskDetailShell ? "flex min-w-0 flex-1 flex-col" : "contents")}
             >
-              {desktopAgentChat ? (
+              {showDesktopAgentChatSidebar ? (
                 <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
                   {secondarySidebar}
                 </SecondarySidebar>

@@ -1,5 +1,5 @@
 /**
- * Deliberate boot refusals and whether they should page Sentry.
+ * Deliberate boot refusals and whether they should page an error reporter.
  *
  * Some startup preconditions the server must not repair itself: an
  * unmigrated schema when auto-apply is off (the operator's migration
@@ -13,7 +13,7 @@
  * before the harness has migrated the empty database or finished
  * applying its committed configuration, crash-loops briefly, and is
  * restarted by the harness once the precondition holds. Reporting every
- * such boot to Sentry buries real errors under hundreds of expected
+ * such boot to an error reporter buries real errors under hundreds of expected
  * events per fleet build batch, so the crash handler skips the capture
  * for exactly this class — the refusal still logs and still exits
  * nonzero. Everywhere else (self-hosted, local dev) reporting is
@@ -61,7 +61,7 @@ export function migrationRefusalError(
   // briefly boots ahead of its schema and crash-loops until the
   // supervisor migrates and restarts it (observed: ~11 events per
   // container, hundreds per fleet roll). It still refuses, logs, and
-  // exits nonzero; only the Sentry capture is skipped — and only when
+  // exits nonzero; only the error-reporter capture is skipped — and only when
   // `PAPERCLIP_CLOUD_API_ORIGIN` marks the deployment as supervised
   // (`shouldReportStartupFailure`). Self-hosted deployments keep
   // reporting.
@@ -74,7 +74,7 @@ export function migrationRefusalError(
 }
 
 /**
- * Whether a startup failure should be captured to Sentry. Everything
+ * Whether a startup failure should be reported to the external error reporter. Everything
  * reports except a supervised-transient refusal in a managed-cloud
  * deployment.
  */

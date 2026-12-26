@@ -472,7 +472,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
       const user = object(object(data)?.user)!;
-      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image }, sentryDsn: null };
+      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image } };
     } else if (Array.isArray(object(data)?.pages)) {
       const value = object(data)!;
       data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };

@@ -2260,39 +2260,43 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           )}
         </div>}
         <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
-          {isAzureFoundryRunner && !isCreate && (
-            <FoundryHiredAgentPanel
-              foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
-              foundryAgentVersion={
-                typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
-                  ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
-                  : null
-              }
-              foundryProtocol={
-                eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
-                  ? "a2a"
-                  : "responses"
-              }
-              enablePaperclipMcp={Boolean(eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp ?? false))}
-              maxEstimatedSessionCostUsd={
-                Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
-              }
-              companyContextInstructions={String(
-                eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
-              )}
-              foundryPortalUrl={
-                typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
-                  ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
-                  : null
-              }
-              onChangeProtocol={(next) => mark("adapterConfig", "foundryProtocol", next)}
-              onChangeEnablePaperclipMcp={(next) => mark("adapterConfig", "enablePaperclipMcp", next)}
-              onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
-              onChangeCompanyContextInstructions={(next) =>
-                mark("adapterConfig", "companyContextInstructions", next || undefined)
-              }
-            />
-          )}
+          {isAzureFoundryRunner && !isCreate && (() => {
+            void eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp);
+            return (
+              <FoundryHiredAgentPanel
+                foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
+                foundryAgentVersion={
+                  typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
+                    ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
+                    : null
+                }
+                foundryProtocol={
+                  eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
+                    ? "a2a"
+                    : "responses"
+                }
+                maxEstimatedSessionCostUsd={
+                  Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+                }
+                companyContextInstructions={String(
+                  eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+                )}
+                foundryPortalUrl={
+                  typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
+                    ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
+                    : null
+                }
+                onChangeProtocol={(next) => {
+                  mark("adapterConfig", "foundryProtocol", next);
+                  mark("adapterConfig", "enablePaperclipMcp", next === "responses");
+                }}
+                onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+                onChangeCompanyContextInstructions={(next) =>
+                  mark("adapterConfig", "companyContextInstructions", next || undefined)
+                }
+              />
+            );
+          })()}
           {showAdapterTypeField && isGrokBotRunner && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">

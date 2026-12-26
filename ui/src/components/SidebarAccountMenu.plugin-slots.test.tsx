@@ -11,6 +11,8 @@ import { SidebarAccountMenu } from "./SidebarAccountMenu";
 import { SidebarAccountMenu as ProductionSidebarAccountMenu } from "./SidebarAccountMenu.production";
 
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
+const mockUseHiddenSettings = vi.hoisted(() => vi.fn());
+const mockUseCanInviteCompanyMembers = vi.hoisted(() => vi.fn());
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -26,11 +28,11 @@ vi.mock("@/hooks/useCloudInstance", () => ({
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
-  useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+  useHiddenSettings: () => mockUseHiddenSettings(),
 }));
 
 vi.mock("@/hooks/useCompanyInviteAccess", () => ({
-  useCanInviteCompanyMembers: () => false,
+  useCanInviteCompanyMembers: (enabled?: boolean) => mockUseCanInviteCompanyMembers(enabled),
 }));
 
 vi.mock("@/hooks/useSignOut", () => ({
@@ -76,6 +78,9 @@ describe("SidebarAccountMenu plugin slots", () => {
   beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
     mockUsePluginSlots.mockReset();
+    mockUseHiddenSettings.mockReturnValue({ hidden: new Set<string>(), loaded: true });
+    mockUseCanInviteCompanyMembers.mockReset();
+    mockUseCanInviteCompanyMembers.mockReturnValue(false);
     _resetPluginModuleLoader();
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -320,6 +325,67 @@ describe("SidebarAccountMenu plugin slots", () => {
 
         await act(async () => root.unmount());
       }
+    }
+  });
+
+  it("gates the standalone Invite action via company.invites hiddenSettings instead of cloud presence", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    mockUseCanInviteCompanyMembers.mockImplementation((enabled?: boolean) => Boolean(enabled));
+
+    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+      mockUseCanInviteCompanyMembers.mockClear();
+      mockUseHiddenSettings.mockReturnValue({
+        hidden: new Set(["company.invites"]),
+        loaded: true,
+      });
+
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MenuComponent deploymentMode="authenticated" open />
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mockUseCanInviteCompanyMembers).toHaveBeenCalledWith(false);
+      expect(document.body.querySelector('a[href="/company/settings/members?tab=invites"]')).toBeNull();
+
+      mockUseCanInviteCompanyMembers.mockClear();
+      mockUseHiddenSettings.mockReturnValue({
+        hidden: new Set<string>(),
+        loaded: true,
+      });
+
+      await act(async () => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <TooltipProvider>
+              <MenuComponent deploymentMode="authenticated" open />
+            </TooltipProvider>
+          </QueryClientProvider>,
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(mockUseCanInviteCompanyMembers).toHaveBeenCalledWith(true);
+      expect(document.body.querySelector('a[href="/company/settings/members?tab=invites"]')).not.toBeNull();
+
+      await act(async () => root.unmount());
     }
   });
 });

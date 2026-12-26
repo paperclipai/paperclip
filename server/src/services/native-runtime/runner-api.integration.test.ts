@@ -59,6 +59,29 @@ describe("runner API against real HTTP routes", () => {
     }
   });
 
+  it("keeps inline rows and individual outcomes in the advertised task lookup batch", async () => {
+    const fixture = await server.fixture();
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, codeModeEnabled: true });
+    const large = randomUUID();
+    await server.db.insert(issues).values({
+      id: large, companyId: fixture.companyId, title: "Large task", description: "x".repeat(40_000),
+    });
+    const missing = randomUUID();
+    const tool = authority.definitions().find(item => item.name === "get_task");
+    const code = String(tool?.description).split("\n").slice(1).join("\n");
+    const ids = [large, missing, "invalid", fixture.blockerId];
+    await expect(authority.execute({
+      tool: "run_paperclip_script", callId: "lookup-batch", arguments: { code, args: { ids }, readOnly: true },
+    })).resolves.toMatchObject({
+      result: [
+        { taskId: large, ok: true, status: 200, artifactId: expect.any(String) },
+        { taskId: missing, ok: false, status: 404 },
+        { taskId: "invalid", error: expect.any(String) },
+        { taskId: fixture.blockerId, ok: true, status: 200, identifier: expect.stringMatching(/-2$/) },
+      ],
+    });
+  });
+
   it("discovers and reads registered PR work products through the admitted Runner API", async () => {
     const fixture = await server.fixture();
     const url = "https://github.com/example/repo/pull/1";

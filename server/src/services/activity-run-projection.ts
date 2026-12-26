@@ -9,6 +9,7 @@ import {
 } from "@paperclipai/db";
 import { RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
+import { runUndoneFrom } from "./message-undo.js";
 import type { ExecutionProjectionRunInput } from "./execution-projection.js";
 
 export type ActivityRunResultBundle = {
@@ -265,6 +266,7 @@ export function activityRunProjectionRestColumns(viewerUserId: string | null) {
     _ctxBundle: summarizedContextBundle,
     logBytes: heartbeatRuns.logBytes,
     retryOfRunId: heartbeatRuns.retryOfRunId,
+    undoneFrom: runUndoneFrom(),
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
     scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
     scheduledRetryReason: heartbeatRuns.scheduledRetryReason,

@@ -663,6 +663,37 @@
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
   --mobile-nav-height: 4rem;
+  --mobile-nav-float-offset: calc(var(--spacing) * 2);
+  --mobile-nav-float-inset: calc(var(--spacing) * 3.5);
+  --mobile-nav-pill-height: calc(var(--spacing) * 14);
+  --mobile-nav-pill-max-w: 28rem;
+  --mobile-nav-glass-blur: 20px;
+  --mobile-nav-glass-saturate: 190%;
+  --mobile-nav-glass-brightness: 1.04;
+  --mobile-nav-glass-bg: rgba(255, 255, 255, 0.54);
+  --mobile-nav-glass-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.96) 0%,
+    rgba(255, 255, 255, 0.34) 36%,
+    rgba(255, 255, 255, 0.16) 64%,
+    rgba(255, 255, 255, 0.72) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 10px 30px -6px rgba(15, 23, 42, 0.14),
+    0 2px 8px -2px rgba(15, 23, 42, 0.06),
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 -0.5px 0 0 rgba(15, 23, 42, 0.06),
+    inset 0 0 14px rgba(255, 255, 255, 0.24);
+  --mobile-nav-active-bg: rgba(15, 23, 42, 0.07);
+  --mobile-nav-active-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.85) 0%,
+    rgba(255, 255, 255, 0.2) 50%,
+    rgba(255, 255, 255, 0.55) 100%
+  );
+  --mobile-nav-active-shadow:
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.8),
+    0 1px 3px rgba(15, 23, 42, 0.06);
   --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
@@ -800,6 +831,32 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --mobile-nav-glass-blur: 22px;
+  --mobile-nav-glass-saturate: 185%;
+  --mobile-nav-glass-brightness: 1.06;
+  --mobile-nav-glass-bg: rgba(24, 24, 27, 0.56);
+  --mobile-nav-glass-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.09) 36%,
+    rgba(255, 255, 255, 0.05) 64%,
+    rgba(255, 255, 255, 0.22) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 12px 34px -6px rgba(0, 0, 0, 0.56),
+    0 2px 10px -2px rgba(0, 0, 0, 0.34),
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.14),
+    inset 0 -0.5px 0 0 rgba(255, 255, 255, 0.04);
+  --mobile-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --mobile-nav-active-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.32) 0%,
+    rgba(255, 255, 255, 0.08) 50%,
+    rgba(255, 255, 255, 0.18) 100%
+  );
+  --mobile-nav-active-shadow:
+    inset 0 0.5px 0 0 rgba(255, 255, 255, 0.18),
+    0 1px 6px rgba(0, 0, 0, 0.24);
   --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
@@ -1220,8 +1277,9 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   }
 }
 
-/* Keep the nav on the compositor; the composer follows the same easing and
-   duration while the page retains its reserved bottom space. */
+/* Keep the nav on the compositor; avoid opacity/isolation on the outer wrapper
+   so it never creates a backdrop root that blocks backdrop-filter refraction
+   on the floating Liquid Glass pill under [data-ui-refresh]. */
 .mobile-bottom-nav {
   transform: translateY(0);
   transition: transform var(--motion-mobile-nav-enter) var(--motion-ease-out-expo);
@@ -1233,6 +1291,171 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   transition-duration: var(--motion-mobile-nav-exit);
   transition-timing-function: var(--motion-ease-standard);
   pointer-events: none;
+}
+
+[data-ui-refresh] .mobile-bottom-nav {
+  padding-inline: var(--mobile-nav-float-inset);
+  padding-bottom: calc(var(--mobile-nav-float-offset) + var(--sz-safe-bottom));
+  pointer-events: none;
+}
+
+[data-ui-refresh] .mobile-bottom-nav[data-visible="false"] {
+  transform: translateY(calc(100% + var(--mobile-nav-float-offset) + var(--spacing) * 6));
+}
+
+[data-ui-refresh] .mobile-bottom-nav-pill {
+  position: relative;
+  height: var(--mobile-nav-pill-height);
+  max-width: var(--mobile-nav-pill-max-w);
+  padding: var(--spacing);
+  border-radius: 9999px;
+  background: var(--mobile-nav-glass-bg);
+  box-shadow: var(--mobile-nav-glass-shadow);
+  -webkit-backdrop-filter:
+    blur(var(--mobile-nav-glass-blur))
+    saturate(var(--mobile-nav-glass-saturate))
+    brightness(var(--mobile-nav-glass-brightness));
+  backdrop-filter:
+    blur(var(--mobile-nav-glass-blur))
+    saturate(var(--mobile-nav-glass-saturate))
+    brightness(var(--mobile-nav-glass-brightness));
+  pointer-events: auto;
+}
+
+/* Razor-thin diagonal specular rim light (iOS 26 Liquid Glass edge bevel)
+   without adding any surface gradient across the glass interior. */
+[data-ui-refresh] .mobile-bottom-nav-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--mobile-nav-glass-rim);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  z-index: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator[data-animated="true"] {
+  transition: transform 380ms cubic-bezier(0.32, 1.16, 0.42, 1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens {
+  position: relative;
+  display: block;
+  height: 100%;
+  width: 100%;
+  border-radius: 9999px;
+  background: var(--mobile-nav-active-bg);
+  box-shadow: var(--mobile-nav-active-shadow);
+  opacity: 0;
+  transform: scale(0.9);
+  transition:
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(0.32, 1.16, 0.42, 1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator[data-active="true"] .mobile-bottom-nav-indicator-lens {
+  opacity: 1;
+  transform: scale(1);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--mobile-nav-active-rim);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+[data-ui-refresh] .mobile-bottom-nav-indicator-lens[data-gliding="true"] {
+  animation: mobile-nav-lens-glide 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes mobile-nav-lens-glide {
+  0% {
+    transform: scale(1, 1);
+  }
+  32% {
+    transform: scale(1.09, 1.05);
+    filter: brightness(1.08);
+  }
+  100% {
+    transform: scale(1, 1);
+    filter: brightness(1);
+  }
+}
+
+[data-ui-refresh] .mobile-bottom-nav-item {
+  position: relative;
+  z-index: 1;
+  border-radius: 9999px;
+  transition:
+    color var(--motion-duration-fast, 160ms) ease,
+    transform var(--motion-duration-fast, 140ms) var(--motion-ease-out-expo);
+}
+
+[data-ui-refresh] .mobile-bottom-nav-item:active {
+  transform: scale(0.94);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  [data-ui-refresh] .mobile-bottom-nav-pill {
+    background: var(--sidebar);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  [data-ui-refresh] .mobile-bottom-nav-pill {
+    background: var(--sidebar);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+    border: 1px solid var(--border);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  [data-ui-refresh] .mobile-bottom-nav-pill::after,
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens::after {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-refresh] .mobile-bottom-nav-indicator[data-animated="true"] {
+    transition: none;
+  }
+
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens,
+  [data-ui-refresh] .mobile-bottom-nav-indicator-lens[data-gliding="true"] {
+    animation: none;
+    transition: none;
+  }
 }
 
 .mobile-nav-composer {
@@ -1296,7 +1519,7 @@ html[data-fixed-task-viewport] #root {
 }
 
 .paperclip-app-shell[data-mobile="true"][data-layout-chat] #main-content {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+  padding-bottom: 0;
 }
 
 .paperclip-app-shell[data-keyboard-open="true"][data-layout-classic] #main-content {
@@ -1308,35 +1531,49 @@ html[data-fixed-task-viewport] #root {
   bottom: 0;
 }
 
-.paperclip-app-shell[data-mobile="true"][data-keyboard-open="true"][data-layout-chat] #main-content {
-  padding-bottom: 0;
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] .task-chat-loading-shell {
+  padding-bottom: var(--tc-composer-visible-nav-offset);
 }
 
-/* Reading away from the latest message tucks the composer away with
-   the auto-hiding bottom nav so the thread takes the full height; heading back
-   toward the latest message brings both back. The shell clips the dock as it
-   slides below the main column. Typing (keyboard open) never collapses it. */
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content {
-  transition: padding-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
+/* Mobile task chat keeps the scroller full-height with invariant bottom
+   padding so showing or hiding the composer and bottom nav never resizes the
+   main pane or jumps the reading position. Both bars move on the compositor
+   via transform. Typing (keyboard open) keeps the composer in normal flex flow
+   above the keyboard. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"] {
+  position: relative;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(var(--mobile-nav-height) + var(--sz-safe-bottom));
+  z-index: 20;
+  padding-bottom: calc(var(--spacing) * 2.5);
+  transform: translateY(0);
+  will-change: transform;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo)),
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-chat] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: 0;
-}
-
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
-  margin-bottom: calc(-1 * var(--task-composer-dock-height, 0px));
+  transform: translateY(calc(100% + var(--mobile-nav-height) + var(--sz-safe-bottom)));
   visibility: hidden;
   pointer-events: none;
   transition:
-    margin-bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
+    transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-task-chat-empty-scroller] {
+  padding-bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
+  transition: bottom var(--mobile-nav-motion-duration, var(--motion-mobile-nav-enter)) var(--mobile-nav-motion-ease, var(--motion-ease-out-expo));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-scroller"] ~ button {
@@ -1393,18 +1630,22 @@ html[data-fixed-task-viewport] #root {
   bottom: calc(var(--task-composer-dock-height, 0px) + var(--spacing) * 3);
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"])[data-layout-scrub] #main-content[data-mobile-nav="hidden"] {
-  padding-bottom: var(--tc-composer-visible-nav-offset);
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread {
+  padding-bottom: calc(var(--task-takeover-resting-dock-height, var(--task-composer-dock-height, 0px)) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--tc-takeover-thread-gap, calc(var(--spacing) * 4)));
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] {
-  margin-bottom: 0;
+  transform: translateY(0);
   visibility: visible;
   pointer-events: none;
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] > [data-testid="task-chat-composer-dock"] > * {
   pointer-events: auto;
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"][data-takeover-scroll-scrub="true"] [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--mobile-nav-height) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2660,6 +2901,35 @@ html[data-fixed-task-viewport] #root {
   width: 100%;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor .mdxeditor-root-contenteditable {
+  height: 2rem;
+  min-height: 2rem;
+  line-height: 2rem;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] {
+  display: flex;
+  align-items: center;
+  top: 0;
+  height: 2rem;
+  min-height: 2rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 1.25;
+  transform: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.paperclip-task-chat-composer[data-composer-compact="true"] .paperclip-mdxeditor [class*="_placeholder_"] > p {
+  margin: 0;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .paperclip-mdxeditor-content {
@@ -5898,7 +6168,7 @@ html[data-design-proposal] .design-navigation-group-label {
   flex-wrap: wrap;
   gap: var(--collection-toolbar-gap);
 }
-[data-canonical-toolbar] :is(button:not([data-toolbar-clear], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]) {
+[data-canonical-toolbar] :is(button:not([data-toolbar-clear], [data-toolbar-search-trigger], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]) {
   height: var(--collection-toolbar-height);
   border: var(--task-row-rule-width) solid var(--collection-toolbar-border);
   border-radius: var(--collection-toolbar-radius);
@@ -5913,13 +6183,21 @@ html[data-design-proposal] .design-navigation-group-label {
 [data-canonical-toolbar] select:not([multiple], .appearance-none) {
   padding-inline-end: var(--native-select-end-padding);
 }
-[data-canonical-toolbar] button:not([data-toolbar-clear]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon) {
+[data-canonical-toolbar] button:not([data-toolbar-clear], [data-toolbar-search-trigger]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon) {
   width: var(--collection-toolbar-height);
   padding-inline: 0;
 }
-[data-canonical-toolbar] :is(button:not([data-toolbar-clear], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]):is(:hover, [aria-pressed="true"], [aria-selected="true"], [data-active="true"], [data-state="open"]) {
+[data-canonical-toolbar] button[data-toolbar-icon-bare]:not([data-toolbar-search-trigger]) {
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+[data-canonical-toolbar] :is(button:not([data-toolbar-clear], [data-toolbar-search-trigger], .canonical-tab), a[data-slot="button"], select, [data-toolbar-control]):is(:hover, [aria-pressed="true"], [aria-selected="true"], [data-active="true"], [data-state="open"]) {
   color: var(--foreground);
   background-color: var(--muted-highlight);
+}
+[data-canonical-toolbar] button[data-toolbar-icon-bare]:not([data-toolbar-search-trigger]):is(:hover, [aria-pressed="true"], [data-active="true"], [data-state="open"]) {
+  border-color: transparent;
 }
 [data-canonical-toolbar] button:is([data-toolbar-primary], .design-new-task) {
   margin-inline-start: 0;
@@ -5965,6 +6243,93 @@ html[data-design-proposal] .design-navigation-group-label {
 }
 [data-canonical-toolbar] [data-toolbar-search] input {
   background: transparent;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] {
+  overflow: hidden;
+  transition:
+    width var(--motion-duration-base) var(--motion-ease-out-expo),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard),
+    border-color var(--motion-duration-fast) var(--motion-ease-standard),
+    box-shadow var(--motion-duration-fast) var(--motion-ease-standard),
+    padding-inline var(--motion-duration-base) var(--motion-ease-out-expo),
+    gap var(--motion-duration-base) var(--motion-ease-out-expo);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--design-page-icon-size);
+  height: var(--design-page-icon-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--collection-toolbar-radius);
+  background-color: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition:
+    width var(--motion-duration-base) var(--motion-ease-out-expo),
+    height var(--motion-duration-base) var(--motion-ease-out-expo),
+    color var(--motion-duration-fast) var(--motion-ease-standard),
+    background-color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger] > svg {
+  width: var(--design-page-icon-size);
+  height: var(--design-page-icon-size);
+  flex-shrink: 0;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] {
+  width: var(--collection-toolbar-height);
+  min-width: var(--collection-toolbar-height);
+  padding-inline: 0;
+  gap: 0;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:hover {
+  border-color: transparent;
+  background-color: var(--muted-highlight);
+  color: var(--foreground);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] [data-toolbar-search-trigger] {
+  width: var(--collection-toolbar-height);
+  height: var(--collection-toolbar-height);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] [data-toolbar-search-trigger]:hover {
+  background-color: transparent;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:has([data-toolbar-search-trigger]:focus-visible) {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: var(--focus-ring-stroke-width);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger]:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"] input {
+  transition: opacity var(--motion-duration-fast) var(--motion-ease-standard);
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] input {
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+  width: min(var(--design-page-search-width), 100%);
+  min-width: 0;
+}
+[data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] input {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-toolbar-search][data-toolbar-search-expandable="true"],
+  [data-toolbar-search][data-toolbar-search-expandable="true"] [data-toolbar-search-trigger],
+  [data-toolbar-search][data-toolbar-search-expandable="true"] input {
+    transition: none;
+  }
 }
 
 /* Canonical pill tabs: Compact (12px) and Standard (14px).
@@ -6809,13 +7174,13 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   margin-inline-start: auto;
 }
 @container list-tools (max-width: 46rem) {
-  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex: 1 1 var(--design-page-search-min);
     min-width: 0;
   }
 }
 @container list-tools (max-width: 30rem) {
-  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="tasks"], [data-canonical-toolbar="inbox"]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: 100%;
   }
 }

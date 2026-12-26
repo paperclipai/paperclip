@@ -197,6 +197,34 @@ export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
 function assertAgentWebhookAuthenticated(actor: Actor, signingMode: string | null | undefined) {
   if (actor.agentId && signingMode === "none") throw forbidden(AGENT_UNAUTHENTICATED_WEBHOOK_ERROR);
 }
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalizeJsonValue(entry)]),
+    );
+  }
+  return value ?? null;
+}
+
+function areRoutineEnvsEqual(a: unknown, b: unknown): boolean {
+  const normA = a && typeof a === "object" && !Array.isArray(a) && Object.keys(a).length === 0 ? null : a ?? null;
+  const normB = b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0 ? null : b ?? null;
+  return JSON.stringify(canonicalizeJsonValue(normA)) === JSON.stringify(canonicalizeJsonValue(normB));
+}
+
+function hasNonEmptyRoutineEnv(env: unknown): boolean {
+  return Boolean(env && typeof env === "object" && !Array.isArray(env) && Object.keys(env).length > 0);
+}
+
+function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
+  if (actor.agentId && env !== undefined) {
+    throw forbidden("Agents cannot configure routine environment variables");
+  }
+}
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
 
@@ -1966,6 +1994,20 @@ export function routineService(
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
       );
+      if (input.actor?.agentId && input.assigneeAgentId !== undefined && input.assigneeAgentId !== null) {
+        const lockedRoutine = await txDb
+          .select({ assigneeAgentId: routines.assigneeAgentId, env: routines.env })
+          .from(routines)
+          .where(and(eq(routines.id, input.routine.id), eq(routines.companyId, input.routine.companyId)))
+          .then((rows) => rows[0] ?? null);
+        if (
+          lockedRoutine &&
+          assigneeAgentId !== lockedRoutine.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(lockedRoutine.env)
+        ) {
+          throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+        }
+      }
       const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
         ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
           .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
@@ -3089,6 +3131,7 @@ export function routineService(
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
+      assertAgentMayNotConfigureRoutineEnv(actor, input.env);
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -3202,6 +3245,7 @@ export function routineService(
       const nextAssigneeAgentId = patch.assigneeAgentId === undefined ? existing.assigneeAgentId : patch.assigneeAgentId;
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
+      assertAgentMayNotConfigureRoutineEnv(actor, patch.env);
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -3264,7 +3308,6 @@ export function routineService(
       let previousResponsibleUserId: string | null = null;
       const updatedRoutine = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${id} for update`);
         const locked = await txDb
           .select()
@@ -3272,8 +3315,17 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        const lockedNextAssigneeAgentId =
+          patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId;
+        if (
+          actor.agentId &&
+          lockedNextAssigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables");
+        }
         await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
-          targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
+          targetAgentId: lockedNextAssigneeAgentId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           texts: [
             ...(patch.title !== undefined && patch.title !== locked.title ? [patch.title] : []),
@@ -3311,7 +3363,7 @@ export function routineService(
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           title: nextTitle,
           description: nextDescription,
-          assigneeAgentId: nextAssigneeAgentId,
+          assigneeAgentId: lockedNextAssigneeAgentId,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,
@@ -3327,6 +3379,7 @@ export function routineService(
 
         // The schedule changes under the same lock and in the same revision as the fields.
         // With the routine as it will be saved, so a schedule without a zone uses the new responsible person's.
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
         const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
@@ -3997,6 +4050,16 @@ export function routineService(
             currentRevisionId: locked.latestRevisionId,
           });
         }
+        if (actor.agentId && !areRoutineEnvsEqual(locked.env, routineSnapshot.env)) {
+          throw forbidden("Agents cannot modify routine environment variables by restoring a revision");
+        }
+        if (
+          actor.agentId &&
+          routineSnapshot.assigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables by restoring a revision");
+        }
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })
@@ -4147,6 +4210,13 @@ export function routineService(
       if (routine.status === "archived") throw conflict("Routine is archived");
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
+      if (
+        actor?.agentId &&
+        assigneeAgentId !== routine.assigneeAgentId &&
+        hasNonEmptyRoutineEnv(routine.env)
+      ) {
+        throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+      }
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");

@@ -54,7 +54,6 @@ import {
 import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
@@ -528,18 +527,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   const runtimeEnv = options.runtimeEnv ?? process.env;
   const managedConfig = getManagedInstanceConfig(runtimeEnv);
   const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured
-    ? explicitVisible.keys.size > 0
-    : stagingFallback;
-  const isVisibleExperimentalSetting = explicitVisible.configured
-    ? (key: string) => explicitVisible.keys.has(key)
-    : isCloudStagingExperimentalSetting;
+  const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
   const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
@@ -614,8 +607,17 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     throw new Error("Failed to initialize instance settings row");
   }
 
+  // The singleton load is replay-safe: the read is pure, and the create path is
+  // an upsert on the fixed singleton key whose conflict branch only touches
+  // updatedAt, so a replay after a write that may have committed resolves to the
+  // same row. A transaction's lost connection cannot recover, so it is not replayed.
+  function loadRowForRead(runner: InstanceSettingsWriteDb) {
+    const load = () => getOrCreateRow(runner);
+    return isDatabaseTransaction(runner) ? load() : retryIdempotentDatabaseOperation(load);
+  }
+
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
+    return readThroughInstanceSettings(runner, () => loadRowForRead(runner), { clone: false });
   }
 
   return {
