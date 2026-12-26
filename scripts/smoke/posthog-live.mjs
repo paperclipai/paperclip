@@ -4,34 +4,23 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   assertSanitizedEvidence,
+  completePosthogAuthorization,
   extractProjectSummary,
+  failPosthogSmoke as fail,
   parsePosthogLiveArguments,
   parseSanitizedAgentProof,
   PosthogLivePreflightError,
+  PosthogSmokeFailure as SmokeFailure,
   preflightFailureMessage,
   preparePosthogLiveSmoke,
+  safePageState,
+  safeScreenshot,
 } from "./posthog-live-lib.mjs";
 
-const TARGET_COMPANY_PREFIX = "PAP";
-const TARGET_AGENT_NAME = "CodexCoderPro";
 const PROJECT_GET = "project-get";
 const PROJECT_SETTINGS_UPDATE = "project-settings-update";
 const EXCLUDED_PROJECT_SWITCHERS = new Set(["switch-project", "switch-organization"]);
 const DEFAULT_AGENT_TIMEOUT_MS = 15 * 60_000;
-
-class SmokeFailure extends Error {
-  constructor(checkpoint, code, details = null) {
-    super(`${checkpoint}:${code}`);
-    this.name = "SmokeFailure";
-    this.checkpoint = checkpoint;
-    this.code = code;
-    this.details = details;
-  }
-}
-
-function fail(checkpoint, code, details = null) {
-  throw new SmokeFailure(checkpoint, code, details);
-}
 
 function asArray(value, key) {
   if (Array.isArray(value)) return value;
@@ -167,7 +156,7 @@ async function stabilizeCompanyContext(page, config, companyId) {
           && new URL(response.url()).pathname === galleryPath,
         { timeout: 30_000 },
       );
-      await page.goto(new URL(`/${TARGET_COMPANY_PREFIX}/apps`, config.baseUrl).toString(), {
+      await page.goto(new URL(`/${config.companyPrefix}/apps`, config.baseUrl).toString(), {
         waitUntil: "domcontentloaded",
         timeout: 30_000,
       });
@@ -207,199 +196,6 @@ async function openPosthogSetupFromGallery(page, config, companyId) {
     }
   }
   fail("A.setup-route", "oauth_method_missing");
-}
-
-async function safePageState(page, resourceFailures, paperclipOrigin) {
-  let current;
-  try {
-    current = new URL(page.url());
-  } catch {
-    return { location: "invalid", resourceFailures };
-  }
-  const bodyText = await page.locator("body").innerText().catch(() => "");
-  return {
-    location: current.origin === paperclipOrigin
-      ? `${current.hostname}${current.pathname}`
-      : current.hostname,
-    headingCount: await page.getByRole("heading").count().catch(() => 0),
-    buttonCount: await page.getByRole("button").count().catch(() => 0),
-    methodSignals: {
-      posthogSignIn: /sign in with posthog/i.test(bodyText),
-      personalApiKey: /personal api key/i.test(bodyText),
-      connectApp: /connect an app/i.test(bodyText),
-    },
-    resourceFailures,
-  };
-}
-
-async function clickVisibleButton(page, names) {
-  for (const name of names) {
-    for (const role of ["button", "link"]) {
-      const control = page.getByRole(role, { name, exact: false }).filter({ visible: true }).first();
-      if (await control.count()) {
-        try {
-          await control.click({ timeout: 2_000 });
-          return true;
-        } catch {
-          // Provider pages often replace their form between locator creation
-          // and click. The next loop re-reads the current DOM.
-        }
-      }
-    }
-  }
-  return false;
-}
-
-async function selectPosthogCloudRegion(page) {
-  const region = (process.env.POSTHOG_CLOUD_REGION || "us").trim().toLowerCase();
-  if (!new Set(["us", "eu"]).has(region)) {
-    fail("B.oauth-callback", "unsupported_cloud_region");
-  }
-  const expectedHost = `${region}.posthog.com`;
-  const links = page.getByRole("link");
-  for (let index = 0; index < await links.count(); index += 1) {
-    const link = links.nth(index);
-    const href = await link.getAttribute("href");
-    if (!href) continue;
-    try {
-      const target = new URL(href, page.url());
-      if (target.hostname !== expectedHost) continue;
-      await page.goto(target.toString(), { waitUntil: "domcontentloaded", timeout: 30_000 });
-      return true;
-    } catch {
-      // The provider can replace this chooser while the link is being read.
-      // The next authorization-loop iteration re-evaluates it.
-    }
-  }
-  return false;
-}
-
-async function completePosthogAuthorization(page, config) {
-  const paperclipOrigin = new URL(config.baseUrl).origin;
-  const providerTimeoutMs = Number(process.env.POSTHOG_PROVIDER_TIMEOUT_MS || 4 * 60_000);
-  const deadline = Date.now() + (Number.isFinite(providerTimeoutMs) && providerTimeoutMs > 0
-    ? providerTimeoutMs
-    : 4 * 60_000);
-  let providerState = null;
-  let credentialFormSubmitted = false;
-  while (Date.now() < deadline) {
-    let current;
-    try {
-      current = new URL(page.url());
-    } catch {
-      fail("B.oauth-callback", "invalid_navigation_url");
-    }
-    if (current.origin === paperclipOrigin && current.pathname.includes("/apps/")) return;
-
-    const emailInput = page.locator('input[type="email"], input[name="email"], input[autocomplete="username"]').filter({ visible: true }).first();
-    const passwordInput = page.locator('input[type="password"], input[name="password"], input[autocomplete="current-password"]').filter({ visible: true }).first();
-    const identityFieldVisible = await emailInput.count() > 0;
-    const credentialFieldVisible = await passwordInput.count() > 0;
-    const credentialForm = page.locator("form").filter({ has: passwordInput }).first();
-    const submitControl = credentialForm.locator('button[type="submit"], input[type="submit"]').filter({ visible: true }).first();
-    const consentControlVisible = await page.getByRole("button", {
-      name: /^(?:authorize|allow|approve|grant access|accept)$/i,
-    }).first().isVisible().catch(() => false);
-    const bodyText = await page.locator("body").innerText().catch(() => "");
-    const linkHrefs = await page.getByRole("link").evaluateAll((links) =>
-      links.map((link) => link.getAttribute("href")).filter(Boolean)
-    ).catch(() => []);
-    const linkTargets = Array.from(new Set(linkHrefs.map((href) => {
-      try {
-        const target = new URL(href, current.origin);
-        return `${target.hostname}${target.pathname}`;
-      } catch {
-        return "invalid";
-      }
-    })));
-    providerState = {
-      host: current.hostname,
-      path: current.pathname.slice(0, 200),
-      identityFieldVisible,
-      credentialFieldVisible,
-      credentialFormVisible: await credentialForm.count() > 0,
-      submitControlVisible: await submitControl.count() > 0,
-      submitControlDisabled: await submitControl.isDisabled().catch(() => false),
-      consentControlVisible,
-      alertCount: await page.getByRole("alert").count(),
-      headingCount: await page.getByRole("heading").count(),
-      buttonCount: await page.getByRole("button").count(),
-      linkCount: await page.getByRole("link").count(),
-      linkTargets,
-      frameCount: page.frames().length,
-      semanticSignals: {
-        signIn: /\b(?:sign in|log in)\b/i.test(bodyText),
-        continue: /\bcontinue\b/i.test(bodyText),
-        consent: /\b(?:authorize|allow|approve|grant access|accept)\b/i.test(bodyText),
-        loading: /\b(?:loading|preparing|opening|redirecting)\b/i.test(bodyText),
-        workspace: /\b(?:workspace|organization|project)\b/i.test(bodyText),
-        error: /\b(?:error|invalid|failed|problem|went wrong)\b/i.test(bodyText),
-      },
-    };
-    if (current.hostname === "oauth.posthog.com" && await selectPosthogCloudRegion(page)) {
-      await page.waitForTimeout(500);
-      continue;
-    }
-    if (await emailInput.count()) {
-      const currentValue = await emailInput.inputValue().catch(() => "");
-      if (!currentValue) await emailInput.fill(config.email);
-    }
-
-    if (await passwordInput.count()) {
-      const currentValue = await passwordInput.inputValue().catch(() => "");
-      if (!currentValue) await passwordInput.fill(config.password);
-      if (!credentialFormSubmitted) {
-        if (await submitControl.count() && !await submitControl.isDisabled().catch(() => true)) {
-          await submitControl.click({ noWaitAfter: true, timeout: 2_000 }).catch(() => {});
-        } else {
-          const submitted = await clickVisibleButton(page, [
-            /^sign in$/i,
-            /^log in$/i,
-            /^login$/i,
-            /^continue$/i,
-            /sign in with email/i,
-            /log in with email/i,
-            /login with email/i,
-          ]);
-          if (!submitted) await passwordInput.press("Enter").catch(() => {});
-        }
-        credentialFormSubmitted = true;
-      }
-    } else if (await emailInput.count()) {
-      await clickVisibleButton(page, [/^continue$/i, /^next$/i, /continue with email/i, /sign in with email/i]);
-    } else {
-      await clickVisibleButton(page, [
-        /^authorize$/i,
-        /^allow$/i,
-        /^approve$/i,
-        /^grant access$/i,
-        /^accept$/i,
-        /^continue$/i,
-        /^sign in$/i,
-        /^log in$/i,
-      ]);
-    }
-    await page.waitForTimeout(500);
-  }
-  fail("B.oauth-callback", "provider_authorization_timed_out", { providerState });
-}
-
-async function safeScreenshot(page, outputPath, config, checkpoint) {
-  const current = new URL(page.url());
-  if (current.origin !== new URL(config.baseUrl).origin) fail(checkpoint, "screenshot_not_on_paperclip");
-  for (const queryKey of ["code", "state", "token", "access_token", "refresh_token"]) {
-    if (current.searchParams.has(queryKey)) fail(checkpoint, "credential_query_in_screenshot_url");
-  }
-  const bodyText = await page.locator("body").innerText();
-  if (bodyText.includes(config.password) || /[?&](?:code|state|access_token|refresh_token)=/i.test(bodyText)) {
-    fail(checkpoint, "credential_material_in_screenshot");
-  }
-  await page.screenshot({
-    path: outputPath,
-    fullPage: true,
-    animations: "disabled",
-    mask: [page.getByText(config.email, { exact: false })],
-  });
 }
 
 function catalogFacts(catalog, checkpoint) {
@@ -542,7 +338,7 @@ async function runSmoke({ config, chromium }) {
     passed: false,
     startedAt: startedAt.toISOString(),
     completedAt: null,
-    target: { companyPrefix: TARGET_COMPANY_PREFIX, projectId: config.projectId },
+    target: { companyPrefix: config.companyPrefix, projectId: config.projectId },
     connection: null,
     catalog: null,
     boardTest: null,
@@ -608,8 +404,8 @@ async function runSmoke({ config, chromium }) {
 
     activeCheckpoint = "A.company-selection";
     const companiesResponse = await apiJson(context.request, config.baseUrl, "GET", "/api/companies", undefined, "A.company-selection");
-    const company = asArray(companiesResponse, "companies").find((candidate) => candidate.issuePrefix === TARGET_COMPANY_PREFIX);
-    if (!company) fail("A.company-selection", "pap_company_missing");
+    const company = asArray(companiesResponse, "companies").find((candidate) => candidate.issuePrefix === config.companyPrefix);
+    if (!company) fail("A.company-selection", "target_company_missing");
     companyId = company.id;
 
     activeCheckpoint = "C.agent-scope";
@@ -621,8 +417,8 @@ async function runSmoke({ config, chromium }) {
       undefined,
       "C.agent-scope",
     );
-    const agent = asArray(agentsResponse, "agents").find((candidate) => candidate.name === TARGET_AGENT_NAME);
-    if (!agent) fail("C.agent-scope", "codex_coder_pro_missing");
+    const agent = asArray(agentsResponse, "agents").find((candidate) => candidate.name === config.agentName);
+    if (!agent) fail("C.agent-scope", "target_agent_missing");
 
     activeCheckpoint = "A.setup-route";
     await openPosthogSetupFromGallery(page, config, companyId);
@@ -674,7 +470,7 @@ async function runSmoke({ config, chromium }) {
 
     activeCheckpoint = "B.oauth-callback";
     await completePosthogAuthorization(page, config);
-    const permissionsPath = `/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/permissions`;
+    const permissionsPath = `/${config.companyPrefix}/apps/${connectionId}/permissions`;
     await gotoPaperclipPage(
       page,
       new URL(permissionsPath, config.baseUrl).toString(),
@@ -803,7 +599,7 @@ async function runSmoke({ config, chromium }) {
     activeCheckpoint = "C.permissions-ui";
     await gotoPaperclipPage(
       page,
-      new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/permissions`, config.baseUrl).toString(),
+      new URL(`/${config.companyPrefix}/apps/${connectionId}/permissions`, config.baseUrl).toString(),
       page.getByText("Who can use it", { exact: true }),
       "C.permissions-ui",
       "permissions_panel_missing",
@@ -822,14 +618,14 @@ async function runSmoke({ config, chromium }) {
     activeCheckpoint = "D.test-panel";
     await gotoPaperclipPage(
       page,
-      new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/test`, config.baseUrl).toString(),
+      new URL(`/${config.companyPrefix}/apps/${connectionId}/test`, config.baseUrl).toString(),
       page.getByLabel("Choose which agent to test as"),
       "D.test-panel",
       "agent_picker_missing",
     );
     await page.getByLabel("Choose which agent to test as").click();
-    await page.getByLabel("Search agents").fill(TARGET_AGENT_NAME);
-    await page.getByRole("button", { name: new RegExp(`^${escapeRegex(TARGET_AGENT_NAME)}`) }).click();
+    await page.getByLabel("Search agents").fill(config.agentName);
+    await page.getByRole("button", { name: new RegExp(`^${escapeRegex(config.agentName)}`) }).click();
     await page.getByLabel("Find an action").fill(PROJECT_GET);
     const projectGetTitle = facts.projectGet.title ?? facts.projectGet.toolName;
     const actionRow = page.locator("button").filter({ hasText: projectGetTitle }).filter({ hasText: "Allowed" }).first();
@@ -1011,7 +807,7 @@ async function runSmoke({ config, chromium }) {
     activeCheckpoint = "F.evidence";
     await gotoPaperclipPage(
       page,
-      new URL(`/${TARGET_COMPANY_PREFIX}/issues/${child.identifier}`, config.baseUrl).toString(),
+      new URL(`/${config.companyPrefix}/issues/${child.identifier}`, config.baseUrl).toString(),
       page.getByText(child.title, { exact: true }).first(),
       "F.child-screenshot",
       "child_issue_missing",
@@ -1022,7 +818,7 @@ async function runSmoke({ config, chromium }) {
 
     await gotoPaperclipPage(
       page,
-      new URL(`/${TARGET_COMPANY_PREFIX}/apps/${connectionId}/activity`, config.baseUrl).toString(),
+      new URL(`/${config.companyPrefix}/apps/${connectionId}/activity`, config.baseUrl).toString(),
       page.getByText(PROJECT_GET, { exact: false }).first(),
       "F.activity-screenshot",
       "project_get_activity_missing",
@@ -1104,6 +900,8 @@ async function main() {
     const options = parsePosthogLiveArguments(process.argv.slice(2));
     prepared = await preparePosthogLiveSmoke({
       baseUrl: options.baseUrl,
+      companyPrefix: options.companyPrefix,
+      agentName: options.agentName,
       loadBrowser: () => import("@playwright/test"),
     });
   } catch (error) {

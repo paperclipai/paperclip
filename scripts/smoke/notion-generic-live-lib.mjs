@@ -11,8 +11,38 @@ const REQUIRED_ENVIRONMENT = [
 // Agent secret APIs expose access.notion_generic_flow_test_account under this
 // normalized delivery key; the live harness never reads any other binding.
 export const NOTION_SECRET_BINDING_KEY = "generic-flow-test-account";
+export const NOTION_RESOURCE = "https://mcp.notion.com/mcp";
 
 const NOTION_LOGIN_MAIL_DOMAINS = ["notion.so", "makenotion.com"];
+const DEFAULT_VERIFICATION_TIMEOUT_MS = 2 * 60_000;
+
+export function parseNotionGenericLiveArguments(args = []) {
+  const parsed = { dryRun: false };
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--dry-run") {
+      parsed.dryRun = true;
+      continue;
+    }
+    if (arg === "--company-prefix" || arg === "--agent-name") {
+      const value = args[index + 1];
+      if (typeof value !== "string" || !value.trim() || value.startsWith("-")) {
+        throw new NotionGenericLivePreflightError("invalid_arguments");
+      }
+      if (arg === "--company-prefix") {
+        if (parsed.companyPrefix !== undefined) throw new NotionGenericLivePreflightError("invalid_arguments");
+        parsed.companyPrefix = value;
+      } else {
+        if (parsed.agentName !== undefined) throw new NotionGenericLivePreflightError("invalid_arguments");
+        parsed.agentName = value;
+      }
+      index += 1;
+      continue;
+    }
+    throw new NotionGenericLivePreflightError("invalid_arguments");
+  }
+  return parsed;
+}
 
 export class NotionGenericLivePreflightError extends Error {
   constructor(code, details = {}) {
@@ -113,7 +143,7 @@ function explicitHttpsOrigin(raw, code) {
   return value;
 }
 
-export function preflightNotionGenericLive(environment = process.env) {
+export function preflightNotionGenericLive(environment = process.env, options = {}) {
   const missing = REQUIRED_ENVIRONMENT.filter((key) => requiredValue(environment, key) === "");
   if (missing.length > 0) {
     throw new NotionGenericLivePreflightError("missing_environment", { missing });
@@ -125,6 +155,22 @@ export function preflightNotionGenericLive(environment = process.env) {
   const email = requiredValue(environment, "PAPERCLIP_E2E_EMAIL");
   if (!email.includes("@")) throw new NotionGenericLivePreflightError("invalid_paperclip_email");
 
+  const companyPrefix = typeof options.companyPrefix === "string" && options.companyPrefix.trim()
+    ? options.companyPrefix.trim()
+    : requiredValue(environment, "PAPERCLIP_SMOKE_COMPANY_PREFIX");
+  if (!companyPrefix) {
+    throw new NotionGenericLivePreflightError("missing_company_prefix");
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(companyPrefix)) {
+    throw new NotionGenericLivePreflightError("invalid_company_prefix");
+  }
+  const agentName = typeof options.agentName === "string" && options.agentName.trim()
+    ? options.agentName.trim()
+    : requiredValue(environment, "PAPERCLIP_SMOKE_AGENT_NAME");
+  if (!agentName) {
+    throw new NotionGenericLivePreflightError("missing_agent_name");
+  }
+
   return {
     baseUrl: base.origin,
     apiBaseUrl: `${api.origin}/api`,
@@ -135,6 +181,8 @@ export function preflightNotionGenericLive(environment = process.env) {
     runId: environment.PAPERCLIP_RUN_ID,
     taskId: environment.PAPERCLIP_TASK_ID,
     secretBindingKey: NOTION_SECRET_BINDING_KEY,
+    companyPrefix,
+    agentName,
   };
 }
 
@@ -156,10 +204,12 @@ async function fetchWithTimeout(fetchImpl, url, init) {
 
 export async function prepareNotionGenericLiveSmoke({
   environment = process.env,
+  companyPrefix,
+  agentName,
   fetchImpl = globalThis.fetch,
   loadBrowser,
 }) {
-  const config = preflightNotionGenericLive(environment);
+  const config = preflightNotionGenericLive(environment, { companyPrefix, agentName });
   const healthResponse = await fetchWithTimeout(
     fetchImpl,
     new URL("/api/health", config.baseUrl),
@@ -465,5 +515,250 @@ export function preflightFailureMessage(error) {
   if (error.code === "health_http_error") {
     return `Notion generic live smoke preflight failed: /api/health returned HTTP ${error.details.status}.`;
   }
+  if (error.code === "missing_company_prefix") {
+    return "Notion generic live smoke preflight failed: pass --company-prefix <prefix> or set PAPERCLIP_SMOKE_COMPANY_PREFIX.";
+  }
+  if (error.code === "invalid_company_prefix") {
+    return "Notion generic live smoke preflight failed: company prefix must contain only letters, digits, underscores, or hyphens.";
+  }
+  if (error.code === "missing_agent_name") {
+    return "Notion generic live smoke preflight failed: pass --agent-name <name> or set PAPERCLIP_SMOKE_AGENT_NAME.";
+  }
+  if (error.code === "invalid_arguments") {
+    return "Notion generic live smoke preflight failed: expected [--dry-run] [--company-prefix <prefix>] [--agent-name <name>].";
+  }
   return `Notion generic live smoke preflight failed: ${error.code}.`;
+}
+
+export class NotionSmokeFailure extends Error {
+  constructor(checkpoint, code) {
+    super(`${checkpoint}:${code}`);
+    this.name = "SmokeFailure";
+    this.checkpoint = checkpoint;
+    this.code = code;
+  }
+}
+
+export function failNotionSmoke(checkpoint, code) {
+  throw new NotionSmokeFailure(checkpoint, code);
+}
+
+async function clickVisibleButton(page, names) {
+  for (const name of names) {
+    const button = page.getByRole("button", { name, exact: false }).filter({ visible: true }).first();
+    if (!await button.count()) continue;
+    try {
+      await button.click({ timeout: 2_000 });
+      return true;
+    } catch {
+      // Provider pages replace controls while advancing between login steps.
+    }
+  }
+  return false;
+}
+
+function verificationTimeoutMs() {
+  const configured = Number(process.env.NOTION_VERIFICATION_TIMEOUT_MS || DEFAULT_VERIFICATION_TIMEOUT_MS);
+  return Number.isFinite(configured)
+    ? Math.min(Math.max(configured, 30_000), 5 * 60_000)
+    : DEFAULT_VERIFICATION_TIMEOUT_MS;
+}
+
+async function fetchNotionVerificationCodeFromAgentMail({ notBefore }) {
+  const apiKey = process.env.AGENTMAIL_API_KEY?.trim();
+  const inboxId = process.env.NOTION_AGENTMAIL_INBOX_ID?.trim();
+  if (!apiKey || !inboxId) failNotionSmoke("C.notion-login", "verification_inbox_unavailable");
+
+  let AgentMailClient;
+  try {
+    ({ AgentMailClient } = await import("agentmail"));
+  } catch {
+    failNotionSmoke("C.notion-login", "agentmail_sdk_unavailable");
+  }
+  const client = new AgentMailClient({ apiKey });
+  try {
+    const inbox = await client.inboxes.get(inboxId);
+    if (inbox.inboxId !== inboxId && inbox.email !== inboxId) {
+      failNotionSmoke("C.notion-login", "verification_inbox_mismatch");
+    }
+  } catch (error) {
+    if (error instanceof NotionSmokeFailure) throw error;
+    failNotionSmoke("C.notion-login", "verification_inbox_request_failed");
+  }
+
+  const deadline = Date.now() + verificationTimeoutMs();
+  const after = new Date(new Date(notBefore).getTime() - 5_000);
+  while (Date.now() < deadline) {
+    try {
+      let pageToken;
+      let inspected = 0;
+      do {
+        const response = await client.inboxes.messages.list(inboxId, {
+          limit: 50,
+          after,
+          ...(pageToken ? { pageToken } : {}),
+        });
+        for (const item of response.messages) {
+          inspected += 1;
+          if (!isFreshNotionVerificationMessage(item, { notBefore: after })) continue;
+          const message = await client.inboxes.messages.get(inboxId, item.messageId);
+          if (!notionVerificationAuthenticationPassed(message)) continue;
+          const code = extractNotionVerificationCode(message);
+          if (code) return code;
+        }
+        pageToken = response.nextPageToken;
+      } while (pageToken && inspected < 100);
+    } catch (error) {
+      if (error instanceof NotionSmokeFailure) throw error;
+      failNotionSmoke("C.notion-login", "verification_inbox_request_failed");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+  failNotionSmoke("C.notion-login", "verification_code_timed_out");
+}
+
+export async function completeNotionAuthorization(page, config, credential, connectionId) {
+  const paperclipOrigin = new URL(config.baseUrl).origin;
+  const permissionsPath = `/${config.companyPrefix}/apps/${connectionId}/permissions`;
+  const deadline = Date.now() + 6 * 60_000;
+  const verificationNotBefore = new Date();
+  let providerSeen = false;
+  let verificationCodeSubmitted = false;
+  while (Date.now() < deadline) {
+    let current;
+    try {
+      current = new URL(page.url());
+    } catch {
+      failNotionSmoke("C.oauth-callback", "invalid_navigation_url");
+    }
+    if (current.origin === paperclipOrigin) {
+      if (providerSeen && current.pathname === permissionsPath) return;
+      await page.waitForTimeout(300);
+      continue;
+    }
+    providerSeen = true;
+
+    const bodyText = await page.locator("body").innerText().catch(() => "");
+    if (/check your (?:email|inbox)|verification code|one-time code/i.test(bodyText)) {
+      if (verificationCodeSubmitted) failNotionSmoke("C.notion-login", "verification_code_rejected");
+      const codeInput = page.locator([
+        'input[autocomplete="one-time-code"]',
+        'input[name*="code" i]',
+        'input[inputmode="numeric"]',
+      ].join(",")).filter({ visible: true }).first();
+      if (!await codeInput.count()) {
+        await page.waitForTimeout(300);
+        continue;
+      }
+      let code = await fetchNotionVerificationCodeFromAgentMail({ notBefore: verificationNotBefore });
+      await codeInput.fill(code);
+      code = "";
+      if (!await clickVisibleButton(page, [/^verify$/i, /^continue$/i, /^submit$/i, /^sign in$/i])) {
+        await codeInput.press("Enter");
+      }
+      verificationCodeSubmitted = true;
+      await page.waitForTimeout(600);
+      continue;
+    }
+
+    const usernameInput = page.locator([
+      'input[type="email"]',
+      'input[name="email"]',
+      'input[name="username"]',
+      'input[autocomplete="username"]',
+    ].join(",")).filter({ visible: true }).first();
+    if (await usernameInput.count()) {
+      const currentValue = await usernameInput.inputValue().catch(() => "");
+      if (!currentValue) await usernameInput.fill(credential.username);
+    }
+
+    const passwordInput = page.locator([
+      'input[type="password"]',
+      'input[name="password"]',
+      'input[autocomplete="current-password"]',
+    ].join(",")).filter({ visible: true }).first();
+    if (await passwordInput.count()) {
+      const currentValue = await passwordInput.inputValue().catch(() => "");
+      if (!currentValue) await passwordInput.fill(credential.password);
+      await clickVisibleButton(page, [/^sign in$/i, /^log in$/i, /^continue$/i]);
+    } else if (await usernameInput.count()) {
+      await clickVisibleButton(page, [/continue with email/i, /^continue$/i, /^next$/i, /^sign in$/i]);
+    } else {
+      await clickVisibleButton(page, [
+        /^authorize$/i,
+        /^allow$/i,
+        /allow access/i,
+        /^approve$/i,
+        /^grant access$/i,
+        /^accept$/i,
+        /^continue$/i,
+        /^select$/i,
+      ]);
+    }
+    await page.waitForTimeout(600);
+  }
+  failNotionSmoke("C.oauth-callback", "provider_authorization_timed_out");
+}
+
+export async function safeScreenshot(page, outputPath, config, credential, checkpoint) {
+  const current = new URL(page.url());
+  if (current.origin !== new URL(config.baseUrl).origin) failNotionSmoke(checkpoint, "screenshot_not_on_paperclip");
+  for (const queryKey of ["code", "state", "token", "access_token", "refresh_token"]) {
+    if (current.searchParams.has(queryKey)) failNotionSmoke(checkpoint, "credential_query_in_screenshot_url");
+  }
+  const bodyText = await page.locator("body").innerText();
+  if (bodyText.includes(config.paperclipPassword)
+    || bodyText.includes(credential.password)
+    || /[?&](?:code|state|access_token|refresh_token)=/i.test(bodyText)) {
+    failNotionSmoke(checkpoint, "credential_material_in_screenshot");
+  }
+  await page.screenshot({
+    path: outputPath,
+    fullPage: true,
+    animations: "disabled",
+    mask: [
+      page.getByText(config.paperclipEmail, { exact: false }),
+      page.getByText(credential.username, { exact: false }),
+    ],
+  });
+}
+
+export function assertGenericProvenance(connectResult, connectionName) {
+  if (connectResult?.application?.name !== connectionName) failNotionSmoke("B.generic-provenance", "application_name_mismatch");
+  if (!String(connectResult?.application?.applicationKey ?? "").startsWith("app-gallery:link:")) {
+    failNotionSmoke("B.generic-provenance", "application_key_not_generic");
+  }
+  if (connectResult?.application?.metadata?.source !== "link") failNotionSmoke("B.generic-provenance", "metadata_source_not_link");
+  const config = connectResult?.connection?.config;
+  if (connectResult?.connection?.transport !== "mcp_remote"
+    || config?.url !== NOTION_RESOURCE
+    || config?.unverifiedServer !== true
+    || config?.galleryKey === "notion"
+    || config?.sourceTemplateKey === "notion") {
+    failNotionSmoke("B.generic-provenance", "connection_not_unverified_generic");
+  }
+}
+
+export function oauthEndpointProof(connection, startResult, config) {
+  const source = assertAutomaticRegistrationSource(startResult.registrationSource);
+  const oauth = connection?.config?.oauth;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) failNotionSmoke("C.oauth-proof", "oauth_config_missing");
+  if (connection.authKind !== "oauth" || oauth.clientRegistrationSource !== source) {
+    failNotionSmoke("C.oauth-proof", "registration_source_not_persisted");
+  }
+  if (oauth.resource !== NOTION_RESOURCE || startResult.resource !== NOTION_RESOURCE) {
+    failNotionSmoke("C.oauth-proof", "resource_mismatch");
+  }
+  if (oauth.clientRedirectUri !== config.callbackUrl) failNotionSmoke("C.oauth-proof", "client_callback_mismatch");
+  if (source === "cimd" && oauth.clientIdMetadataDocumentSupported !== true) {
+    failNotionSmoke("C.oauth-proof", "cimd_support_not_persisted");
+  }
+  const endpoints = {
+    issuer: safeEndpointSummary(oauth.issuer, "issuer"),
+    metadata: safeEndpointSummary(oauth.metadataUrl, "metadata"),
+    authorize: safeEndpointSummary(oauth.authorizationUrl, "authorize"),
+    exchange: safeEndpointSummary(oauth.tokenUrl, "exchange"),
+    ...(oauth.registrationUrl ? { registration: safeEndpointSummary(oauth.registrationUrl, "registration") } : {}),
+  };
+  return { source, endpoints };
 }

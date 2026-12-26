@@ -10,9 +10,11 @@ import {
   isFreshNotionVerificationMessage,
   NotionGenericLivePreflightError,
   notionVerificationAuthenticationPassed,
+  parseNotionGenericLiveArguments,
   parseRuntimeAbsenceProof,
   parseSanitizedAgentProof,
   persistedOAuthStartResult,
+  preflightFailureMessage,
   preflightNotionGenericLive,
   prepareNotionGenericLiveSmoke,
   safeEndpointSummary,
@@ -26,6 +28,8 @@ const COMPLETE_ENV = {
   PAPERCLIP_API_KEY: "not-a-real-agent-key",
   PAPERCLIP_RUN_ID: "run-123",
   PAPERCLIP_TASK_ID: "issue-123",
+  PAPERCLIP_SMOKE_COMPANY_PREFIX: "ACME",
+  PAPERCLIP_SMOKE_AGENT_NAME: "SmokeAgent",
 };
 
 test("preflight reports binding names without exposing supplied values", () => {
@@ -66,6 +70,50 @@ test("preflight requires explicit credential-free HTTPS target and control-plane
   });
   assert.equal(split.baseUrl, "https://paperclip.example.test");
   assert.equal(split.apiBaseUrl, "https://control-plane.example.test/api");
+});
+
+test("arguments and preflight require explicit company prefix and agent name without hardcoded defaults", () => {
+  assert.deepEqual(parseNotionGenericLiveArguments([]), { dryRun: false });
+  assert.deepEqual(
+    parseNotionGenericLiveArguments(["--dry-run", "--company-prefix", "ACME", "--agent-name", "SmokeAgent"]),
+    { dryRun: true, companyPrefix: "ACME", agentName: "SmokeAgent" },
+  );
+  assert.throws(
+    () => parseNotionGenericLiveArguments(["--unknown"]),
+    (error) => error instanceof NotionGenericLivePreflightError && error.code === "invalid_arguments",
+  );
+  assert.throws(
+    () => parseNotionGenericLiveArguments(["--agent-name"]),
+    (error) => error instanceof NotionGenericLivePreflightError && error.code === "invalid_arguments",
+  );
+  assert.throws(
+    () => preflightNotionGenericLive({ ...COMPLETE_ENV, PAPERCLIP_SMOKE_COMPANY_PREFIX: "" }),
+    (error) => {
+      assert.ok(error instanceof NotionGenericLivePreflightError);
+      assert.equal(error.code, "missing_company_prefix");
+      assert.match(preflightFailureMessage(error), /--company-prefix <prefix>.*PAPERCLIP_SMOKE_COMPANY_PREFIX/);
+      return true;
+    },
+  );
+  assert.throws(
+    () => preflightNotionGenericLive({ ...COMPLETE_ENV, PAPERCLIP_SMOKE_COMPANY_PREFIX: "../bad" }),
+    (error) => error instanceof NotionGenericLivePreflightError && error.code === "invalid_company_prefix",
+  );
+  assert.throws(
+    () => preflightNotionGenericLive({ ...COMPLETE_ENV, PAPERCLIP_SMOKE_AGENT_NAME: "" }),
+    (error) => {
+      assert.ok(error instanceof NotionGenericLivePreflightError);
+      assert.equal(error.code, "missing_agent_name");
+      assert.match(preflightFailureMessage(error), /--agent-name <name>.*PAPERCLIP_SMOKE_AGENT_NAME/);
+      return true;
+    },
+  );
+  const fromFlags = preflightNotionGenericLive(
+    { ...COMPLETE_ENV, PAPERCLIP_SMOKE_COMPANY_PREFIX: "", PAPERCLIP_SMOKE_AGENT_NAME: "" },
+    { companyPrefix: "DEMO", agentName: "DemoAgent" },
+  );
+  assert.equal(fromFlags.companyPrefix, "DEMO");
+  assert.equal(fromFlags.agentName, "DemoAgent");
 });
 
 test("health and binding metadata pass before browser loading, without fetching the value", async () => {
