@@ -11426,6 +11426,9 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
       "PAPERCLIP_AI_PROVIDER_OPENROUTER",
       "PAPERCLIP_AI_PROXY_BASE_URL",
       "PAPERCLIP_OPENROUTER_PROXY_URL",
+      ...(input.execution.provider.kind === "opencode"
+        ? (["PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT"] as const)
+        : []),
     ] as const
   ).flatMap(key => environment?.[key]?.trim() ? [[key, environment[key]!.trim()]] : []);
   const routingEnvironment = routingCandidates.length > 0 ? Object.fromEntries(routingCandidates) : undefined;
