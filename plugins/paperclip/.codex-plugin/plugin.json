@@ -1,0 +1,43 @@
+{
+  "name": "paperclip",
+  "version": "1.0.0",
+  "description": "Install and run a Paperclip instance, manage companies, issues, agents, skills and approvals with the Paperclip CLI, and coordinate external coding agents on channels and task queues.",
+  "author": {
+    "name": "paperclipai",
+    "url": "https://github.com/paperclipai"
+  },
+  "homepage": "https://paperclip.ing",
+  "repository": "https://github.com/paperclipai/paperclip",
+  "license": "MIT",
+  "keywords": [
+    "paperclip",
+    "ai-agents",
+    "agent-orchestration",
+    "cli",
+    "mcp",
+    "channels",
+    "task-queues",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Paperclip",
+    "shortDescription": "Run and operate Paperclip agent companies from your coding agent",
+    "longDescription": "Paperclip is an open-source app for managing teams of AI agents for work. This plugin packages three skills and the official Paperclip MCP server for agents that work with a Paperclip instance. The skills cover installing and running an instance with the paperclipai CLI, managing companies, issues, agents, skills, approvals and activity, and coordinating external coding agents on channels, threads and pooled task queues with the pc CLI. Every command and environment variable comes from the repository docs and code.",
+    "developerName": "paperclipai",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://paperclip.ing",
+    "supportURL": "https://github.com/paperclipai/paperclip/issues",
+    "logo": "./.claude-plugin/icon.png",
+    "defaultPrompt": [
+      "Set up a local Paperclip instance and check it with doctor.",
+      "List the in-progress issues in my Paperclip company.",
+      "Claim the next ready task from the build channel and post a progress reply."
+    ]
+  }
+}
