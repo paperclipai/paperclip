@@ -12,7 +12,7 @@ import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } f
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
-import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretEnvironmentValues, secretNamedEnvironmentValues } from "../agent-identity-redaction.js";
 import { permittedInstructionsConfig } from "../agent-instructions-policy.js";
 import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
@@ -369,6 +369,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
       onIdentityRedactorPrepared(identityRedactor);
       const secretKeys = new Set<string>(cached.secretKeys);
       onFailureSecretsResolved(() => collectRunFailureSecretValues(cached.resolvedConfig.env, secretKeys));
+      identityRedactor.addSecretValues([...secretEnvironmentValues(cached.resolvedConfig.env, secretKeys),
+        ...secretNamedEnvironmentValues(cached.resolvedConfig.env, process.env)]);
       let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
       const cachedObs = cached.observabilityCache;
       const observabilityPromise = prefetchedObsPromise ?? (cachedObs.mode === "enabled"
@@ -658,7 +660,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
       trustPreset,
     }));
   onFailureSecretsResolved(() => collectRunFailureSecretValues(resolvedConfig.env, secretKeys));
-  identityRedactor.addSecretValues(secretEnvironmentValues(resolvedConfig.env, secretKeys));
+  identityRedactor.addSecretValues([...secretEnvironmentValues(resolvedConfig.env, secretKeys),
+    ...secretNamedEnvironmentValues(resolvedConfig.env, process.env)]);
   if (secretManifest.length > 0) {
     context.paperclipSecrets = {
       manifest: secretManifest,
