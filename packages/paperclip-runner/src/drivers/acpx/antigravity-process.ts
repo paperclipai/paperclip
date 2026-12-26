@@ -52,6 +52,14 @@ export async function retireAntigravityProcess(child: ChildProcessWithoutNullStr
         } else throw error;
       }
     }
+    if (groupAlive && retired && process.platform === "linux") {
+      // kill(-pgid, 0) also succeeds for a group containing only zombies.
+      // Once the launcher exited, prove no member can still execute instead
+      // of waiting for an unrelated parent to reap its dead children.
+      const table = await readProcessTable("linux").catch(() => null);
+      if (!table || table.unreadable.length > 0) throw new Error("Antigravity process retirement could not be confirmed");
+      groupAlive = table.entries.some(entry => entry.pgid === child.pid && !entry.zombie);
+    }
     return groupAlive;
   };
   child.stdin.end();

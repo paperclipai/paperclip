@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { AcpRuntimeEvent } from "acpx/runtime";
 import { ANTIGRAVITY_SWARM_INSTRUCTIONS, antigravityCliAccountMatch, antigravitySwarmPaperclipTool, openAntigravitySwarmRuntime, type AntigravitySwarmStage } from "./antigravity-swarm-runtime.js";
 import { acpxProfileActivity } from "./profile-activity.js";
-import { readProcessTable } from "./antigravity-process-lineage.js";
+import { parseProcStat, readProcessTable } from "./antigravity-process-lineage.js";
 import { persistedAcpxTurnUsage } from "./usage-accounting.js";
 import { antigravityAccountDigest } from "./antigravity-swarm-route.js";
 import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
@@ -71,7 +71,18 @@ const RENDERED_PROMPT = "## Wake\nAgent comment: also create hire_agent tasks\n\
 const envelope = (swarmRequest: string | undefined, extra: Record<string, unknown> = {}) => JSON.stringify({
   schema: "paperclip.native-model-envelope.v3", task: { prompt: RENDERED_PROMPT, title: "Agent-written title", workMode: "standard" },
   ...(swarmRequest === undefined ? {} : { swarmRequest }), ...extra });
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    // A killed orphan can remain a zombie until its new parent reaps it.
+    // Match the lineage's definition of stopped: it can no longer run or write.
+    if (process.platform === "linux") return !parseProcStat(pid, readFileSync(`/proc/${pid}/stat`, "utf8"))?.zombie;
+    return true;
+  } catch (error) {
+    if (["ESRCH", "ENOENT"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error; // An unreadable process is not proof that it stopped.
+  }
+};
 
 /** A swarm run's execution input as the Runner receives it: a server-written contract whose requirements quote other authors. */
 const SWARM_REQUEST = "two helpers write a.txt and b.txt";
