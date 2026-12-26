@@ -1260,6 +1260,57 @@ describe("company portability", () => {
     expect(asTextFile(exported.files["skills/paperclipai/paperclip/release-changelog/SKILL.md"])).toContain("paperclipai/paperclip/release-changelog");
   });
 
+  it.each([
+    ["folded", "description: >\n  Build a report.\n  Use for monthly numbers.", "Build a report. Use for monthly numbers.\n"],
+    ["literal", "description: |-\n  Build a report.\n  Use for: monthly numbers.", "Build a report.\nUse for: monthly numbers."],
+    ["single-quoted", "description: 'Build a report: monthly numbers'", "Build a report: monthly numbers"],
+  ])("keeps a %s skill description through export and import preview", async (_style, frontmatterLine, description) => {
+    const portability = companyPortabilityService({} as any);
+    companySkillSvc.readFile.mockImplementation(async (_companyId: string, skillId: string, relativePath: string) => ({
+      skillId,
+      path: relativePath,
+      kind: relativePath === "SKILL.md" ? "skill" : "reference",
+      content: `---\nname: company-playbook\n${frontmatterLine}\n---\n\n# Company Playbook\n`,
+      language: "markdown",
+      markdown: true,
+      editable: true,
+    }));
+    const include = { company: true, agents: false, projects: false, issues: false, skills: true };
+
+    const exported = await portability.exportBundle("company-1", { include });
+
+    expect(asTextFile(exported.files["skills/company/PAP/company-playbook/SKILL.md"]))
+      .toContain(`description: ${JSON.stringify(description)}`);
+    expect(asTextFile(exported.files["README.md"]))
+      .toContain(`| company-playbook | ${description.trim().replace("\n", " ")} |`);
+
+    const preview = await portability.previewImport({
+      source: { type: "inline", rootPath: exported.rootPath, files: exported.files },
+      include,
+      target: { mode: "new_company", newCompanyName: "Imported Paperclip" },
+      collisionStrategy: "rename",
+    });
+    expect(preview.manifest.skills).toContainEqual(expect.objectContaining({ slug: "company-playbook", description: description.trim() }));
+  });
+
+  it("reads single-quoted agent fields without the quotes", async () => {
+    const preview = await companyPortabilityService({} as any).previewImport({
+      source: {
+        type: "inline",
+        files: {
+          "COMPANY.md": "---\nschema: agentcompanies/v1\nname: 'News & Press'\n---\n",
+          "agents/ceo/AGENTS.md": "---\nname: 'CEO / Editor'\ntitle: 'Editor''s desk'\n---\n\nYou lead.\n",
+        },
+      },
+      include: { company: true, agents: true, projects: false, issues: false },
+      target: { mode: "new_company" },
+      agents: "all",
+      collisionStrategy: "rename",
+    });
+    expect(preview.manifest.company?.name).toBe("News & Press");
+    expect(preview.manifest.agents).toContainEqual(expect.objectContaining({ name: "CEO / Editor", title: "Editor's desk" }));
+  });
+
   it("builds export previews without tasks by default", async () => {
     const portability = companyPortabilityService({} as any);
 

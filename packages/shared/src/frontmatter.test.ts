@@ -95,6 +95,8 @@ describe("parseFrontmatterMarkdown", () => {
       "metadata:",
       "  sources:",
       "    - kind: github-dir",
+      "",
+      "# Keep the original source.",
       "      repo: paperclipai/paperclip",
       "      path: skills/paperclip",
       "---",

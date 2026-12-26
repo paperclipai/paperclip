@@ -146,7 +146,7 @@ export function generateReadme(
     lines.push("| Skill | Description | Source |");
     lines.push("|-------|-------------|--------|");
     for (const skill of manifest.skills) {
-      const desc = skill.description ?? "\u2014";
+      const desc = skill.description?.replace(/\s+/g, " ") ?? "\u2014";
       const source = skillSourceLabel(skill);
       lines.push(`| ${skill.name} | ${desc} | ${source} |`);
     }

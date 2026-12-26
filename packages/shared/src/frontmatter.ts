@@ -493,6 +493,9 @@ function parseYamlBlock(
         const nextObject: Record<string, unknown> = {
           [key]: parseYamlScalar(rawValue),
         };
+        while (index < lines.length && (lines[index]!.isBlank || lines[index]!.isComment)) {
+          index += 1;
+        }
         if (index < lines.length && lines[index]!.indent > indentLevel) {
           const nested = parseYamlBlock(lines, index, indentLevel + 2);
           if (isPlainRecord(nested.value)) {
