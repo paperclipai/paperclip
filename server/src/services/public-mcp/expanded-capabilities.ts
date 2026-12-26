@@ -6,7 +6,7 @@ import {
   companySkillCreateSchema, companySkillUpdateSchema, companySkillFileUpdateSchema,
   createIssueWorkProductSchema, updateIssueWorkProductSchema, schemaBlockSchema, MAX_ISSUE_SCHEMA_BLOCKS,
 } from "@paperclipai/shared";
-import { McpApiError, company, task, requestId, pathId, object, pick, rows, taskFields, documentFields, type Capability } from "./contracts.js";
+import { McpApiError, company, task, requestId, mcpTaskExecutionPolicy, pathId, object, pick, rows, taskFields, taskDetailFields, documentFields, type Capability } from "./contracts.js";
 
 const agent = { ...company, agentId: z.uuid() };
 const project = { ...company, projectId: z.uuid() };
@@ -16,7 +16,9 @@ const filePath = z.string().min(1).max(512).refine(v => !v.startsWith("/") && !v
 const taskChanges = updateIssueSchema.pick({ title: true, description: true, assigneeAgentId: true, assigneeUserId: true, projectId: true, parentId: true, blockedByIssueIds: true, unblockDescriptor: true, status: true, priority: true, kvLabels: true, resultSchemaRef: true, channel: true, schemaBlocks: true }).extend({
   title: z.string().trim().min(1).max(240).optional(), description: z.string().max(524288).nullable().optional(),
   assigneeAgentId: z.uuid().nullable().optional(), blockedByIssueIds: z.array(z.uuid()).max(100).optional(),
-}).strict();
+  executionPolicy: mcpTaskExecutionPolicy,
+}).strict().refine(value => value.executionPolicy === undefined || Object.keys(value).length === 1,
+  "Change execution policy separately from other task fields.");
 const agentChanges = updateAgentSchema.pick({ name: true, role: true, title: true, icon: true, reportsTo: true, capabilities: true, desiredSkills: true, budgetMonthlyCents: true }).extend({
   adapterConfig: z.object({ model: z.string().trim().min(1).max(256).optional(), reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }).strict().optional(),
   runtimeConfig: z.object({ aiConnection: aiRuntimeConnectionBindingSchema }).strict().optional(),
@@ -65,9 +67,9 @@ const mcpFinishSchemaBlockItem = z.union([
 export const expandedMcpCapabilities: Capability[] = [
   {
     name: "paperclip_update_task", write: true, destructive: true,
-    description: "Edit a task's title, description, priority, project, parent, dependencies, assignment or status as the connected person. Assignment/status changes may schedule agents and spend configured budget. Review decisions must be made in Paperclip. Reuse requestId on retries.",
+    description: "Edit a task's title, description, priority, project, parent, dependencies, assignment or status as the connected person. A separate executionPolicy change requires configuration consent and an unassigned backlog task that has no execution state. Assignment/status changes may schedule agents and spend configured budget. Review decisions must be made in Paperclip. Reuse requestId on retries.",
     schema: z.object({ ...task, requestId, changes: nonempty(taskChanges) }).strict(),
-    run: async (p, a, api) => ({ task: pick(await api(p, "PATCH", `/issues/${pathId(a.taskId)}`, a.changes), taskFields) }),
+    run: async (p, a, api) => ({ task: pick(await api(p, "PATCH", `/issues/${pathId(a.taskId)}`, a.changes), taskDetailFields) }),
   },
   {
     name: "paperclip_finish_task", write: true, destructive: true,
