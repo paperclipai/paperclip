@@ -231,6 +231,12 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     const secondRows = await db.select().from(companySkills).where(eq(companySkills.sourceLocator, secondDir));
     expect(secondRows).toHaveLength(1);
     expect(secondRows[0]?.key).not.toBe(`company/${companyId}/shared-slug`);
+
+    // Importing both again finds each row under the key it already holds.
+    const againSecond = await service.importFromSource(companyId, secondDir);
+    const againFirst = await service.importFromSource(companyId, firstDir);
+    expect([againFirst.imported[0]?.key, againSecond.imported[0]?.key]).toEqual([first.imported[0]?.key, second.imported[0]?.key]);
+    expect(await db.select().from(companySkills).where(eq(companySkills.companyId, companyId))).toHaveLength(2);
   }, 30_000);
   it("gives the loser of a concurrent import its hashed key instead of failing", async () => {
     const companyId = randomUUID();

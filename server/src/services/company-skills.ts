@@ -3733,6 +3733,35 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     return options.includeFolderPath === false ? skill : enrichFolderPath(companyId, skill);
   }
 
+  /** Folder paths for several skills from one folder-view read. */
+  async function withFolderPaths(companyId: string, skills: CompanySkill[], database: DbOrTransaction = db) {
+    const folderPaths = skills.some((skill) => skill.folderId)
+      ? new Map((await folderService(database as Db).listViews(companyId, "skill")).map((folder) => [folder.id, folder.path]))
+      : new Map<string, string>();
+    return skills.map((skill) => ({ ...skill, folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null }));
+  }
+
+  /** Visible rows for several keys of one company in one query, by key. */
+  async function getByKeys(
+    companyId: string,
+    keys: string[],
+    database: DbOrTransaction = db,
+    options: { includeFolderPath?: boolean } = {},
+  ): Promise<Map<string, CompanySkill>> {
+    if (keys.length === 0) return new Map();
+    const rows = await database
+      .select(selectCompanySkillColumns())
+      .from(companySkills)
+      .where(and(
+        eq(companySkills.companyId, companyId),
+        sql`${companySkills.key} = any(${sql.param(keys)}::text[])`,
+        await visibility(database).condition(companyId),
+      ));
+    const skills = rows.map((row) => toCompanySkill(row));
+    const enriched = options.includeFolderPath === false ? skills : await withFolderPaths(companyId, skills, database);
+    return new Map(enriched.map((skill) => [skill.key, skill]));
+  }
+
   /**
    * Finds catalog rows that already point at a managed directory under the
    * legacy hashed `local/<hash>/<slug>` key, keyed by resolved directory.
@@ -3767,13 +3796,9 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const directory = row.key.startsWith("local/") && row.sourceLocator ? path.resolve(row.sourceLocator) : null;
       if (directory && !byDirectory.has(directory)) byDirectory.set(directory, row);
     }
-    const folderPaths = [...byDirectory.values()].some((row) => row.folderId)
-      ? new Map((await folderService(database as Db).listViews(companyId, "skill")).map((folder) => [folder.id, folder.path]))
-      : new Map<string, string>();
-    return new Map([...byDirectory].map(([directory, row]) => {
-      const skill = toCompanySkill(row);
-      return [directory, { ...skill, folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null }] as const;
-    }));
+    const directories = [...byDirectory.keys()];
+    const found = await withFolderPaths(companyId, [...byDirectory.values()].map((row) => toCompanySkill(row)), database);
+    return new Map(found.map((skill, index) => [directories[index]!, skill] as const));
   }
 
   async function getBySlugIfUnique(companyId: string, slug: string) {
@@ -6374,17 +6399,22 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const out: CompanySkill[] = [];
     const bundledFolders = new Map<string, Awaited<ReturnType<typeof folderSvc.ensureBundledCategory>>>();
     const legacyHashedSkills = await findLegacyHashedLocalSkills(companyId, imported, database);
+    const fallbackKeys = new Map(imported.map((skill) => [skill, claimsCompanyKeyByManagedRoot(companyId, skill)
+      ? hashedLocalSkillKey(asString(skill.sourceLocator) ?? "", normalizeSkillSlug(skill.slug) ?? "skill")
+      : null] as const));
+    // One read for every path-hashed key this import may fall back to.
+    const fallbackKeyRows = await getByKeys(
+      companyId,
+      [...new Set([...fallbackKeys.values()].filter((key): key is string => Boolean(key)))],
+      database,
+      options,
+    );
     for (const importedSkill of imported) {
       assertImportedSkillKeyAllowed(importedSkill);
       assertImportedSkillSourceAllowed(importedSkill);
       let keyed = importedSkill;
       let existingByKey = options.bases?.get(keyed.key) ?? await getByKey(companyId, keyed.key, database, options);
-      const fallbackKey = claimsCompanyKeyByManagedRoot(companyId, keyed)
-        ? hashedLocalSkillKey(
-          asString(keyed.sourceLocator) ?? "",
-          normalizeSkillSlug(keyed.slug) ?? "skill",
-        )
-        : null;
+      const fallbackKey = fallbackKeys.get(importedSkill) ?? null;
       // The company key is claimed by one directory only. When another
       // directory already holds it, this import keeps the path-hashed key
       // instead of repointing that row at itself — the frontmatter slug need
@@ -6395,7 +6425,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         && !sameSkillDirectory(existingByKey.sourceLocator, keyed.sourceLocator)
       ) {
         keyed = { ...keyed, key: fallbackKey };
-        existingByKey = options.bases?.get(keyed.key) ?? await getByKey(companyId, keyed.key, database, options);
+        existingByKey = options.bases?.get(keyed.key) ?? fallbackKeyRows.get(keyed.key) ?? null;
       }
       // Keep one catalog row per managed directory: a legacy row still keyed
       // `local/<hash>/<slug>` keeps its stored key, so agents that reference
@@ -6524,6 +6554,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         out.push(...await upsertImportedSkills(companyId, [importedSkill], database, { ...options, keyConflictRetried: true }));
         continue;
       }
+      // A later skill of this import may fall back to the key just written.
+      fallbackKeyRows.set(saved.key, saved);
       out.push(saved);
     }
     invalidateSkillRequestCache(db, companyId);
