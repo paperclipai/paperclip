@@ -5,7 +5,7 @@ import type { AcpRuntimeEvent, AcpRuntimeTurnResult } from "acpx/runtime";
 import { userInfo } from "node:os";
 import {
   AntigravityAcpConnection, AntigravityAcpEventQueue as EventQueue, AntigravityRpcError as RpcError,
-  addAntigravityUsage as addUsage, jsonRecord as record, type Json,
+  addAntigravityUsage as addUsage, jsonRecord as record, type AntigravityProcessExit, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
@@ -89,9 +89,15 @@ export interface AntigravitySwarmRuntimeDependencies {
  * cap), so the text tells nobody to press Retry and the failure is retryable.
  */
 const PROCESS_LOST_MESSAGE = "The swarm stopped unexpectedly because the Antigravity CLI exited. Files the helpers already wrote stay in the task folder.";
+function formatSwarmProcessLostMessage(exit?: AntigravityProcessExit): string {
+  if (exit?.signal) {
+    return `The swarm stopped unexpectedly because the Antigravity CLI exited (signal ${exit.signal}). Files the helpers already wrote stay in the task folder.`;
+  }
+  return PROCESS_LOST_MESSAGE;
+}
 class ProcessLostError extends Error {
   readonly code = ANTIGRAVITY_SWARM_PROCESS_LOST;
-  constructor() { super(PROCESS_LOST_MESSAGE); }
+  constructor(exit?: AntigravityProcessExit) { super(formatSwarmProcessLostMessage(exit)); }
 }
 
 type Snapshot = { files: Map<string, string>; complete: boolean };
@@ -252,7 +258,7 @@ export async function openAntigravitySwarmRuntime(
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner } : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
-    createProcessLostError: () => new ProcessLostError(),
+    createProcessLostError: exit => new ProcessLostError(exit),
     createTimeoutError: method => new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH", `The Antigravity CLI did not answer ${method} in time.`),
   });
   // Helpers lead their own process groups, so stopping the launcher's group is
@@ -602,8 +608,9 @@ export async function openAntigravitySwarmRuntime(
       return { status: "completed", stopReason: "end_turn" };
     } catch (error) {
       if (connection.lost instanceof ProcessLostError || error instanceof ProcessLostError) {
+        const lostError = error instanceof ProcessLostError ? error : connection.lost;
         return cancelled ? { status: "cancelled", stopReason: "cancelled" }
-          : { status: "failed", error: { code: ANTIGRAVITY_SWARM_PROCESS_LOST, message: PROCESS_LOST_MESSAGE, retryable: true } };
+          : { status: "failed", error: { code: ANTIGRAVITY_SWARM_PROCESS_LOST, message: lostError?.message ?? PROCESS_LOST_MESSAGE, retryable: true } };
       }
       return failed(error instanceof AntigravitySwarmError ? error.code : "ANTIGRAVITY_SWARM_FAILED",
         error instanceof Error ? error.message.slice(0, 1_000) : "The swarm failed.");

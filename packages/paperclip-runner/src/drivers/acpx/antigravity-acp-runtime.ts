@@ -6,7 +6,7 @@ import { createProviderFailure } from "../provider-failure.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import {
   AntigravityAcpConnection, AntigravityAcpEventQueue, AntigravityRpcError,
-  addAntigravityUsage, jsonRecord, type Json,
+  addAntigravityUsage, jsonRecord, type AntigravityProcessExit, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
@@ -40,9 +40,17 @@ export interface AntigravityAcpRuntimeDependencies {
   readProcessTable?: () => Promise<ProcessTableRead>;
 }
 
+function formatProcessLostMessage(exit?: AntigravityProcessExit): string {
+  if (exit?.signal) return `The Antigravity process exited unexpectedly (signal ${exit.signal}).`;
+  if (exit?.code !== null && exit?.code !== undefined) {
+    return `The Antigravity process exited unexpectedly (exit code ${exit.code}).`;
+  }
+  return PROCESS_LOST_MESSAGE;
+}
+
 class ProcessLostError extends Error {
   readonly code = PROCESS_LOST_CODE;
-  constructor() { super(PROCESS_LOST_MESSAGE); }
+  constructor(exit?: AntigravityProcessExit) { super(formatProcessLostMessage(exit)); }
 }
 
 export class AntigravityAcpError extends Error {
@@ -242,7 +250,7 @@ export async function openAntigravityAcpRuntime(
     : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
   const connection = new AntigravityAcpConnection(child, {
-    createProcessLostError: () => new ProcessLostError(),
+    createProcessLostError: exit => new ProcessLostError(exit),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
   });
   const lineage = trackAntigravityProcessLineage(child.pid, {
@@ -592,9 +600,10 @@ export async function openAntigravityAcpRuntime(
         return { status: "failed", error: { code: modeDriftError.code, message: modeDriftError.message, retryable: false } };
       }
       if (connection.lost instanceof ProcessLostError || error instanceof ProcessLostError) {
+        const lostError = error instanceof ProcessLostError ? error : connection.lost;
         return cancelled
           ? { status: "cancelled", stopReason: "cancelled" }
-          : { status: "failed", error: { code: PROCESS_LOST_CODE, message: PROCESS_LOST_MESSAGE, retryable: true } };
+          : { status: "failed", error: { code: PROCESS_LOST_CODE, message: lostError?.message ?? PROCESS_LOST_MESSAGE, retryable: true } };
       }
       return {
         status: "failed",

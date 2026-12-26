@@ -14,8 +14,13 @@ export class AntigravityRpcError extends Error {
   }
 }
 
+export interface AntigravityProcessExit {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
+}
+
 export interface AntigravityAcpConnectionOptions {
-  createProcessLostError: () => Error;
+  createProcessLostError: (exit: AntigravityProcessExit) => Error;
   createTimeoutError: (method: string) => Error;
 }
 
@@ -47,7 +52,9 @@ export class AntigravityAcpConnection {
     // Exit, not close: helpers the CLI started inherit its output pipe and can
     // hold it open long after the CLI died. Output already written is read for
     // a short moment after exit; the lost CLI cannot answer anything later.
-    this.exited = new Promise(resolve => child.once("exit", () => {
+    let exitInfo: AntigravityProcessExit = { code: null, signal: null };
+    this.exited = new Promise(resolve => child.once("exit", (code, signal) => {
+      exitInfo = { code, signal };
       if (child.stdout.readableEnded || child.stdout.destroyed) { resolve(); return; }
       const timer = setTimeout(resolve, EXIT_OUTPUT_GRACE_MS);
       child.stdout.once("close", () => { clearTimeout(timer); resolve(); });
@@ -75,7 +82,7 @@ export class AntigravityAcpConnection {
     });
     child.stderr.resume();
     child.stdin.on("error", () => undefined);
-    void this.exited.then(() => { void this.#queue.then(() => this.#fail(this.#options.createProcessLostError())); });
+    void this.exited.then(() => { void this.#queue.then(() => this.#fail(this.#options.createProcessLostError(exitInfo))); });
   }
 
   get lost(): Error | null { return this.#lost; }
