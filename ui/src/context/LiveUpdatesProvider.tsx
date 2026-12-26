@@ -2673,9 +2673,14 @@ function invalidateActivityQueries(
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref), ...invalidationOptions });
         if (invalidationOptions) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref), exact: true, refetchType: "none" });
-          for (const queryKey of [recentIssueActivityQueryKey(ref), issueCommentInputFactsQueryKey(ref)]) {
-            queryClient.invalidateQueries({ queryKey, ...invalidationOptions });
-          }
+          queryClient.invalidateQueries({ queryKey: recentIssueActivityQueryKey(ref), ...invalidationOptions });
+          // A long conversation leaves many cached, unmounted comment-facts
+          // batches; eagerly refetching all of them on every deferred event
+          // grows background traffic with history length. The targeted
+          // invalidateCommentInputFacts call below still refreshes the batch a
+          // new comment actually changes, so mark the rest stale and let them
+          // refetch on next use.
+          queryClient.invalidateQueries({ queryKey: issueCommentInputFactsQueryKey(ref), refetchType: "none" });
         } else {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(ref) });
         }

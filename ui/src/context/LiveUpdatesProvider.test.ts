@@ -1025,7 +1025,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: issueCommentInputFactsQueryKey("issue-1"),
-      refetchType: "inactive",
+      refetchType: "none",
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
@@ -1072,7 +1072,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: issueCommentInputFactsQueryKey("issue-1"),
-      refetchType: "inactive",
+      refetchType: "none",
     });
     expect(invalidations).not.toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
@@ -1109,6 +1109,35 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     await vi.waitFor(() => expect(recentActivity).toHaveBeenCalledTimes(1));
     expect(fullHistory).not.toHaveBeenCalled();
     expect(client.getQueryState(fullKey)?.isInvalidated).toBe(true);
+    client.clear();
+  });
+
+  it("does not eagerly refetch unmounted comment-facts batches on deferred live events", async () => {
+    const client = new QueryClient();
+    const facts = vi.fn(async () => ({ facts: [] }));
+    const batchKey = [...issueCommentInputFactsQueryKey("issue-1"), "batch", ["comment-1"]];
+    // A prior visit left a comment-facts batch in cache with no observer.
+    await client.fetchQuery({ queryKey: batchKey, queryFn: facts });
+    facts.mockClear();
+
+    __liveUpdatesTestUtils.invalidateActivityQueries(
+      client,
+      "company-1",
+      {
+        entityType: "issue",
+        entityId: "issue-1",
+        action: "issue.updated",
+        actorType: "user",
+        actorId: "user-1",
+        details: { source: "comment" },
+      },
+      { userId: "user-1", agentId: null },
+    );
+
+    await vi.waitFor(() =>
+      expect(client.getQueryState(batchKey)?.isInvalidated).toBe(true),
+    );
+    expect(facts).not.toHaveBeenCalled();
     client.clear();
   });
 
@@ -1164,7 +1193,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: issueCommentInputFactsQueryKey("issue-1"),
-      refetchType: "inactive",
+      refetchType: "none",
     });
   });
 
@@ -1323,7 +1352,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     });
     expect(invalidations).toContainEqual({
       queryKey: issueCommentInputFactsQueryKey("issue-1"),
-      refetchType: "inactive",
+      refetchType: "none",
     });
     expect(invalidations).toContainEqual({
       queryKey: queryKeys.issues.comments("issue-1"),
