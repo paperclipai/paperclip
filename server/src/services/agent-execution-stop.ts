@@ -7,6 +7,70 @@ import { inUuidArray } from "../database-id-filter.js";
 import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { isCancelledNativeStartup } from "./cancelled-native-startup.js";
+import { legacyControllerBootId } from "./legacy-controller-lease.js";
+
+type PriorBootLegacyRun = {
+  runtimeMode: string;
+  status: string;
+  finishedAt: Date | null;
+  processPid: number | null;
+  processGroupId: number | null;
+  controllerBootId: string | null;
+  controllerLeaseExpiresAt: Date | null;
+  resultJson: Record<string, unknown> | null;
+};
+
+/**
+ * Runs cancelled before the Hermes adapter reported `executionCancellation`
+ * can stay in `executionStage = "dispatching"` after a server restart. They
+ * hold no proof that the remote run ended: `cancellation` and
+ * `reassignmentStopConfirmed` record only that Paperclip asked for a stop. No
+ * proof can arrive later either, and without this exception their agent could
+ * never finish pausing.
+ *
+ * Accept such a run only a full day after it was cancelled. This is a safety
+ * margin, not proof: it assumes that no remote run outlives its Stop by a day.
+ *
+ * A run with an `executionCancellation` entry or a `status` in its result comes
+ * from an adapter that answered, so this exception never covers it. The caller
+ * still accepts a confirmed stop, or the `settled` stage that Paperclip sets once
+ * the adapter has returned, even if Hermes did not confirm the stop.
+ * The `status` check matters for adapter versions that reported an unconfirmed
+ * stop only as `status: "cancellation_unconfirmed"`, without an entry.
+ */
+const UNREPORTED_LEGACY_STOP_WAIT_MS = 24 * 60 * 60 * 1_000;
+
+export function hasExpiredPriorBootLegacyStopProof(
+  run: PriorBootLegacyRun,
+  currentBootId: string,
+  now: Date,
+): boolean {
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt) {
+    return false;
+  }
+  if (run.processPid || run.processGroupId) return false;
+  if (
+    !run.controllerBootId ||
+    run.controllerBootId === currentBootId ||
+    !run.controllerLeaseExpiresAt ||
+    run.controllerLeaseExpiresAt > now
+  ) {
+    return false;
+  }
+  const result = run.resultJson;
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (result.executionCancellation || typeof result.status === "string") return false;
+  if (now.getTime() - run.finishedAt.getTime() < UNREPORTED_LEGACY_STOP_WAIT_MS) return false;
+  if (result.reassignmentStopConfirmed === true) return true;
+  const cancellation = result.cancellation;
+  return (
+    Boolean(cancellation) &&
+    typeof cancellation === "object" &&
+    !Array.isArray(cancellation) &&
+    (cancellation as Record<string, unknown>).source === "control_plane" &&
+    (cancellation as Record<string, unknown>).expected === true
+  );
+}
 
 /** Cancellation changes admission. Process and lease evidence controls cleanup. */
 export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
@@ -80,7 +144,11 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "native_stop_unproven";
     if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
         (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
+        !(
+          (run.executionStage === "settled" ||
+            hasExpiredPriorBootLegacyStopProof(run, legacyControllerBootId, now)) &&
+          !await runUsedConversationAdapter(db, run)
+        ) &&
         !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.
