@@ -189,7 +189,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     });
   });
 
-  it("returns the saved document from update and restore exactly as a fresh read returns it", async () => {
+  it("returns only the current body and matches a fresh read on update, restore, and delete", async () => {
     const { issueId } = await createIssueWithDocuments();
     const original = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
 
@@ -201,17 +201,28 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       body: "# Second plan",
       baseRevisionId: original.latestRevisionId,
     });
+    expect(updated.document.body).toBe("# Second plan");
     expect(updated.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan"));
     expect(updated.document).not.toHaveProperty("latestBody");
+    expect("latestBody" in updated.document).toBe(false);
 
     const restored = await svc.restoreIssueDocumentRevision({
       issueId,
       key: "plan",
       revisionId: original.latestRevisionId!,
     });
+    const beforeDelete = await svc.getIssueDocumentByKey(issueId, "plan");
     expect(restored.document.body).toBe(original.body);
-    expect(restored.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan"));
+    expect(restored.document).toEqual(beforeDelete);
     expect(restored.document).not.toHaveProperty("latestBody");
+    expect("latestBody" in restored.document).toBe(false);
+
+    const deleted = (await svc.deleteIssueDocument(issueId, "plan"))!;
+    expect(deleted.body).toBe(original.body);
+    expect(deleted).not.toHaveProperty("latestBody");
+    expect("latestBody" in deleted).toBe(false);
+    expect(deleted).toEqual(beforeDelete);
+    expect(await svc.getIssueDocumentByKey(issueId, "plan")).toBeNull();
   });
 
   it("locks and unlocks issue documents", async () => {

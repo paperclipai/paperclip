@@ -591,11 +591,10 @@ export function documentService(db: Db) {
               .set({ updatedAt: now })
               .where(eq(issueDocuments.documentId, existing.id));
 
-            const { latestBody: _previousBody, ...existingMetadata } = existing;
             return {
               created: false as const,
               document: {
-                ...existingMetadata,
+                ...mapIssueDocumentRow(existing, true),
                 title: input.title ?? null,
                 format: input.format,
                 body: input.body,
@@ -603,9 +602,6 @@ export function documentService(db: Db) {
                 latestRevisionNumber: nextRevisionNumber,
                 updatedByAgentId: input.createdByAgentId ?? null,
                 updatedByUserId: input.createdByUserId ?? null,
-                lockedAt: existing.lockedAt,
-                lockedByAgentId: existing.lockedByAgentId,
-                lockedByUserId: existing.lockedByUserId,
                 sourceTrust: resolvedSourceTrust ?? null,
                 updatedAt: now,
               },
@@ -906,12 +902,11 @@ export function documentService(db: Db) {
           .set({ updatedAt: now })
           .where(eq(issueDocuments.documentId, existing.id));
 
-        const { latestBody: _previousBody, ...existingMetadata } = existing;
         return {
           restoredFromRevisionId: revision.id,
           restoredFromRevisionNumber: revision.revisionNumber,
           document: {
-            ...existingMetadata,
+            ...mapIssueDocumentRow(existing, true),
             title: revision.title ?? null,
             format: revision.format,
             body: revision.body,
@@ -1060,11 +1055,7 @@ export function documentService(db: Db) {
         await tx.delete(issueDocuments).where(eq(issueDocuments.documentId, existing.id));
         await tx.delete(documents).where(eq(documents.id, existing.id));
 
-        return {
-          ...existing,
-          body: existing.latestBody,
-          latestRevisionId: existing.latestRevisionId ?? null,
-        };
+        return mapIssueDocumentRow(existing, true);
       });
     },
 
