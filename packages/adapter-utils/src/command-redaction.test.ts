@@ -612,3 +612,32 @@ describe("GCS V4 and scoped query-parameter signed transfer URLs", () => {
     );
   });
 });
+
+describe("redactCommandText github tokens", () => {
+  const fineGrainedPat = ["github", "pat", "11ABCDEF0123456789", "secretTokenValue99"].join("_");
+  const classicPat = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+
+  it("redacts a bare github_pat_ fine-grained token", () => {
+    const output = redactCommandText(fineGrainedPat);
+    expect(output).not.toContain(fineGrainedPat);
+    expect(output).toBe(REDACTED_COMMAND_TEXT_VALUE);
+  });
+
+  it("redacts a github_pat_ token embedded in surrounding text", () => {
+    const output = redactCommandText(`deploying with ${fineGrainedPat} now`);
+    expect(output).not.toContain(fineGrainedPat);
+    expect(output).toContain(REDACTED_COMMAND_TEXT_VALUE);
+    expect(output).toContain("deploying with");
+  });
+
+  it("keeps redacting classic ghp_ tokens unchanged", () => {
+    const output = redactCommandText(classicPat);
+    expect(output).not.toContain(classicPat);
+    expect(output).toBe(REDACTED_COMMAND_TEXT_VALUE);
+  });
+
+  it("leaves non-secret text untouched", () => {
+    const input = "git status --short && echo done";
+    expect(redactCommandText(input)).toBe(input);
+  });
+});
