@@ -61,6 +61,29 @@ function parseStdoutLine(line, ts) {
       const delta = asString(data && data.delta) || asString(data && data.text_delta);
       return delta ? [{ kind: "assistant", ts, text: stripAnsi(delta), delta: true }] : [];
     }
+    if (eventName === "message.interim" && data) {
+      const text = stripAnsi(asString(data.text));
+      return data.already_streamed || !text.trim()
+        ? []
+        : [{ kind: "assistant", ts, text, channel: "progress" }];
+    }
+    if (data && (eventName === "tool.started" || eventName === "tool.completed" || eventName === "tool.failed")) {
+      const name = stripAnsi(asString(data.tool)).trim();
+      const toolUseId = asString(data.tool_call_id).trim();
+      const preview = stripAnsi(asString(data.preview));
+      if (eventName === "tool.started") {
+        if (name) {
+          return [{ kind: "tool_call", ts, name, input: { preview }, toolUseId: toolUseId || undefined }];
+        }
+      } else if (toolUseId) {
+        const duration = typeof data.duration === "number" && Number.isFinite(data.duration)
+          ? `Duration: ${data.duration}s`
+          : "";
+        const content = [preview, duration].filter(Boolean).join("\n");
+        const isError = eventName === "tool.failed" || Boolean(data.error);
+        return [{ kind: "tool_result", ts, toolUseId, toolName: name || undefined, content, isError }];
+      }
+    }
     if (eventName === "run.failed" || eventName === "run.error") {
       const message = asString(data && data.error) || asString(data && data.message) || "Hermes run failed";
       return [{ kind: "stderr", ts, text: message }];
