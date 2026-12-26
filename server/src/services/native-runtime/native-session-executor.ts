@@ -8196,13 +8196,13 @@ async function migrateRunnerdStateRoot(input: {
       // session it opened before any turn can be proven gone here.
       const localProcesses = !input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local";
       const target = input.runnerExecutionTarget;
-      const remoteSandbox = target?.kind === "remote" && target.transport === "sandbox" && !target.runnerTask;
+      const remoteSandbox = target?.kind === "remote" && target.transport === "sandbox";
       // A remote controller record restored from Postgres is complete once its
       // lease expired. A runner that opened its session but got no turn there
       // holds no provider work (RC-29d).
       if (runnerdStateProvesIncompleteBootstrap(scoped, { localProcesses })
         || (remoteSandbox && runnerdStateProvesNoRemoteProviderTurn(scoped))) {
-        if (remoteSandbox) {
+        if (remoteSandbox && !target.runnerTask) {
           takeRemoteBootstrapRestartProof(input.execution.binding.runId);
           recordRemoteBootstrapRestartProof(input.execution.binding.runId,
             await stopStaleRemoteRunnerBeforeBootstrap({ ...input, identity }));
@@ -8824,7 +8824,7 @@ export async function restoreRemoteBootstrapCheckpointForRecovery(input: {
 }): Promise<void> {
   const target = input.runnerExecutionTarget;
   if (input.restartRecovery?.kind !== "bootstrap_incomplete" || target?.kind !== "remote"
-    || target.transport !== "sandbox" || target.runnerTask || !isSafeNativeStateDirectory(input.root)) return;
+    || target.transport !== "sandbox" || !isSafeNativeStateDirectory(input.root)) return;
   // Preparation can create the session root before the executor opens any
   // controller state. An empty root holds no evidence; remove it so the fresh
   // bootstrap does not read it as an unreadable identity.
@@ -18156,27 +18156,6 @@ async function executePaperclipNativeSessionAttempt(
         pluginTaskError,
         bootstrap,
       });
-      // An unexpected runner exit after a provider session is established cannot
-      // be resumed via same-run exact_checkpoint_resume when either:
-      // 1. The failure itself is non-recoverable (`scheduled-resume-continuation`
-      //    refuses `recoverable: false`), OR
-      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
-      //    refuses `remote_target`, and same-run resume releases the dead task
-      //    and provisions a fresh lease without a retained suspended checkpoint,
-      //    causing `checkpoint_status_unconfirmed`).
-      // Fail closed as ambiguous_state at Attempt 1 instead of scheduling a
-      // doomed Attempt 2.
-      const isPluginSandboxTarget =
-        input.runnerExecutionTarget?.kind === "remote" &&
-        input.runnerExecutionTarget.transport === "sandbox" &&
-        Boolean(input.runnerExecutionTarget.runnerTask);
-      const unresumableRunnerExitCheckpoint =
-        rawRecoveryEvidence.recoveryMode === "exact_checkpoint_resume" &&
-        initialSourceFailureCode === "native_runner_process_exited" &&
-        ((error instanceof NativeProviderTerminalFailure && !error.recoverable) || isPluginSandboxTarget);
-      const recoveryEvidence = unresumableRunnerExitCheckpoint
-        ? { ...rawRecoveryEvidence, recoveryMode: "ambiguous_state" as const }
-        : rawRecoveryEvidence;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
@@ -18189,6 +18168,42 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
+      // A mid-turn or reattachment failure after a provider session is established
+      // cannot be resumed via same-run exact_checkpoint_resume when either:
+      // 1. A runner exit failure itself is non-recoverable
+      //    (`scheduled-resume-continuation` refuses `recoverable: false`), OR
+      // 2. The target is a remote plugin sandbox (`scheduled-resume-continuation`
+      //    refuses `remote_target`, `reattach_remote_runner` excludes
+      //    `plugin_task` from unanswered-runner replacement, and a same-run
+      //    retry provisions a fresh lease without a retained suspended
+      //    checkpoint, causing `checkpoint_status_unconfirmed`). Keep transient
+      //    plugin-task resume authorization waits (e.g. `predecessor_not_stopped`)
+      //    and governed-wait settlement retries retryable, and preserve specific
+      //    permanent failure classifications.
+      // Fail closed as ambiguous_state instead of scheduling a doomed retry.
+      const isPluginSandboxTarget =
+        input.runnerExecutionTarget?.kind === "remote" &&
+        input.runnerExecutionTarget.transport === "sandbox" &&
+        Boolean(input.runnerExecutionTarget.runnerTask);
+      const transientPluginResumeWait =
+        classifyPluginTaskResumeRefusal(error) === "transient" &&
+        !isConfirmedStoppedUnavailablePluginCheckpoint(error);
+      const retryableDispositionCode =
+        nativeSessionFailureDisposition(1, now, initialSourceFailureCode, {
+          freshBootstrap: bootstrap !== undefined,
+        }).phase === "retryable_failure";
+      const unresumableExactCheckpoint =
+        rawRecoveryEvidence.recoveryMode === "exact_checkpoint_resume" &&
+        ((initialSourceFailureCode === "native_runner_process_exited" &&
+          error instanceof NativeProviderTerminalFailure &&
+          !error.recoverable) ||
+          (isPluginSandboxTarget &&
+            retryableDispositionCode &&
+            initialSourceFailureCode !== "native_governed_wait_settlement_pending" &&
+            !transientPluginResumeWait));
+      const recoveryEvidence = unresumableExactCheckpoint
+        ? { ...rawRecoveryEvidence, recoveryMode: "ambiguous_state" as const }
+        : rawRecoveryEvidence;
       const finalizationMissingTerminal =
         error instanceof NativeFinalizationMissingError &&
         initialSourceFailureCode === "native_session_interrupted" &&

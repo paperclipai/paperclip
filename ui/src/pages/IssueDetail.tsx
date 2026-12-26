@@ -301,13 +301,8 @@ import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescrip
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { workModeMetaFor } from "../lib/work-mode-meta";
-import { isImageAttachment, isVideoAttachment } from "../lib/issue-attachments";
-import {
-  getIssueOutputs,
-  getPromotedOutputAttachmentIds,
-  isImageLikeOutput,
-  isVideoLikeOutput,
-} from "../lib/issue-output";
+import { buildIssueMediaGalleryItems } from "../lib/issue-attachments";
+import { getPromotedOutputAttachmentIds } from "../lib/issue-output";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
 import { IssueFieldChangeReceipt } from "../components/IssueFieldChangeReceipt";
@@ -7120,52 +7115,10 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     markIssueRead.mutate(receipt);
   }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, postPaintReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const mediaGalleryItems = useMemo<GalleryMediaItem[]>(() => {
-    const items: GalleryMediaItem[] = [];
-    const seen = new Set<string>();
-
-    const mark = (
-      attachmentId: string | null | undefined,
-      contentPath: string,
-    ) => {
-      if (attachmentId) seen.add(`attachment:${attachmentId}`);
-      seen.add(`content:${contentPath}`);
-    };
-
-    const hasSeen = (
-      attachmentId: string | null | undefined,
-      contentPath: string,
-    ) =>
-      Boolean(attachmentId && seen.has(`attachment:${attachmentId}`)) ||
-      seen.has(`content:${contentPath}`);
-
-    for (const attachment of attachments ?? []) {
-      if (!isImageAttachment(attachment) && !isVideoAttachment(attachment))
-        continue;
-      items.push(attachment);
-      mark(attachment.id, attachment.contentPath);
-    }
-
-    for (const item of getIssueOutputs(workProducts).items) {
-      const meta = item.metadata;
-      if (!meta) continue;
-      const isMedia =
-        isImageLikeOutput(meta.contentType, meta.originalFilename ?? item.title) ||
-        isVideoLikeOutput(meta.contentType, meta.originalFilename);
-      if (!isMedia || hasSeen(meta.attachmentId, meta.contentPath)) continue;
-      items.push({
-        id: `work-product-${item.id}`,
-        contentPath: meta.contentPath,
-        openPath: meta.openPath,
-        downloadPath: meta.downloadPath,
-        contentType: meta.contentType,
-        originalFilename: meta.originalFilename ?? item.title,
-      });
-      mark(meta.attachmentId, meta.contentPath);
-    }
-
-    return items;
-  }, [attachments, workProducts]);
+  const mediaGalleryItems = useMemo<GalleryMediaItem[]>(
+    () => buildIssueMediaGalleryItems(attachments, workProducts),
+    [attachments, workProducts],
+  );
 
   const openIssueGallery = useCallback(
     (src: string) => {

@@ -2105,12 +2105,13 @@ export async function claimNativeRestartRecoveries(input: {
       // same session saved that exact provider session, the carried session is
       // not this run's provider work, so it does not make the controller
       // checkpoint proof ambiguous (Daytona waves s9202, s9205).
-      const reboundSessionOnly = continuedSessionOnly && Boolean(durableAuthority) && remoteWorkspace !== null
-        && hasCheckpointProviderIdentity && !unclaimedBootstrap && !pluginTask && stagedAttachment === null
+      const hasRemoteTarget = remoteWorkspace !== null || Boolean(pluginTask);
+      const reboundSessionOnly = continuedSessionOnly && Boolean(durableAuthority) && hasRemoteTarget
+        && hasCheckpointProviderIdentity && !unclaimedBootstrap && stagedAttachment === null
         && await carriesSettledPredecessorSession(tx, row.run, checkpointRecord.providerSessionId);
       const providerEvidenceIsSessionOpenOnly = (!hasCheckpointProviderIdentity || reboundSessionOnly)
         && providerEvents.every(event => SESSION_OPEN_PROVIDER_EVENT_TYPES.has(event.eventType));
-      const remoteBootstrapProof = !unclaimedBootstrap && remoteWorkspace !== null && !pluginTask
+      const remoteBootstrapProof = !unclaimedBootstrap && hasRemoteTarget
         && Boolean(durableAuthority) && stagedAttachment === null && (!hasCheckpoint || reboundSessionOnly)
         && providerEvidenceIsSessionOpenOnly
         && Boolean(row.run.runnerInstanceId && row.run.nativeSessionId)

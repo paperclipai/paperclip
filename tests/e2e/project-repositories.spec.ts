@@ -10,7 +10,7 @@ test("project creation and repository configuration persist on a short mobile vi
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByRole("textbox", { name: "Project name" })).toBeFocused();
   await dialog.getByRole("textbox", { name: "Project name" }).fill("Repository acceptance");
-  await expect(dialog.getByText("Source repos", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Context", { exact: true })).toBeVisible();
   await expect(dialog.getByText("Goal", { exact: true })).toHaveCount(0);
   await expect(dialog.getByPlaceholder("https://github.com/org/repo")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Create project", exact: true }).click();
@@ -41,7 +41,7 @@ test("project creation and repository configuration persist on a short mobile vi
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole("link", { name: "Context", exact: true }).click();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/repositories`);
-  const section = page.getByRole("region", { name: "Repositories", exact: true });
+  const section = page.getByRole("region", { name: "Project context", exact: true });
   await expect(section.getByText("org/repo-40", { exact: true })).toBeVisible();
   await section.getByRole("button", { name: "Remove org/repo-40", exact: true }).click();
   await section.getByRole("button", { name: "Save changes", exact: true }).click();
@@ -74,12 +74,13 @@ test("a short new-project dialog keeps actions visible and rejects unavailable s
   await page.getByRole("button", { name: "Create project", exact: true }).first().click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "Project name" }).fill("Rejected draft");
-  await dialog.getByRole("button", { name: "Add GitHub repo", exact: true }).click();
-  await page.getByPlaceholder("Search GitHub repos…").fill("org/repo-80");
+  await dialog.getByRole("button", { name: "Add context", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Add repository", exact: true }).click();
+  await page.getByPlaceholder("Search all repositories…").fill("org/repo-80");
   await page.getByRole("option").filter({ hasText: "org/repo-80" }).click();
-  await dialog.getByRole("button", { name: "Add another repo", exact: true }).click();
-  await page.getByPlaceholder("Search GitHub repos…").fill("org/repo-79");
+  await page.getByPlaceholder("Search all repositories…").fill("org/repo-79");
   await page.getByRole("option").filter({ hasText: "org/repo-79" }).click();
+  await page.getByRole("button", { name: "Done (2)", exact: true }).click();
   const submit = dialog.getByRole("button", { name: "Create project", exact: true });
   const bounds = await submit.boundingBox();
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(420);
