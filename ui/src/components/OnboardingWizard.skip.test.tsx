@@ -4,10 +4,11 @@ import { useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CompanyProvider } from "../context/CompanyContext";
 import { DialogProvider, useDialog } from "../context/DialogContext";
-import { resetOnboardingOffers } from "../lib/onboarding-auto-open";
+import { dashboardOnboardingOptions, resetOnboardingOffers } from "../lib/onboarding-auto-open";
 import { onboardingDraftStorage } from "../lib/onboarding-state";
 import { OnboardingWizard } from "./OnboardingWizard";
 
@@ -80,16 +81,41 @@ function button(label: string) {
     .find((candidate) => (candidate.getAttribute("aria-label") ?? candidate.textContent?.trim()) === label);
 }
 
+const enabledSkip = () => waitFor(() => {
+  const candidate = button("Skip for now");
+  return candidate && !candidate.disabled ? candidate : null;
+}, "an enabled skip button");
+
 const agentCreates = () => requests.filter((request) => request === `POST /api/companies/${COMPANY.id}/agents`).length;
 
-/** Stands in for the dashboard's "Create one here" action. */
+/** Stands in for the dashboard: its automatic offer on load and its "Create one here" action. */
 function DashboardSetupAction() {
   const { openOnboarding } = useDialog();
   useEffect(() => {
     openFromDashboard = () => openOnboarding({ initialStep: 3, companyId: COMPANY.id });
-    openFromDashboard();
+    const agents = agentSaved ? [SETUP_AGENT as Pick<Agent, "id" | "companyId" | "pauseReason" | "status">] : [];
+    const offer = dashboardOnboardingOptions(COMPANY.id, agents, draft);
+    if (offer) openOnboarding(offer);
   }, [openOnboarding]);
   return null;
+}
+
+function loadDashboard() {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  root.render(
+    <MemoryRouter initialEntries={["/INI/dashboard"]}>
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <CompanyProvider>
+          <DialogProvider>
+            <DashboardSetupAction />
+            <OnboardingWizard />
+          </DialogProvider>
+        </CompanyProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
 }
 
 beforeEach(() => {
@@ -124,29 +150,11 @@ afterEach(() => {
 
 describe("OnboardingWizard skip for now", () => {
   it("closes after a provisional agent is saved and resumes that agent from the dashboard", async () => {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    root.render(
-      <MemoryRouter initialEntries={["/INI/dashboard"]}>
-        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-          <CompanyProvider>
-            <DialogProvider>
-              <DashboardSetupAction />
-              <OnboardingWizard />
-            </DialogProvider>
-          </CompanyProvider>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    );
+    loadDashboard();
 
     // The naming step saves a provisional agent held in setup as soon as it opens.
     await waitFor(() => agentCreates() === 1, "the provisional agent");
-    const skip = await waitFor(() => {
-      const candidate = button("Skip for now");
-      return candidate && !candidate.disabled ? candidate : null;
-    }, "an enabled skip button");
-    skip.click();
+    (await enabledSkip()).click();
 
     // Skipping closes the wizard without hiring anything else...
     await waitFor(() => !button("Skip for now"), "the wizard to close");
@@ -164,6 +172,21 @@ describe("OnboardingWizard skip for now", () => {
     await waitFor(() => button("Skip for now"), "the wizard to reopen");
     await waitFor(() => resumeReads() > readsBefore, "the held agent to be resumed");
     await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(agentCreates()).toBe(1);
+  }, 20_000);
+
+  it("asks for the name again when the page reloads after skipping without one", async () => {
+    loadDashboard();
+    await waitFor(() => agentCreates() === 1, "the provisional agent");
+    (await enabledSkip()).click();
+    await waitFor(() => !button("Skip for now"), "the wizard to close");
+
+    root!.unmount();
+    container!.remove();
+    loadDashboard();
+
+    await waitFor(() => document.getElementById("onboarding-agent-name"), "the naming step");
+    await enabledSkip();
     expect(agentCreates()).toBe(1);
   }, 20_000);
 });

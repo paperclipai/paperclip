@@ -14,7 +14,9 @@ export function dashboardOnboardingOptions(
     const draft = JSON.parse(rawDraft ?? "null");
     if (draft?.createdCompanyId !== companyId || draft.createdAgentId
       || !agents.some(agent => agent.id === draft.setupAgentId && agent.companyId === companyId)) return null;
-    return { companyId, initialStep: 4 };
+    // Connecting a model needs a name, and a run that enters there cannot go back to give one.
+    const unnamed = draft.step === ONBOARDING_AGENT_STEP && !String(draft.agentName ?? "").trim();
+    return { companyId, initialStep: unnamed ? ONBOARDING_AGENT_STEP : 4 };
   } catch {
     return null;
   }

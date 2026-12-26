@@ -1643,7 +1643,8 @@ function OnboardingWizardInner({
     if (!createdCompanyId || !canContinueWithoutAgent({ step, createdCompanyId, createdAgentId, loading })) return;
     const companyId = createdCompanyId;
     const prefix = createdCompanyPrefix;
-    const heldSetupAgentId = setupAgentId;
+    // The ref has the id as soon as the save starts; the state only after the next render.
+    const heldSetupAgentId = setupAgentIdRef.current;
     const heldAgentName = agentName.trim();
     claimOnboardingOffer(companyId);
     setSelectedCompanyId(companyId, { source: "route_sync" });
