@@ -1140,6 +1140,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
             continue;
         }
         let mut control_frame_consumed = false;
+        let mut authority_rotated = false;
         #[cfg(unix)]
         let hosted = host_control.is_some();
         #[cfg(not(unix))]
@@ -1400,6 +1401,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
                             control.finish_attachment();
                         }
                         disconnected_since = Some(Instant::now());
+                        authority_rotated = true;
                         break;
                     }
                     if let Err(error) = send_outbox(
@@ -1497,10 +1499,13 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 .as_ref()
                 .map(|credential| credential.expires_at_unix_ms),
         );
+        let retry_delay = if authority_rotated {
+            Duration::ZERO
+        } else {
+            endpoint.retry_delay(config.reconnect_delay)
+        };
         next_connection_attempt = Instant::now()
-            + endpoint
-                .retry_delay(config.reconnect_delay)
-                .min(reconnect_deadline.saturating_duration_since(Instant::now()));
+            + retry_delay.min(reconnect_deadline.saturating_duration_since(Instant::now()));
     }
 }
 
