@@ -6302,6 +6302,12 @@ html[data-design-proposal] .design-navigation-group-label {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
   outline-offset: calc(-1 * var(--focus-ring-stroke-width));
 }
+@media (prefers-reduced-motion: reduce) {
+  .issues-view-mode-toggle-indicator,
+  .issues-view-mode-toggle .issues-view-mode-toggle-button {
+    transition: none;
+  }
+}
 :where([data-ui-refresh]) [data-canonical-toolbar] button:focus-visible,
 :where([data-ui-refresh]) [data-inbox-folders] button:focus-visible,
 :where([data-ui-refresh]) .task-filter-option [data-slot="checkbox"]:focus-visible {

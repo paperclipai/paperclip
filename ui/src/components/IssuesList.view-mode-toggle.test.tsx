@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -113,5 +115,25 @@ describe("IssuesList view mode toggle", () => {
     expect(toggle?.getAttribute("data-view-mode")).toBe("list");
     expect(listButton?.getAttribute("aria-pressed")).toBe("true");
     expect(boardButton?.getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("defines borderless inner buttons, straight sliding indicator transition, and reduced-motion override in index.css", () => {
+    const css = readFileSync(resolve(import.meta.dirname, "../index.css"), "utf8");
+
+    expect(css).toMatch(
+      /\.issues-view-mode-toggle\s*\{[^}]*border:\s*var\(--task-row-rule-width\)\s+solid\s+var\(--border\);[^}]*overflow:\s*hidden;/s,
+    );
+    expect(css).toMatch(
+      /\.issues-view-mode-toggle-indicator\s*\{[^}]*border-radius:\s*0;[^}]*transform:\s*translateX\(0%\);[^}]*transition:\s*transform\s+var\(--motion-duration-fast\)\s+var\(--motion-ease-out-expo\);/s,
+    );
+    expect(css).toMatch(
+      /\.issues-view-mode-toggle\[data-view-mode="board"\]\s+\.issues-view-mode-toggle-indicator\s*\{[^}]*transform:\s*translateX\(100%\);/s,
+    );
+    expect(css).toMatch(
+      /\[data-canonical-toolbar\]\s+\.issues-view-mode-toggle\s+button\.issues-view-mode-toggle-button\s*\{[^}]*border:\s*0;[^}]*border-radius:\s*0;[^}]*background-color:\s*transparent;/s,
+    );
+    expect(css).toMatch(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.issues-view-mode-toggle-indicator,\s*\.issues-view-mode-toggle\s+\.issues-view-mode-toggle-button\s*\{\s*transition:\s*none;\s*\}\s*\}/s,
+    );
   });
 });
