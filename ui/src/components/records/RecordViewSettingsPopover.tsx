@@ -193,8 +193,6 @@ export function RecordViewSettingsPopover({
   }, [open]);
 
   const handoffOverlay = (openNext: () => void) => {
-    // Prevent Radix FocusScope's async onCloseAutoFocus from returning focus to
-    // the settings trigger and immediately dismissing a newly opened popover.
     skipCloseAutoFocusRef.current = true;
     setOpen(false);
     openNext();

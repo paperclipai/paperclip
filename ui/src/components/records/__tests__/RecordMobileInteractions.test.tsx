@@ -143,7 +143,6 @@ const SAMPLE_RECORD: CompanyRecord = {
 };
 
 const flushPopoverCloseTimers = async () => {
-  // Radix FocusScope schedules focus restoration on unmount in setTimeout(0).
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
@@ -578,7 +577,6 @@ describe("Records iOS mobile interactions & sorting", () => {
     const sortListbox = document.body.querySelector('[role="listbox"][aria-label="Sort records by"]');
     expect(sortListbox).not.toBeNull();
 
-    // Close Sort popover, reopen View Settings, and hand off to Filter
     const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
     await act(async () => {
       sortTrigger.click();
