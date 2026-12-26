@@ -9198,8 +9198,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     await notifyIssueAttentionRetentionWork(dbOrTx, { companyId, issueId });
     await notifyIssueGraphRecovery(dbOrTx, { companyId, issueId });
     await notifyDeferredExecutionEligibility(dbOrTx, { companyId });
-    await dbOrTx
-      .delete(issueRelations)
+    // Keep unchanged links and who made them. Document access for task bridge
+    // keys depends on that, so an edit must not claim another actor's link.
+    const existingLinks: { blockerIssueId: string }[] = await dbOrTx
+      .select({ blockerIssueId: issueRelations.issueId })
+      .from(issueRelations)
       .where(
         and(
           eq(issueRelations.companyId, companyId),
@@ -9207,11 +9210,27 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           eq(issueRelations.type, "blocks"),
         ),
       );
+    const linked = new Set(existingLinks.map((row) => row.blockerIssueId));
+    const removed = [...linked].filter((id) => !deduped.includes(id));
+    const added = deduped.filter((id) => !linked.has(id));
 
-    if (deduped.length === 0) return;
+    if (removed.length > 0) {
+      await dbOrTx
+        .delete(issueRelations)
+        .where(
+          and(
+            eq(issueRelations.companyId, companyId),
+            eq(issueRelations.relatedIssueId, issueId),
+            eq(issueRelations.type, "blocks"),
+            inArray(issueRelations.issueId, removed),
+          ),
+        );
+    }
+
+    if (added.length === 0) return;
 
     await dbOrTx.insert(issueRelations).values(
-      deduped.map((blockerIssueId) => ({
+      added.map((blockerIssueId) => ({
         companyId,
         issueId: blockerIssueId,
         relatedIssueId: issueId,

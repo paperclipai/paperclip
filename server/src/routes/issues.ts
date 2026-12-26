@@ -5567,7 +5567,7 @@ export function issueRoutes(
       originId?: string | null;
       responsibleUserId?: string | null;
     },
-    action: "issue:comment" | "issue:read" | "issue:mutate",
+    action: "issue:comment" | "issue:read" | "issue_document:read" | "issue:mutate",
   ) {
     return access.decide({
       actor: req.actor,
@@ -5652,6 +5652,17 @@ export function issueRoutes(
         },
       });
     });
+  }
+
+  async function assertIssueDocumentReadAllowed(
+    req: Request,
+    res: Response,
+    issue: Parameters<typeof decideIssueAccess>[1] & { identifier?: string | null },
+  ) {
+    const decision = await decideIssueAccess(req, issue, "issue_document:read");
+    if (decision.allowed) return true;
+    res.status(404).json({ error: "Issue not found" });
+    return false;
   }
 
   async function assertIssueReadAllowed(
@@ -12600,7 +12611,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/documents", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueDocumentReadAllowed(req, res, issue))) return;
     const docs = await documentsSvc.listIssueDocuments(issue.id, {
       companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
@@ -12611,7 +12622,7 @@ export function issueRoutes(
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueDocumentReadAllowed(req, res, issue))) return;
     const keyParsed = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     if (!keyParsed.success) {
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
@@ -12622,7 +12633,12 @@ export function issueRoutes(
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    if (!shouldIncludeDocumentAnnotations(req)) {
+    // Annotations quote the discussion on the issue, so they need issue read
+    // access. A task bridge key may hold document access alone.
+    if (
+      !shouldIncludeDocumentAnnotations(req) ||
+      !(await decideIssueAccess(req, issue, "issue:read")).allowed
+    ) {
       await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);
       return;
@@ -16455,6 +16471,12 @@ export function issueRoutes(
         throw conflict("The task status or assignment changed. Read the task again before starting work.", {
           code: "issue_status_version_changed",
         });
+      }
+      // A task's parent opens the documents of that parent and its children to a
+      // task bridge key, and the issue row does not record who chose the parent.
+      // So a bridge key cannot choose one. It may still clear the link.
+      if (isTaskBridgeKeyActor(req) && req.body.parentId && req.body.parentId !== existing.parentId) {
+        throw forbidden("Task bridge keys cannot move a task under another parent");
       }
       if (req.body.parentId) {
         const parent = await getBaseIssueById(req.body.parentId);

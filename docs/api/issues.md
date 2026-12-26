@@ -510,6 +510,17 @@ GET /api/issues/{issueId}/documents
 GET /api/issues/{issueId}/documents/{key}
 ```
 
+A task bridge key can use both routes above for its assigned and bridge-created tasks,
+and for a direct blocker, parent, or sibling of such a task. For linked tasks:
+
+- The key's agent must not have made the link itself. A blocker that it added, or a
+  subtask that it created, opens nothing. A task bridge key also cannot move a task
+  under another parent (`403`).
+- The linked task must be inside the key's `projectId`/`projectIds` and
+  `parentIssueId`/`parentIssueIds` bounds. Cancelled tasks do not give access to their links.
+- Private tasks and projects stay closed. A denied read returns `404`.
+- The response leaves out document annotations, which need read access to the task.
+
 ### Bulk Get By Key
 
 ```
