@@ -39,7 +39,7 @@ overrides:
 
 patchedDependencies:
   '@agentclientprotocol/claude-agent-acp@0.73.0':
-    hash: b7erjp326oerzb72evglf6aw7i
+    hash: ecat3bzliui2ri6vzqslwnv7sq
     path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
   '@agentclientprotocol/codex-acp@1.6.2':
     hash: bvbb42pki4fievxllq5kgmahxa
@@ -218,7 +218,7 @@ importers:
     dependencies:
       '@agentclientprotocol/claude-agent-acp':
         specifier: ^0.73.0
-        version: 0.73.0(patch_hash=b7erjp326oerzb72evglf6aw7i)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@anthropic-ai/sdk':
         specifier: 1.22.0
         version: 1.22.0(zod@4.6.7)
@@ -543,7 +543,7 @@ importers:
     dependencies:
       '@agentclientprotocol/claude-agent-acp':
         specifier: 0.73.0
-        version: 0.73.0(patch_hash=b7erjp326oerzb72evglf6aw7i)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/codex-acp':
         specifier: 1.6.2
         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
@@ -945,7 +945,7 @@ importers:
         version: 0.5.0
       '@agentclientprotocol/claude-agent-acp':
         specifier: 0.73.0
-        version: 0.73.0(patch_hash=b7erjp326oerzb72evglf6aw7i)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
+        version: 0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/codex-acp':
         specifier: 1.6.2
         version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
@@ -9378,7 +9378,7 @@ snapshots:
     dependencies:
       '@1password/sdk-core': 0.5.0
 
-  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=b7erjp326oerzb72evglf6aw7i)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))':
+  '@agentclientprotocol/claude-agent-acp@0.73.0(patch_hash=ecat3bzliui2ri6vzqslwnv7sq)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))':
     dependencies:
       '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
       '@anthropic-ai/claude-agent-sdk': 0.3.354(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))(zod@4.6.7)
