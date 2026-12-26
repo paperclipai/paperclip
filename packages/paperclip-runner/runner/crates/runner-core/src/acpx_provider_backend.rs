@@ -20,7 +20,7 @@ use crate::acpx_provider_session::{
     goal_is_dormant, validate_session_open_frame_budget, AcpxPermissionMode,
     AcpxProviderRuntimePolicy, AcpxProviderSession, AcpxProviderSessionConfig,
     AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
-    PiThinkingLevel,
+    LiveRequestSnapshot, PiThinkingLevel,
 };
 use crate::acpx_sidecar_transport::{AcpxSidecarTransport, AcpxSidecarTransportConfig};
 use crate::acpx_turn_dispatch::{read_turn_dispatch_journal, TurnDispatchEvidence};
@@ -3039,20 +3039,37 @@ impl AcpxCommandExecutor {
 
     fn snapshot_live_requests(&mut self) -> Result<CommandExecution, DurableRunnerError> {
         let deadline = Instant::now() + LIVE_REQUEST_SNAPSHOT_TIME_LIMIT;
+        let mut saw_turn_change = false;
         let live_requests = loop {
             let session = self.session.as_mut().ok_or_else(|| {
                 DurableRunnerError::invalid("ACPX request snapshot requires the surviving provider")
             })?;
-            let live_requests = session.read_live_request_snapshot().map_err(|error| {
-                DurableRunnerError::invalid(format!("ACPX live request snapshot failed: {error}"))
-            })?;
-            if let Some(live_requests) = live_requests {
-                break live_requests;
-            }
-            if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
-                return Err(DurableRunnerError::invalid(
-                    "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
-                ));
+            match session
+                .read_live_request_snapshot(Some(deadline))
+                .map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX live request snapshot failed: {error}"
+                    ))
+                })? {
+                LiveRequestSnapshot::Requests(live_requests) => break live_requests,
+                LiveRequestSnapshot::TurnChanged => {
+                    saw_turn_change = true;
+                    if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
+                        return Err(DurableRunnerError::invalid(
+                            "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
+                        ));
+                    }
+                }
+                LiveRequestSnapshot::TimedOut(error) => {
+                    let detail = if saw_turn_change {
+                        "ACPX request snapshot changed session or turn".to_owned()
+                    } else {
+                        error.to_string()
+                    };
+                    return Err(DurableRunnerError::invalid(format!(
+                        "ACPX live request snapshot failed: {detail}"
+                    )));
+                }
             }
         };
         let session = self.session.as_ref().ok_or_else(|| {

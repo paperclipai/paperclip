@@ -440,8 +440,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
-            if command == "session.snapshot" && fault == "slow-snapshot" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            if command == "session.snapshot"
+                && (fault == "slow-snapshot" || fault.starts_with("slow-snapshot="))
+            {
+                let delay_secs = fault
+                    .strip_prefix("slow-snapshot=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
                 write_json(
                     &mut stdout,
                     &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,

@@ -683,6 +683,29 @@ impl AcpxSidecarTransport {
         command: GeneratedAcpxSidecarCommand,
         deadline: Instant,
     ) -> Result<Option<Value>, LocalRunnerError> {
+        match self.observe_outcome(command, deadline, false)? {
+            ObservationOutcome::Success(value) => Ok(Some(value)),
+            ObservationOutcome::Rejected(_) | ObservationOutcome::TimedOut(_) => Ok(None),
+        }
+    }
+
+    /// Sends a read-only observation bounded by `deadline`, settling any
+    /// earlier abandoned observation within the same budget without poisoning
+    /// a healthy transport when `deadline` expires.
+    pub(crate) fn observe_within(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
+        self.observe_outcome(command, deadline, true)
+    }
+
+    fn observe_outcome(
+        &mut self,
+        command: GeneratedAcpxSidecarCommand,
+        deadline: Instant,
+        settle_abandoned: bool,
+    ) -> Result<ObservationOutcome, LocalRunnerError> {
         if self.poisoned {
             return Err(LocalRunnerError::invalid(
                 "ACPX sidecar transport is unavailable",
@@ -697,8 +720,38 @@ impl AcpxSidecarTransport {
                 "ACPX observation must be read-only",
             ));
         }
-        if self.abandoned_observation.is_some() || Instant::now() >= deadline {
-            return Ok(None);
+        let deadline = self
+            .request_deadline
+            .map_or(deadline, |bound| bound.min(deadline));
+        if settle_abandoned {
+            if let Some(request_id) = self.abandoned_observation.take() {
+                match self.receive_response(
+                    GeneratedAcpxSidecarCommand::SessionSnapshot,
+                    request_id,
+                    deadline,
+                ) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        self.abandoned_observation = Some(request_id);
+                        return Ok(ObservationOutcome::TimedOut(
+                            self.request_timeout_error(command),
+                        ));
+                    }
+                    Err(error) => {
+                        self.poison();
+                        return Err(error);
+                    }
+                }
+            }
+        } else if self.abandoned_observation.is_some() {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            ));
         }
         let result = self
             .send_request(command, json!({}))
@@ -710,9 +763,13 @@ impl AcpxSidecarTransport {
                 Ok(result)
             });
         match result {
-            Ok(Some(CommandOutcome::Success(value))) => Ok(Some(value)),
-            Ok(Some(CommandOutcome::Rejected { .. })) => Ok(None),
-            Ok(None) => Ok(None),
+            Ok(Some(CommandOutcome::Success(value))) => Ok(ObservationOutcome::Success(value)),
+            Ok(Some(CommandOutcome::Rejected { error, .. })) => {
+                Ok(ObservationOutcome::Rejected(error))
+            }
+            Ok(None) => Ok(ObservationOutcome::TimedOut(
+                self.request_timeout_error(command),
+            )),
             Err(error) => {
                 self.poison();
                 Err(error)
@@ -1115,6 +1172,12 @@ impl AcpxSidecarTransport {
         self.buffered_event_bytes = 0;
         let _ = self.process.terminate_group();
     }
+}
+
+pub(crate) enum ObservationOutcome {
+    Success(Value),
+    Rejected(LocalRunnerError),
+    TimedOut(LocalRunnerError),
 }
 
 enum CommandOutcome {
