@@ -155,7 +155,7 @@ describe("readBoardQueuedComments fast-path", () => {
     expect(queue.entries).toEqual([]);
   });
 
-  it("skips the agents lookup for conversation issues and keeps steeringDisposition unsupported", async () => {
+  it("reads the protocol of a waiting conversation message as it does for a task", async () => {
     const comment = makeComment("comment-1");
     const { db, queriedTables } = createTrackingDb((table) => {
       if (table === "issue_comments") return [comment];
@@ -180,8 +180,8 @@ describe("readBoardQueuedComments fast-path", () => {
       },
     });
 
-    expect(queriedTables).not.toContain("agents");
-    expect(queue.steeringDisposition).toBe("unsupported");
+    expect(queriedTables).toEqual(["issue_comments", "agents"]);
+    expect(queue.protocol).toBe("paperclip_runner_v1");
     expect(queue.entries).toHaveLength(1);
     expect(queue.entries[0]?.comment.id).toBe(comment.id);
   });
