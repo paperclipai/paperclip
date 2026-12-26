@@ -868,6 +868,24 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     } finally { await f.cleanup(); }
   });
 
+  it("replaces an agent's selected skills through the skill assignment route", async () => {
+    const f = await expandedFixture(true);
+    try {
+      const [agent] = await db.insert(agents).values({ companyId: f.company.id, name: "Reviewer", adapterType: "codex_local", adapterConfig: { instructionsBundleMode: "managed", model: "gpt-5.4-mini" }, runtimeConfig: { heartbeat: { enabled: false } } }).returning();
+      const created = await f.call("paperclip_create_skill", { requestId: randomUUID(), skill: { name: "Source review", markdown: "# Source review\nReview citations carefully." } });
+      const key = (created.skill as { key: string }).key;
+      const edited = await f.call("paperclip_update_agent", { agentId: agent!.id, requestId: randomUUID(), changes: { title: "Lead reviewer", desiredSkills: [key] } });
+      expect(edited, JSON.stringify(edited)).toMatchObject({ agent: { title: "Lead reviewer", desiredSkills: expect.arrayContaining([key]) } });
+      const assigned = (await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]!;
+      expect(JSON.stringify(assigned.adapterConfig.paperclipSkillSync)).toContain(key);
+      const cleared = await f.call("paperclip_update_agent", { agentId: agent!.id, requestId: randomUUID(), changes: { desiredSkills: [] } });
+      expect(cleared, JSON.stringify(cleared)).toHaveProperty("agent.desiredSkills");
+      const removed = (await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]!;
+      expect(JSON.stringify(removed.adapterConfig.paperclipSkillSync)).not.toContain(key);
+      expect(removed.title).toBe("Lead reviewer");
+    } finally { await f.cleanup(); }
+  });
+
   it("rejects unchecked legacy prompt edits through named and generic operations", async () => {
     const f = await expandedFixture(true);
     try {
