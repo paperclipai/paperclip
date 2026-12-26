@@ -1,0 +1,280 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { IssueComment } from "@paperclipai/shared";
+import { agentChatsApi } from "@/api/agentChats";
+import { agentsApi } from "@/api/agents";
+import { authApi } from "@/api/auth";
+import { describeError } from "@/api/errors";
+import { issuesApi } from "@/api/issues";
+import { useCompany } from "@/context/CompanyContext";
+import {
+  resolveMinichatDefaultAgentId,
+  useOptionalMinichat,
+} from "@/context/MinichatContext";
+import { queryKeys } from "@/lib/queryKeys";
+import {
+  recordAgentChatVisit,
+  useRecentAgentChats,
+} from "@/lib/recent-agent-chats";
+import { agentRouteRef } from "@/lib/utils";
+import { MinichatWindow } from "./MinichatWindow";
+import {
+  toMinichatPageContextPayload,
+  type MinichatMessage,
+} from "./types";
+
+function formatShortTime(value: Date | string): string {
+  const date = typeof value === "string" ? new Date(value) : value;
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+}
+
+function commentToMinichatMessage(comment: IssueComment): MinichatMessage | null {
+  if (!comment.body || comment.body.trim().length === 0) return null;
+  const isUser =
+    comment.authorType === "user" ||
+    (comment.authorType !== "agent" && comment.authorType !== "system" && Boolean(comment.authorUserId));
+  if (comment.authorType === "system") return null;
+  return {
+    id: comment.id,
+    author: isUser ? "user" : "agent",
+    agentId: comment.authorAgentId ?? undefined,
+    body: comment.body,
+    timestamp: formatShortTime(comment.createdAt),
+    pageContext: comment.metadata?.pageContext ?? null,
+  };
+}
+
+function createClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `minichat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Lazy-loaded live Minichat host mounted inside `Layout.tsx` only when
+ * Settings -> Experimental -> Minichat is enabled and Minichat is open.
+ */
+export function MinichatHost() {
+  const minichat = useOptionalMinichat();
+  const { selectedCompanyId, selectedCompany } = useCompany();
+  const queryClient = useQueryClient();
+  const [optimisticMessages, setOptimisticMessages] = useState<MinichatMessage[]>([]);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const sessionQuery = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    staleTime: 60_000,
+  });
+  const userId = sessionQuery.data?.user?.id ?? null;
+
+  const agentsQuery = useQuery({
+    queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
+    queryFn: () => agentsApi.list(selectedCompanyId!),
+    enabled: Boolean(selectedCompanyId && minichat?.open),
+  });
+
+  const chatsListQuery = useQuery({
+    queryKey: queryKeys.agentChats.list(selectedCompanyId ?? ""),
+    queryFn: ({ signal }) => agentChatsApi.list(selectedCompanyId!, { signal }),
+    enabled: Boolean(selectedCompanyId && minichat?.open),
+  });
+
+  const recentAgentIds = useRecentAgentChats(selectedCompanyId ?? "", userId);
+
+  const orderedAgents = useMemo(() => {
+    const active = (agentsQuery.data ?? []).filter((a) => a.status !== "terminated");
+    const recentRank = new Map(recentAgentIds.map((id, index) => [id, index]));
+    return [...active].sort((a, b) => {
+      const rankA = recentRank.get(a.id);
+      const rankB = recentRank.get(b.id);
+      if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+      if (rankA !== undefined) return -1;
+      if (rankB !== undefined) return 1;
+      return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+    });
+  }, [agentsQuery.data, recentAgentIds]);
+
+  const activeAgentId = useMemo(
+    () =>
+      resolveMinichatDefaultAgentId({
+        agents: orderedAgents,
+        selectedAgentId: minichat?.selectedAgentId ?? null,
+        context: minichat?.context ?? null,
+        companyId: selectedCompanyId,
+        lastAgentByPage: minichat?.lastAgentByPage ?? {},
+        recentAgentIds,
+      }),
+    [
+      orderedAgents,
+      minichat?.selectedAgentId,
+      minichat?.context,
+      selectedCompanyId,
+      minichat?.lastAgentByPage,
+      recentAgentIds,
+    ],
+  );
+
+  const activeAgent = useMemo(
+    () => orderedAgents.find((a) => a.id === activeAgentId) ?? null,
+    [orderedAgents, activeAgentId],
+  );
+
+  const unreadByAgentId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const chat of chatsListQuery.data ?? []) {
+      if (chat.conversationAgentId && chat.isUnreadForMe) {
+        map.set(chat.conversationAgentId, (map.get(chat.conversationAgentId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [chatsListQuery.data]);
+
+  const ensureChatQuery = useQuery({
+    queryKey: ["minichat", "ensure", selectedCompanyId, activeAgent?.id],
+    queryFn: () => agentChatsApi.ensure(selectedCompanyId!, agentRouteRef(activeAgent!)),
+    enabled: Boolean(selectedCompanyId && activeAgent && minichat?.open),
+    staleTime: 30_000,
+  });
+
+  const chatIssue = ensureChatQuery.data ?? null;
+
+  const commentsQuery = useQuery({
+    queryKey: queryKeys.issues.comments(chatIssue?.id ?? ""),
+    queryFn: () => issuesApi.listComments(chatIssue!.id),
+    enabled: Boolean(chatIssue?.id && minichat?.open),
+  });
+
+  const serverMessages = useMemo(() => {
+    const raw = commentsQuery.data ?? [];
+    const mapped: MinichatMessage[] = [];
+    for (const comment of raw) {
+      const msg = commentToMinichatMessage(comment);
+      if (msg) mapped.push(msg);
+    }
+    return mapped.slice(-40);
+  }, [commentsQuery.data]);
+
+  const messages = useMemo(() => {
+    if (optimisticMessages.length === 0) return serverMessages;
+    return [...serverMessages, ...optimisticMessages];
+  }, [serverMessages, optimisticMessages]);
+
+  const sendMutation = useMutation({
+    mutationFn: async ({
+      body,
+      attachContext,
+    }: {
+      body: string;
+      attachContext: boolean;
+    }) => {
+      if (!selectedCompanyId || !activeAgent) {
+        throw new Error("No active agent selected.");
+      }
+      const ensured =
+        chatIssue ??
+        (await agentChatsApi.ensure(selectedCompanyId, agentRouteRef(activeAgent)));
+      const pageContextPayload =
+        attachContext && minichat?.context
+          ? toMinichatPageContextPayload(minichat.context)
+          : null;
+      const clientRequestId = createClientRequestId();
+      const created = await issuesApi.addComment(
+        ensured.id,
+        body,
+        undefined,
+        undefined,
+        undefined,
+        clientRequestId,
+        undefined,
+        pageContextPayload,
+      );
+      recordAgentChatVisit(selectedCompanyId, userId, activeAgent.id, ensured.id);
+      return { issueId: ensured.id, created };
+    },
+    onMutate: ({ body, attachContext }) => {
+      setSendError(null);
+      const tempId = `optimistic-${Date.now()}`;
+      const pageContextPayload =
+        attachContext && minichat?.context
+          ? toMinichatPageContextPayload(minichat.context)
+          : null;
+      setOptimisticMessages((prev) => [
+        ...prev,
+        {
+          id: tempId,
+          author: "user",
+          body,
+          timestamp: "Sending…",
+          pageContext: pageContextPayload,
+          optimistic: true,
+        },
+      ]);
+      return { tempId };
+    },
+    onSuccess: ({ issueId }, _vars, ctx) => {
+      if (ctx?.tempId) {
+        setOptimisticMessages((prev) => prev.filter((m) => m.id !== ctx.tempId));
+      }
+      void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+      if (selectedCompanyId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.agentChats.list(selectedCompanyId),
+        });
+      }
+    },
+    onError: (err, _vars, ctx) => {
+      if (ctx?.tempId) {
+        setOptimisticMessages((prev) => prev.filter((m) => m.id !== ctx.tempId));
+      }
+      setSendError(describeError(err).body);
+    },
+  });
+
+  if (!minichat || !minichat.open || !minichat.context || !activeAgent) {
+    return null;
+  }
+
+  const companyPrefix = selectedCompany?.issuePrefix;
+  const fullChatHref = companyPrefix
+    ? `/${companyPrefix}/chats/${agentRouteRef(activeAgent)}`
+    : `/chats/${agentRouteRef(activeAgent)}`;
+
+  const isAgentWorking = activeAgent.status === "running";
+
+  return (
+    <MinichatWindow
+      open={minichat.open}
+      minimized={minichat.minimized}
+      agents={orderedAgents}
+      activeAgentId={activeAgent.id}
+      onSelectAgent={(nextAgentId) => {
+        setSendError(null);
+        setOptimisticMessages([]);
+        minichat.selectAgent(nextAgentId, selectedCompanyId);
+        if (selectedCompanyId) {
+          recordAgentChatVisit(selectedCompanyId, userId, nextAgentId);
+        }
+      }}
+      context={minichat.context}
+      messages={messages}
+      onSendMessage={(body, attachContext) => {
+        sendMutation.mutate({ body, attachContext });
+      }}
+      onMinimizeChange={minichat.setMinimized}
+      onClose={minichat.closeMinichat}
+      fullChatHref={fullChatHref}
+      isAgentWorking={isAgentWorking}
+      loading={ensureChatQuery.isLoading || commentsQuery.isLoading}
+      sending={sendMutation.isPending}
+      error={sendError}
+      unreadByAgentId={unreadByAgentId}
+      recentAgentIds={recentAgentIds}
+      offset={minichat.offset}
+      onOffsetChange={minichat.setOffset}
+      positioning="fixed"
+    />
+  );
+}
