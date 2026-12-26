@@ -125,7 +125,7 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      {continuedAfterSteering && terminal ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
       <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );

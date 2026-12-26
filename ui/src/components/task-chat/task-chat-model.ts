@@ -662,6 +662,8 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  /** Work before a steered message whose run is still active, so it reports no outcome. */
+  runActive?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */

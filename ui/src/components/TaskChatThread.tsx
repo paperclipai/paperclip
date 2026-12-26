@@ -94,6 +94,7 @@ import {
   settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeredTimelineMs,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
   reconcileSegmentRuntimeRequests,
@@ -2413,6 +2414,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         entries,
         startSlotMs,
         timelineAnchors,
+        sourceIsPaperclipRunner ? steeredTimelineMs(entries, false) : undefined,
       );
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
@@ -2610,6 +2612,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           entries,
           startSlotMs,
           timelineAnchors,
+          isNativePaperclipRunnerRun(liveRun) ? steeredTimelineMs(entries, true) : undefined,
         );
         const runtimeRequests = runtimeRequestSegmentContext(entries, {
           runId: liveRun.id, agentName: liveRun.agentName, running: true,
@@ -2666,6 +2669,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ? agentMap?.get(liveRun.agentId)?.icon
                 : undefined,
               standaloneHeader: isNativePaperclipRunnerRun(liveRun),
+              runActive: isNativePaperclipRunnerRun(liveRun),
               continuedAfterSteering:
                 isNativePaperclipRunnerRun(liveRun) && segmentIndex > 0,
               items: children,
@@ -2877,10 +2881,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     tailTimelineAnchors.length > 0
       ? tailTimelineAnchors[tailTimelineAnchors.length - 1]
       : null;
+  const tailEntryMs = paperclipRunnerTail && tailSegmentStartMs != null
+    ? steeredTimelineMs(tailAllEntries, tailStreaming)
+    : (entry: TranscriptEntry) => toMs(entry.ts);
   const tailEntries =
     tailSegmentStartMs == null
       ? tailAllEntries
-      : tailAllEntries.filter((entry) => toMs(entry.ts) >= tailSegmentStartMs);
+      : tailAllEntries.filter((entry) => tailEntryMs(entry) >= tailSegmentStartMs);
   const tailPlanItem =
     tailRunId === planDocumentSourceRunId ? planTurnItem : null;
   // A fresh array is produced on every render. Track every presentation field
@@ -2937,7 +2944,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStatus = liveRun
     ? liveRun.status
     : (runs.find((run) => run.id === settlingRun?.id)?.status ?? "succeeded");
-  const tailStartedAtMs = tailSegmentStartMs ?? tailOwnerStartedAtMs;
+  // A steered message joins the running turn, so its clock keeps running.
+  const tailStartedAtMs = paperclipRunnerTail
+    ? (tailOwnerStartedAtMs ?? tailSegmentStartMs)
+    : (tailSegmentStartMs ?? tailOwnerStartedAtMs);
   const tailFinishedAtMs = liveRun
     ? liveRun.finishedAt
       ? toMs(liveRun.finishedAt)

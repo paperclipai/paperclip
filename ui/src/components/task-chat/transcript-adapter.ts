@@ -59,6 +59,26 @@ export interface TranscriptTimeSegment {
 }
 
 /**
+ * Times that place entries in a run's timeline. A steered message does not stop
+ * a running tool, so a tool that is still open at the message belongs to the
+ * work after it: with its result, or with the live tail while it runs.
+ */
+export function steeredTimelineMs(entries: readonly TranscriptEntry[], running: boolean): (entry: TranscriptEntry) => number {
+  const entryMs = (entry: TranscriptEntry) => {
+    const parsed = Date.parse(entry.ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const finishedMs = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.kind === "tool_result" && !entry.delta) finishedMs.set(entry.toolUseId, entryMs(entry));
+  }
+  return (entry) => {
+    if ((entry.kind !== "tool_call" && entry.kind !== "tool_result") || !entry.toolUseId) return entryMs(entry);
+    return finishedMs.get(entry.toolUseId) ?? (running ? Number.MAX_SAFE_INTEGER : entryMs(entry));
+  };
+}
+
+/**
  * Split one provider run at durable in-turn input timestamps. Each boundary
  * belongs to the segment after it, so a steering acknowledgement can stay in
  * the thread between the work produced before and after the steer. Live and
@@ -68,6 +88,10 @@ export function splitTranscriptAtAnchors(
   entries: readonly TranscriptEntry[],
   startMs: number,
   rawAnchors: readonly number[],
+  timelineMs: (entry: TranscriptEntry) => number = (entry) => {
+    const parsed = Date.parse(entry.ts);
+    return Number.isFinite(parsed) ? parsed : 0;
+  },
 ): TranscriptTimeSegment[] {
   const anchors = [...new Set(rawAnchors.filter(Number.isFinite))].sort(
     (a, b) => a - b,
@@ -87,8 +111,7 @@ export function splitTranscriptAtAnchors(
       startMs: segmentStartMs,
       endMs: segmentEndMs,
       entries: entries.filter((entry) => {
-        const parsed = Date.parse(entry.ts);
-        const entryMs = Number.isFinite(parsed) ? parsed : 0;
+        const entryMs = timelineMs(entry);
         const afterStart = index === 0 || entryMs >= segmentStartMs;
         return afterStart && entryMs < segmentEndMs;
       }),
