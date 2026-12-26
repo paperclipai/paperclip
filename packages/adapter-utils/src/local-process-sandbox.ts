@@ -54,6 +54,7 @@ const SYSTEM_READ_PATHS = [
   "/sbin",
   "/lib",
   "/lib64",
+  "/etc/alternatives",
   "/etc/ca-certificates",
   "/etc/ssl",
   "/etc/resolv.conf",
