@@ -46,6 +46,18 @@ describe("codexRateLimitSnapshot", () => {
     ]);
   });
 
+  it("drops a stale usedPercent when the reported reset moves forward", () => {
+    const first = codexRateLimitSnapshot({ rateLimits: {
+      limitId: "codex", primary: { usedPercent: 40, windowDurationMins: 300, resetsAt },
+      secondary: null, credits: null,
+    } }, null, T0);
+    const second = codexRateLimitSnapshot({ rateLimits: {
+      limitId: "codex", primary: { usedPercent: null, windowDurationMins: null, resetsAt: resetsAt + 300 },
+      secondary: null, credits: null,
+    } }, first, "2026-11-05T15:20:00.000Z");
+    expect(second?.windows.find((window) => window.id === "codex.primary")?.usedPercent).toBeNull();
+  });
+
   it("marks the fullest window reached when Codex reports a reached type", () => {
     const snapshot = codexRateLimitSnapshot({ rateLimits: {
       limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt },
