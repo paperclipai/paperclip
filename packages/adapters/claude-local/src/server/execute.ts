@@ -1178,7 +1178,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "claude_auth_required"
           : isClaudeModelNotFoundError({
             parsed: null,
-            stdout: proc.stdout,
             stderr: proc.stderr,
             errorMessage: fallbackErrorMessage,
           })
@@ -1337,7 +1336,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // transientUpstream branches above already apply.
         : failed && !clearSessionForMaxTurns && !poisonedPreviousMessageId && !contextWindowExhausted && isClaudeModelNotFoundError({
           parsed,
-          stdout: proc.stdout,
           stderr: proc.stderr,
           errorMessage,
         })
