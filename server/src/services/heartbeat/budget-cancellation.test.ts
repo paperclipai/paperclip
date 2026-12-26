@@ -320,6 +320,33 @@ describe.skipIf(!runControlPostgresSupport.supported)("scoped budget cancellatio
     expect(await listPendingBudgetCancellationScopes(db)).toEqual([]);
   });
 
+  it.each(["never launched", "adapter invoked", "runtime selected"] as const)("acknowledges a budget Stop fenced before runtime selection only without execution evidence: %s", async evidence => {
+    const { company, agent } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
+      status: "interrupted", runtimeMode: "legacy", executionStage: "preparing", startedAt: new Date(), finishedAt: new Date(),
+      errorCode: "lease_released_before_terminal", runtimeModeResolvedAt: evidence === "runtime selected" ? new Date() : null,
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { startupCancellation: { requestedAt: new Date().toISOString(), beforeNativeSelection: true,
+        budgetEnforcement: { companyId: company.id, scopeType: "agent", scopeId: agent.id, policyId: randomUUID(), version: 1 } } },
+    }).returning();
+    await db.insert(environmentLeases).values({ companyId: company.id, heartbeatRunId: run.id,
+      provider: "local", status: "released", releasedAt: new Date() });
+    const deps = callbacks(db);
+    if (evidence === "adapter invoked") await deps.appendRunEvent(run, {
+      eventType: "adapter.invoke", stream: "system", level: "info", message: "adapter invoked",
+    });
+    const control = createHeartbeatRunControl(db, deps);
+    const [scope] = await listPendingBudgetCancellationScopes(db);
+    const delivery = control.cancelBudgetScopeWork(scope);
+    if (evidence === "never launched") await delivery;
+    else await expect(delivery).rejects.toThrow("Budget cancellation delivery remains pending");
+    const intent = ((await deps.getRun(run.id))?.resultJson?.startupCancellation as { budgetEnforcement?: Record<string, unknown> })?.budgetEnforcement;
+    if (evidence === "never launched") expect(intent).toMatchObject({ deliveredAt: expect.any(String), terminationProof: "never_launched" });
+    else expect(intent?.deliveredAt).toBeUndefined();
+    expect(await listPendingBudgetCancellationScopes(db)).toHaveLength(evidence === "never launched" ? 0 : 1);
+    expect(terminateLocalService).not.toHaveBeenCalled();
+  });
+
   it.each(["local exit", "remote receipt", "unproven", "later launch"] as const)("reconciles normal completion before queued budget Stop using %s evidence", async evidence => {
     const { company, agent } = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent.id,
