@@ -1124,6 +1124,29 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
+  async function acknowledgeDeliveredRunStatus(
+    run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "executionStatusDeliveryId">,
+  ) {
+    if (!run.executionStatusDeliveryId) return;
+    try {
+      await db
+        .update(heartbeatRuns)
+        .set({ executionStatusDeliveryId: null })
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, run.companyId),
+            eq(heartbeatRuns.id, run.id),
+            eq(heartbeatRuns.executionStatusDeliveryId, run.executionStatusDeliveryId),
+          ),
+        );
+    } catch (error) {
+      logger.warn(
+        { runId: run.id, err: error },
+        "Heartbeat run status was delivered but its acknowledgement failed; the sweep will redeliver it",
+      );
+    }
+  }
+
   async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
     write: (tx: Db) => Promise<T>) {
     const companyId = previous?.companyId;
@@ -1224,8 +1247,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       publishLiveEvent({
         companyId: updated.companyId,
         type: "heartbeat.run.status",
-        payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+        payload: {
+          ...buildHeartbeatRunStatusLiveEventPayload(updated),
+          deliveryId: updated.executionStatusDeliveryId,
+        },
       });
+      await acknowledgeDeliveredRunStatus(updated);
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
     }
@@ -1432,8 +1459,12 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         publishLiveEvent({
           companyId: updated.companyId,
           type: "heartbeat.run.status",
-          payload: buildHeartbeatRunStatusLiveEventPayload(updated),
+          payload: {
+            ...buildHeartbeatRunStatusLiveEventPayload(updated),
+            deliveryId: updated.executionStatusDeliveryId,
+          },
         });
+        await acknowledgeDeliveredRunStatus(updated);
       }
       publishRunLifecyclePluginEvent(updated);
       emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
