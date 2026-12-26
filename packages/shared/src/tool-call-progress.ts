@@ -16,14 +16,26 @@ export interface ToolCallProgress {
   updatedAt: string;
 }
 
-// Keep the stable gateway-name hash and the end of the action name. Reserve
-// 14 characters of the 64-character native name for the operation revision.
+export const NATIVE_APP_TOOL_NAME_MAX_LENGTH = 50;
+const DIRECT_APP_PREFIX = "app_";
+const DIRECT_APP_REVISION_SUFFIX_LENGTH = 14;
+const DIRECT_APP_DISPLAY_TAIL_MAX_LENGTH =
+  NATIVE_APP_TOOL_NAME_MAX_LENGTH - DIRECT_APP_PREFIX.length - DIRECT_APP_REVISION_SUFFIX_LENGTH;
+const NATIVE_APP_TOOL_DIGEST = /(?:^|[^a-zA-Z0-9])app_[A-Za-z0-9_]*_([0-9a-f]{12})(?![0-9a-f])/;
+
 export function directAppDisplayName(nativeName: string): string {
-  return "app_" + nativeName.slice(4).slice(-46);
+  const tail = nativeName.slice(DIRECT_APP_PREFIX.length).slice(-DIRECT_APP_DISPLAY_TAIL_MAX_LENGTH);
+  const trimmedTail = tail.replace(/^_+/, "");
+  return DIRECT_APP_PREFIX + (trimmedTail.includes("_") ? trimmedTail : tail);
 }
 
 export function directAppToolName(nativeName: string, operationDigest: string): string {
   return directAppDisplayName(nativeName) + "_v" + operationDigest.slice(0, 12);
+}
+
+export function nativeAppToolDigest(rawName: string | null | undefined): string | null {
+  if (!rawName) return null;
+  return NATIVE_APP_TOOL_DIGEST.exec(rawName)?.[1] ?? null;
 }
 
 /** A running tool call's progress, as the task chat reads it. */

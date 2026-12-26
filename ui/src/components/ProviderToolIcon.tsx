@@ -1,6 +1,6 @@
 import { createContext, useContext, useMemo, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { directAppDisplayName, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
+import { directAppDisplayName, nativeAppToolDigest, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
 import { providerToolIconsApi } from "@/api/provider-tool-icons";
 import { queryKeys } from "@/lib/queryKeys";
 import { useResolvedTheme } from "@/context/ThemeContext";
@@ -69,16 +69,30 @@ export function nativeToolNameIn(rawName: string | null | undefined): string | n
 export type ProviderToolIconLookup = (rawName: string | null | undefined) => McpIcon[] | null;
 
 export function providerToolIconLookup(entries: readonly ProviderToolIconEntry[]): ProviderToolIconLookup {
-  const byName = new Map(entries.map((entry) => [entry.gatewayToolName.toLowerCase(), entry.icons]));
-  // nativeToolNameIn stops at the stable hash before a live revision suffix.
-  const byNativeName = new Map(entries.flatMap((entry) => entry.nativeToolName
-    ? [[entry.nativeToolName, entry.icons] as const, [directAppDisplayName(entry.nativeToolName), entry.icons] as const] : []));
+  const byName = new Map<string, McpIcon[]>();
+  const byNativeName = new Map<string, McpIcon[]>();
+  const byNativeDigest = new Map<string, McpIcon[] | null>();
+  for (const entry of entries) {
+    const { gatewayToolName, nativeToolName, icons } = entry;
+    byName.set(gatewayToolName.toLowerCase(), icons);
+    if (nativeToolName) {
+      byNativeName.set(nativeToolName, icons);
+      byNativeName.set(directAppDisplayName(nativeToolName), icons);
+      const digest = nativeAppToolDigest(nativeToolName);
+      if (digest) {
+        byNativeDigest.set(digest, byNativeDigest.has(digest) ? null : icons);
+      }
+    }
+  }
   return (rawName) => {
     const name = gatewayToolNameIn(rawName);
     if (!name) {
-      // Native runners name tools `app_<name>_<digest>` in their transcripts.
       const native = nativeToolNameIn(rawName);
-      return native ? byNativeName.get(native) ?? null : null;
+      if (!native) return null;
+      const exact = byNativeName.get(native);
+      if (exact) return exact;
+      const digest = nativeAppToolDigest(native);
+      return digest ? byNativeDigest.get(digest) ?? null : null;
     }
     // Same-named tools on one connection get a `-<id>` suffix from the gateway.
     return byName.get(name) ?? byName.get(name.replace(/-[0-9a-f]{8}$/, "")) ?? null;

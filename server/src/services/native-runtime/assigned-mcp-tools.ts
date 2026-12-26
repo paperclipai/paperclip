@@ -29,6 +29,15 @@ import {
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
+  ASSIGNED_TOOL_NAME_CACHE_ENTRIES,
+  ASSIGNED_TOOL_NAME_MAX_LENGTH,
+  assignedToolName,
+  assignedToolNameCacheSize,
+  buildLegacyDirectNameIndex,
+  legacyAssignedToolName,
+  resolveDirectToolName,
+} from "./assigned-tool-name.js";
+import {
   acquireDigestCatalogEntry,
   acquireOrBuildAssignedCatalog,
   ASSIGNED_CATALOG_CACHE_BYTES,
@@ -243,40 +252,13 @@ export async function resolveMcpConnectionSkillsForRun(
   return gateway ? gateway.resolveConnectionSkillsForRun(binding) : null;
 }
 
-/** The name native runners give a gateway tool; transcripts show this name. */
-export const ASSIGNED_TOOL_NAME_CACHE_ENTRIES = 4096;
-const ASSIGNED_TOOL_NAME_CACHE_MAX_KEY_LENGTH = 512;
-const assignedToolNameCache = new Map<string, string>();
-
-export function assignedToolNameCacheSize(): number {
-  return assignedToolNameCache.size;
-}
-
-function sanitizeAssignedToolSegment(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
-}
-
-export function assignedToolName(name: string): string {
-  const cached = assignedToolNameCache.get(name);
-  if (cached !== undefined) {
-    assignedToolNameCache.delete(name);
-    assignedToolNameCache.set(name, cached);
-    return cached;
-  }
-  const separator = name.lastIndexOf(":");
-  const readable = separator >= 0
-    ? `${sanitizeAssignedToolSegment(name.slice(0, separator)).slice(0, 20) || "tool"}_${sanitizeAssignedToolSegment(name.slice(separator + 1)).slice(-26) || "action"}`
-    : sanitizeAssignedToolSegment(name).slice(0, 47) || "tool";
-  const digest = createHash("sha256").update(name).digest("hex").slice(0, 12);
-  const result = `app_${readable}_${digest}`;
-  if (name.length <= ASSIGNED_TOOL_NAME_CACHE_MAX_KEY_LENGTH) {
-    assignedToolNameCache.set(name, result);
-    while (assignedToolNameCache.size > ASSIGNED_TOOL_NAME_CACHE_ENTRIES) {
-      assignedToolNameCache.delete(assignedToolNameCache.keys().next().value!);
-    }
-  }
-  return result;
-}
+export {
+  ASSIGNED_TOOL_NAME_CACHE_ENTRIES,
+  ASSIGNED_TOOL_NAME_MAX_LENGTH,
+  assignedToolName,
+  assignedToolNameCacheSize,
+  legacyAssignedToolName,
+};
 
 function editDistance(left: string, right: string): number {
   let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
@@ -686,10 +668,22 @@ export async function createAssignedMcpTools(input: {
   const searchPageBytes = input.delivery === "on_demand" ? 32 * 1024 : SEARCH_PAGE_BYTES;
   const schemaChunkCharacters = input.delivery === "on_demand" ? 16 * 1024 : SCHEMA_CHUNK_CHARACTERS;
 
+  const legacyDirectNames = buildLegacyDirectNameIndex(
+    tools,
+    ({ tool }) => legacyAssignedToolName(tool.name),
+  );
+  const resolveDirectAssignedName = (name: string): string | undefined =>
+    resolveDirectToolName(name, tools, legacyDirectNames);
+
   function resolveAssignedName(reference: string, argument: "name" | "schemaTool"): string | undefined {
     const trimmed = reference.trim();
     if (tools.has(trimmed)) return trimmed;
-    const matches = [...tools].filter(([, { tool }]) => tool.name === trimmed || tool.displayName === trimmed);
+    const matches = [...tools].filter(
+      ([, { tool }]) =>
+        tool.name === trimmed ||
+        tool.displayName === trimmed ||
+        legacyAssignedToolName(tool.name) === trimmed,
+    );
     if (matches.length > 1) {
       throw new Error(`assigned_mcp_tool_unknown: ${argument} matches more than one assigned tool. Use the exact ${argument === "name" ? "name" : "inputSchemaRef"} returned by paperclip_search_assigned_tools.`);
     }
@@ -813,7 +807,7 @@ export async function createAssignedMcpTools(input: {
         return compact;
       },
       has(name: string): boolean {
-        return tools.has(name) || name === SEARCH_TOOL || name === CALL_TOOL;
+        return Boolean(resolveDirectAssignedName(name)) || name === SEARCH_TOOL || name === CALL_TOOL;
       },
       isReadOnlyTool(call: { tool: string; arguments: unknown }): boolean {
         if (call.tool === SEARCH_TOOL) return true;
@@ -823,11 +817,17 @@ export async function createAssignedMcpTools(input: {
           }
           const rawName = (call.arguments as Record<string, unknown>).name;
           if (typeof rawName !== "string" || !rawName.trim()) return false;
-          const resolved = resolveAssignedName(rawName, "name");
+          let resolved: string | undefined;
+          try {
+            resolved = resolveAssignedName(rawName, "name");
+          } catch {
+            return false;
+          }
           if (!resolved) return false;
           return tools.get(resolved)?.tool.risk === "read";
         }
-        return tools.get(call.tool)?.tool.risk === "read";
+        const resolved = resolveDirectAssignedName(call.tool);
+        return resolved ? tools.get(resolved)?.tool.risk === "read" : false;
       },
       async execute(call: { tool: string; arguments: unknown }, currentWorkMode?: WorkMode): Promise<unknown> {
         if (call.tool === SEARCH_TOOL) return search(call.arguments, currentWorkMode);
@@ -843,6 +843,8 @@ export async function createAssignedMcpTools(input: {
             throw new Error(`assigned_mcp_tool_unknown: name must be an exact name returned by paperclip_search_assigned_tools.${closestNames(args.name, authorized)} Search assigned tools again and use the returned name.`);
           }
           name = resolved;
+        } else {
+          name = resolveDirectAssignedName(name) ?? name;
         }
         const descriptor = tools.get(name)?.tool;
         if (!descriptor) throw new Error("assigned_mcp_tool_unknown");

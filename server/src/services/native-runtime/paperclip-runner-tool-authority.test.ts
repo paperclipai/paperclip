@@ -3,6 +3,9 @@ import * as connectorRuntime from "../connector-runtime.js";
 import * as cloudIdentity from "../cloud-runtime-identity.js";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve } from "node:path";
 import { RESPONSIBILITY_TOOL_NAMES } from "../responsibility-tools.js";
 import { createServer } from "node:http";
 import { createPaperclipHttpServer } from "../../http/server.js";
@@ -16,6 +19,7 @@ import {
   approvals,
   channelAccessMembers,
   channels,
+  closeCheckpointDb,
   companies,
   companyMemberships,
   createDb,
@@ -31,6 +35,8 @@ import {
   issueWatchdogs,
   issues,
   labels,
+  nativeRunFinalizations,
+  nativeRunnerCheckpoints,
   projectWorkspaces,
   projects,
 } from "@paperclipai/db";
@@ -44,11 +50,12 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 import { TOOL_CALL_LOOP_HINT, ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { cancelStoppedRunContinuation } from "./native-tool-receipt-limit.js";
 import { PaperclipRunnerSemanticAuthority } from "./runner-semantic-authority.js";
-import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
+import { assignedToolName, createAssignedMcpTools, legacyAssignedToolName } from "./assigned-mcp-tools.js";
+import { registerNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_SEMANTIC_TOOL_CATALOG, DurablePrpControlPlane, runnerCodexDynamicToolsFit, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
@@ -4025,6 +4032,228 @@ describe("PaperclipRunnerToolAuthority", () => {
       await db.delete(issues).where(eq(issues.companyId, scriptCompanyId));
       await db.delete(agents).where(eq(agents.companyId, scriptCompanyId));
       await db.delete(companies).where(eq(companies.id, scriptCompanyId));
+    }
+  });
+
+  it("executes restored checkpoint legacy direct MCP tool names against an upgraded catalog and preserves read-only enforcement", async () => {
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "a".repeat(64));
+    const cpCompanyId = randomUUID();
+    const cpAgentId = randomUUID();
+    const cpIssueId = randomUUID();
+    const cpRunId = randomUUID();
+    const readGatewayName = "mcp.app-gallery-github-a1b2c3d4:get_pull_request_files";
+    const writeGatewayName = "mcp.app-gallery-github-a1b2c3d4:create_pull_request";
+    const legacyReadName = legacyAssignedToolName(readGatewayName);
+    const legacyWriteName = legacyAssignedToolName(writeGatewayName);
+    const currentReadName = assignedToolName(readGatewayName);
+    const currentWriteName = assignedToolName(writeGatewayName);
+
+    const tempDirs: string[] = [];
+    const makeTempDir = () => {
+      const dir = mkdtempSync(resolve(tmpdir(), "paperclip-legacy-tool-cp-"));
+      tempDirs.push(dir);
+      return dir;
+    };
+
+    const bootId = randomUUID();
+    const leaseOwner = randomUUID();
+    const sessionId = randomUUID();
+    const runnerDigest = `sha256:${"b".repeat(64)}`;
+    const identity = {
+      runnerInstanceId: `runner-${cpRunId}`,
+      environmentLeaseId: `lease-${cpRunId}`,
+      runId: cpRunId,
+      normalizedSessionId: sessionId,
+      turnId: `turn-${cpRunId}`,
+      itemId: `item-${cpRunId}`,
+    };
+    const executeTool = vi.fn().mockImplementation(async (request: { tool: string; parameters: Record<string, unknown> }) => ({
+      status: "completed",
+      result: { executed: request.tool, parameters: request.parameters },
+    }));
+    const listToolsForNamedGateway = vi.fn().mockResolvedValue([
+      {
+        name: readGatewayName,
+        displayName: "Get Pull Request Files",
+        description: "Read files changed in a pull request",
+        parametersSchema: { type: "object", properties: { owner: { type: "string" } } },
+        risk: "read",
+      },
+      {
+        name: writeGatewayName,
+        displayName: "Create Pull Request",
+        description: "Create a pull request",
+        parametersSchema: { type: "object", properties: { owner: { type: "string" } } },
+        risk: "write",
+      },
+    ]);
+
+    const assignedMcpTools = await createAssignedMcpTools({
+      gateway: { listToolsForNamedGateway, executeTool } as unknown as ToolGatewayService,
+      gatewayPublicId: "restored-checkpoint-gateway",
+      bearerToken: "restored-checkpoint-token",
+    });
+
+    try {
+      await db.insert(companies).values({
+        id: cpCompanyId,
+        name: "Restored checkpoint company",
+        issuePrefix: `CP${cpCompanyId.slice(0, 6).toUpperCase()}`,
+        issueCounter: 1,
+      });
+      await db.insert(agents).values({
+        id: cpAgentId,
+        companyId: cpCompanyId,
+        name: "Restored checkpoint agent",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "antigravity" },
+        runtimeConfig: {},
+        status: "active",
+      });
+      await db.insert(issues).values({
+        id: cpIssueId,
+        companyId: cpCompanyId,
+        issueNumber: 1,
+        identifier: `CP-${cpIssueId.slice(0, 6)}`,
+        title: "Restored checkpoint task",
+        status: "in_progress",
+        workMode: "standard",
+        assigneeAgentId: cpAgentId,
+      });
+      await db.insert(heartbeatRuns).values({
+        id: cpRunId,
+        companyId: cpCompanyId,
+        agentId: cpAgentId,
+        status: "running",
+        runtimeMode: "native",
+        nativeIssueId: cpIssueId,
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        contextSnapshot: { issueId: cpIssueId },
+      });
+      await db.update(issues).set({ executionRunId: cpRunId }).where(eq(issues.id, cpIssueId));
+      await db.insert(nativeRunFinalizations).values({
+        runId: cpRunId,
+        companyId: cpCompanyId,
+        issueId: cpIssueId,
+        phase: "observed",
+        attempt: 0,
+        controllerBootId: bootId,
+        controllerPid: process.pid,
+        controllerProcessStartedAt: new Date(),
+        controllerGeneration: 1,
+        leaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 3_600_000),
+      });
+
+      const savedControlPlane = new DurablePrpControlPlane({
+        stateDirectory: resolve(makeTempDir(), "control-plane"),
+        identity,
+        expectedRunnerVersion: "0.0.1-test",
+        expectedRunnerDigest: runnerDigest,
+      });
+      const legacyRunAttachTemplate = {
+        runId: cpRunId,
+        provider: { kind: "antigravity", command: "antigravity" },
+        tools: [
+          { name: legacyReadName, description: "Read files changed in a pull request", inputSchema: { type: "object" } },
+          { name: legacyWriteName, description: "Create a pull request", inputSchema: { type: "object" } },
+        ],
+      };
+      savedControlPlane.persistRunAttachTemplate(legacyRunAttachTemplate);
+      savedControlPlane.queueCommand("run.prepare", legacyRunAttachTemplate);
+      await registerNativeRunnerCheckpoint({
+        db,
+        binding: { companyId: cpCompanyId, issueId: cpIssueId, runId: cpRunId },
+        bootId,
+        authority: savedControlPlane,
+      });
+      await savedControlPlane.stop();
+
+      const restored = await restoreNativeRunnerCheckpoint(
+        db,
+        { companyId: cpCompanyId, issueId: cpIssueId, runId: cpRunId },
+        makeTempDir(),
+        sessionId,
+      );
+      expect(restored).not.toBeNull();
+      const restoredTemplate = JSON.parse(restored!.records.get("run-attach-template")!) as {
+        tools: Array<{ name: string }>;
+      };
+      const [restoredLegacyRead, restoredLegacyWrite] = restoredTemplate.tools.map((tool) => tool.name);
+      expect(restoredLegacyRead).toBe(legacyReadName);
+      expect(restoredLegacyWrite).toBe(legacyWriteName);
+      expect(restoredLegacyRead!.length).toBeGreaterThan(50);
+      expect(restoredLegacyWrite!.length).toBeGreaterThan(50);
+
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId: cpCompanyId,
+        agentId: cpAgentId,
+        issueId: cpIssueId,
+        runId: cpRunId,
+        assignedMcpTools,
+      });
+
+      const advertisedNames = authority.definitions().map((tool) => String(tool.name));
+      expect(advertisedNames).toEqual(expect.arrayContaining([currentReadName, currentWriteName]));
+      expect(advertisedNames).not.toContain(restoredLegacyRead);
+      expect(advertisedNames).not.toContain(restoredLegacyWrite);
+      expect(authority.telemetryOperation(restoredLegacyRead!)).toBe("assigned_mcp_tool");
+
+      await expect(
+        authority.execute({
+          tool: restoredLegacyRead!,
+          callId: "restored-legacy-read-1",
+          arguments: { owner: "acme" },
+        }),
+      ).resolves.toMatchObject({ executed: readGatewayName, parameters: { owner: "acme" } });
+
+      await expect(
+        authority.execute({
+          tool: restoredLegacyWrite!,
+          callId: "restored-legacy-write-1",
+          arguments: { owner: "acme" },
+        }),
+      ).resolves.toMatchObject({ executed: writeGatewayName, parameters: { owner: "acme" } });
+
+      await db.update(issues).set({ workMode: "planning" }).where(eq(issues.id, cpIssueId));
+
+      await expect(
+        authority.execute({
+          tool: restoredLegacyRead!,
+          callId: "restored-legacy-read-planning",
+          arguments: { owner: "acme" },
+        }),
+      ).resolves.toMatchObject({ executed: readGatewayName, parameters: { owner: "acme" } });
+
+      await expect(
+        authority.execute({
+          tool: restoredLegacyWrite!,
+          callId: "restored-legacy-write-planning",
+          arguments: { owner: "acme" },
+        }),
+      ).rejects.toThrow("paperclip_runner_tool_mode_denied");
+
+      await expect(
+        authority.execute({
+          tool: "app_unassigned_legacy_0123456789ab",
+          callId: "restored-legacy-unknown",
+          arguments: {},
+        }),
+      ).rejects.toThrow("paperclip_runner_tool_not_advertised");
+    } finally {
+      assignedMcpTools.close();
+      await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, cpRunId));
+      await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, cpRunId));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, cpIssueId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, cpRunId));
+      await db.delete(issues).where(eq(issues.id, cpIssueId));
+      await db.delete(agents).where(eq(agents.id, cpAgentId));
+      await db.delete(companies).where(eq(companies.id, cpCompanyId));
+      await closeCheckpointDb(db, 1);
+      for (const dir of tempDirs) {
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 
