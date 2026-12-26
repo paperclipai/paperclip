@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
+import { isGrokProviderQuotaError, isGrokUnknownSessionError, parseGrokJsonl } from "./parse.js";
 
 describe("parseGrokJsonl", () => {
   it("collects streamed thought/text content and final session metadata", () => {
@@ -88,5 +88,37 @@ describe("isGrokUnknownSessionError", () => {
   it("detects stale resume failures", () => {
     expect(isGrokUnknownSessionError("", "session not found")).toBe(true);
     expect(isGrokUnknownSessionError("", "everything fine")).toBe(false);
+  });
+});
+
+describe("isGrokProviderQuotaError", () => {
+  it("detects xAI 402 usage balance exhausted payloads across structured error events and stderr", () => {
+    const issueMessage = 'Internal error: {"message": "API error (status 402 Payment Required): Grok Build usage balance exhausted", "http_status": 402}';
+    expect(isGrokProviderQuotaError({
+      stdout: JSON.stringify({
+        type: "error",
+        error: { message: "API error (status 402 Payment Required): Grok Build usage balance exhausted", http_status: 402 },
+      }),
+    })).toBe(true);
+    expect(isGrokProviderQuotaError({
+      stdout: JSON.stringify({ type: "error", message: issueMessage }),
+    })).toBe(true);
+    expect(isGrokProviderQuotaError({
+      stdout: JSON.stringify({ type: "error", error: { message: "Internal error", http_status: 402 } }),
+    })).toBe(true);
+    expect(isGrokProviderQuotaError({ stderr: issueMessage })).toBe(true);
+    expect(isGrokProviderQuotaError({ errorMessage: issueMessage })).toBe(true);
+  });
+
+  it("ignores non-quota errors and assistant stdout prose mentioning 402 or usage balance", () => {
+    expect(isGrokProviderQuotaError({
+      stdout: [
+        JSON.stringify({ type: "thought", data: 'Reviewing bug #23604 about "http_status": 402 usage balance exhausted.' }),
+        JSON.stringify({ type: "text", data: "API error (status 402 Payment Required): Grok Build usage balance exhausted" }),
+        JSON.stringify({ type: "error", error: { message: "Internal error", http_status: 500 } }),
+      ].join("\n"),
+      stderr: "Connection reset by peer",
+      errorMessage: "Internal error",
+    })).toBe(false);
   });
 });

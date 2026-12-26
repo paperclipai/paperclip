@@ -9,7 +9,7 @@ import { notifyIssueAttentionRetentionWork } from "../retention-work-notificatio
 import { normalizeAgentNameKey } from "../agent-name-key.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { deriveTaskKeyWithHeartbeatFallback } from "./run-state.js";
-import { infrastructureRetryDelayMs } from "../system-recovery-state.js";
+import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import {
@@ -355,7 +355,7 @@ function readTransientRetryNotBeforeFromRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "resultJson">,
 ) {
   const resultJson = parseObject(run.resultJson);
-  const value = resultJson.retryNotBefore ?? resultJson.transientRetryNotBefore;
+  const value = resultJson.retryNotBefore ?? resultJson.transientRetryNotBefore ?? resultJson.providerQuotaRetryNotBefore;
   if (!(
     typeof value === "string" ||
     typeof value === "number" ||
@@ -365,6 +365,20 @@ function readTransientRetryNotBeforeFromRun(
   }
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function resolveTransientRetryNotBefore(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "finishedAt">,
+  transientRecovery: ReturnType<typeof readTransientRecoveryContractFromRun>,
+  now = new Date(),
+  delayMs?: number,
+) {
+  return (
+    transientRecovery?.retryNotBefore ??
+    (transientRecovery?.errorFamily === "provider_quota" && delayMs == null
+      ? new Date((run.finishedAt ?? now).getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS)
+      : null)
+  );
 }
 
 export function readTransientRecoveryContractFromRun(
@@ -758,7 +772,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       transientRecovery?.errorFamily === "transient_upstream"
         ? resolveCodexTransientFallbackMode(nextAttempt)
         : null;
-    const transientRetryNotBefore = transientRecovery?.retryNotBefore ?? null;
+    const transientRetryNotBefore = resolveTransientRetryNotBefore(run, transientRecovery, now, opts?.delayMs);
     const contextSnapshot = parseObject(run.contextSnapshot);
     // A retry inherits the durable authorization scope of its source run. Do
     // not promote an untrusted or legacy contextSnapshot.issueId into a new
