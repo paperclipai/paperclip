@@ -540,6 +540,45 @@ describeEmbeddedPostgres("dashboard service", () => {
     });
   });
 
+  it("reports queued, retrying and running runs as pending", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const day = utcDay(-1);
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "running",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    await db.insert(heartbeatRuns).values(
+      ["succeeded", "queued", "scheduled_retry", "running", "cancelled"].map((status) => ({
+        id: randomUUID(),
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status,
+        createdAt: day,
+      })),
+    );
+
+    const summary = await dashboardService(db).summary(companyId);
+    const bucket = summary.runActivity.find((entry) => entry.date === utcDateKey(day));
+    expect(bucket).toMatchObject({ succeeded: 1, other: 4, pending: 3, total: 5 });
+  });
+
   it("throws 404 when the company does not exist", async () => {
     await expect(dashboardService(db).summary(randomUUID())).rejects.toMatchObject({ status: 404 });
   });
