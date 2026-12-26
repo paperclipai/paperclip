@@ -134,6 +134,31 @@ const projectFields = {
   archivedAt: z.string().datetime().optional().nullable(),
 };
 
+export const projectContextFileUploadSchema = z.object({
+  assetId: z.string().uuid(),
+  relativePath: z.string().trim().min(1).max(1000).optional().nullable(),
+  title: z.string().trim().min(1).max(500).optional().nullable(),
+}).strict();
+
+export const projectContextArtifactLinkSchema = z.object({
+  source: z.enum(["document", "attachment", "work_product"]),
+  sourceId: z.string().uuid(),
+  issueId: z.string().uuid(),
+  title: z.string().trim().min(1).max(500).optional().nullable(),
+  mediaKind: z.string().trim().min(1).max(64).optional().nullable(),
+  href: z.string().trim().min(1).max(2000).optional().nullable(),
+}).strict();
+
+export const projectContextInputSchema = z.object({
+  fileUploads: z.array(projectContextFileUploadSchema).max(200).optional(),
+  chatIssueIds: z.array(z.string().uuid()).max(100).optional(),
+  artifacts: z.array(projectContextArtifactLinkSchema).max(100).optional(),
+}).strict();
+
+export type ProjectContextFileUploadInput = z.infer<typeof projectContextFileUploadSchema>;
+export type ProjectContextArtifactLinkInput = z.infer<typeof projectContextArtifactLinkSchema>;
+export type ProjectContextInput = z.infer<typeof projectContextInputSchema>;
+
 export const createProjectSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
   ...projectFields,
@@ -142,7 +167,10 @@ export const createProjectSchema = z.object({
   workspace: createProjectWorkspaceSchema.optional(),
   gitAuthorizationGrantId: z.string().uuid().optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),
+  defaultRepositoryId: z.string().regex(/^\d+$/).optional(),
+  repositoryRefs: z.record(z.string().regex(/^\d+$/), z.string().trim().min(1).max(255)).optional(),
   repositoryUrls: z.array(z.string().url().max(2000)).max(100).optional(),
+  context: projectContextInputSchema.optional(),
 });
 
 export type CreateProject = z.infer<typeof createProjectSchema>;

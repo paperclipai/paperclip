@@ -8,6 +8,7 @@ import {
   workspaceOperations,
   type Db,
 } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import type { PendingTaskWorkspaceRecoveryHoldReason } from "./execution-workspace-policy.js";
 import { hasRunningHeartbeatRunForIssue } from "./heartbeat-run-issue-lookup.js";
 import { nativeSessionProviderEvidence } from "./native-runtime/native-session-resume.js";
@@ -159,6 +160,142 @@ export async function hasPendingTaskWorkspaceRecovery(
   input: { companyId: string; issueId: string; excludeRunId?: string },
 ): Promise<boolean> {
   return (await inspectPendingTaskWorkspaceRecovery(tx, input)).blocked;
+}
+
+export async function listIssuesWithPendingTaskWorkspaceRecovery(
+  tx: Db | DbTransaction,
+  input: { companyId: string; issueIds: readonly string[]; excludeRunId?: string },
+): Promise<Set<string>> {
+  const blocked = new Set<string>();
+  const uniqueIssueIds = [...new Set(input.issueIds)];
+  if (uniqueIssueIds.length === 0) return blocked;
+
+  const rows = await tx
+    .select({ finalization: nativeRunFinalizations, run: heartbeatRuns })
+    .from(nativeRunFinalizations)
+    .innerJoin(
+      heartbeatRuns,
+      and(
+        eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+        eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+      ),
+    )
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, input.companyId),
+        inUuidArray(nativeRunFinalizations.issueId, uniqueIssueIds),
+        input.excludeRunId ? ne(nativeRunFinalizations.runId, input.excludeRunId) : undefined,
+      ),
+    );
+  if (rows.length === 0) return blocked;
+
+  const rowsByIssueId = new Map<string, typeof rows>();
+  for (const row of rows) {
+    const issueId = row.finalization.issueId;
+    const list = rowsByIssueId.get(issueId);
+    if (list) list.push(row);
+    else rowsByIssueId.set(issueId, [row]);
+  }
+
+  const remainingRows: typeof rows = [];
+  for (const [issueId, issueRows] of rowsByIssueId) {
+    const hasActiveRow = issueRows.some(
+      ({ finalization, run }) =>
+        finalization.leaseOwner ||
+        !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(run.status) ||
+        !["committed", "terminal_failure"].includes(finalization.phase),
+    );
+    if (hasActiveRow) {
+      blocked.add(issueId);
+    } else {
+      remainingRows.push(...issueRows);
+    }
+  }
+  if (remainingRows.length === 0) return blocked;
+
+  const remainingRunIds = [...new Set(remainingRows.map(({ run }) => run.id))];
+  const issueIdByRunId = new Map(remainingRows.map(({ finalization, run }) => [run.id, finalization.issueId]));
+
+  const [pendingLeases, operations] = await Promise.all([
+    tx
+      .select({ heartbeatRunId: environmentLeases.heartbeatRunId })
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, input.companyId),
+          inUuidArray(environmentLeases.heartbeatRunId, remainingRunIds),
+          or(
+            and(
+              isNull(environmentLeases.releasedAt),
+              sql`not coalesce(${environmentLeases.status} = 'retained'
+                and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+                and ${environmentLeases.cleanupStatus} = 'success', false)`,
+            ),
+            eq(environmentLeases.status, "pending_cleanup"),
+            eq(environmentLeases.cleanupStatus, "failed"),
+            sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`,
+          ),
+        ),
+      ),
+    tx
+      .select({ runId: workspaceOperations.heartbeatRunId, status: workspaceOperations.status })
+      .from(workspaceOperations)
+      .where(
+        and(
+          eq(workspaceOperations.companyId, input.companyId),
+          inUuidArray(workspaceOperations.heartbeatRunId, remainingRunIds),
+          eq(workspaceOperations.phase, "workspace_finalize"),
+        ),
+      )
+      .orderBy(
+        desc(workspaceOperations.createdAt),
+        asc(sql`case when ${workspaceOperations.status} = 'succeeded' then 1 else 0 end`),
+      ),
+  ]);
+
+  for (const lease of pendingLeases) {
+    if (lease.heartbeatRunId) {
+      const issueId = issueIdByRunId.get(lease.heartbeatRunId);
+      if (issueId) blocked.add(issueId);
+    }
+  }
+
+  const latestOpStatusByRunId = new Map<string, string>();
+  for (const operation of operations) {
+    if (operation.runId && !latestOpStatusByRunId.has(operation.runId)) {
+      latestOpStatusByRunId.set(operation.runId, operation.status);
+    }
+  }
+
+  const unblockedRemainingRows = remainingRows.filter(({ finalization }) => !blocked.has(finalization.issueId));
+  const bootstrapRunIds = unblockedRemainingRows
+    .filter(({ finalization, run }) => {
+      if (!hasSettledBootstrapNoWorkReceipt(finalization, run)) return false;
+      const status = latestOpStatusByRunId.get(run.id);
+      return finalization.phase === "terminal_failure" && status === "failed";
+    })
+    .map(({ run }) => run.id);
+
+  const providerEvidence =
+    bootstrapRunIds.length > 0 ? await nativeSessionProviderEvidence(tx, bootstrapRunIds) : new Set<string>();
+  const noWorkFailures = new Set(bootstrapRunIds.filter((id) => !providerEvidence.has(id)));
+
+  for (const { finalization, run } of unblockedRemainingRows) {
+    const issueId = finalization.issueId;
+    if (blocked.has(issueId)) continue;
+    const status = latestOpStatusByRunId.get(run.id);
+    if (status !== undefined) {
+      if (status !== "succeeded" && !noWorkFailures.has(run.id)) {
+        blocked.add(issueId);
+      }
+      continue;
+    }
+    if (finalization.phase === "terminal_failure" && finalization.resultId !== null) {
+      blocked.add(issueId);
+    }
+  }
+
+  return blocked;
 }
 
 export async function inspectPendingTaskWorkspaceSelectionHold(

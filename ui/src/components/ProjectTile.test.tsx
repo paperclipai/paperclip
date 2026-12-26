@@ -1,0 +1,89 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ProjectTile } from "./ProjectTile";
+import { ProjectIconColorPicker } from "./ProjectIconColorPicker";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.clearAllMocks();
+});
+
+describe("ProjectTile", () => {
+  it("renders a colored icon on a tinted color background for tile appearance", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<ProjectTile color="#ec4899" icon="sparkles" size="md" />);
+      });
+      const tile = container.querySelector<HTMLElement>('[data-project-tile-appearance="tile"]')!;
+      expect(tile).not.toBeNull();
+      expect(tile.className).not.toContain("text-white");
+      expect(tile.style.color).toBe("rgb(236, 72, 153)");
+      expect(tile.style.backgroundColor).toContain("color-mix");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("renders a bare colored icon without background for sidebar/inline xs size", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<ProjectTile color="#3b82f6" icon="rocket" size="xs" />);
+      });
+      const tile = container.querySelector<HTMLElement>('[data-project-tile-appearance="icon"]')!;
+      expect(tile).not.toBeNull();
+      expect(tile.style.color).toBe("rgb(59, 130, 246)");
+      expect(tile.style.backgroundColor).toBe("");
+      expect(tile.className).not.toContain("bg-muted");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+});
+
+describe("ProjectIconColorPicker", () => {
+  it("stops wheel event propagation on the scrollable icon grid so modal dialog scroll-lock does not block trackpad scrolling", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const docWheelSpy = vi.fn();
+    document.addEventListener("wheel", docWheelSpy);
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={vi.fn()}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const grid = document.querySelector<HTMLElement>('[role="group"][aria-label="Project icons"]')!;
+      expect(grid).not.toBeNull();
+      Object.defineProperty(grid, "scrollHeight", { value: 400, configurable: true });
+      Object.defineProperty(grid, "clientHeight", { value: 176, configurable: true });
+
+      const firstIconButton = grid.querySelector("button")!;
+      firstIconButton.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true }));
+
+      expect(docWheelSpy).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("wheel", docWheelSpy);
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+});
