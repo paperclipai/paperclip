@@ -82,7 +82,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         return Response.json({ ok: true, team_id: `T${suffix}`, team: "Fixture", user_id: `U${suffix}`, user: "fixture" },
           { headers: { "x-oauth-scopes": SLACK_CHAT_BOT_SCOPES.join(",") } });
       }
-      if (url.pathname === "/api/conversations.list") return Response.json({ ok: true,
+      if (url.pathname === "/api/users.conversations") return Response.json({ ok: true,
         channels: [{ id: "CTEST", name: "fixture", is_member: true }], response_metadata: { next_cursor: "" } });
       if (["/api/reactions.add", "/api/reactions.remove"].includes(url.pathname)) return Response.json({ ok: true });
       throw new Error(`Unexpected Slack fixture method ${url.pathname}`);

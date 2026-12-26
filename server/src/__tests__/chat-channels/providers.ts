@@ -611,7 +611,7 @@ export function fakeSlackFetch(botId = `U-BOT-${randomUUID()}`) {
         ),
       );
     }
-    if (url.startsWith("https://slack.com/api/conversations.list")) {
+    if (url.startsWith("https://slack.com/api/users.conversations")) {
       return Promise.resolve(
         new Response(
           JSON.stringify({
