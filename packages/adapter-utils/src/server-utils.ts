@@ -852,6 +852,7 @@ type PaperclipWakePayload = {
   documentReviewContext: PaperclipWakeDocumentReviewContext | null;
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
+  loopGuardNotice: string | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
   sourceRunId: string | null;
@@ -1830,6 +1831,7 @@ export function normalizePaperclipWakePayload(
   const livenessContinuation = normalizePaperclipWakeLivenessContinuation(
     payload.livenessContinuation,
   );
+  const loopGuardNotice = asString(payload.loopGuardNotice, "").trim() || null;
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
@@ -1907,6 +1909,7 @@ export function normalizePaperclipWakePayload(
     !documentReviewContext &&
     !dispositionRepair &&
     !livenessContinuation &&
+    !loopGuardNotice &&
     !taskWatchdog &&
     !checkboxSelection &&
     !questionResponse &&
@@ -1960,6 +1963,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    loopGuardNotice,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
@@ -3247,6 +3251,10 @@ function renderPaperclipWakePromptBody(
       `- attempt: ${repair.attempt}/${repair.maxAttempts}`,
       `- source run: ${repair.sourceRunId}`,
       `- instruction: ${repair.instruction}`);
+  }
+
+  if (normalized.loopGuardNotice) {
+    lines.push("", "Loop guard notice:", normalized.loopGuardNotice);
   }
 
   if (normalized.livenessContinuation) {

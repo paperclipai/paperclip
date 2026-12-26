@@ -8,6 +8,7 @@ import * as workspacePreferencesModule from "../workspace-preferences.js";
 import * as executionContinuationModule from "../execution-continuation.js";
 import * as continuationSummaryModule from "../issue-continuation-summary.js";
 import * as taskPlanContextModule from "../task-plan-context.js";
+import * as loopGuardModule from "./loop-guard.js";
 import { prepareHeartbeatTaskContext } from "./task-context.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { REDACTED_EVENT_VALUE } from "../../redaction.js";
@@ -410,6 +411,77 @@ describe("prepareHeartbeatTaskContext overlap and redundant-read elimination", (
       wakePayloadSpy.mockRestore();
       continuationSpy.mockRestore();
       redactionSpy.mockRestore();
+    }
+  });
+
+  it("passes the loop guard notice into the wake payload and stays fail-open when the lookup fails", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueContext = makeIssueContext({ conversationAgentId: agentId, parentId: null });
+
+    const wakeCommentsSpy = vi
+      .spyOn(runPreparationModule, "readHeartbeatWakeComments")
+      .mockResolvedValue([]);
+    const wakePayloadSpy = vi
+      .spyOn(runPreparationModule, "buildPaperclipWakePayload")
+      .mockResolvedValue({ comments: [] } as never);
+    const confirmationsSpy = vi
+      .spyOn(conversationConfirmationsModule, "getConversationConfirmationContext")
+      .mockResolvedValue(null);
+    const workspacePrefSpy = vi
+      .spyOn(workspacePreferencesModule, "workspacePreferenceService")
+      .mockReturnValue({ get: vi.fn().mockResolvedValue(null) } as never);
+    const redactionSpy = vi
+      .spyOn(runSecretRedactionModule, "createRunSecretRedactionRegistry")
+      .mockReturnValue({ redactionValuesForIssue: vi.fn().mockResolvedValue([]) } as never);
+    const loopGuardSpy = vi
+      .spyOn(loopGuardModule, "loadLoopGuardNotice")
+      .mockResolvedValue("Loop guard: test notice");
+
+    const input = () => ({
+      run: { id: runId },
+      agent: { id: agentId, companyId, adapterType: "paperclip_runner" },
+      task: {
+        issueRef: issueContext as never,
+        issueContext: issueContext as never,
+        context: { issueId: issueContext.id },
+        taskSession: null,
+      },
+      policy: {
+        trustPreset: { kind: "standard" } as never,
+        experimentalInstanceSettings: {},
+      },
+      services: {
+        issuesSvc: { getAncestors: vi.fn().mockResolvedValue([]) },
+        getPinnedSkillTestContext: vi.fn().mockResolvedValue(null),
+      },
+    });
+
+    try {
+      await prepareHeartbeatTaskContext({} as Db, input());
+
+      expect(loopGuardSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ issueId: issueContext.id, agentId, excludeRunId: runId }),
+      );
+      expect(wakePayloadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ loopGuardNotice: "Loop guard: test notice" }),
+      );
+
+      loopGuardSpy.mockRejectedValue(new Error("lookup failed"));
+      wakePayloadSpy.mockClear();
+      await prepareHeartbeatTaskContext({} as Db, input());
+
+      expect(wakePayloadSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ loopGuardNotice: null }),
+      );
+    } finally {
+      wakeCommentsSpy.mockRestore();
+      wakePayloadSpy.mockRestore();
+      confirmationsSpy.mockRestore();
+      workspacePrefSpy.mockRestore();
+      redactionSpy.mockRestore();
+      loopGuardSpy.mockRestore();
     }
   });
 });
