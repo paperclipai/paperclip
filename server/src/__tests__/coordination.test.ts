@@ -2740,10 +2740,6 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       routineTriggerEventBuffer: bufferTable,
     } = await import("@paperclipai/db");
 
-    // tickDeadlines flushes due triggers instance-wide, and this file shares one embedded
-    // database across tests (and across vitest retries of this test). Park every other
-    // company's pending trigger so leftovers from an earlier attempt cannot be flushed
-    // through this section's scripted dispatcher and skew the flushedTriggers counts.
     await db
       .update(triggersTable)
       .set({ nextFlushAt: null })
@@ -2861,10 +2857,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const [downAfterUnarchive] = await db.select().from(rrTable).where(eq(rrTable.id, rrDownId));
     expect(downAfterUnarchive?.cachedOutcome).toBe("unmet");
 
-    // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error.
-    // The bulk records live in their own database so later sections that scan openDbId
-    // (requirement rules, auto-attach, overviews) do not pay for 525 extra rows. Sections 9
-    // and 11 reuse bulkDbId when they need a collection large enough to exhaust a snapshot budget.
+    // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error
     const bulkDbRes = await request(app)
       .post(`/api/companies/${companyId}/record-databases`)
       .set("x-test-user-id", ownerUserId)
