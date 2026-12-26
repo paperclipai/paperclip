@@ -24,9 +24,19 @@ type SourceLockScope = {
   transaction: SourceTransaction;
   tracker?: SessionAdvisoryLockTracker;
   active: boolean;
+  /** Bound carried from the `wait` that opened the scope. Nested calls cannot
+   * take their own `wait`, so blocking acquisitions joined later — such as the
+   * first project key added to an issue-only scope — must bound themselves
+   * against this deadline instead of acquiring unboundedly. */
+  wait?: { signal?: AbortSignal; deadline: number };
+  /** Session settings captured when the scope's bounded wait ran, needed to
+   * restore `lock_timeout` after a nested bounded acquisition. */
+  lockSession?: { lock_timeout: string; pid: number; backend_start: string };
 };
 const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
-export class IsolatedRepositorySourceBusy extends Error {}
+export class IsolatedRepositorySourceBusy extends Error {
+  sqlstate?: string;
+}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
 async function acquireQueuedSourceLocksInTransaction(
@@ -55,18 +65,31 @@ async function acquireQueuedSourceLocksInTransaction(
     for (const key of keys) {
       wait.signal?.throwIfAborted();
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+      if (remaining <= 0) {
+        const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+        busy.sqlstate = "55P03";
+        throw busy;
+      }
       await transaction.execute(sql`select set_config('lock_timeout', ${`${remaining}ms`}, true)`);
       await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
     }
     wait.signal?.throwIfAborted();
-    if (performance.now() >= deadline) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    if (performance.now() >= deadline) {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = "55P03";
+      throw busy;
+    }
     await transaction.execute(sql`select set_config('lock_timeout', ${String(settings.lock_timeout)}, true)`);
     wait.signal?.throwIfAborted();
   } catch (error) {
     wait.signal?.throwIfAborted();
-    if ((error as { cause?: { code?: string }; code?: string }).cause?.code === "55P03"
-      || (error as { code?: string }).code === "55P03") throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    const sqlstate = (error as { cause?: { code?: string }; code?: string }).cause?.code
+      ?? (error as { code?: string }).code;
+    if (sqlstate === "55P03") {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = sqlstate;
+      throw busy;
+    }
     throw error;
   } finally {
     wait.signal?.removeEventListener("abort", cancel);
@@ -103,7 +126,11 @@ async function acquireQueuedSourceLocksOnSession(
     for (const key of keys) {
       wait.signal?.throwIfAborted();
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+      if (remaining <= 0) {
+        const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+        busy.sqlstate = "55P03";
+        throw busy;
+      }
       await dedicated.execute(sql`select set_config('lock_timeout', ${`${remaining}ms`}, false)`);
       lockTimeoutModified = true;
       const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
@@ -116,7 +143,11 @@ async function acquireQueuedSourceLocksOnSession(
       scope.keys.add(key);
     }
     wait.signal?.throwIfAborted();
-    if (performance.now() >= deadline) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    if (performance.now() >= deadline) {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = "55P03";
+      throw busy;
+    }
     if (lockTimeoutModified) {
       await dedicated.execute(sql`select set_config('lock_timeout', ${settings.lock_timeout}, false)`);
       lockTimeoutModified = false;
@@ -125,8 +156,13 @@ async function acquireQueuedSourceLocksOnSession(
     return { lockTimeoutDirty };
   } catch (error) {
     wait.signal?.throwIfAborted();
-    if ((error as { cause?: { code?: string }; code?: string }).cause?.code === "55P03"
-      || (error as { code?: string }).code === "55P03") throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    const sqlstate = (error as { cause?: { code?: string }; code?: string }).cause?.code
+      ?? (error as { code?: string }).code;
+    if (sqlstate === "55P03") {
+      const busy = new IsolatedRepositorySourceBusy("workspace_source_busy");
+      busy.sqlstate = sqlstate;
+      throw busy;
+    }
     throw error;
   } finally {
     wait.signal?.removeEventListener("abort", cancel);
@@ -177,6 +213,21 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   const held = heldScope();
   if (wait && held?.db === db) throw new Error("workspace_source_wait_requires_independent_scope");
   const acquire = async (scope: SourceLockScope, nonblocking: boolean) => {
+    const missing = keys.filter((key) => !scope.keys.has(key));
+    if (!nonblocking && missing.length > 0 && scope.wait) {
+      const bounded = {
+        waitMs: Math.max(Math.ceil(scope.wait.deadline - performance.now()), 0),
+        signal: scope.wait.signal,
+      };
+      if (scope.tracker && scope.lockSession) {
+        await acquireQueuedSourceLocksOnSession(
+          scope.db, scope.tracker.db, scope.tracker, scope, missing, bounded, scope.lockSession);
+      } else {
+        await acquireQueuedSourceLocksInTransaction(scope.db, scope.transaction, missing, bounded);
+        for (const key of missing) scope.keys.add(key);
+      }
+      return;
+    }
     if (scope.tracker) {
       const newlyAcquired: string[] = [];
       try {
@@ -220,6 +271,7 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
       try {
         let idleTimeoutMs: number;
         if (wait) {
+          scope.wait = { signal: wait.signal, deadline: performance.now() + wait.waitMs };
           await acquireQueuedSourceLocksInTransaction(db, transaction, keys, wait);
           for (const key of keys) scope.keys.add(key);
           const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
@@ -257,12 +309,14 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
         idleTimeoutMs = Number(settings?.idle_timeout_ms);
         tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid);
         scope.tracker = tracker;
-        registerSessionAdvisoryLockTracker(sessionDb, tracker);
-        const queued = await acquireQueuedSourceLocksOnSession(db, sessionDb, tracker, scope, keys, wait, {
+        scope.wait = { signal: wait.signal, deadline: performance.now() + wait.waitMs };
+        scope.lockSession = {
           lock_timeout: String(settings?.lock_timeout ?? "0"),
           pid,
           backend_start: String(settings?.backend_start ?? ""),
-        });
+        };
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
+        const queued = await acquireQueuedSourceLocksOnSession(db, sessionDb, tracker, scope, keys, wait, scope.lockSession);
         if (queued.lockTimeoutDirty) markDirty();
       } else if (!tryOnly && keys.length === 1) {
         const rows = await sessionDb.execute(sql`select pg_advisory_lock(hashtextextended(${keys[0]!}, 0)),

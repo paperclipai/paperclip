@@ -1,6 +1,6 @@
 import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
-import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
+import { IsolatedRepositorySourceBusy, retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
 import { isGitMountBoundaryMessage } from "../git-mount-boundary-message.js";
 import { localWorkspaceSourcePaths } from "../execution-workspace-source-roots.js";
@@ -3670,6 +3670,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
           unusedFolder = resolvedCwd.unusedFolder;
         } catch (error) {
           throwIfRepositoryUnavailable(error);
+          if (error instanceof IsolatedRepositorySourceBusy) throw error;
           const scrubbedError = scrubGitCredentialText(
             error instanceof Error ? error.message : String(error),
           );
