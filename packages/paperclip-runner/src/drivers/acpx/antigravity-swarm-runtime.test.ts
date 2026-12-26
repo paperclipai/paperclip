@@ -101,6 +101,7 @@ describe("Antigravity CLI swarm runtime", () => {
     const sessionNew = sent.find(message => message.method === "session/new");
     expect(sessionNew.params).toMatchObject({ cwd, mcpServers: [{ type: "http", name: "paperclip", headers: [{ name: "Authorization", value: "Bearer bridge-secret" }] }] });
     expect(sessionNew.params._meta.antigravity.systemPrompt.append).toContain("Paperclip instructions");
+    expect(sessionNew.params._meta.antigravity.eagerMcpServers).toEqual(["paperclip"]);
     expect(sent.map(message => message.method)).toEqual(expect.arrayContaining(["session/set_mode", "session/set_model"]));
     expect(sent.some(message => message.method === "session/load")).toBe(false);
   });
@@ -622,5 +623,18 @@ describe("Antigravity CLI swarm runtime", () => {
     for await (const _ of second.events) { /* drain */ }
     expect(await second.result).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_SWARM_UNAVAILABLE" } });
     await runtime.close({ reason: "done" });
+  });
+
+  it("propagates eagerMcpServers for paperclip on session/new and dispatches the first prompt without pre-prompt polling delay", async () => {
+    const { options, clientMessages } = setup("success");
+    const runtime = await openAntigravitySwarmRuntime(options, { helperWaitTimeoutMs: 5_000, cancelGraceMs: 500 });
+    const startedAt = performance.now();
+    const turn = runtime.startTurn({ text: envelope("two helpers write a.txt and b.txt"), requestId: "r:eager" });
+    for await (const _ of turn.events) {}
+    await turn.result;
+    expect(performance.now() - startedAt).toBeLessThan(2_000);
+    await runtime.close({ reason: "done" });
+    const sessionNew = clientMessages().find(message => message.method === "session/new");
+    expect(sessionNew.params._meta.antigravity.eagerMcpServers).toEqual(["paperclip"]);
   });
 });

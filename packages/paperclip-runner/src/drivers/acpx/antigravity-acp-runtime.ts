@@ -345,8 +345,13 @@ export async function openAntigravityAcpRuntime(
     emitBootSpan("acpx.initialize", initializeStartedAtMs);
 
     const sessionOpenStartedAtMs = performance.now();
-    const sessionMeta = options.systemInstructions
-      ? { antigravity: { systemPrompt: { append: options.systemInstructions } } }
+    const eagerMcpServers = [...runnerOwnedMcpServerNames].filter(name => name.length > 0);
+    const antigravityMeta: Json = {
+      ...(options.systemInstructions ? { systemPrompt: { append: options.systemInstructions } } : {}),
+      ...(eagerMcpServers.length > 0 ? { eagerMcpServers } : {}),
+    };
+    const sessionMeta = Object.keys(antigravityMeta).length > 0
+      ? { antigravity: antigravityMeta }
       : undefined;
     let opened: Json;
     let savedSession: SavedAntigravitySession | null = null;
@@ -454,8 +459,13 @@ export async function openAntigravityAcpRuntime(
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
+    let promptDispatched = false;
     let wake: (() => void) | null = null;
-    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
+    active!.cancel = async () => {
+      cancelled = true;
+      if (promptDispatched) connection.notify("session/cancel", { sessionId });
+      wake?.();
+    };
     status.lastRequestId = input.requestId;
     let transcript = "";
     let streamedUsage: Json | null = null;
@@ -542,9 +552,14 @@ export async function openAntigravityAcpRuntime(
     let retireFailure: unknown;
     try {
       if (modeDriftError) throw modeDriftError;
+      if (cancelled || input.signal?.aborted) {
+        return { status: "cancelled", stopReason: "cancelled" };
+      }
+      if (connection.lost) throw connection.lost;
       dispatch?.markDispatched();
       const promptText = neutralizeOrdinaryAntigravityPrompt(input.text);
       const response = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, null);
+      promptDispatched = true;
       started();
       const interrupted = new Promise<"interrupted">(resolve => { wake = () => resolve("interrupted"); });
       const outcome = await Promise.race([response, interrupted]);
@@ -605,6 +620,7 @@ export async function openAntigravityAcpRuntime(
         },
       };
     } finally {
+      promptDispatched = false;
       updateListener = null;
       onModeDrift = null;
       wake = null;

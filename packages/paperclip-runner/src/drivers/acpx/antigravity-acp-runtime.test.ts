@@ -309,7 +309,12 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         "session/set_model",
         "session/prompt",
       ]);
-      expect(rpc[1].params._meta).toEqual({ antigravity: { systemPrompt: { append: "Follow Paperclip instructions." } } });
+      expect(rpc[1].params._meta).toEqual({
+        antigravity: {
+          systemPrompt: { append: "Follow Paperclip instructions." },
+          eagerMcpServers: ["paperclip"],
+        },
+      });
       expect(rpc[1].params.mcpServers).toEqual([{
         type: "http",
         name: "paperclip",
@@ -891,6 +896,99 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         ["model", "gemini-4-argon-low"],
         ["thought_level", "low"],
       ]);
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("propagates eagerMcpServers only for runner-owned servers across session/new and session/resume without pre-prompt polling delay", async () => {
+    const { root, logFile, openOptions } = await makeFixture("ok");
+    const antigravityStateDirectory = join(root, "missing-agy-state");
+    const mixedServers: AcpxRuntimePortOpenOptions["mcpServers"] = [
+      { name: "external-stdio", command: "node", args: ["server.js"], env: {}, runnerOwned: false },
+      { name: "external-http", url: "https://mcp.example.test/mcp", bearerToken: "ext-tok", runnerOwned: false },
+      { name: "paperclip", url: "http://127.0.0.1:41234/mcp", bearerToken: "tok-123", runnerOwned: true },
+    ];
+    const runtime1 = await openAntigravityAcpRuntime(
+      openOptions({ antigravityStateDirectory, mcpServers: mixedServers }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    let identity;
+    try {
+      identity = await runtime1.identity();
+      const startedAt = performance.now();
+      const turn = runtime1.startTurn({ requestId: "req-eager-1", text: "ping" });
+      for await (const _ of turn.events) {}
+      expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      expect(performance.now() - startedAt).toBeLessThan(2_000);
+    } finally {
+      await runtime1.close({ reason: "test" });
+    }
+
+    const runtime2 = await openAntigravityAcpRuntime(
+      openOptions({ antigravityStateDirectory, resumeIdentity: identity, mcpServers: mixedServers }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime2.close({ reason: "test" });
+
+    const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    const sessionNew = rpc.find(m => m.method === "session/new");
+    const sessionResume = rpc.find(m => m.method === "session/resume");
+    expect(sessionNew.params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "Follow Paperclip instructions." },
+        eagerMcpServers: ["paperclip"],
+      },
+    });
+    expect(sessionResume.params._meta).toEqual({
+      antigravity: {
+        systemPrompt: { append: "Follow Paperclip instructions." },
+        eagerMcpServers: ["paperclip"],
+      },
+    });
+
+    const externalOnly = await makeFixture("ok");
+    const runtime3 = await openAntigravityAcpRuntime(
+      externalOnly.openOptions({
+        mcpServers: [{ name: "paperclip", url: "http://127.0.0.1:41234/mcp", bearerToken: "ext", runnerOwned: false }],
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime3.close({ reason: "test" });
+    const runtime4 = await openAntigravityAcpRuntime(
+      externalOnly.openOptions({
+        mcpServers: [{ name: "external-stdio", command: "node", args: ["server.js"], env: {}, runnerOwned: false }],
+        systemInstructions: "",
+      }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    await runtime4.close({ reason: "test" });
+    const extSessions = (await readFile(externalOnly.logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line)).filter(m => m.method === "session/new");
+    expect(extSessions[0].params._meta).toEqual({
+      antigravity: { systemPrompt: { append: "Follow Paperclip instructions." } },
+    });
+    expect(extSessions[1].params._meta).toBeUndefined();
+  });
+
+  it("cancels a pre-aborted turn without dispatching session/prompt or session/cancel", async () => {
+    const { logFile, openOptions } = await makeFixture("ok");
+    const runtime = await openAntigravityAcpRuntime(openOptions(), { awaitProviderOwnership: async () => undefined });
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      const markDispatched = vi.fn();
+      const turn = runtime.startTurn({ requestId: "req-pre-aborted", text: "never send", signal: controller.signal, dispatchJournal: { markReceived: () => true, markDispatched } });
+      await turn.promptStarted;
+      for await (const _ of turn.events) {}
+      expect(await turn.result).toEqual({ status: "cancelled", stopReason: "cancelled" });
+      await turn.cancel();
+      expect(markDispatched).not.toHaveBeenCalled();
+      const followUp = runtime.startTurn({ requestId: "req-after-pre-abort", text: "still works" });
+      for await (const _ of followUp.events) {}
+      expect(await followUp.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      const rpc = (await readFile(logFile, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      expect(rpc.filter(m => m.method === "session/cancel")).toEqual([]);
+      expect(rpc.filter(m => m.method === "session/prompt").map(m => m.params.prompt)).toEqual([[{ type: "text", text: "still works" }]]);
     } finally {
       await runtime.close({ reason: "test" });
     }
