@@ -724,6 +724,11 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
   const effectiveReviewRequest = input.reviewRequest === undefined
     ? existingState?.reviewRequest ?? null
     : input.reviewRequest;
+  const preservesBlockedStatus =
+    input.issue.status === "blocked" &&
+    requestedStatus === undefined &&
+    !requestedAssigneePatchProvided &&
+    input.reviewRequest === undefined;
 
   if (!input.policy) {
     if (existingState) {
@@ -806,8 +811,9 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
         throw unprocessable("Only the escalated reviewer can advance the current execution stage");
       }
       const holdDrifted =
-        input.issue.status !== "in_review" ||
-        !principalsEqual(currentAssignee, currentParticipant);
+        !preservesBlockedStatus &&
+        (input.issue.status !== "in_review" ||
+          !principalsEqual(currentAssignee, currentParticipant));
       if (holdDrifted) {
         patch.status = "in_review";
         Object.assign(patch, patchForPrincipal(currentParticipant));
@@ -975,9 +981,10 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
       (requestedStatus !== undefined && requestedStatus !== "in_review") ||
       (requestedAssigneePatchProvided && !principalsEqual(explicitAssignee, currentParticipant));
     const stageStateDrifted =
-      input.issue.status !== "in_review" ||
-      !principalsEqual(currentAssignee, currentParticipant) ||
-      !principalsEqual(existingState?.currentParticipant ?? null, currentParticipant);
+      !preservesBlockedStatus &&
+      (input.issue.status !== "in_review" ||
+        !principalsEqual(currentAssignee, currentParticipant) ||
+        !principalsEqual(existingState?.currentParticipant ?? null, currentParticipant));
 
     if (input.allowBoardOverride && attemptedStageAdvance) {
       if (requestedStatus !== undefined && requestedStatus !== "in_review") {
