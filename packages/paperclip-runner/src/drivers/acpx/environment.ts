@@ -43,6 +43,8 @@ function removeKimiRuntimeOverrides(environment: NodeJS.ProcessEnv): void {
 
 const isCandidate = (agent: QualifiedAcpxAgent) => agent === "pi" || agent === "cursor" || agent === "copilot" || agent === "kimi" || agent === "antigravity";
 
+const usesManagedGitHubLaunchers = (agent: QualifiedAcpxAgent) => agent === "claude" || agent === "pi";
+
 /** Mint only at the controller's explicit task-environment boundary, never by copying a marker. */
 export function createAcpxCredentialBinding(
   environment: NodeJS.ProcessEnv | undefined,
@@ -156,7 +158,7 @@ export function createSanitizedAcpxSpawnInput(
     ...(agent === "claude" ? CLAUDE_ROUTING_ENV_KEYS : []),
     // The environment owner supplies helper paths, not a replacement provider executable.
     ...(agent === "claude" && environment !== undefined ? ["MCP_TOOL_TIMEOUT"] : []),
-    ...(agent === "claude" && environment?.PAPERCLIP_GITHUB_LAUNCHER_DIR?.trim()
+    ...(usesManagedGitHubLaunchers(agent) && environment?.PAPERCLIP_GITHUB_LAUNCHER_DIR?.trim()
       ? ["BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR", "PAPERCLIP_GITHUB_LAUNCHER_DIR",
         "PAPERCLIP_GITHUB_BROKER_URL", "PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"] : []),
     ...(usesPreconfiguredHome(source)
