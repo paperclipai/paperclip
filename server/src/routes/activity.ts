@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { activityService, normalizeActivityLimit, normalizeIssueHistoryLimit } from "../services/activity.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   accessService,
@@ -112,6 +112,11 @@ const createActivitySchema = z.object({
 
 const companyActivityQuerySchema = z.object({
   agentId: z.preprocess((value) => (value === "" ? undefined : value), z.string().guid().optional()),
+});
+
+const issueHistoryQuerySchema = z.object({
+  limit: z.coerce.number().int().optional(),
+  before: z.string().uuid().optional(),
 });
 
 const agentActionAuditActorScopeSchema = z.enum(["agents", "all"]);
@@ -427,7 +432,12 @@ export function activityRoutes(db: Db) {
       res.json(inputFacts);
       return;
     }
-    const rows = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));
+    const parsedQuery = issueHistoryQuerySchema.safeParse(req.query);
+    if (!parsedQuery.success) throw badRequest("Invalid issue activity query", parsedQuery.error.issues);
+    const rows = await svc.forIssue(issue.id, {
+      limit: normalizeIssueHistoryLimit(parsedQuery.data.limit ?? (req.query.view === "recent" ? 50 : undefined)),
+      before: parsedQuery.data.before,
+    }, issue.companyId);
     if (rows.length === 0) {
       res.json([]);
       return;
@@ -454,6 +464,8 @@ export function activityRoutes(db: Db) {
     const issue = await getAccessibleResource(req, res, resolveIssueReadAccessContextByRef(rawId), "Issue not found");
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const parsedQuery = issueHistoryQuerySchema.safeParse(req.query);
+    if (!parsedQuery.success) throw badRequest("Invalid issue runs query", parsedQuery.error.issues);
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     if (req.query.runIds !== undefined) {
       const parsed = z.array(z.string().uuid()).min(1).max(100).safeParse(
@@ -471,9 +483,10 @@ export function activityRoutes(db: Db) {
       res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
       return;
     }
-    const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
-      : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
+    const result = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, {
+      limit: normalizeIssueHistoryLimit(parsedQuery.data.limit ?? (req.query.view === "recent" ? 2 : undefined)),
+      before: parsedQuery.data.before,
+    }, undefined, { skipLivenessBackfill: req.query.view === "recent" });
     res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId));
   });
 

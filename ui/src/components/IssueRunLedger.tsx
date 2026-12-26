@@ -11,11 +11,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@/lib/router";
 import { accessApi, type CurrentBoardAccess } from "../api/access";
-import {
-  activityApi,
-  type RunForIssue,
-  type RunLivenessState,
-} from "../api/activity";
+import type { RunForIssue, RunLivenessState } from "../api/activity";
 import { ApiError } from "../api/client";
 import {
   heartbeatsApi,
@@ -41,6 +37,7 @@ import {
   runRequestedProviderTrace,
 } from "./ProviderTraceStatusBadge";
 import { readFromIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
+import { fetchIssueRuns } from "@/lib/issue-history-query";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 type IssueRunLedgerProps = {
@@ -464,7 +461,7 @@ export function IssueRunLedger({
   });
   const { data: runs } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
-    queryFn: () => activityApi.runsForIssue(issueId),
+    queryFn: () => fetchIssueRuns(queryClient, issueId),
     refetchInterval:
       hasLiveRuns || issueStatus === "in_progress" ? 5000 : false,
     placeholderData: keepPreviousDataForSameQueryTail<RunForIssue[]>(issueId),

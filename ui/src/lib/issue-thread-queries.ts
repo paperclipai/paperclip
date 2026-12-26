@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { activityApi } from "@/api/activity";
 import { getIssueActivityQueryOptions } from "./issue-detail-activity-query";
+import { fetchIssueRuns } from "./issue-history-query";
 import { queryKeys } from "./queryKeys";
 
 /** These requests do not depend on the enriched issue detail response. Start
@@ -10,7 +10,7 @@ export function prefetchIssueThread(queryClient: QueryClient, issueRef: string) 
     queryClient.prefetchQuery(getIssueActivityQueryOptions(queryClient, issueRef)),
     queryClient.prefetchQuery({
       queryKey: queryKeys.issues.runs(issueRef),
-      queryFn: () => activityApi.runsForIssue(issueRef),
+      queryFn: () => fetchIssueRuns(queryClient, issueRef),
       staleTime: 30_000,
     }),
   ]);

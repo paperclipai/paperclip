@@ -11,6 +11,7 @@ import {
 import {
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  issueActivityBeforeCondition,
   queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
   queryActivityLivenessEventStatsForRuns,
@@ -56,6 +57,19 @@ export interface ActivityFilters {
 
 const DEFAULT_ACTIVITY_LIMIT = 100;
 const MAX_ACTIVITY_LIMIT = 500;
+
+export interface IssueHistoryOptions {
+  limit?: number;
+  before?: string;
+}
+
+const DEFAULT_ISSUE_HISTORY_LIMIT = 50;
+const MAX_ISSUE_HISTORY_LIMIT = 100;
+
+export function normalizeIssueHistoryLimit(limit: number | undefined) {
+  if (limit === undefined || !Number.isFinite(limit)) return DEFAULT_ISSUE_HISTORY_LIMIT;
+  return Math.max(1, Math.min(MAX_ISSUE_HISTORY_LIMIT, Math.floor(limit)));
+}
 
 export function normalizeActivityLimit(limit: number | undefined) {
   if (!Number.isFinite(limit)) return DEFAULT_ACTIVITY_LIMIT;
@@ -646,10 +660,14 @@ export function activityService(db: Db) {
       });
     },
 
-    forIssue: (issueId: string, limit?: number, companyId?: string) => {
+    forIssue: (issueId: string, limitOrOptions?: IssueHistoryOptions | number, companyId?: string) => {
+      const options = typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
+      if (options?.before && !UUID_PATTERN.test(options.before)) return Promise.resolve([]);
+      const limit = options?.limit === undefined && !options?.before ? undefined : normalizeIssueHistoryLimit(options?.limit);
       const companyPredicate = companyId
         ? eq(activityLog.companyId, companyId)
         : sql`${activityLog.companyId} = (select company_id from issues where id = ${issueId})`;
+      const beforeCondition = options?.before ? issueActivityBeforeCondition(companyPredicate, issueId, options.before) : undefined;
       const orderCols = [desc(activityLog.createdAt), desc(activityLog.id)] as const;
       const issueBranchBase = db
         .select()
@@ -659,6 +677,7 @@ export function activityService(db: Db) {
             ...(companyId ? [eq(activityLog.companyId, companyId)] : []),
             eq(activityLog.entityType, "issue"),
             eq(activityLog.entityId, issueId),
+            beforeCondition,
           ),
         );
       const projectBranchBase = db
@@ -670,6 +689,7 @@ export function activityService(db: Db) {
             eq(activityLog.entityType, "project"),
             eq(activityLog.action, "project.created"),
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            beforeCondition,
           ),
         );
       const skillBranchBase = db
@@ -681,6 +701,7 @@ export function activityService(db: Db) {
             eq(activityLog.entityType, "company_skill"),
             eq(activityLog.action, "company.skill_created"),
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            beforeCondition,
           ),
         );
       const recordBranchBase = db
@@ -700,6 +721,7 @@ export function activityService(db: Db) {
               "record.relations_unlinked",
             ]),
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            beforeCondition,
           ),
         );
       const routineBranchBase = db
@@ -714,6 +736,7 @@ export function activityService(db: Db) {
               "routine.revision_restored",
             ]),
             sql`${activityLog.details}->>'sourceIssueId' = ${issueId}`,
+            beforeCondition,
           ),
         );
       const combined = limit === undefined
@@ -784,38 +807,42 @@ export function activityService(db: Db) {
       companyId: string,
       issueId: string,
       viewerUserId: string | null = null,
-      limit?: number,
+      limitOrOptions?: IssueHistoryOptions | number,
       selectedRunIds?: string[],
       // Read-only callers (the chat bootstrap) skip the background liveness
       // backfill: it writes to runs and outlives the request's own limits.
       // The task page's own `/runs` read still schedules it.
-      options: {
+      runtimeOptions: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
         precomputedExecutionProjectionsLiveOnly?: boolean;
         conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
-      if (options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly) {
-        void options.precomputedExecutionProjections.catch(() => {});
+      if (runtimeOptions.precomputedExecutionProjections && runtimeOptions.precomputedExecutionProjectionsLiveOnly) {
+        void runtimeOptions.precomputedExecutionProjections.catch(() => {});
       }
       if (selectedRunIds && !selectedRunIds.length) return [];
       if (!UUID_PATTERN.test(issueId)) return [];
-      if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const options = typeof limitOrOptions === "number" ? { limit: limitOrOptions } : limitOrOptions;
+      if (options?.before && !UUID_PATTERN.test(options.before)) return [];
+      const limit = options?.limit === undefined && !options?.before ? undefined : normalizeIssueHistoryLimit(options?.limit);
+      if (!options?.before && !runtimeOptions.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
       const uniqueSelectedRunIds = selectedRunIds ? [...new Set(selectedRunIds)] : undefined;
       const matchedRunsSubquery = buildMatchedRunsForIssuesSubquery({
         companyId,
         validIssueIds: [issueId],
         limitPerIssue: limit,
+        beforeRunId: options?.before,
         selectedRunIds: uniqueSelectedRunIds,
-        conversationIssueIds: options.conversationIssueIds,
+        conversationIssueIds: runtimeOptions.conversationIssueIds,
       });
       const localExecutionProjections =
-        !options.precomputedExecutionProjections && uniqueSelectedRunIds
+        !runtimeOptions.precomputedExecutionProjections && uniqueSelectedRunIds
           ? executionProjectionsForRuns(db, companyId, uniqueSelectedRunIds, new Date(), { retryDatabaseReads: true })
           : undefined;
       if (localExecutionProjections) void localExecutionProjections.catch(() => {});
-      const precomputedExecutionProjections = options.precomputedExecutionProjections ?? localExecutionProjections;
+      const precomputedExecutionProjections = runtimeOptions.precomputedExecutionProjections ?? localExecutionProjections;
       const precomputedLeaseRows = uniqueSelectedRunIds
         ? queryEnvironmentLeasesForRuns(companyId, uniqueSelectedRunIds)
         : undefined;
@@ -836,7 +863,7 @@ export function activityService(db: Db) {
         new Map([[issueId, runs]]),
         precomputedExecutionProjections,
         precomputedLeaseRows,
-        Boolean(options.precomputedExecutionProjections && options.precomputedExecutionProjectionsLiveOnly),
+        Boolean(runtimeOptions.precomputedExecutionProjections && runtimeOptions.precomputedExecutionProjectionsLiveOnly),
       );
       return enriched.get(issueId) ?? [];
     },

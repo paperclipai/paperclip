@@ -3,6 +3,30 @@ import { api, type RequestOptions } from "./client";
 
 export type { RunLivenessState } from "@paperclipai/shared";
 
+export const ISSUE_HISTORY_PAGE_MAX = 100;
+
+async function fullIssueHistory<T>(
+  issueId: string,
+  kind: "activity" | "runs",
+  getId: (row: T) => string,
+  options?: RequestOptions,
+  onFirstPage?: (page: T[]) => void,
+) {
+  const rows: T[] = [];
+  let before: string | undefined;
+  for (;;) {
+    const params = new URLSearchParams({ limit: String(ISSUE_HISTORY_PAGE_MAX) });
+    if (before) params.set("before", before);
+    const path = `/issues/${issueId}/${kind}?${params}`;
+    const page = options ? await api.get<T[]>(path, options) : await api.get<T[]>(path);
+    if (before !== undefined && page.length > 0 && getId(page[page.length - 1]!) === before) return rows;
+    rows.push(...page);
+    if (page.length !== ISSUE_HISTORY_PAGE_MAX) return rows;
+    if (before === undefined) onFirstPage?.(page);
+    before = getId(page[page.length - 1]!);
+  }
+}
+
 export interface RunWorkMark {
   at: string;
   name: string | null;
@@ -109,18 +133,14 @@ export const activityApi = {
     }
     return (await Promise.all(batches)).flat();
   },
-  forIssue: (issueId: string, options?: RequestOptions) =>
-    options
-      ? api.get<ActivityEvent[]>(`/issues/${issueId}/activity`, options)
-      : api.get<ActivityEvent[]>(`/issues/${issueId}/activity`),
+  forIssue: (issueId: string, options?: RequestOptions, onFirstPage?: (page: ActivityEvent[]) => void) =>
+    fullIssueHistory<ActivityEvent>(issueId, "activity", (event) => event.id, options, onFirstPage),
   recentRunsForIssue: (issueId: string, options?: RequestOptions) =>
     options
       ? api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`, options)
       : api.get<RunForIssue[]>(`/issues/${issueId}/runs?view=recent`),
-  runsForIssue: (issueId: string, options?: RequestOptions) =>
-    options
-      ? api.get<RunForIssue[]>(`/issues/${issueId}/runs`, options)
-      : api.get<RunForIssue[]>(`/issues/${issueId}/runs`),
+  runsForIssue: (issueId: string, options?: RequestOptions, onFirstPage?: (page: RunForIssue[]) => void) =>
+    fullIssueHistory<RunForIssue>(issueId, "runs", (run) => run.runId, options, onFirstPage),
   runsByIdsForIssue: (issueId: string, runIds: string[], options?: RequestOptions) => {
     const ids = [...new Set(runIds)];
     return Promise.all(Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => {
