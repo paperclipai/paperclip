@@ -5,7 +5,7 @@ import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Settings } from "lucide-react";
+import { ArrowLeft, FolderGit2, Gauge, Layers, Settings, SlidersHorizontal, Wrench } from "lucide-react";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { projectsApi } from "../api/projects";
@@ -35,10 +35,10 @@ import {
   isProjectPluginTab,
   isProjectSettingsView,
   projectDetailHref,
-  projectSettingsViewDescription,
   projectSettingsViewLabel,
   resolveProjectDetailView,
   type ProjectPluginTab,
+  type ProjectSettingsSection,
 } from "./project-detail/project-settings-navigation";
 import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { PROJECT_ICONS } from "../lib/project-icons";
@@ -155,6 +155,14 @@ function ProjectTilePicker({
     </Popover>
   );
 }
+
+const SETTINGS_SECTION_ICONS: Record<ProjectSettingsSection, typeof SlidersHorizontal> = {
+  general: SlidersHorizontal,
+  repositories: Layers,
+  workspaces: FolderGit2,
+  budget: Gauge,
+  "plugin-operations": Wrench,
+};
 
 /* ── Main project page ── */
 
@@ -368,9 +376,10 @@ export function ProjectDetail() {
     return projectSettingsViewLabel(activeView);
   }, [activePluginTab, activeView, isSettingsView]);
 
-  const activeSettingsDescription = useMemo(() => {
-    if (!isSettingsView || isProjectPluginTab(activeView)) return null;
-    return projectSettingsViewDescription(activeView);
+  const ActiveSettingsIcon = useMemo(() => {
+    if (!isSettingsView) return null;
+    if (isProjectPluginTab(activeView)) return Wrench;
+    return SETTINGS_SECTION_ICONS[activeView] ?? SlidersHorizontal;
   }, [activeView, isSettingsView]);
 
   useEffect(() => {
@@ -391,7 +400,10 @@ export function ProjectDetail() {
 
   useEffect(() => {
     if (!project) return;
-    const isAliasRoute = location.pathname.endsWith("/overview") || location.pathname.endsWith("/settings");
+    const isAliasRoute =
+      location.pathname.endsWith("/overview") ||
+      location.pathname.endsWith("/settings") ||
+      location.pathname.endsWith("/context");
     if (routeProjectRef === canonicalProjectRef && !isAliasRoute) return;
     if (activeView === "tasks" && filter) {
       navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
@@ -572,58 +584,100 @@ export function ProjectDetail() {
           </button>
         </div>
       ) : null}
-      <div className="flex items-start gap-3">
-        <div className="h-7 flex items-center">
-          <ProjectTilePicker
-            color={project.color ?? null}
-            icon={project.icon ?? null}
-            onSelectIcon={(icon) => updateProject.mutate({ icon })}
-            onSelectColor={(color) => updateProject.mutate({ color })}
-          />
-        </div>
-        <div className="min-w-0 space-y-2">
-          <InlineEditor
-            value={project.name}
-            onSave={(name) => updateProject.mutate({ name })}
-            as="h2"
-            className="text-xl font-bold"
-          />
-          {project.pauseReason === "budget" ? (
-            <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
-              <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
-              Paused by budget hard stop
+      {isSettingsView ? (
+        <div className={cn("space-y-3", activeView === "workspaces" || activeView === "plugin-operations" ? "max-w-4xl" : "max-w-2xl")}>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {ActiveSettingsIcon ? (
+                <ActiveSettingsIcon className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              ) : null}
+              <h1 className="truncate text-lg font-semibold text-foreground">{activeSettingsTitle}</h1>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {classicWorkspace && (
+                <StarToggle
+                  size="button"
+                  starred={projectStarred}
+                  pending={projectStarPending}
+                  resourceName={project.name}
+                  onToggle={(next) => membershipMutation.mutate({
+                    resourceType: "project",
+                    resourceId: project.id,
+                    resourceName: project.name,
+                    starred: next,
+                  })}
+                />
+              )}
+              <Button variant="ghost" size="sm" className="md:hidden" asChild>
+                <Link to={projectDetailHref(canonicalProjectRef, "tasks")}>
+                  <ArrowLeft className="h-3.5 w-3.5 mr-1" aria-hidden="true" />
+                  Back to tasks
+                </Link>
+              </Button>
+            </div>
+          </div>
+          {project.pauseReason === "budget" || project.managedByPlugin ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {project.pauseReason === "budget" ? (
+                <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
+                  <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
+                  Paused by budget hard stop
+                </div>
+              ) : null}
+              {project.managedByPlugin ? (
+                <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
+                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+                  Managed by {project.managedByPlugin.pluginDisplayName}
+                </div>
+              ) : null}
             </div>
           ) : null}
-          {project.managedByPlugin ? (
-            <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
-              Managed by {project.managedByPlugin.pluginDisplayName}
-            </div>
-          ) : null}
         </div>
-        <div className="ml-auto flex shrink-0 items-center gap-2">
-          {classicWorkspace && (
-            <StarToggle
-              size="button"
-              starred={projectStarred}
-              pending={projectStarPending}
-              resourceName={project.name}
-              onToggle={(next) => membershipMutation.mutate({
-                resourceType: "project",
-                resourceId: project.id,
-                resourceName: project.name,
-                starred: next,
-              })}
+      ) : (
+        <div className="flex items-start gap-3">
+          <div className="h-7 flex items-center">
+            <ProjectTilePicker
+              color={project.color ?? null}
+              icon={project.icon ?? null}
+              onSelectIcon={(icon) => updateProject.mutate({ icon })}
+              onSelectColor={(color) => updateProject.mutate({ color })}
             />
-          )}
-          {isSettingsView ? (
-            <Button variant="outline" size="sm" asChild>
-              <Link to={projectDetailHref(canonicalProjectRef, "tasks")}>
-                <ArrowLeft className="h-3.5 w-3.5 mr-1.5" aria-hidden="true" />
-                Back to tasks
-              </Link>
-            </Button>
-          ) : (
+          </div>
+          <div className="min-w-0 space-y-2">
+            <InlineEditor
+              value={project.name}
+              onSave={(name) => updateProject.mutate({ name })}
+              as="h2"
+              className="text-xl font-bold"
+            />
+            {project.pauseReason === "budget" ? (
+              <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
+                <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
+                Paused by budget hard stop
+              </div>
+            ) : null}
+            {project.managedByPlugin ? (
+              <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+                Managed by {project.managedByPlugin.pluginDisplayName}
+              </div>
+            ) : null}
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {classicWorkspace && (
+              <StarToggle
+                size="button"
+                starred={projectStarred}
+                pending={projectStarPending}
+                resourceName={project.name}
+                onToggle={(next) => membershipMutation.mutate({
+                  resourceType: "project",
+                  resourceId: project.id,
+                  resourceName: project.name,
+                  starred: next,
+                })}
+              />
+            )}
             <Button variant="ghost" size="icon-sm" asChild>
               <Link
                 to={projectDetailHref(canonicalProjectRef, "general")}
@@ -634,9 +688,9 @@ export function ProjectDetail() {
                 <Settings className="h-4 w-4" aria-hidden="true" />
               </Link>
             </Button>
-          )}
+          </div>
         </div>
-      </div>
+      )}
 
       {!isSettingsView && (
         <>
@@ -658,15 +712,6 @@ export function ProjectDetail() {
         </>
       )}
 
-      {isSettingsView && activeSettingsTitle ? (
-        <div className="mb-4 space-y-1">
-          <h2 className="text-lg font-semibold text-foreground">{activeSettingsTitle}</h2>
-          {activeSettingsDescription ? (
-            <p className="text-sm text-muted-foreground">{activeSettingsDescription}</p>
-          ) : null}
-        </div>
-      ) : null}
-
       {activeView === "tasks" && project?.id && resolvedCompanyId && (
         <ProjectIssuesList projectId={project.id} projectName={project.name} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
       )}
@@ -682,32 +727,44 @@ export function ProjectDetail() {
       )}
 
       {activeView === "workspaces" ? (
-        workspaceTabDecisionLoaded ? (
-          workspaceTabFailure ? (
-            <QueryErrorState
-              error={workspaceTabFailure.error}
-              action="load workspaces"
-              onRetry={workspaceTabFailure.retry}
-              retrying={workspaceTabFailure.isFetching}
-            />
+        <div className="max-w-4xl">
+          {workspaceTabDecisionLoaded ? (
+            workspaceTabFailure ? (
+              <QueryErrorState
+                error={workspaceTabFailure.error}
+                action="load workspaces"
+                onRetry={workspaceTabFailure.retry}
+                retrying={workspaceTabFailure.isFetching}
+              />
+            ) : (
+              <ProjectWorkspacesContent
+                companyId={resolvedCompanyId!}
+                projectId={project.id}
+                projectRef={canonicalProjectRef}
+                summaries={workspaceSummaries}
+              />
+            )
           ) : (
-            <ProjectWorkspacesContent
-              companyId={resolvedCompanyId!}
-              projectId={project.id}
-              projectRef={canonicalProjectRef}
-              summaries={workspaceSummaries}
-            />
-          )
-        ) : (
-          <p className="text-sm text-muted-foreground">Loading workspaces...</p>
-        )
+            <p className="text-sm text-muted-foreground">Loading workspaces...</p>
+          )}
+        </div>
       ) : null}
 
       {(activeView === "general" || activeView === "repositories") && (
-        <div className="max-w-4xl">
+        <div className="max-w-2xl">
           <ProjectProperties
             project={project}
             section={activeView}
+            iconPicker={
+              activeView === "general" ? (
+                <ProjectTilePicker
+                  color={project.color ?? null}
+                  icon={project.icon ?? null}
+                  onSelectIcon={(icon) => updateProject.mutate({ icon })}
+                  onSelectColor={(color) => updateProject.mutate({ color })}
+                />
+              ) : undefined
+            }
             onUpdate={(data) => updateProject.mutate(data)}
             onFieldUpdate={updateProjectField}
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
@@ -718,7 +775,7 @@ export function ProjectDetail() {
       )}
 
       {activeView === "budget" && resolvedCompanyId ? (
-        <div className="max-w-3xl">
+        <div className="max-w-2xl">
           <BudgetPolicyCard
             summary={projectBudgetSummary}
             variant="plain"

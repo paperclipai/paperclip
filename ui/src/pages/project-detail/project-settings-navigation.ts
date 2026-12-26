@@ -29,8 +29,8 @@ export const PROJECT_SETTINGS_NAVIGATION: ReadonlyArray<{
       },
       {
         value: "repositories",
-        label: "Codebase & env",
-        description: "Repositories, Git access, environment variables, and checkout policy.",
+        label: "Context",
+        description: "Source repositories, environment, variables, and checkout policy.",
       },
     ],
   },
@@ -62,6 +62,7 @@ export const PROJECT_SETTINGS_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   "settings",
   "configuration",
   "overview",
+  "context",
   "repositories",
   "workspaces",
   "budget",
@@ -87,7 +88,7 @@ export function resolveProjectDetailView(
 
   const tab = segments[projectsIdx + 2]?.toLowerCase();
   if (tab === "settings" || tab === "configuration" || tab === "overview") return "general";
-  if (tab === "repositories") return "repositories";
+  if (tab === "repositories" || tab === "context") return "repositories";
   if (tab === "workspaces") return "workspaces";
   if (tab === "budget") return "budget";
   if (tab === "plugin-operations") return "plugin-operations";
