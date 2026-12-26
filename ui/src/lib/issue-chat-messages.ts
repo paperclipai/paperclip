@@ -11,6 +11,7 @@ import type {
 import type { Agent, IssueComment } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
 import { formatAssigneeUserLabel } from "./assignees";
+import { filterVisibleHookEntries } from "./hook-visibility";
 import { isOperatorInterruptedRun } from "./interrupt-handoff";
 import {
   buildIssueThreadInteractionSummary,
@@ -870,8 +871,12 @@ function createHistoricalTranscriptMessage(args: {
 }) {
   const { run, transcript, hasOutput, agentMap } = args;
   const agentName = run.agentName ?? agentMap?.get(run.agentId)?.name ?? run.agentId.slice(0, 8);
-  const compactedTranscript = compactIssueChatTranscript(transcript, issueChatTranscriptMaxVisibleEntries(run.adapterType));
-  const { parts, notices, segments } = buildAssistantPartsFromTranscript(compactedTranscript);
+  const live = !TERMINAL_RUN_STATUSES.has(run.status);
+  const compactedTranscript = compactIssueChatTranscript(
+    filterVisibleHookEntries(transcript, { live }),
+    issueChatTranscriptMaxVisibleEntries(run.adapterType),
+  );
+  const { parts, notices, segments } = buildAssistantPartsFromTranscript(compactedTranscript, { live });
   const waitingText = hasOutput ? "" : "Run finished";
   const content = parts.length > 0
     ? parts
@@ -903,11 +908,15 @@ function createHistoricalTranscriptMessage(args: {
   return message;
 }
 
-export function buildAssistantPartsFromTranscript(entries: readonly IssueChatTranscriptEntry[]): {
+export function buildAssistantPartsFromTranscript(
+  entries: readonly IssueChatTranscriptEntry[],
+  options: { live?: boolean } = {},
+): {
   parts: Array<TextMessagePart | ReasoningMessagePart | ToolCallMessagePart<JsonObject, unknown>>;
   notices: string[];
   segments: SegmentTiming[];
 } {
+  const visibleEntries = filterVisibleHookEntries(entries, { live: options.live ?? false });
   const orderedParts: Array<TextMessagePart | ReasoningMessagePart | ToolCallMessagePart<JsonObject, unknown>> = [];
   const toolParts = new Map<string, ToolCallMessagePart<JsonObject, unknown>>();
   const toolIndices = new Map<string, number>();
@@ -926,7 +935,7 @@ export function buildAssistantPartsFromTranscript(entries: readonly IssueChatTra
     pendingDiffParentId = undefined;
   };
 
-  for (const [index, entry] of entries.entries()) {
+  for (const [index, entry] of visibleEntries.entries()) {
     if (entry.kind === "diff") {
       pendingDiffParentId ??= `diff-group:${index}`;
       pendingDiffLines.push(entry.text ?? "");
@@ -1055,7 +1064,7 @@ export function buildAssistantPartsFromTranscript(entries: readonly IssueChatTra
   return {
     parts: mergedParts,
     notices,
-    segments: computeSegmentTimings(entries),
+    segments: computeSegmentTimings(visibleEntries),
   };
 }
 
@@ -1112,8 +1121,11 @@ function createLiveRunMessage(args: {
   transcript: readonly IssueChatTranscriptEntry[];
 }) {
   const { run, transcript } = args;
-  const compactedTranscript = compactIssueChatTranscript(transcript, issueChatTranscriptMaxVisibleEntries(run.adapterType));
-  const { parts, notices, segments } = buildAssistantPartsFromTranscript(compactedTranscript);
+  const compactedTranscript = compactIssueChatTranscript(
+    filterVisibleHookEntries(transcript, { live: true }),
+    issueChatTranscriptMaxVisibleEntries(run.adapterType),
+  );
+  const { parts, notices, segments } = buildAssistantPartsFromTranscript(compactedTranscript, { live: true });
   const waitingText =
     run.status === "queued"
       ? "Queued..."

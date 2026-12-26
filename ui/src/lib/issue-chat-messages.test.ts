@@ -1848,3 +1848,53 @@ describe("AI recovery presentation", () => {
     expect(messages[0]?.metadata.custom).toMatchObject({ kind: "interaction" });
   });
 });
+
+describe("hook visibility in issue chat", () => {
+  it("omits uneventful passed hooks and live running hooks from parts and CoT segments", () => {
+    const entries = [
+      {
+        kind: "provider_activity" as const,
+        ts: "2026-08-26T12:00:00.000Z",
+        family: "hook" as const,
+        eventType: "hook.started",
+        status: "running" as const,
+        title: "Hook",
+        summary: "",
+        payload: { hookId: "quiet-1", status: "running", outcome: "running" },
+      },
+      {
+        kind: "provider_activity" as const,
+        ts: "2026-08-26T12:00:01.000Z",
+        family: "hook" as const,
+        eventType: "hook.completed",
+        status: "completed" as const,
+        title: "Hook",
+        summary: "",
+        payload: { hookId: "quiet-1", status: "completed", outcome: "passed", message: null, summary: null },
+      },
+      {
+        kind: "provider_activity" as const,
+        ts: "2026-08-26T12:00:02.000Z",
+        family: "hook" as const,
+        eventType: "hook.started",
+        status: "running" as const,
+        title: "Hook",
+        summary: "",
+        payload: { hookId: "live-1", status: "running", outcome: "running" },
+      },
+    ];
+
+    const liveResult = buildAssistantPartsFromTranscript(entries, { live: true });
+    expect(liveResult.parts).toEqual([]);
+    expect(liveResult.segments).toEqual([]);
+
+    const endedResult = buildAssistantPartsFromTranscript(entries, { live: false });
+    expect(endedResult.parts).toHaveLength(1);
+    expect(endedResult.segments).toEqual([
+      {
+        startMs: new Date("2026-08-26T12:00:02.000Z").getTime(),
+        endMs: new Date("2026-08-26T12:00:02.000Z").getTime(),
+      },
+    ]);
+  });
+});
