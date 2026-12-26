@@ -3891,6 +3891,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     };
     show([streamed], "live");
     show([completed], "live");
+    show([streamed, accepted], "live");
+    show([streamed, accepted], "settling");
     show([completed, accepted], "live");
     show([completed, accepted], "settling");
     show([completed, accepted], "saved");

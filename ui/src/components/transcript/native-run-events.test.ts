@@ -507,6 +507,22 @@ describe("nativeRunEventsToTranscript", () => {
     expect(paperclipRunnerFinalResponse(items([...turn.slice(0, 3), accepted([{ kind: "issue_thread_interaction", ref: "interaction:card" }])]), { allowFallback: false })).toBeUndefined();
   });
 
+  it("keeps a chat reply on screen when its result was proposed before the answer", () => {
+    const reply = "Parrot";
+    const result = { ...runResult(reply), reportedWorkDisposition: "yielded", artifacts: [],
+      continuation: { kind: "response_wake", summary: "Wait for the next user message.", idempotencyKey: "chat-reply" } };
+    const turn = [
+      event(1, "run.result.proposed", result),
+      itemEvent(2, "item.delta", "answer", { kind: "agentMessage", channel: "unknown", text: reply }),
+      itemEvent(3, "item.completed", "answer", { kind: "agentMessage", channel: "final", text: reply }),
+      event(4, "run.result.accepted", { result }),
+    ];
+    for (const shown of [3, 4]) {
+      const items = transcriptToTaskChatItems(nativeRunEventsToTranscript(turn.slice(0, shown)), { runId: RUN_ID, running: true });
+      expect(paperclipRunnerFinalResponse(items, { allowFallback: false })?.text).toBe(reply);
+    }
+  });
+
   it("projects provider-neutral messages, tools, usage, and the final reply", () => {
     const transcript = nativeRunEventsToTranscript([
       event(6, "run.result.proposed", runResult("Done safely.")),

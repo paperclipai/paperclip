@@ -1392,7 +1392,8 @@ export function nativeRunEventsToTranscript(events: readonly HeartbeatRunEvent[]
       }
       if (!hasRunResult) {
         const entry = runResultEntry(result, ts);
-        if (event.eventType === "run.result.accepted" && isReplyResult(result)) entry.summaryIsReply = true;
+        if (isReplyResult(result) && (event.eventType === "run.result.accepted" || !/^waiting for\b/i.test(entry.summary.trim())))
+          entry.summaryIsReply = true;
         entries.push(entry);
         const continuation = record(result.continuation);
         const sourceEventId = text(envelope.sourceEventId);

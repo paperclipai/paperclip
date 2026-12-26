@@ -42,6 +42,7 @@ import {
   isTerminalRunStatus,
   omitProgressRepeatedByResponse,
   paperclipRunnerFinalResponse,
+  unclassifiedTextAsProgress,
   paperclipRunnerTimelineItems,
 } from "./transcript-adapter";
 
@@ -366,7 +367,7 @@ export function TaskChatRunnerTurn({
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);
   const timelineRows = buildTurnTimelineRows(
-    remainingItems,
+    terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
   );
 
