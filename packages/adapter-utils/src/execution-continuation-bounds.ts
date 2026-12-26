@@ -274,13 +274,13 @@ export function continuationPromptOmissionNote(omitted: ContinuationPromptOmissi
 
 /**
  * Revisions of the continuation messages a runner turn delivered whole: a
- * clipped (bodyTruncated) or deleted message does not count.
+ * clipped (bodyTruncated), omitted (bodyOmitted), or deleted message does not count.
  */
 export function continuationMessageRevisions(messages: unknown[]): Record<string, string> {
   const revisions: Record<string, string> = {};
   for (const message of messages as Array<Record<string, unknown>>) {
     if (typeof message?.id !== "string" || typeof message.updatedAt !== "string") continue;
-    if (message.bodyTruncated === true || message.deleted === true) continue;
+    if (message.bodyTruncated === true || message.bodyOmitted === true || message.deleted === true) continue;
     revisions[message.id] = message.updatedAt;
   }
   return revisions;
