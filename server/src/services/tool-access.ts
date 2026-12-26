@@ -6,7 +6,9 @@ import { notifyGitHubCredentialChange } from "./github-connection-notifications.
 import { AWS_MCP_ISSUER_CONFIG_KEY, AWS_ROLE_ARN_PATTERN, awsMcpMethodUsesIssuer, isAwsMcpConnection, type AwsMcpClients } from "./connectors/aws/mcp-credentials.js";
 import { awsRoleSetup } from "./connectors/aws/setup.js";
 import { workloadIdentityIssuer, workloadIdentityIssuerOrigin, workloadIdentityService } from "./workload-identity.js";
+import { logger } from "../middleware/logger.js";
 import { RepositoryCatalogUnavailableError, findRepositoryCatalogUnavailableError } from "./repository-catalog-unavailable-error.js";
+import { readGitHubCatalogFailureCode, readGitHubRepositoryCatalogTransportFailure } from "./tool-access/github-repository-catalog-failure.js";
 import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyToolConnectionHealth, writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { connectionHealthSchedule } from "./tool-access/catalog/health-schedule.js";
@@ -4891,13 +4893,26 @@ export function toolAccessService(
         } catch (error) {
           // Credential/provider errors may contain secrets. Only expose an
           // aggregate failure; successful connections remain usable.
+          const unavailable =
+            findRepositoryCatalogUnavailableError(error) ??
+            readGitHubRepositoryCatalogTransportFailure(error);
+          logger.warn(
+            {
+              companyId,
+              connectionId: connection.id,
+              grantId: initialGrant?.id ?? null,
+              code: unavailable?.failureCode ?? readGitHubCatalogFailureCode(error),
+              retryable: Boolean(unavailable),
+            },
+            "GitHub repository catalog lookup failed",
+          );
           return {
             task,
             rows: [],
             reusedPersisted: false,
             staleReused: false,
             failed: true,
-            unavailable: findRepositoryCatalogUnavailableError(error) ?? undefined,
+            unavailable: unavailable ?? undefined,
           };
         }
       };

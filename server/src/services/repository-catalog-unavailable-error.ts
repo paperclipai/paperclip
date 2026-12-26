@@ -3,7 +3,7 @@ export const REPOSITORY_CATALOG_UNAVAILABLE_CODE = "repository_catalog_unavailab
 export class RepositoryCatalogUnavailableError extends Error {
   readonly code = REPOSITORY_CATALOG_UNAVAILABLE_CODE;
 
-  constructor(readonly retryAt?: number) {
+  constructor(readonly retryAt?: number, readonly failureCode?: string) {
     super("The repository catalog is temporarily unavailable. Paperclip will retry before starting agent work.");
     this.name = "RepositoryCatalogUnavailableError";
   }
