@@ -409,7 +409,7 @@ delivery metadata, so saved comments and continuation intents still reach admiss
 The control plane can also cancel a run that is still waiting and was never
 claimed. An example is a scheduled retry that is cancelled when its task moves to
 backlog. This run has no actions with an unknown outcome. If the run has
-`errorCode = cancelled`, an expected system `control_plane` cancellation, and none
+`errorCode = cancelled` or `errorCode = scheduled_retry_superseded`, an expected system `control_plane` cancellation, and none
 of the retained execution evidence that the dispatch-gate cancellations also check
 (start time, stage, process, controller, session, lease, finalization or execution
 events), it does not create a reconciliation hold. A retry also continues its
