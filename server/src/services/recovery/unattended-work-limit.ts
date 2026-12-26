@@ -5,7 +5,7 @@ import { logger } from "../../middleware/logger.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { recoveryRunSql } from "../continuation-cause.js";
 import { UNATTENDED_WORK_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
-import { PERSON_WAKE_REASONS } from "../heartbeat/queued-run-dispatch-order.js";
+import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { executeIssuePostCommitActions, issueService, type IssuePostCommitAction } from "../issues.js";
 import { systemNoticePresentation } from "./notice-format.js";
 import { RECOVERY_REASON_KINDS } from "./origins.js";
@@ -82,7 +82,16 @@ export function decideUnattendedWorkLimit(work: UnattendedWork): UnattendedWorkL
   return null;
 }
 
-/** What the task has done since a person last acted on it, before `runId` starts. */
+/**
+ * What the task has done since a person last acted on it, before `runId` starts.
+ *
+ * Paperclip also makes Retry requests in a person's name, after a restart or
+ * when a provider limit resets. Those name their initiator and are not a person.
+ * Dispatch repeats every Retry under a second wake without that name, so only
+ * the request itself is read.
+ * A chat message from someone without a Paperclip account has no user on its
+ * wake, so its run is the evidence.
+ */
 export async function readUnattendedWork(db: Db, input: { companyId: string; issueId: string; runId: string; now?: Date }): Promise<UnattendedWork> {
   const { companyId, issueId, runId } = input;
   const now = (input.now ?? new Date()).getTime();
@@ -99,12 +108,14 @@ export async function readUnattendedWork(db: Db, input: { companyId: string; iss
         (select max(c.created_at) from ${issueComments} c where c.company_id = ${companyId} and c.issue_id = ${issueId}
           and c.author_type = 'user' and c.created_by_run_id is null),
         (select max(w.requested_at) from ${agentWakeupRequests} w where w.company_id = ${companyId}
-          and w.payload->>'issueId' = ${issueId} and w.requested_by_actor_type = 'user' and w.status <> 'cancelled'),
+          and w.payload->>'issueId' = ${issueId} and w.requested_by_actor_type = 'user' and w.status <> 'cancelled'
+          and not coalesce(w.payload->'taskRetry' ? 'initiatedBy', false)
+          and coalesce(w.idempotency_key, '') not like 'task-retry-dispatch:%'),
         (select max(u.created_at) from ${activityLog} u where u.company_id = ${companyId} and u.entity_type = 'issue'
           and u.entity_id = ${issueId} and u.actor_type = 'user' and u.run_id is null and u.action in (${list(PERSON_ACTIONS)})),
         (select max(p.created_at) from ${heartbeatRuns} p where p.company_id = ${companyId} and p.context_snapshot->>'issueId' = ${issueId}
           and p.created_at > least(${longStart}, (select at from stop))
-          and p.context_snapshot->>'wakeReason' in (${list(PERSON_WAKE_REASONS)}))) as at
+          and p.context_snapshot->>'wakeReason' = ${EXTERNAL_CHAT_MESSAGE_WAKE_REASON})) as at
     ), person as (
       select greatest(${longStart}, act.at) as since,
         (select stop.details from stop where stop.at > coalesce(act.at, '-infinity')) as stopped_by

@@ -4,6 +4,9 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { requestTaskRetry } from "../services/task-retry.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { UNATTENDED_WORK_LIMITS, decideUnattendedWorkLimit, readUnattendedWork } from "../services/recovery/unattended-work-limit.js";
 import { continuedDispositionEpisode, legacyDispositionEpisode } from "../services/recovery/legacy-continuation.js";
@@ -110,6 +113,36 @@ describe.skipIf(!support.supported)("unattended work limit", () => {
     expect(await f.holds("escalated")).toHaveLength(0);
     expect(await f.holds("resolved")).toHaveLength(1);
     expect(await f.decide()).toBeNull();
+  }, 30_000);
+
+  it("offers Retry on a stopped task, and pressing it starts the work and the count again", async () => {
+    const f = await fixture();
+    await f.past(restarts.short);
+    await f.wake();
+    const issue = (await issueService(db).getById(f.issueId))!;
+    const presentation = await taskInterruptionPresentation(db, issue);
+    expect(presentation).toMatchObject({ canRetry: true });
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "owner", actorSource: "session",
+      observedRunId: presentation!.observedRunId!, idempotencyKey: randomUUID() });
+    expect(receipt).toMatchObject({ accepted: true });
+    await heartbeat.resumeTaskRetry(f.companyId, (receipt as { requestId: string }).requestId);
+    await heartbeat.drainActiveRunExecutions();
+    expect(execute).toHaveBeenCalled();
+    expect(await f.holds("escalated")).toHaveLength(0);
+    expect(await f.decide()).toBeNull();
+  }, 30_000);
+
+  it("does not take a Retry that Paperclip makes in a person's name for a person", async () => {
+    const f = await fixture();
+    await f.past(restarts.short);
+    await f.wake();
+    const { observedRunId } = (await taskInterruptionPresentation(db, (await issueService(db).getById(f.issueId))!))!;
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "owner", actorSource: "session",
+      observedRunId: observedRunId!, idempotencyKey: randomUUID(), initiatedBy: "restart_recovery" });
+    await heartbeat.resumeTaskRetry(f.companyId, (receipt as { requestId: string }).requestId);
+    await heartbeat.drainActiveRunExecutions();
+    expect(execute).not.toHaveBeenCalled();
+    expect(await f.decide()).toMatchObject({ limit: "restarts" });
   }, 30_000);
 
   it("stays stopped after the window has passed, until a person changes the task", async () => {
