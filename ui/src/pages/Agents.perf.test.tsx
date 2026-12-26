@@ -753,13 +753,18 @@ describe.each([
     expect(container.textContent).not.toContain("Managed by Paperclip");
   });
 
-  it("shows only Live (not both Live and Running) in the Status column for a running agent with a live run", async () => {
+  it("shows only Live (not both Live and Running) for a running agent while preserving paused status alongside queued live runs", async () => {
     localStorage.clear();
     const now = Date.now();
     const runningAgent: Agent = {
       ...makeAgent("agent-running", "Runner"),
       status: "running",
       lastHeartbeatAt: new Date(now - 120_000),
+    };
+    const pausedAgent: Agent = {
+      ...makeAgent("agent-paused", "Paused Bot"),
+      status: "paused",
+      lastHeartbeatAt: null,
     };
     const idleAgent: Agent = {
       ...makeAgent("agent-idle", "Idle Bot"),
@@ -774,12 +779,15 @@ describe.each([
     );
     queryClient.setQueryData(
       companyAgentsQuery(COMPANY_ID).queryKey,
-      [runningAgent, idleAgent],
+      [runningAgent, pausedAgent, idleAgent],
       { updatedAt: now },
     );
     queryClient.setQueryData(
       liveRunsQueryOptions(COMPANY_ID).queryKey,
-      [{ id: "run-1", agentId: runningAgent.id, status: "running" }],
+      [
+        { id: "run-1", agentId: runningAgent.id, status: "running" },
+        { id: "run-2", agentId: pausedAgent.id, status: "queued" },
+      ],
       { updatedAt: now },
     );
     mockEnvironmentsList.mockResolvedValue([makeEnvironment("env-1", "Paperclip Sandbox (Legacy)")]);
@@ -834,6 +842,9 @@ describe.each([
     expect(runnerRow.textContent).toContain("live");
     expect(runnerRow.textContent).not.toContain("running");
     expect(runnerRow.textContent).toContain("2m ago");
+    const pausedRow = rows.find((row) => row.textContent?.includes("Paused Bot"))!;
+    expect(pausedRow.textContent).toContain("live");
+    expect(pausedRow.textContent).toContain("paused");
     localStorage.clear();
   });
 });

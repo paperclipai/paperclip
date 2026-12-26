@@ -407,16 +407,19 @@ export function Agents() {
 
   const renderAgentStatus = (agent: Agent) => {
     const liveRun = liveRunByAgent.get(agent.id);
-    if (liveRun) {
-      return (
-        <LiveRunIndicator
-          agentRef={agentRouteRef(agent)}
-          runId={liveRun.runId}
-          liveCount={liveRun.liveCount}
-        />
-      );
-    }
-    return <AgentStatusBadge status={agent.status} />;
+    const showStatusBadge = !liveRun || agent.status !== "running";
+    return (
+      <div className="flex items-center gap-3">
+        {liveRun && (
+          <LiveRunIndicator
+            agentRef={agentRouteRef(agent)}
+            runId={liveRun.runId}
+            liveCount={liveRun.liveCount}
+          />
+        )}
+        {showStatusBadge && <AgentStatusBadge status={agent.status} />}
+      </div>
+    );
   };
 
   const renderAgentEnvironment = (agent: Agent) => {

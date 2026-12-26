@@ -8,6 +8,7 @@ import { PluginLauncherProvider } from "@/plugins/launchers";
 import { Layout } from "@/components/Layout";
 import { Agents } from "@/pages/Agents";
 import { queryKeys } from "@/lib/queryKeys";
+import { taskCollectionPreferencesStorageKey } from "@/lib/task-collection-preferences";
 import type { CompanyUserDirectoryEntry } from "@/api/access";
 import type {
   Agent,
@@ -160,7 +161,17 @@ function AgentsRosterStoryPage() {
   const { setSelectedCompanyId } = useCompany();
 
   useEffect(() => {
-    localStorage.clear();
+    const rosterPreferenceKey = taskCollectionPreferencesStorageKey({
+      companyId,
+      collectionKey: "agents-roster",
+    });
+    let previousRosterPreference: string | null = null;
+    try {
+      previousRosterPreference = localStorage.getItem(rosterPreferenceKey);
+      localStorage.removeItem(rosterPreferenceKey);
+    } catch {
+      // Ignore storage access failures in restricted preview environments.
+    }
     const agents = buildRosterAgents();
     const liveRuns = [
       {
@@ -223,6 +234,15 @@ function AgentsRosterStoryPage() {
     setReady(true);
     return () => {
       window.fetch = previous;
+      try {
+        if (previousRosterPreference === null) {
+          localStorage.removeItem(rosterPreferenceKey);
+        } else {
+          localStorage.setItem(rosterPreferenceKey, previousRosterPreference);
+        }
+      } catch {
+        // Ignore storage access failures in restricted preview environments.
+      }
     };
   }, [client, navigate, setSelectedCompanyId]);
 
