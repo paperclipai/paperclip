@@ -334,21 +334,28 @@ export function RightTaskPanel({
         ),
         window.location.origin,
       );
-      const issueReferences = [activeTaskIssue.id, activeTaskIssue.identifier, activeOwner.taskRef].filter(
-        (id): id is string => Boolean(id),
-      );
+      const sourceDocumentIssueId =
+        topEntry.view.kind === "issue-document" ? topEntry.view.documentIssueId : undefined;
+      const issueReferences = [
+        activeTaskIssue.id,
+        activeTaskIssue.identifier,
+        activeOwner.taskRef,
+        sourceDocumentIssueId,
+      ].filter((id): id is string => Boolean(id));
       const hash = sameIssueDocumentHash(rawHref, currentUrl, issueReferences);
       if (!hash) return;
       const route = resolveIssueDocumentDeepLink(hash);
       if (!route) return;
 
       event.preventDefault();
+      event.stopPropagation();
       const documentKey = route.kind === "continuation-summary" ? "continuation-summary" : route.documentKey;
       const parsedTarget = parseDocumentAnnotationHash(hash);
       const docTarget = parsedTarget?.documentKey === documentKey ? parsedTarget : null;
+      const resolvedDocIssueId = docTarget?.documentIssueId ?? sourceDocumentIssueId;
       const documentIssueId =
-        docTarget?.documentIssueId && docTarget.documentIssueId !== activeTaskIssue.id
-          ? docTarget.documentIssueId
+        resolvedDocIssueId && resolvedDocIssueId !== activeTaskIssue.id
+          ? resolvedDocIssueId
           : undefined;
       const docSummary = !documentIssueId
         ? (activeTaskIssue.documentSummaries ?? []).find((candidate) => candidate.key === documentKey)
@@ -367,7 +374,7 @@ export function RightTaskPanel({
         ...(documentIssueId ? { documentIssueId } : {}),
       });
     },
-    [activeOwner.taskRef, activeTaskCompanyPrefix, activeTaskIssue, pushView],
+    [activeOwner.taskRef, activeTaskCompanyPrefix, activeTaskIssue, pushView, topEntry.view],
   );
 
   const taskEntries = useMemo(
@@ -803,7 +810,7 @@ export function RightTaskPanel({
           <div
             data-testid="right-task-subview"
             data-right-task-subview-kind={topEntry.view.kind}
-            onClick={handleSubViewClick}
+            onClickCapture={handleSubViewClick}
             onScroll={handleScroll}
             className={cn(
               "h-full min-h-0",

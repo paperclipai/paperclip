@@ -23,12 +23,23 @@ vi.mock("@/lib/router", () => ({
 vi.mock("@/components/IssueProperties", () => ({
   IssueProperties: ({ issue }: { issue: Issue }) => <div data-testid="mock-properties">Properties for {issue.identifier}</div>,
 }));
+const childRouterLinkClickSpy = vi.fn();
+
 function PlanStub({ issue, isolateUrl }: { issue: Issue; isolateUrl?: boolean }) {
   const fileViewer = useFileViewer();
   return (
     <div data-testid="mock-plan" data-isolate-url={String(Boolean(isolateUrl))}>
       Plan for {issue.identifier}
-      <a href="#document-spec">Nested spec link</a>
+      <a
+        href="#document-spec"
+        onClick={(event) => {
+          // Simulates React Router <Link>'s bubble-phase click handler
+          event.preventDefault();
+          childRouterLinkClickSpy();
+        }}
+      >
+        Nested spec link
+      </a>
       <button
         type="button"
         onClick={() => fileViewer?.open({ path: "src/retry.ts", line: null, column: null, projectId: null, workspaceId: null, workspace: "auto" })}
@@ -329,12 +340,15 @@ describe("RightTaskPanel", () => {
     expect(planEl?.getAttribute("data-isolate-url")).toBe("true");
 
     // Clicking a nested #document-spec link inside Plan pushes it onto the right-panel stack
+    // in the capture phase before any child React Router <Link> onClick can navigate the center page.
+    childRouterLinkClickSpy.mockClear();
     const nestedLink = container.querySelector<HTMLAnchorElement>('[data-testid="mock-plan"] a[href="#document-spec"]')!;
     const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
     await act(async () => {
       nestedLink.dispatchEvent(clickEvent);
     });
     expect(clickEvent.defaultPrevented).toBe(true);
+    expect(childRouterLinkClickSpy).not.toHaveBeenCalled();
     expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec");
     expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("spec");
 
