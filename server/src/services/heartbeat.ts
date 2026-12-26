@@ -569,6 +569,7 @@ import {
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 
 import { recoveryService } from "./recovery/service.js";
+import { legacyRepairSuppressionResult } from "./recovery/legacy-continuation.js";
 import {
   createRunDispatch,
   type PostCommitEffect,
@@ -3666,9 +3667,11 @@ export function heartbeatService(
         if (repairBlockResult.status === "rejected") throw repairBlockResult.reason;
         const repairBlock = repairBlockResult.value;
         if (repairBlock) {
+          const now = new Date();
           const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
-            finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
+            finishedAt: now, errorCode: "legacy_disposition_repair_suppressed",
             error: `Disposition repair suppressed: ${repairBlock}`,
+            resultJson: legacyRepairSuppressionResult(repairBlock, now),
           });
           if (cancelled.updated) {
             await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
