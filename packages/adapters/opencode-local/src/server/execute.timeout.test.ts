@@ -144,7 +144,20 @@ describe("OpenCode timeout reporting", () => {
     expect(result).toMatchObject({ timedOut: false, exitCode: 0, errorMessage: null,
       resultJson: { stdout: "streamed fixture output", adapterExecutionTimeout: { timeoutSec: 14400, source: "sandbox_default" } } });
     expect(runner.execute).toHaveBeenCalledTimes(1);
-    expect(runner.execute.mock.calls[0]![0]).toMatchObject({ command: "opencode", useSession: true, timeoutMs: 14400000, commandTimeoutMs: 14400000 });
+    const sandboxCall = runner.execute.mock.calls[0]![0] as {
+      command: string;
+      args?: string[];
+      useSession?: boolean;
+      timeoutMs?: number;
+      commandTimeoutMs?: number;
+    };
+    expect(sandboxCall).toMatchObject({ command: "sh", useSession: true, timeoutMs: 14400000, commandTimeoutMs: 14400000 });
+    expect(sandboxCall.args?.slice(0, 4)).toEqual([
+      "-c",
+      expect.stringContaining('exec "$@"'),
+      "paperclip-agent-env",
+      "opencode",
+    ]);
     expect(logs).toHaveBeenCalledWith("stdout", "streamed fixture output");
     expect(mocks.restore).toHaveBeenCalledTimes(1);
     expect(mocks.stop).toHaveBeenCalledTimes(1);

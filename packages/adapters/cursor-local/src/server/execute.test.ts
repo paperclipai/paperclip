@@ -78,6 +78,19 @@ function buildInstallSimulationCommand(commandPath: string, captureDir: string):
   ].join("\n");
 }
 
+// Sandbox commands arrive wrapped by the agent env-isolation shell:
+// `<shell> -c <sanitizer> paperclip-agent-env <shell> -c <script>`. Match the
+// install on its final script and require that wrapper, so an unwrapped
+// install fails here instead of silently running the real installer.
+function rewriteWrappedSandboxInstall(args: string[], replacement: string): boolean {
+  if (args.at(-1) !== SANDBOX_INSTALL_COMMAND) return false;
+  expect(args[0]).toBe("-c");
+  expect(args[1]).toContain('exec "$@"');
+  expect(args[2]).toBe("paperclip-agent-env");
+  args[args.length - 1] = replacement;
+  return true;
+}
+
 function createFreshLeaseSandboxRunner(options: {
   homeDir: string;
   installCommandPath: string;
@@ -114,9 +127,8 @@ function createFreshLeaseSandboxRunner(options: {
       await fixtureReady;
       counter += 1;
       const args = [...(input.args ?? [])];
-      if (args[1] === SANDBOX_INSTALL_COMMAND) {
-        installCommands.push(args[1]);
-        args[1] = buildInstallSimulationCommand(options.installCommandPath, options.captureDir);
+      if (rewriteWrappedSandboxInstall(args, buildInstallSimulationCommand(options.installCommandPath, options.captureDir))) {
+        installCommands.push(SANDBOX_INSTALL_COMMAND);
       }
 
       // A fresh remote lease has its own PATH, independent of installed host agents.
@@ -365,12 +377,11 @@ printf '%s\\n' '{"type":"result","subtype":"success","session_id":"cursor-sessio
       execute: async (input: { command: string; args?: string[]; env?: Record<string, string>; stdin?: string }) => {
         runnerState.commands.push(input.command);
         const args = [...(input.args ?? [])];
-        if (args[1] === SANDBOX_INSTALL_COMMAND) {
-          runnerState.installCommands.push(args[1]);
-          args[1] = buildInstallSimulationCommand(
-            path.join(systemHomeDir, ".local", "bin", "agent"),
-            managedCaptureDir,
-          );
+        if (rewriteWrappedSandboxInstall(args, buildInstallSimulationCommand(
+          path.join(systemHomeDir, ".local", "bin", "agent"),
+          managedCaptureDir,
+        ))) {
+          runnerState.installCommands.push(SANDBOX_INSTALL_COMMAND);
         }
         // Exercise actual bounded file reads during managed-home restoration;
         // reporting empty success for every shell command hides missing bytes.

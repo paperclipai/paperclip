@@ -3,10 +3,12 @@ import type {
   AdapterEnvironmentTestContext,
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import {
   asString,
   parseObject,
   ensurePathInEnv,
+  buildAgentProcessEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   adapterExecutionTargetSetupEnv,
@@ -355,7 +357,7 @@ export async function testEnvironment(
   for (const [key, value] of Object.entries(envConfig)) {
     if (typeof value === "string") env[key] = value;
   }
-  const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
+  const runtimeEnv = ensurePathInEnv(buildAgentProcessEnv(env, withoutServerEnvironmentMarker(process.env)));
   const setupEnv = await adapterExecutionTargetSetupEnv(target, env, runtimeEnv);
   const installCheck = await maybeRunSandboxInstallCommand({
     runId,

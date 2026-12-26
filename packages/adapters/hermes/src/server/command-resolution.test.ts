@@ -97,13 +97,18 @@ test("execute renders prompt API base from adapter env PAPERCLIP_API_URL", async
   }
 });
 
-test("managed connections probe the selected environment without falling back to host keys", async () => {
+/** covers: AC-1, AC-2 (spec: SOL-20046 §Acceptance) */
+test("AC_1_AC_2 managed connections probe the selected environment without falling back to host keys", async () => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "hermes-managed-probe-"));
   const cliPath = path.join(tempDir, "fake-hermes");
+  const previousSecret = process.env.LANGFUSE_SECRET_KEY;
+  const previousMixedCase = process.env.Langfuse_Host;
   try {
-    await writeFile(cliPath, '#!/bin/sh\n[ "$HERMES_HOME" = "' + tempDir + '" ] || exit 1\n[ "$OPENAI_API_KEY" = "selected-key" ] || exit 1\n[ "$ANTHROPIC_API_KEY" = "" ] || exit 1\n[ "$1" = "chat" ] || exit 1\necho hello\n');
+    process.env.LANGFUSE_SECRET_KEY = "ambient-secret";
+    process.env.Langfuse_Host = "ambient-host";
+    await writeFile(cliPath, '#!/bin/sh\n[ "$HERMES_HOME" = "' + tempDir + '" ] || exit 1\n[ "$OPENAI_API_KEY" = "selected-key" ] || exit 1\n[ "$ANTHROPIC_API_KEY" = "" ] || exit 1\n[ -z "${LANGFUSE_SECRET_KEY+x}" ] || exit 1\n[ -z "${Langfuse_Host+x}" ] || exit 1\n[ "$LANGFUSE_PUBLIC_KEY" = "explicit-public-key" ] || exit 1\n[ "$1" = "chat" ] || exit 1\necho hello\n');
     await chmod(cliPath, 0o755);
-    const config = { command: cliPath, managedAiRouting: true, model: "custom/model", provider: "auto", env: { HERMES_HOME: tempDir, OPENAI_API_KEY: "selected-key", ANTHROPIC_API_KEY: "" } };
+    const config = { command: cliPath, managedAiRouting: true, model: "custom/model", provider: "auto", env: { HERMES_HOME: tempDir, OPENAI_API_KEY: "selected-key", ANTHROPIC_API_KEY: "", LANGFUSE_PUBLIC_KEY: "explicit-public-key" } };
     const passed = await testEnvironment({ companyId: "test", adapterType: "hermes_local", config });
     expect(passed.status).toBe("pass");
     expect(passed.checks[0]?.code).toBe("hermes_hello_probe_passed");
@@ -112,6 +117,10 @@ test("managed connections probe the selected environment without falling back to
     expect(failed.checks[0]?.code).toBe("hermes_hello_probe_failed");
     expect(JSON.stringify(failed)).not.toContain("wrong-key");
   } finally {
+    if (previousSecret === undefined) delete process.env.LANGFUSE_SECRET_KEY;
+    else process.env.LANGFUSE_SECRET_KEY = previousSecret;
+    if (previousMixedCase === undefined) delete process.env.Langfuse_Host;
+    else process.env.Langfuse_Host = previousMixedCase;
     await rm(tempDir, { recursive: true, force: true });
   }
 });

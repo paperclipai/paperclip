@@ -132,6 +132,45 @@ describe("board-chat client disconnect", () => {
     fakeProc.emit("close", 143);
     await pending;
   });
+
+  /** covers: AC-1 (spec: SOL-20046 §Acceptance) */
+  it("AC_1 does not pass ambient Langfuse credentials to the board chat child", async () => {
+    const previousSecret = process.env.LANGFUSE_SECRET_KEY;
+    const previousMixedCase = process.env.Langfuse_Host;
+    process.env.LANGFUSE_SECRET_KEY = "ambient-secret";
+    process.env.Langfuse_Host = "ambient-host";
+    try {
+      mockGetExperimental.mockResolvedValue({ enableConferenceRoomChat: true });
+      mockIssueService.list.mockResolvedValue([
+        { id: "issue-1", title: "Board Operations", status: "todo" },
+      ]);
+      mockIssueService.addComment.mockResolvedValue({ id: "comment-1" });
+      mockIssueService.listComments.mockResolvedValue([]);
+      const fakeProc = makeFakeProc();
+      mockSpawn.mockReturnValue(fakeProc);
+      const app = await createApp();
+
+      const req = request(app)
+        .post("/api/board/chat/stream")
+        .send({ companyId: "company-1", message: "hello" });
+      const pending = req.then(() => undefined, () => undefined);
+
+      await vi.waitFor(() => expect(mockSpawn).toHaveBeenCalled());
+      const options = mockSpawn.mock.calls.at(-1)![2] as { env: Record<string, string> };
+      expect(options.env).not.toHaveProperty("LANGFUSE_SECRET_KEY");
+      expect(options.env).not.toHaveProperty("Langfuse_Host");
+
+      req.abort();
+      fakeProc.exitCode = 143;
+      fakeProc.emit("close", 143);
+      await pending;
+    } finally {
+      if (previousSecret === undefined) delete process.env.LANGFUSE_SECRET_KEY;
+      else process.env.LANGFUSE_SECRET_KEY = previousSecret;
+      if (previousMixedCase === undefined) delete process.env.Langfuse_Host;
+      else process.env.Langfuse_Host = previousMixedCase;
+    }
+  });
 });
 
 describe("board-chat history role classification", () => {
