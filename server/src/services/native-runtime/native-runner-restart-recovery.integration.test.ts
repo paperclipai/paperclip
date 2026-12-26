@@ -3333,6 +3333,409 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     }
   });
 
+  async function seedClaimedPluginTaskBootstrap(label: string, options: {
+    attempt?: number;
+    drained?: boolean;
+    mutate?: (core: DurablePrpControlPlane) => void;
+    checkpoint?: boolean;
+    metadata?: Record<string, unknown>;
+    sessionIdBefore?: string | null;
+    sessionCheckpoint?: Record<string, unknown>;
+  } = {}) {
+    const fixture = await seedRun(`PLUGIN-TASK-${label}`);
+    const { runId, issueId, native } = fixture;
+    const [pluginEnv] = await fixture.db.insert(environments).values({
+      name: `Plugin Task Env ${label}`,
+      driver: "plugin",
+      status: "active",
+      config: {},
+    }).returning();
+    const taskLeaseId = randomUUID();
+    await fixture.db.insert(environmentLeases).values({
+      id: taskLeaseId,
+      companyId,
+      environmentId: pluginEnv.id,
+      heartbeatRunId: runId,
+      issueId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      provider: "plugin:fixture:tasks",
+      providerLeaseId: `plugin-task-${runId}`,
+      metadata: {
+        driver: "plugin",
+        agentId,
+        runnerTaskLease: true,
+        ...(options.metadata ?? {}),
+      },
+    });
+    await fixture.db.update(heartbeatRuns).set({
+      ...(options.sessionIdBefore !== undefined ? { sessionIdBefore: options.sessionIdBefore } : {}),
+      runnerProfileJson: {
+        ...fixture.preparedProfile,
+        ...(options.sessionCheckpoint ? { sessionCheckpoint: options.sessionCheckpoint } : {}),
+      },
+    }).where(eq(heartbeatRuns.id, runId));
+    await fixture.db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId,
+      agentId,
+      seq: 900,
+      stream: "system",
+      level: "info",
+      eventType: "native.process_start_requested",
+    });
+    const bootId = randomUUID();
+    const leaseOwner = `${bootId}:1:${randomUUID()}`;
+    const attempt = options.attempt ?? 1;
+    await fixture.db.update(nativeRunFinalizations).set({
+      attempt,
+      controllerGeneration: 1,
+      controllerBootId: bootId,
+      controllerHostHash: await knownFixtureControllerHostHash(),
+      controllerPid: 2_000_000_001,
+      controllerProcessStartedAt: new Date(Date.now() - 60_000),
+      leaseOwner,
+      leaseExpiresAt: new Date(Date.now() + 60_000),
+    }).where(eq(nativeRunFinalizations.runId, runId));
+    if (options.checkpoint !== false) {
+      const identity = {
+        runnerInstanceId: native.runnerInstanceId,
+        environmentLeaseId: taskLeaseId,
+        runId,
+        normalizedSessionId: native.normalizedSessionId,
+        turnId: `turn-${runId}`,
+        itemId: `item-${runId}`,
+      };
+      const core = new DurablePrpControlPlane({
+        stateDirectory: resolve(runtimeRoot, runId, "plugin-control-plane"),
+        identity,
+        expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      try {
+        const template = { provider: { provider: "acpx", command: "fixture" }, authorizedTools: {} };
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.prepare", template);
+        core.queueCommand("session.open", { reuse: "same_session" });
+        core.issueBootstrapTicket();
+        options.mutate?.(core);
+        const register = nativeRunnerCheckpointRegistration({
+          db: fixture.db,
+          binding: { companyId, issueId, runId },
+          bootId,
+        });
+        await register(core, identity);
+      } finally {
+        await core.stop();
+      }
+    }
+    await fixture.db.update(nativeRunFinalizations).set({
+      leaseExpiresAt: new Date(Date.now() - 1_000),
+      recoveryState: options.drained === false ? null : "awaiting_runner_reattach",
+      ...(options.drained === false ? {
+        controllerGeneration: NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT,
+        recoveryHistory: [{
+          at: new Date(Date.now() - 1_000).toISOString(),
+          restartKind: "hard",
+          disposition: "bootstrap_incomplete",
+          reason: "remote_bootstrap_proven_incomplete",
+          controllerBootId: bootId,
+          controllerGeneration: NATIVE_PROGRESS_CREDIT_GENERATION_LIMIT,
+          providerAttempt: attempt,
+          progressWatermarkSeq: 0,
+          progressAttempt: attempt,
+          noProgressRestarts: NATIVE_NO_PROGRESS_RESTART_LIMIT - 1,
+          interruptionStartedAt: Date.now() - 10_000,
+        }],
+      } : {
+        recoveryHistory: [{
+          at: new Date(Date.now() - 1_000).toISOString(),
+          restartKind: "graceful",
+          disposition: "restart_suspended",
+          reason: "SIGTERM",
+          controllerBootId: bootId,
+          controllerGeneration: 1,
+          providerAttempt: attempt,
+        }],
+      }),
+    }).where(eq(nativeRunFinalizations.runId, runId));
+    return { ...fixture, taskLeaseId };
+  }
+
+  it.each([0, 1])("restarts a drained plugin-task bootstrap whose registration checkpoint proves no provider work (connectionCount=%i)", async (connectionCount) => {
+    const fixture = await seedClaimedPluginTaskBootstrap(`PROVEN-${connectionCount}`, {
+      mutate: core => { core.store.state.connectionCount = connectionCount; },
+    });
+    const dispositions = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(dispositions).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      providerAttempt: 1,
+      controllerGeneration: 2,
+    })]);
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({
+      disposition: "bootstrap_incomplete",
+      reason: "remote_bootstrap_proven_incomplete",
+    });
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "running", errorCode: null, processPid: null });
+    expect(await fixture.db.select().from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, fixture.issueId))).toHaveLength(0);
+  });
+
+  it("restarts a drained plugin-task bootstrap whose runner opened its session without a turn", async () => {
+    const fixture = await seedClaimedPluginTaskBootstrap("SESSION-OPENED", {
+      mutate: core => openSession(core),
+    });
+    await fixture.db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: fixture.runId,
+      agentId,
+      seq: 902,
+      stream: "system",
+      level: "info",
+      eventType: "session.started",
+    });
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    })).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      controllerGeneration: 2,
+    })]);
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({
+      disposition: "bootstrap_incomplete",
+      reason: "remote_session_opened_without_turn",
+    });
+  });
+
+  it("restarts a drained plugin-task follow-up with a carried predecessor session checkpoint when its registration checkpoint proves no turn", async () => {
+    const predecessor = await seedRun("PLUGIN-TASK-PREDECESSOR");
+    const settledSessionId = `predecessor-provider-${predecessor.runId}`;
+    await predecessor.db.update(heartbeatRuns).set({
+      status: "succeeded",
+      finishedAt: new Date(Date.now() - 10_000),
+      runnerProfileJson: {
+        ...predecessor.preparedProfile,
+        sessionCheckpoint: {
+          identity: {
+            companyId,
+            agentId,
+            issueId: predecessor.issueId,
+            runId: predecessor.runId,
+            sessionId: predecessor.native.normalizedSessionId,
+          },
+          providerSessionId: settledSessionId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, predecessor.runId));
+    const fixture = await seedClaimedPluginTaskBootstrap("REBOUND-PREDECESSOR", {
+      sessionIdBefore: settledSessionId,
+    });
+    await fixture.db.update(heartbeatRuns).set({
+      nativeSessionId: predecessor.native.normalizedSessionId,
+      runnerProfileJson: {
+        ...fixture.preparedProfile,
+        sessionCheckpoint: {
+          identity: {
+            companyId,
+            agentId,
+            issueId: fixture.issueId,
+            runId: fixture.runId,
+            sessionId: predecessor.native.normalizedSessionId,
+          },
+          providerSessionId: settledSessionId,
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    // Re-save the registration checkpoint with the matching normalizedSessionId.
+    const identity = {
+      runnerInstanceId: fixture.native.runnerInstanceId,
+      environmentLeaseId: fixture.taskLeaseId,
+      runId: fixture.runId,
+      normalizedSessionId: predecessor.native.normalizedSessionId,
+      turnId: `turn-${fixture.runId}`,
+      itemId: `item-${fixture.runId}`,
+    };
+    const core = new DurablePrpControlPlane({
+      stateDirectory: resolve(runtimeRoot, fixture.runId, "plugin-rebound-control-plane"),
+      identity,
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    try {
+      const template = { provider: { provider: "acpx", command: "fixture" }, authorizedTools: {} };
+      core.persistRunAttachTemplate(template);
+      core.queueCommand("run.prepare", template);
+      core.queueCommand("session.open", { reuse: "same_session" });
+      core.issueBootstrapTicket();
+      await fixture.db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, fixture.runId));
+      const [owner] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() + 60_000) })
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await registerNativeRunnerCheckpoint({
+        db: fixture.db,
+        binding: { companyId, issueId: fixture.issueId, runId: fixture.runId },
+        bootId: owner.controllerBootId!,
+        authority: core,
+      });
+      await fixture.db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(Date.now() - 1_000) })
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    } finally {
+      await core.stop();
+    }
+    const dispositions = await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    });
+    expect(dispositions).toEqual([expect.objectContaining({
+      kind: "bootstrap_incomplete",
+      runId: fixture.runId,
+      controllerGeneration: 2,
+    })]);
+  });
+
+  it.each<[
+    string,
+    Parameters<typeof seedClaimedPluginTaskBootstrap>[1],
+    { eventType: string } | null,
+    string,
+  ]>([
+    [
+      "a turn was issued",
+      { mutate: core => { core.queueCommand("turn.start", { prompt: "Prior work must stay held." }); } },
+      null,
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "a turn event was committed",
+      { mutate: core => openSession(core, ["session.started", "turn.started"]) },
+      null,
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "an acknowledged event is missing",
+      { mutate: core => { openSession(core); core.store.state.ackedSourceSeq = 4; } },
+      null,
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "the state was adopted",
+      { mutate: core => { core.store.state.connectionCount = 1; core.store.state.bootstrapHistory!.adopted = true; } },
+      null,
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "a turn event was projected",
+      { mutate: core => openSession(core) },
+      { eventType: "turn.started" },
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "a mismatched sessionCheckpoint identity is present without a settled predecessor",
+      {},
+      null,
+      "ambiguous_remote_recovery_evidence",
+    ],
+    [
+      "3 crash attempts already spent the recovery budget",
+      { attempt: 3, drained: false },
+      null,
+      "execution_recovery_budget_exhausted",
+    ],
+  ])("keeps a plugin-task bootstrap held when %s", async (label, options, projected, expectedReason) => {
+    const fixture = await seedClaimedPluginTaskBootstrap(`HELD-${label.replace(/\W+/g, "-")}`, options);
+    if (label.includes("mismatched sessionCheckpoint")) {
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: {
+          ...fixture.preparedProfile,
+          sessionCheckpoint: {
+            identity: {
+              companyId,
+              agentId,
+              issueId: fixture.issueId,
+              runId: randomUUID(),
+              sessionId: fixture.native.normalizedSessionId,
+            },
+            providerSessionId: "mismatched-provider-session",
+          },
+        },
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+    }
+    if (projected) {
+      await fixture.db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId: fixture.runId,
+        agentId,
+        seq: 902,
+        stream: "system",
+        level: "info",
+        ...projected,
+      });
+    }
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    })).toEqual([{ kind: "blocked", runId: fixture.runId, reason: expectedReason }]);
+  });
+
+  it("still reattaches a plugin-task run that has a verified session checkpoint and provider evidence", async () => {
+    const fixture = await seedClaimedPluginTaskBootstrap("REATTACH-WITH-CHECKPOINT", {
+      mutate: core => openSession(core, ["session.started", "turn.started"]),
+    });
+    await fixture.db.update(heartbeatRuns).set({
+      runnerProfileJson: {
+        ...fixture.preparedProfile,
+        sessionCheckpoint: {
+          identity: {
+            companyId,
+            agentId,
+            issueId: fixture.issueId,
+            runId: fixture.runId,
+            sessionId: fixture.native.normalizedSessionId,
+          },
+          providerSessionId: "live-provider-session",
+        },
+      },
+    }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: fixture.runId,
+      agentId,
+      seq: 902,
+      stream: "system",
+      level: "info",
+      eventType: "turn.started",
+    });
+    expect(await claimNativeRestartRecoveries({
+      db: fixture.db,
+      controller: successor,
+      restartKind: "hard",
+      runIds: [fixture.runId],
+    })).toEqual([expect.objectContaining({
+      kind: "reattach_remote_runner",
+      runId: fixture.runId,
+      remote: { kind: "plugin_task", leaseId: fixture.taskLeaseId },
+    })]);
+  });
+
   // RC-29b: a restart while the executor was still preparing a claimed Daytona
   // run, before it asked for a runner process. The executor records
   // native.process_start_requested (and only then may a backend spawn or a
