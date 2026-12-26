@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentUrlKey, type IssueDisplayStatus } from "@paperclipai/shared";
+import { sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
 
 export type ConversationReadStateFields = {
@@ -167,6 +168,67 @@ export async function listConversationsWithReadState(
     .orderBy(desc(issues.updatedAt), asc(issues.id));
 
   return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt));
+}
+
+export interface AgentChatPickerItem {
+  id: string;
+  title: string;
+  scope: string;
+  identifier: string | null;
+  updatedAt: Date;
+}
+
+export async function listConversationsForPicker(
+  db: Db,
+  input: {
+    companyId: string;
+    userId: string;
+    readCondition: SQL<boolean>;
+    q?: string | null;
+    limit?: number;
+    offset?: number;
+  },
+): Promise<{ items: AgentChatPickerItem[]; hasMore: boolean }> {
+  const { companyId, userId, readCondition } = input;
+  const limit = Math.min(Math.max(Math.trunc(input.limit ?? 50), 1), 100);
+  const offset = Math.max(Math.trunc(input.offset ?? 0), 0);
+  const trimmedQ = input.q?.trim() ?? "";
+
+  const conditions: SQL[] = [
+    eq(issues.companyId, companyId),
+    eq(issues.conversationUserId, userId),
+    isNotNull(issues.conversationAgentId),
+    readCondition,
+  ];
+  if (trimmedQ.length > 0) {
+    const escaped = trimmedQ.replace(/[\\%_]/g, "\\$&");
+    const pattern = `%${escaped}%`;
+    if (/^[A-Za-z]+-\d+$/.test(trimmedQ)) {
+      conditions.push(ilike(issues.identifier, pattern));
+    } else {
+      conditions.push(ilike(issues.title, pattern));
+    }
+  }
+
+  const pageLimit = sqlPositiveIntLiteral(limit + 1) as unknown as number;
+  const rows = await db
+    .select({
+      id: issues.id,
+      title: issues.title,
+      scope: issues.scope,
+      identifier: issues.identifier,
+      updatedAt: issues.updatedAt,
+    })
+    .from(issues)
+    .where(and(...conditions))
+    .orderBy(desc(issues.updatedAt), asc(issues.id))
+    .limit(pageLimit)
+    .offset(offset);
+
+  return {
+    items: rows.slice(0, limit),
+    hasMore: rows.length > limit,
+  };
 }
 
 export type ProjectedConversationIssue = Omit<IssueRow, "claimTokenHash"> & {

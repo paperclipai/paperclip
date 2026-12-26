@@ -4,38 +4,56 @@ import { accessApi } from "@/api/access";
 import { canManageProjectPrivacy } from "@/lib/issuePrivacy";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
 import { useState, type ReactNode } from "react";
-import { Link } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
 import { ProjectGitAuthorization } from "./ProjectGitAuthorization";
-import { ProjectRepositories } from "./ProjectRepositories";
+import { ProjectContextSection } from "./ProjectContextSection";
 import { cn, formatDate } from "../lib/utils";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { secretsApi } from "../api/secrets";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
-import { Separator } from "@/components/ui/separator";
 import { NativeSelect } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { AlertCircle, Archive, ArchiveRestore, Check, ExternalLink, Loader2, Trash2 } from "lucide-react";
+import {
+  AlertCircle,
+  Archive,
+  ArchiveRestore,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cloud,
+  Info,
+  Loader2,
+  Trash2,
+} from "lucide-react";
 import { ChoosePathButton } from "./PathInstructionsModal";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
-import { DraftInput } from "./agent-config-primitives";
+import { DraftInput, HintIcon } from "./agent-config-primitives";
 import { InlineEditor } from "./InlineEditor";
 import { EnvironmentVariablesEditor } from "./environment-variables-editor";
 import { QueryErrorState, useQueryView } from "./QueryView";
 import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ProjectAccessMembers } from "./ProjectAccessMembers";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
-  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "./ui/alert-dialog";
 
 export type ProjectPropertiesSection = "all" | "general" | "repositories";
 
 interface ProjectPropertiesProps {
   project: Project;
   section?: ProjectPropertiesSection;
+  iconPicker?: ReactNode;
   repositories?: ReactNode;
   onUpdate?: (data: Record<string, unknown>) => void;
   onFieldUpdate?: (field: ProjectConfigFieldKey, data: Record<string, unknown>) => void;
@@ -85,27 +103,37 @@ const SHARED_WORKSPACE_CONCURRENCY_OPTIONS: {
   },
 ];
 
+const FIELD_INPUT_CLASS = `h-9 w-full rounded-md border ${uiStyle(
+  "border-border bg-transparent px-3 text-sm outline-none focus:border-ring",
+  "field-outline bg-transparent px-3 text-sm",
+)}`;
+
+const MONO_FIELD_INPUT_CLASS = `h-9 w-full rounded-md border ${uiStyle(
+  "border-border bg-transparent px-3 text-xs font-mono outline-none focus:border-ring",
+  "field-outline bg-transparent px-3 text-xs font-mono",
+)}`;
+
 function SaveIndicator({ state }: { state: ProjectFieldSaveState }) {
   if (state === "saving") {
     return (
-      <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-muted-foreground">
-        <Loader2 className="h-3 w-3 animate-spin" />
+      <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
         Saving
       </span>
     );
   }
   if (state === "saved") {
     return (
-      <span className={`inline-flex items-center gap-1 text-(length:--text-micro) ${uiStyle("text-green-600 dark:text-green-400", "text-success")}`}>
-        <Check className="h-3 w-3" />
+      <span className={`inline-flex items-center gap-1 text-xs ${uiStyle("text-green-600 dark:text-green-400", "text-success")}`}>
+        <Check className="h-3 w-3" aria-hidden="true" />
         Saved
       </span>
     );
   }
   if (state === "error") {
     return (
-      <span className="inline-flex items-center gap-1 text-(length:--text-micro) text-destructive">
-        <AlertCircle className="h-3 w-3" />
+      <span className="inline-flex items-center gap-1 text-xs text-destructive">
+        <AlertCircle className="h-3 w-3" aria-hidden="true" />
         Failed
       </span>
     );
@@ -113,41 +141,59 @@ function SaveIndicator({ state }: { state: ProjectFieldSaveState }) {
   return null;
 }
 
-function FieldLabel({
-  label,
-  state,
+function SettingsSection({
+  title,
+  hint,
+  status,
+  tone = "default",
+  children,
+  "data-testid": testId,
 }: {
-  label: string;
-  state: ProjectFieldSaveState;
+  title: string;
+  hint?: string;
+  status?: ProjectFieldSaveState;
+  tone?: "default" | "danger";
+  children: ReactNode;
+  "data-testid"?: string;
 }) {
-  // The label column is a fixed 80px wide, so the indicator stacks below the
-  // label instead of sitting beside it; otherwise "Description" + "Saving"
-  // overflows into the value column and overlaps the field content.
   return (
-    <div className="flex flex-col items-start gap-0.5">
-      <span className="text-xs text-muted-foreground">{label}</span>
-      <SaveIndicator state={state} />
-    </div>
+    <section className="space-y-4" data-testid={testId}>
+      <div className="flex items-center gap-2">
+        <h2
+          className={cn(
+            "text-xs font-medium uppercase tracking-wide",
+            tone === "danger" ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {title}
+        </h2>
+        {hint ? <HintIcon text={hint} ariaLabel={`${title} help`} /> : null}
+        {status ? <SaveIndicator state={status} /> : null}
+      </div>
+      <div className="space-y-4">{children}</div>
+    </section>
   );
 }
 
-function PropertyRow({
+function SettingsField({
   label,
+  state = "idle",
+  helper,
   children,
-  alignStart = false,
-  valueClassName = "",
 }: {
-  label: React.ReactNode;
-  children: React.ReactNode;
-  alignStart?: boolean;
-  valueClassName?: string;
+  label: string;
+  state?: ProjectFieldSaveState;
+  helper?: string;
+  children: ReactNode;
 }) {
   return (
-    <div className={cn("flex gap-3 py-1.5 items-start")}>
-      <div className="shrink-0 w-20 mt-0.5">{label}</div>
-      <div className={cn("min-w-0 flex-1", alignStart ? "pt-0.5" : "flex items-center gap-1.5 flex-wrap", valueClassName)}>
-        {children}
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-2">
+        <span className="text-sm font-medium text-foreground">{label}</span>
+        <SaveIndicator state={state} />
       </div>
+      {children}
+      {helper ? <p className="text-xs text-muted-foreground">{helper}</p> : null}
     </div>
   );
 }
@@ -166,53 +212,56 @@ function ArchiveDangerZone({
   const action = isArchive ? "Archive" : "Unarchive";
 
   return (
-    <div className="space-y-3 rounded-md border border-destructive/40 bg-destructive/5 px-4 py-4">
-      <p className="text-sm text-muted-foreground">
-        {isArchive
-          ? "Archive this project to hide it from the sidebar and project selectors."
-          : "Unarchive this project to restore it in the sidebar and project selectors."}
-      </p>
-      {archivePending ? (
-        <Button size="sm" variant="destructive" disabled>
-          <Loader2 className="h-3 w-3 animate-spin mr-1" />
-          {isArchive ? "Archiving..." : "Unarchiving..."}
-        </Button>
-      ) : confirming ? (
-        <div className="flex items-center gap-2">
-          <span className="text-sm text-destructive font-medium">
-            {action} &ldquo;{project.name}&rdquo;?
-          </span>
+    <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3.5">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <p className="text-sm font-medium text-foreground">{action} this project</p>
+        <p className="text-xs text-muted-foreground">
+          {isArchive
+            ? "Hide this project from the sidebar and project selectors."
+            : "Restore this project in the sidebar and project selectors."}
+        </p>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {archivePending ? (
+          <Button size="sm" variant="destructive" disabled>
+            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            {isArchive ? "Archiving..." : "Unarchiving..."}
+          </Button>
+        ) : confirming ? (
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setConfirming(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                setConfirming(false);
+                onArchive(isArchive);
+              }}
+            >
+              Confirm {action.toLowerCase()}
+            </Button>
+          </>
+        ) : (
           <Button
             size="sm"
             variant="destructive"
-            onClick={() => {
-              setConfirming(false);
-              onArchive(isArchive);
-            }}
+            onClick={() => setConfirming(true)}
           >
-            Confirm
+            {isArchive ? (
+              <Archive className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <ArchiveRestore className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {action} project
           </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setConfirming(false)}
-          >
-            Cancel
-          </Button>
-        </div>
-      ) : (
-        <Button
-          size="sm"
-          variant="destructive"
-          onClick={() => setConfirming(true)}
-        >
-          {isArchive ? (
-            <><Archive className="h-3 w-3 mr-1" />{action} project</>
-          ) : (
-            <><ArchiveRestore className="h-3 w-3 mr-1" />{action} project</>
-          )}
-        </Button>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -220,6 +269,7 @@ function ArchiveDangerZone({
 export function ProjectProperties({
   project,
   section = "all",
+  iconPicker,
   repositories,
   onUpdate,
   onFieldUpdate,
@@ -241,7 +291,11 @@ export function ProjectProperties({
     queryFn: () => accessApi.getCurrentBoardAccess(),
     enabled: showGeneral,
   });
-  const canManagePrivacy = canManageProjectPrivacy(project, privacySession?.user?.id ?? privacySession?.session?.userId ?? null, privacyAccess);
+  const canManagePrivacy = canManageProjectPrivacy(
+    project,
+    privacySession?.user?.id ?? privacySession?.session?.userId ?? null,
+    privacyAccess,
+  );
   const queryClient = useQueryClient();
   const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
   const [executionWorkspaceAdvancedOpen, setExecutionWorkspaceAdvancedOpen] = useState(false);
@@ -297,7 +351,6 @@ export function ProjectProperties({
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
     },
   });
-  // PAP-749 task 1d: members populate the decision owner picker.
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
@@ -305,11 +358,14 @@ export function ProjectProperties({
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+
   const providerConfiguration = project.workspaceProvider;
   const projectStoragePluginId = project.executionWorkspacePolicy?.storageProviderPluginId ?? null;
   const showStorageAvailability = Boolean(projectStoragePluginId || providerConfiguration?.providers.length);
-  const storagePluginUnavailable = Boolean(projectStoragePluginId
-    && !providerConfiguration?.providers.some(provider => provider.id === projectStoragePluginId));
+  const storagePluginUnavailable = Boolean(
+    projectStoragePluginId &&
+      !providerConfiguration?.providers.some((provider) => provider.id === projectStoragePluginId),
+  );
   const projectEnvironments = useQuery({
     queryKey: queryKeys.projects.environments(project.companyId),
     queryFn: ({ signal }) => projectsApi.environmentOptions(project.companyId, { signal }),
@@ -322,14 +378,15 @@ export function ProjectProperties({
   const workspaces = project.workspaces ?? [];
   const codebase = project.codebase;
   const primaryCodebaseWorkspace = project.primaryWorkspace ?? null;
-  const hasAdditionalLegacyWorkspaces = workspaces.some((workspace) => workspace.id !== primaryCodebaseWorkspace?.id && !workspace.metadata?.githubRepositoryId);
+  const hasAdditionalLegacyWorkspaces = workspaces.some(
+    (workspace) => workspace.id !== primaryCodebaseWorkspace?.id && !workspace.metadata?.githubRepositoryId,
+  );
   const storedExecutionWorkspacePolicy = project.executionWorkspacePolicy ?? null;
   const executionWorkspacePolicy = providerConfiguration?.effectivePolicy ?? storedExecutionWorkspacePolicy;
   const executionWorkspacesEnabled = executionWorkspacePolicy?.enabled === true;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const executionWorkspaceDefaultMode =
     executionWorkspacePolicy?.defaultMode === "isolated_workspace" ? "isolated_workspace" : "shared_workspace";
-  // Absent/unset round-trips as "auto" — we only write a value once the user picks one.
   const executionWorkspaceSharedConcurrency: SharedWorkspaceConcurrency =
     executionWorkspacePolicy?.sharedWorkspaceConcurrency ?? "auto";
   const executionWorkspaceStrategy = executionWorkspacePolicy?.workspaceStrategy ?? {
@@ -338,17 +395,12 @@ export function ProjectProperties({
     branchTemplate: "",
     worktreeParentDir: "",
   };
-  // Defense in depth alongside the server's managed-sandbox-only read
-  // filter: a cached environments list may still carry the local row.
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
-  // The gate for the host-path surfaces below. It fails closed whenever the
-  // policy is unknown — in flight and also on a failed read: an unresolved
-  // policy reads as "not managed", which would show the local folder the policy
-  // exists to hide.
   const hideHostPaths = experimentalSettings === undefined || managedSandboxOnly;
-  const storageEnvironmentNames = projectEnvironmentView.data?.groups
-    .filter(group => group.storageProviderPluginId === projectStoragePluginId)
-    .flatMap(group => group.environments.map(environment => environment.name)) ?? [];
+  const storageEnvironmentNames =
+    projectEnvironmentView.data?.groups
+      .filter((group) => group.storageProviderPluginId === projectStoragePluginId)
+      .flatMap((group) => group.environments.map((environment) => environment.name)) ?? [];
 
   const invalidateProject = () => {
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(project.id) });
@@ -379,6 +431,7 @@ export function ProjectProperties({
       invalidateProject();
     },
   });
+
   const updateWorkspace = useMutation({
     mutationFn: ({ workspaceId, data }: { workspaceId: string; data: Record<string, unknown> }) =>
       projectsApi.updateWorkspace(project.id, workspaceId, data),
@@ -402,16 +455,6 @@ export function ProjectProperties({
   };
 
   const isAbsolutePath = (value: string) => value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
-
-  const isSafeExternalUrl = (value: string | null | undefined) => {
-    if (!value) return false;
-    try {
-      const parsed = new URL(value);
-      return parsed.protocol === "http:" || parsed.protocol === "https:";
-    } catch {
-      return false;
-    }
-  };
 
   const deriveSourceType = (cwd: string | null, repoUrl: string | null) => {
     if (repoUrl) return "git_repo";
@@ -469,8 +512,10 @@ export function ProjectProperties({
     persistCodebase({ cwd: null });
   };
 
+  const canEdit = Boolean(onUpdate || onFieldUpdate);
+
   return (
-    <div>
+    <div className="space-y-8">
       {showGeneral && (
         <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
           <AlertDialogContent>
@@ -491,669 +536,717 @@ export function ProjectProperties({
           </AlertDialogContent>
         </AlertDialog>
       )}
-      <div className="space-y-1 pb-4">
-        {showGeneral && (
-          <>
-            <PropertyRow label={<FieldLabel label="Name" state={fieldState("name")} />}>
-              {onUpdate || onFieldUpdate ? (
-                <DraftInput
-                  value={project.name}
-                  onCommit={(name) => commitField("name", { name })}
-                  immediate
-                  className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-sm outline-none", "field-outline bg-transparent px-2 py-1 text-sm")}`}
-                  placeholder="Project name"
-                />
-              ) : (
-                <span className="text-sm">{project.name}</span>
-              )}
-            </PropertyRow>
-            <PropertyRow
-              label={<FieldLabel label="Description" state={fieldState("description")} />}
-              alignStart
-              valueClassName="space-y-0.5"
-            >
-              {onUpdate || onFieldUpdate ? (
-                <InlineEditor
-                  value={project.description ?? ""}
-                  onSave={(description) => commitField("description", { description })}
-                  nullable
-                  as="p"
-                  className="text-sm text-muted-foreground"
-                  placeholder="Add a description..."
-                  multiline
-                />
+
+      {showGeneral && (
+        <>
+          <SettingsSection title="Identity">
+            <SettingsField label="Name" state={fieldState("name")}>
+              <div className="flex items-center gap-3">
+                {iconPicker}
+                {canEdit ? (
+                  <DraftInput
+                    value={project.name}
+                    onCommit={(name) => commitField("name", { name })}
+                    immediate
+                    aria-label="Project name"
+                    className={cn(FIELD_INPUT_CLASS, "min-w-0 flex-1")}
+                    placeholder="Project name"
+                  />
+                ) : (
+                  <span className="text-sm text-foreground">{project.name}</span>
+                )}
+              </div>
+            </SettingsField>
+
+            <SettingsField label="Description" state={fieldState("description")}>
+              {canEdit ? (
+                <div
+                  className={`min-h-18 rounded-md border ${uiStyle(
+                    "border-border bg-transparent px-3 py-2",
+                    "field-outline bg-transparent px-3 py-2",
+                  )}`}
+                >
+                  <InlineEditor
+                    value={project.description ?? ""}
+                    onSave={(description) => commitField("description", { description })}
+                    nullable
+                    as="p"
+                    className="text-sm text-foreground"
+                    placeholder="Add a description..."
+                    multiline
+                  />
+                </div>
               ) : (
                 <p className="text-sm text-muted-foreground">
                   {project.description?.trim() || "No description"}
                 </p>
               )}
-            </PropertyRow>
-            <PropertyRow label={<FieldLabel label="Visibility" state={fieldState("visibility")} />} alignStart>
-              <div className="space-y-2">
-                <label className="flex items-center gap-2 text-sm">
-                  <ToggleSwitch
-                    aria-label="Private project"
-                    checked={project.visibility === "private"}
-                    onCheckedChange={(checked) => {
-                      if (!checked) {
-                        setOpenProjectConfirmation(true);
-                        return;
-                      }
-                      commitField("visibility", { visibility: "private" });
-                    }}
-                    disabled={!canManagePrivacy || (!onUpdate && !onFieldUpdate)}
-                  />
-                  <span>{project.visibility === "private" ? "Private" : "Open to company"}</span>
-                </label>
-                <p className="text-(length:--text-micro) text-muted-foreground">
-                  {project.visibility === "private"
-                    ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
-                    : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
-                </p>
-                {project.visibility === "private" ? <ProjectAccessMembers project={project} canManage={canManagePrivacy} /> : null}
-              </div>
-            </PropertyRow>
-            <PropertyRow label={<FieldLabel label="Decision owner" state={fieldState("decision_owner")} />} alignStart>
-              <div className="space-y-1">
-                <NativeSelect
-                  aria-label="Decision owner"
-                  data-testid="project-decision-owner"
-                  value={project.decisionOwnerUserId ?? ""}
-                  disabled={!onUpdate && !onFieldUpdate}
-                  onChange={(event) =>
-                    commitField("decision_owner", { decisionOwnerUserId: event.target.value === "" ? null : event.target.value })
-                  }
-                >
-                  <option value="">Company default</option>
-                  {(companyMembers?.members ?? [])
-                    .filter((member) => member.user?.id)
-                    .map((member) => (
-                      <option key={member.user!.id} value={member.user!.id}>
-                        {member.user!.name || member.user!.email || member.user!.id}
-                      </option>
-                    ))}
-                </NativeSelect>
-                <p className="text-(length:--text-micro) text-muted-foreground">
-                  A Needs You card on this project's work that names no person goes to this user's For you list.
-                </p>
-              </div>
-            </PropertyRow>
-          </>
-        )}
-        {showRepositories && (
-          <>
-            {repositories ?? <ProjectRepositories key={project.id} project={project} />}
-            <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
-            <PropertyRow
-              label={<FieldLabel label="Env" state={fieldState("env")} />}
-              alignStart
-              valueClassName="space-y-2"
-            >
-              <div className="space-y-2">
-                <EnvironmentVariablesEditor
-                  footerHint={null}
-                  value={project.env ?? {}}
-                  secrets={availableSecrets}
-                  userSecretDefinitions={userSecretDefinitions}
-                  onCreateSecret={async (name, value) => {
-                    const created = await createSecret.mutateAsync({ name, value });
-                    return created;
-                  }}
-                  onRotateSecret={(secretId, value) => rotateSecret.mutateAsync({ secretId, value })}
-                  onChange={(env) => commitField("env", { env: env ?? null })}
-                />
+            </SettingsField>
+          </SettingsSection>
 
+          <SettingsSection title="Access & decisions">
+            <div className="space-y-3">
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-foreground">Private project</span>
+                    <SaveIndicator state={fieldState("visibility")} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {project.visibility === "private"
+                      ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
+                      : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
+                  </p>
+                </div>
+                <ToggleSwitch
+                  aria-label="Private project"
+                  checked={project.visibility === "private"}
+                  onCheckedChange={(checked) => {
+                    if (!checked) {
+                      setOpenProjectConfirmation(true);
+                      return;
+                    }
+                    commitField("visibility", { visibility: "private" });
+                  }}
+                  disabled={!canManagePrivacy || !canEdit}
+                />
               </div>
-            </PropertyRow>
-          </>
-        )}
-        {showGeneral && (
-          <>
-            <PropertyRow label={<FieldLabel label="Updated" state="idle" />}>
-              <span className="text-sm">{formatDate(project.updatedAt)}</span>
-            </PropertyRow>
-            {project.targetDate && (
-              <PropertyRow label={<FieldLabel label="Target Date" state="idle" />}>
-                <span className="text-sm">{formatDate(project.targetDate)}</span>
-              </PropertyRow>
-            )}
-          </>
-        )}
-      </div>
+              {project.visibility === "private" ? (
+                <div>
+                  <ProjectAccessMembers project={project} canManage={canManagePrivacy} />
+                </div>
+              ) : null}
+            </div>
+
+            <SettingsField
+              label="Decision owner"
+              state={fieldState("decision_owner")}
+              helper="A Needs You card on this project's work that names no person goes to this user's For you list."
+            >
+              <NativeSelect
+                aria-label="Decision owner"
+                data-testid="project-decision-owner"
+                className="w-full max-w-sm"
+                value={project.decisionOwnerUserId ?? ""}
+                disabled={!canEdit}
+                onChange={(event) =>
+                  commitField("decision_owner", {
+                    decisionOwnerUserId: event.target.value === "" ? null : event.target.value,
+                  })
+                }
+              >
+                <option value="">Company default</option>
+                {(companyMembers?.members ?? [])
+                  .filter((member) => member.user?.id)
+                  .map((member) => (
+                    <option key={member.user!.id} value={member.user!.id}>
+                      {member.user!.name || member.user!.email || member.user!.id}
+                    </option>
+                  ))}
+              </NativeSelect>
+            </SettingsField>
+          </SettingsSection>
+
+          {onArchive ? (
+            <SettingsSection title="Danger zone" tone="danger">
+              <ArchiveDangerZone
+                project={project}
+                onArchive={onArchive}
+                archivePending={archivePending}
+              />
+            </SettingsSection>
+          ) : null}
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5">
+              <span>Created</span>
+              <span className="text-foreground/80">{formatDate(project.createdAt)}</span>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1.5">
+              <span>Updated</span>
+              <span className="text-foreground/80">{formatDate(project.updatedAt)}</span>
+            </span>
+            {project.targetDate ? (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Target date</span>
+                  <span className="text-foreground/80">{formatDate(project.targetDate)}</span>
+                </span>
+              </>
+            ) : null}
+          </div>
+        </>
+      )}
 
       {showRepositories && (
         <>
-          {showGeneral && <Separator className="my-4" />}
-
-          <div className="space-y-1 py-4">
-        {(!hideHostPaths || (primaryCodebaseWorkspace?.runtimeServices?.length ?? 0) > 0) && <div className="space-y-2">
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span>Codebase</span>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-border text-(length:--text-nano) text-muted-foreground hover:text-foreground"
-                  aria-label="Codebase help"
-                >
-                  ?
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="top">
-                {hideHostPaths
-                  ? "Repo identifies the source of truth. Agents check it out in the platform-managed environment."
-                  : "Repo identifies the source of truth. Local folder is the default place agents write code."}
-              </TooltipContent>
-            </Tooltip>
-          </div>
-          <div className="space-y-2 rounded-md border border-border/70 p-3">
-            {/*
-              The local folder is an absolute path on the execution host. Under
-              the managed-sandbox-only policy every agent runs in the
-              platform-managed environment, so the path, the folder controls,
-              and the edit panel below all disappear. A managed checkout keeps
-              its one-line label so the codebase still reads as accounted for,
-              but never renders the path itself.
-            */}
-            {hideHostPaths ? (
-              codebase.origin === "managed_checkout" ? (
-                <div className="text-(length:--text-micro) text-muted-foreground">Paperclip-managed folder.</div>
-              ) : null
-            ) : (
-              <div className="space-y-1">
-                <div className="text-(length:--text-micro) uppercase tracking-wide text-muted-foreground">Local folder</div>
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0 space-y-1">
-                    <div className="min-w-0 break-all font-mono text-xs text-muted-foreground">
-                      {codebase.effectiveLocalFolder}
-                    </div>
-                    {codebase.origin === "managed_checkout" && (
-                      <div className="text-(length:--text-micro) text-muted-foreground">Paperclip-managed folder.</div>
+          {repositories ? (
+            <>
+              {showStorageAvailability ? (
+                <SettingsSection title="Environment" data-testid="project-storage-availability">
+                  <div className="space-y-1">
+                    <div className="text-sm font-medium text-foreground">Available in</div>
+                    {storagePluginUnavailable ? (
+                      <p role="alert" className="text-sm text-destructive">Storage plugin unavailable</p>
+                    ) : projectEnvironmentView.kind === "loading" || projectEnvironmentView.kind === "reconnecting" ? (
+                      <p role="status" className="text-sm text-muted-foreground">Loading environments…</p>
+                    ) : projectEnvironmentView.kind === "error" ? (
+                      <QueryErrorState
+                        error={projectEnvironmentView.error}
+                        size="inline"
+                        action="load project environments"
+                        onRetry={projectEnvironmentView.retry}
+                        retrying={projectEnvironmentView.isFetching}
+                      />
+                    ) : (
+                      <p className="text-sm text-foreground">
+                        {storageEnvironmentNames.length ? storageEnvironmentNames.join(", ") : "No available environments"}
+                      </p>
                     )}
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant="outline"
-                      size="xs"
-                      className="h-6 px-2"
-                      onClick={() => {
-                        setWorkspaceMode("local");
-                        setWorkspaceCwd(codebase.localFolder ?? "");
-                        setWorkspaceError(null);
-                      }}
-                    >
-                      {codebase.localFolder ? "Change local folder" : "Set local folder"}
-                    </Button>
-                    {codebase.localFolder ? (
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={clearLocalWorkspace}
-                        aria-label="Clear local folder"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
+                    <p className="text-xs text-muted-foreground">
+                      {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
+                    </p>
+                    {providerConfiguration?.error && !storagePluginUnavailable ? (
+                      <p role="alert" className="text-xs text-destructive">{providerConfiguration.error}</p>
                     ) : null}
                   </div>
-                </div>
-              </div>
-            )}
+                </SettingsSection>
+              ) : null}
 
-            {hasAdditionalLegacyWorkspaces && (
-              <div className="text-(length:--text-micro) text-muted-foreground">
-                Additional legacy workspace records exist on this project. Paperclip is using the primary workspace as the codebase view.
+              <div className="space-y-4">
+                {repositories}
+                <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
+                <ProjectContextSection
+                  key={`context-${project.id}`}
+                  project={project}
+                  canEdit={Boolean(onUpdate || onFieldUpdate)}
+                />
               </div>
-            )}
-
-            {primaryCodebaseWorkspace?.runtimeServices && primaryCodebaseWorkspace.runtimeServices.length > 0 ? (
-              <div className="space-y-1">
-                {primaryCodebaseWorkspace.runtimeServices.map((service) => (
-                  <div
-                    key={service.id}
-                    className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-2 py-1"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="text-(length:--text-micro) font-medium">{service.serviceName}</span>
-                        <Badge variant="ghost"
-                          className={cn(
-                            "px-1.5 text-(length:--text-nano) uppercase tracking-wide",
-                            service.status === "running"
-                              ? uiStyle("bg-green-500/15 text-green-700 dark:text-green-300", "bg-success-surface text-success")
-                              : service.status === "failed"
-                                ? uiStyle("bg-red-500/15 text-red-700 dark:text-red-300", "bg-danger-surface text-destructive")
-                                : "bg-muted text-muted-foreground",
-                          )}
-                        >
-                          {service.status}
-                        </Badge>
-                      </div>
-                      <div className="text-(length:--text-micro) text-muted-foreground">
-                        {service.url ? (
-                          <a
-                            href={service.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="hover:text-foreground hover:underline"
-                          >
-                            {service.url}
-                          </a>
-                        ) : (
-                          service.command ?? "No URL"
-                        )}
-                      </div>
-                      {service.exposure && service.exposure.state !== "removed" ? (
-                        <div
-                          className={cn(
-                            "text-(length:--text-nano)",
-                            service.exposure.state === "failed" || service.exposure.state === "cleanup_pending"
-                              ? "text-destructive"
-                              : "text-muted-foreground",
-                          )}
-                        >
-                          HTTPS {service.exposure.state.replace("_", " ")}
+            </>
+          ) : (
+            <div className="space-y-4">
+              <ProjectContextSection
+                key={`context-${project.id}`}
+                project={project}
+                canEdit={Boolean(onUpdate || onFieldUpdate)}
+                includeRepositories
+                environmentRow={
+                  showStorageAvailability ? (
+                    <div
+                      data-testid="project-storage-availability"
+                      className="flex flex-col gap-1.5 border-t border-border/70 px-3.5 py-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Cloud
+                            className="size-4 shrink-0 text-muted-foreground"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate text-sm text-foreground">Environment</span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                aria-label="About project environments"
+                                className="inline-flex size-5 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                              >
+                                <Info className="size-3.5" />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-64">
+                              {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
+                            </TooltipContent>
+                          </Tooltip>
                         </div>
+                        <div className="min-w-0 text-right">
+                          {storagePluginUnavailable ? (
+                            <span role="alert" className="text-xs text-destructive">
+                              Storage plugin unavailable
+                            </span>
+                          ) : projectEnvironmentView.kind === "loading" ||
+                            projectEnvironmentView.kind === "reconnecting" ? (
+                            <span role="status" className="text-xs text-muted-foreground">
+                              Loading environments…
+                            </span>
+                          ) : projectEnvironmentView.kind === "error" ? (
+                            <QueryErrorState
+                              error={projectEnvironmentView.error}
+                              size="inline"
+                              action="load project environments"
+                              onRetry={projectEnvironmentView.retry}
+                              retrying={projectEnvironmentView.isFetching}
+                            />
+                          ) : (
+                            <span className="truncate text-xs font-medium text-muted-foreground">
+                              {storageEnvironmentNames.length
+                                ? storageEnvironmentNames.join(", ")
+                                : "No available environments"}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {providerConfiguration?.error && !storagePluginUnavailable ? (
+                        <p role="alert" className="pl-6 text-xs text-destructive">
+                          {providerConfiguration.error}
+                        </p>
                       ) : null}
                     </div>
-                    <div className="text-(length:--text-nano) text-muted-foreground whitespace-nowrap">
-                      {service.lifecycle}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-          {!hideHostPaths && workspaceMode === "local" && (
-            <div className="space-y-1.5 rounded-md border border-border p-2">
-              <div className="flex items-center gap-2">
-                <input
-                  className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                  value={workspaceCwd}
-                  onChange={(e) => setWorkspaceCwd(e.target.value)}
-                  placeholder="/absolute/path/to/workspace"
-                />
-                <ChoosePathButton />
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="h-6 px-2"
-                  disabled={(!workspaceCwd.trim() && !primaryCodebaseWorkspace) || createWorkspace.isPending || updateWorkspace.isPending}
-                  onClick={submitLocalWorkspace}
-                >
-                  Save
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  className="h-6 px-2"
-                  onClick={() => {
-                    setWorkspaceMode(null);
-                    setWorkspaceCwd("");
-                    setWorkspaceError(null);
-                  }}
-                >
-                  Cancel
-                </Button>
-              </div>
+                  ) : null
+                }
+              />
+              <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
             </div>
           )}
-          {workspaceError && (
-            <p className="text-xs text-destructive">{workspaceError}</p>
-          )}
-          {createWorkspace.isError && ( // query-error-ok: mutation result
 
-            <p className="text-xs text-destructive">Failed to save workspace.</p>
-          )}
-          {removeWorkspace.isError && ( // query-error-ok: mutation result
+          <SettingsSection title="Environment variables" status={fieldState("env")}>
+            <EnvironmentVariablesEditor
+              footerHint={null}
+              value={project.env ?? {}}
+              secrets={availableSecrets}
+              userSecretDefinitions={userSecretDefinitions}
+              onCreateSecret={async (name, value) => {
+                const created = await createSecret.mutateAsync({ name, value });
+                return created;
+              }}
+              onRotateSecret={(secretId, value) => rotateSecret.mutateAsync({ secretId, value })}
+              onChange={(env) => commitField("env", { env: env ?? null })}
+            />
+          </SettingsSection>
 
-            <p className="text-xs text-destructive">Failed to delete workspace.</p>
-          )}
-          {updateWorkspace.isError && ( // query-error-ok: mutation result
-
-            <p className="text-xs text-destructive">Failed to update workspace.</p>
-          )}
-        </div>}
-
-        {showStorageAvailability ? (
-          <div className="py-1.5 space-y-1" data-testid="project-storage-availability">
-            <div className="text-sm font-medium">Available in</div>
-            {storagePluginUnavailable ? (
-              <p role="alert" className="text-sm text-destructive">Storage plugin unavailable</p>
-            ) : projectEnvironmentView.kind === "loading" || projectEnvironmentView.kind === "reconnecting" ? (
-              <p role="status" className="text-sm text-muted-foreground">Loading environments…</p>
-            ) : projectEnvironmentView.kind === "error" ? (
-              <QueryErrorState error={projectEnvironmentView.error} size="inline" action="load project environments"
-                onRetry={projectEnvironmentView.retry} retrying={projectEnvironmentView.isFetching} />
-            ) : (
-              <p className="text-sm">{storageEnvironmentNames.length ? storageEnvironmentNames.join(", ") : "No available environments"}</p>
-            )}
-            <p className="text-xs text-muted-foreground">
-              {providerConfiguration?.displayName ?? "Core / local"} workspace storage was chosen when this project was created and does not change.
-            </p>
-            {providerConfiguration?.error && !storagePluginUnavailable
-              ? <p role="alert" className="text-xs text-destructive">{providerConfiguration.error}</p> : null}
-          </div>
-        ) : null}
-
-        {isolatedWorkspacesEnabled && workspaceIsolationControlsVisible ? (
-          <>
-            <Separator className="my-4" />
-
-            <div className="py-1.5 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <span>Execution Workspaces</span>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <button
-                      type="button"
-                      className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-border text-(length:--text-nano) text-muted-foreground hover:text-foreground"
-                      aria-label="Execution workspaces help"
-                    >
-                      ?
-                    </button>
-                  </TooltipTrigger>
-                  <TooltipContent side="top">
-                    Project-owned defaults for isolated task checkouts and execution workspace behavior.
-                  </TooltipContent>
-                </Tooltip>
-              </div>
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <span>Enable isolated task checkouts</span>
-                      <SaveIndicator state={fieldState("execution_workspace_enabled")} />
+          {(!hideHostPaths || (primaryCodebaseWorkspace?.runtimeServices?.length ?? 0) > 0) ? (
+            <SettingsSection
+              title="Local folder"
+              hint={
+                hideHostPaths
+                  ? "Repo identifies the source of truth. Agents check it out in the platform-managed environment."
+                  : "Repo identifies the source of truth. Local folder is the default place agents write code."
+              }
+            >
+              <div className="space-y-3 rounded-md border border-border px-3.5 py-3">
+                {hideHostPaths ? (
+                  codebase.origin === "managed_checkout" ? (
+                    <div className="text-xs text-muted-foreground">Paperclip-managed folder.</div>
+                  ) : null
+                ) : (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="min-w-0 break-all font-mono text-xs text-foreground">
+                        {codebase.effectiveLocalFolder}
+                      </div>
+                      {codebase.origin === "managed_checkout" && (
+                        <div className="text-xs text-muted-foreground">Paperclip-managed folder</div>
+                      )}
                     </div>
-                    <div className="text-xs text-muted-foreground">
-                      Let tasks choose between the project's primary checkout and an isolated execution workspace.
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setWorkspaceMode("local");
+                          setWorkspaceCwd(codebase.localFolder ?? "");
+                          setWorkspaceError(null);
+                        }}
+                      >
+                        {codebase.localFolder ? "Change folder" : "Set local folder"}
+                      </Button>
+                      {codebase.localFolder ? (
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          onClick={clearLocalWorkspace}
+                          aria-label="Clear local folder"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </Button>
+                      ) : null}
                     </div>
                   </div>
-                  {onUpdate || onFieldUpdate ? (
-                    <ToggleSwitch
-                      checked={executionWorkspacesEnabled}
-                      onCheckedChange={() =>
-                        commitField(
-                          "execution_workspace_enabled",
-                          updateExecutionWorkspacePolicy({ enabled: !executionWorkspacesEnabled })!,
-                        )}
-                    />
-                  ) : (
-                    <span className="text-xs text-muted-foreground">
-                      {executionWorkspacesEnabled ? "Enabled" : "Disabled"}
-                    </span>
-                  )}
-                </div>
+                )}
 
-                {executionWorkspacesEnabled ? (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2 text-sm">
-                          <span>New tasks default to isolated checkout</span>
-                          <SaveIndicator state={fieldState("execution_workspace_default_mode")} />
-                        </div>
-                        <div className="text-(length:--text-micro) text-muted-foreground">
-                          If disabled, new tasks stay on the project's primary checkout unless someone opts in.
-                        </div>
-                      </div>
-                      <ToggleSwitch
-                        checked={executionWorkspaceDefaultMode === "isolated_workspace"}
-                        onCheckedChange={() =>
-                          commitField(
-                            "execution_workspace_default_mode",
-                            updateExecutionWorkspacePolicy({
-                              defaultMode:
-                                executionWorkspaceDefaultMode === "isolated_workspace"
-                                  ? "shared_workspace"
-                                  : "isolated_workspace",
-                            })!,
-                          )}
+                {!hideHostPaths && workspaceMode === "local" ? (
+                  <div className="space-y-2 border-t border-border/60 pt-3">
+                    <div className="flex items-center gap-2">
+                      <input
+                        className={MONO_FIELD_INPUT_CLASS}
+                        value={workspaceCwd}
+                        onChange={(e) => setWorkspaceCwd(e.target.value)}
+                        placeholder="/absolute/path/to/workspace"
                       />
+                      <ChoosePathButton />
                     </div>
-
-                    <div className="space-y-0.5">
-                      <div className="mb-1 flex items-center gap-1.5">
-                        <label className="flex items-center gap-2 text-sm">
-                          <span>Shared workspace concurrency</span>
-                          <SaveIndicator state={fieldState("execution_workspace_shared_concurrency")} />
-                        </label>
-                      </div>
-                      {onUpdate || onFieldUpdate ? (
-                        <select
-                          className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs outline-none", "field-outline bg-transparent px-2 py-1 text-xs")}`}
-                          aria-label="Shared workspace concurrency"
-                          value={executionWorkspaceSharedConcurrency}
-                          onChange={(e) =>
-                            commitField(
-                              "execution_workspace_shared_concurrency",
-                              updateExecutionWorkspacePolicy({
-                                sharedWorkspaceConcurrency: e.target.value as SharedWorkspaceConcurrency,
-                              })!,
-                            )}
-                        >
-                          {SHARED_WORKSPACE_CONCURRENCY_OPTIONS.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {option.label}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <div className="text-xs">
-                          {SHARED_WORKSPACE_CONCURRENCY_OPTIONS.find(
-                            (option) => option.value === executionWorkspaceSharedConcurrency,
-                          )?.label}
-                        </div>
-                      )}
-                      <p className="text-(length:--text-micro) text-muted-foreground">
-                        {SHARED_WORKSPACE_CONCURRENCY_OPTIONS.find(
-                          (option) => option.value === executionWorkspaceSharedConcurrency,
-                        )?.help}
-                      </p>
-                    </div>
-
-                    <div className="border-t border-border/60 pt-2">
-                      <button
-                        type="button"
-                        className="flex w-full items-center gap-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
-                        onClick={() => setExecutionWorkspaceAdvancedOpen((open) => !open)}
+                    <div className="flex items-center justify-end gap-2">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setWorkspaceMode(null);
+                          setWorkspaceCwd("");
+                          setWorkspaceError(null);
+                        }}
                       >
-                        {executionWorkspaceAdvancedOpen
-                          ? "Hide advanced checkout settings"
-                          : "Show advanced checkout settings"}
-                      </button>
+                        Cancel
+                      </Button>
+                      <Button
+                        size="sm"
+                        disabled={
+                          (!workspaceCwd.trim() && !primaryCodebaseWorkspace) ||
+                          createWorkspace.isPending ||
+                          updateWorkspace.isPending
+                        }
+                        onClick={submitLocalWorkspace}
+                      >
+                        Save
+                      </Button>
                     </div>
+                  </div>
+                ) : null}
 
-                    {executionWorkspaceAdvancedOpen ? (
-                      <div className="space-y-3">
-                        <div className="text-xs text-muted-foreground">
-                          Host-managed implementation: <span className="text-foreground">Git worktree</span>
-                        </div>
+                {hasAdditionalLegacyWorkspaces ? (
+                  <p className="text-xs text-muted-foreground">
+                    Additional legacy workspace records exist on this project. Paperclip is using the primary workspace as the codebase view.
+                  </p>
+                ) : null}
 
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Base ref</span>
-                              <SaveIndicator state={fieldState("execution_workspace_base_ref")} />
-                            </label>
+                {primaryCodebaseWorkspace?.runtimeServices && primaryCodebaseWorkspace.runtimeServices.length > 0 ? (
+                  <div className="space-y-2 border-t border-border/60 pt-3">
+                    {primaryCodebaseWorkspace.runtimeServices.map((service) => (
+                      <div
+                        key={service.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-border/60 px-3 py-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-foreground">{service.serviceName}</span>
+                            <Badge
+                              variant="ghost"
+                              className={cn(
+                                "px-1.5 text-(length:--text-nano) uppercase tracking-wide",
+                                service.status === "running"
+                                  ? uiStyle("bg-green-500/15 text-green-700 dark:text-green-300", "bg-success-surface text-success")
+                                  : service.status === "failed"
+                                    ? uiStyle("bg-red-500/15 text-red-700 dark:text-red-300", "bg-danger-surface text-destructive")
+                                    : "bg-muted text-muted-foreground",
+                              )}
+                            >
+                              {service.status}
+                            </Badge>
                           </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.baseRef ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_base_ref", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    baseRef: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder="origin/main"
-                          />
-                        </div>
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Branch template</span>
-                              <SaveIndicator state={fieldState("execution_workspace_branch_template")} />
-                            </label>
+                          <div className="text-xs text-muted-foreground">
+                            {service.url ? (
+                              <a
+                                href={service.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="hover:text-foreground hover:underline"
+                              >
+                                {service.url}
+                              </a>
+                            ) : (
+                              service.command ?? "No URL"
+                            )}
                           </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.branchTemplate ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_branch_template", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    branchTemplate: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder="{{issue.identifier}}-{{slug}}"
-                          />
+                          {service.exposure && service.exposure.state !== "removed" ? (
+                            <div
+                              className={cn(
+                                "text-(length:--text-nano)",
+                                service.exposure.state === "failed" || service.exposure.state === "cleanup_pending"
+                                  ? "text-destructive"
+                                  : "text-muted-foreground",
+                              )}
+                            >
+                              HTTPS {service.exposure.state.replace("_", " ")}
+                            </div>
+                          ) : null}
                         </div>
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Worktree parent dir</span>
-                              <SaveIndicator state={fieldState("execution_workspace_worktree_parent_dir")} />
-                            </label>
-                          </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.worktreeParentDir ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_worktree_parent_dir", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    worktreeParentDir: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder=".paperclip/worktrees"
-                          />
+                        <div className="whitespace-nowrap text-xs text-muted-foreground">
+                          {service.lifecycle}
                         </div>
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Provision command</span>
-                              <SaveIndicator state={fieldState("execution_workspace_provision_command")} />
-                            </label>
-                          </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.provisionCommand ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_provision_command", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    provisionCommand: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder="bash ./scripts/provision-worktree.sh"
-                          />
-                        </div>
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Runtime provision command</span>
-                              <SaveIndicator state={fieldState("execution_workspace_runtime_provision_command")} />
-                            </label>
-                          </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.runtimeProvisionCommand ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_runtime_provision_command", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    runtimeProvisionCommand: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder="bash ./scripts/provision-worktree-runtime.sh"
-                          />
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            Runs once before the first runtime-service start (heavy setup, e.g. DB seed). Leave empty to keep eager provisioning.
-                          </p>
-                        </div>
-                        <div>
-                          <div className="mb-1 flex items-center gap-1.5">
-                            <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                              <span>Teardown command</span>
-                              <SaveIndicator state={fieldState("execution_workspace_teardown_command")} />
-                            </label>
-                          </div>
-                          <DraftInput
-                            value={executionWorkspaceStrategy.teardownCommand ?? ""}
-                            onCommit={(value) =>
-                              commitField("execution_workspace_teardown_command", {
-                                ...updateExecutionWorkspacePolicy({
-                                  workspaceStrategy: {
-                                    ...executionWorkspaceStrategy,
-                                    type: "git_worktree",
-                                    teardownCommand: value || null,
-                                  },
-                                })!,
-                              })}
-                            immediate
-                            className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs font-mono outline-none", "field-outline bg-transparent px-2 py-1 text-xs font-mono")}`}
-                            placeholder="bash ./scripts/teardown-worktree.sh"
-                          />
-                        </div>
-                        <p className="text-(length:--text-micro) text-muted-foreground">
-                          Provision runs inside the derived worktree before agent execution. Teardown is stored here for
-                          future cleanup flows.
-                        </p>
                       </div>
-                    ) : null}
+                    ))}
                   </div>
                 ) : null}
               </div>
-            </div>
-          </>
-        ) : null}
 
-      </div>
-        </>
-      )}
+              {workspaceError && <p className="text-xs text-destructive">{workspaceError}</p>}
+              {createWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to save workspace.</p>
+              )}
+              {removeWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to delete workspace.</p>
+              )}
+              {updateWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to update workspace.</p>
+              )}
+            </SettingsSection>
+          ) : null}
 
-      {showGeneral && onArchive && (
-        <>
-          <Separator className="my-4" />
-          <div className="space-y-4 py-4">
-            <div className="text-xs font-medium text-destructive uppercase tracking-wide">
-              Danger Zone
-            </div>
-            <ArchiveDangerZone
-              project={project}
-              onArchive={onArchive}
-              archivePending={archivePending}
-            />
-          </div>
+          {isolatedWorkspacesEnabled && workspaceIsolationControlsVisible ? (
+            <SettingsSection
+              title="Isolated checkouts"
+              hint="Project-owned defaults for isolated task checkouts and execution workspace behavior."
+            >
+              <div className="flex items-start justify-between gap-4">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-foreground">Enable isolated task checkouts</span>
+                    <SaveIndicator state={fieldState("execution_workspace_enabled")} />
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Let tasks choose between the project&apos;s primary checkout and an isolated execution workspace.
+                  </p>
+                </div>
+                {canEdit ? (
+                  <ToggleSwitch
+                    aria-label="Enable isolated task checkouts"
+                    checked={executionWorkspacesEnabled}
+                    onCheckedChange={() =>
+                      commitField(
+                        "execution_workspace_enabled",
+                        updateExecutionWorkspacePolicy({ enabled: !executionWorkspacesEnabled })!,
+                      )
+                    }
+                  />
+                ) : (
+                  <span className="text-xs text-muted-foreground">
+                    {executionWorkspacesEnabled ? "Enabled" : "Disabled"}
+                  </span>
+                )}
+              </div>
+
+              {executionWorkspacesEnabled ? (
+                <div className="space-y-4">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">
+                          Default new tasks to isolated checkout
+                        </span>
+                        <SaveIndicator state={fieldState("execution_workspace_default_mode")} />
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        If disabled, new tasks stay on the project&apos;s primary checkout unless someone opts in.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      aria-label="Default new tasks to isolated checkout"
+                      checked={executionWorkspaceDefaultMode === "isolated_workspace"}
+                      onCheckedChange={() =>
+                        commitField(
+                          "execution_workspace_default_mode",
+                          updateExecutionWorkspacePolicy({
+                            defaultMode:
+                              executionWorkspaceDefaultMode === "isolated_workspace"
+                                ? "shared_workspace"
+                                : "isolated_workspace",
+                          })!,
+                        )
+                      }
+                    />
+                  </div>
+
+                  <SettingsField
+                    label="Shared workspace concurrency"
+                    state={fieldState("execution_workspace_shared_concurrency")}
+                    helper={
+                      SHARED_WORKSPACE_CONCURRENCY_OPTIONS.find(
+                        (option) => option.value === executionWorkspaceSharedConcurrency,
+                      )?.help
+                    }
+                  >
+                    {canEdit ? (
+                      <NativeSelect
+                        aria-label="Shared workspace concurrency"
+                        className="w-full max-w-sm"
+                        value={executionWorkspaceSharedConcurrency}
+                        onChange={(e) =>
+                          commitField(
+                            "execution_workspace_shared_concurrency",
+                            updateExecutionWorkspacePolicy({
+                              sharedWorkspaceConcurrency: e.target.value as SharedWorkspaceConcurrency,
+                            })!,
+                          )
+                        }
+                      >
+                        {SHARED_WORKSPACE_CONCURRENCY_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </NativeSelect>
+                    ) : (
+                      <div className="text-sm">
+                        {
+                          SHARED_WORKSPACE_CONCURRENCY_OPTIONS.find(
+                            (option) => option.value === executionWorkspaceSharedConcurrency,
+                          )?.label
+                        }
+                      </div>
+                    )}
+                  </SettingsField>
+
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      onClick={() => setExecutionWorkspaceAdvancedOpen((open) => !open)}
+                    >
+                      {executionWorkspaceAdvancedOpen ? (
+                        <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      Advanced checkout settings
+                    </button>
+                  </div>
+
+                  {executionWorkspaceAdvancedOpen ? (
+                    <div className="space-y-4 rounded-md border border-border px-4 py-4">
+                      <div className="text-xs text-muted-foreground">
+                        Host-managed implementation: <span className="font-medium text-foreground">Git worktree</span>
+                      </div>
+
+                      <SettingsField label="Base ref" state={fieldState("execution_workspace_base_ref")}>
+                        <DraftInput
+                          value={executionWorkspaceStrategy.baseRef ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_base_ref", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  baseRef: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder="origin/main"
+                        />
+                      </SettingsField>
+
+                      <SettingsField label="Branch template" state={fieldState("execution_workspace_branch_template")}>
+                        <DraftInput
+                          value={executionWorkspaceStrategy.branchTemplate ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_branch_template", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  branchTemplate: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder="{{issue.identifier}}-{{slug}}"
+                        />
+                      </SettingsField>
+
+                      <SettingsField
+                        label="Worktree parent dir"
+                        state={fieldState("execution_workspace_worktree_parent_dir")}
+                      >
+                        <DraftInput
+                          value={executionWorkspaceStrategy.worktreeParentDir ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_worktree_parent_dir", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  worktreeParentDir: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder=".paperclip/worktrees"
+                        />
+                      </SettingsField>
+
+                      <SettingsField
+                        label="Provision command"
+                        state={fieldState("execution_workspace_provision_command")}
+                      >
+                        <DraftInput
+                          value={executionWorkspaceStrategy.provisionCommand ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_provision_command", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  provisionCommand: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder="bash ./scripts/provision-worktree.sh"
+                        />
+                      </SettingsField>
+
+                      <SettingsField
+                        label="Runtime provision command"
+                        state={fieldState("execution_workspace_runtime_provision_command")}
+                        helper="Runs once before the first runtime-service start (heavy setup, e.g. DB seed). Leave empty to keep eager provisioning."
+                      >
+                        <DraftInput
+                          value={executionWorkspaceStrategy.runtimeProvisionCommand ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_runtime_provision_command", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  runtimeProvisionCommand: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder="bash ./scripts/provision-worktree-runtime.sh"
+                        />
+                      </SettingsField>
+
+                      <SettingsField
+                        label="Teardown command"
+                        state={fieldState("execution_workspace_teardown_command")}
+                        helper="Provision runs inside the derived worktree before agent execution. Teardown is stored here for future cleanup flows."
+                      >
+                        <DraftInput
+                          value={executionWorkspaceStrategy.teardownCommand ?? ""}
+                          onCommit={(value) =>
+                            commitField("execution_workspace_teardown_command", {
+                              ...updateExecutionWorkspacePolicy({
+                                workspaceStrategy: {
+                                  ...executionWorkspaceStrategy,
+                                  type: "git_worktree",
+                                  teardownCommand: value || null,
+                                },
+                              })!,
+                            })
+                          }
+                          immediate
+                          className={MONO_FIELD_INPUT_CLASS}
+                          placeholder="bash ./scripts/teardown-worktree.sh"
+                        />
+                      </SettingsField>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </SettingsSection>
+          ) : null}
         </>
-      )}
-      {showGeneral && (
-        <PropertyRow label={<FieldLabel label="Created" state="idle" />}>
-          <span className="text-sm">{formatDate(project.createdAt)}</span>
-        </PropertyRow>
       )}
     </div>
   );
