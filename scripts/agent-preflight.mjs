@@ -78,7 +78,11 @@ function stateDirectory(root) {
 
 // Existing pnpm installations (including Corepack shims) keep precedence.
 function resolvePnpm(root, env) {
-  const version = () => execFileSync("pnpm", ["--version"], {
+  // Windows needs cmd.exe for pnpm.cmd. Only pass the fixed pnpm arguments below.
+  const windows = process.platform === "win32";
+  const command = windows ? process.env.ComSpec || "cmd.exe" : "pnpm";
+  const prefix = windows ? ["/d", "/c", "pnpm"] : [];
+  const version = () => execFileSync(command, [...prefix, "--version"], {
     cwd: root, env, encoding: "utf8", stdio: "pipe",
   }).trim();
   let pnpmVersion;
@@ -95,8 +99,8 @@ function resolvePnpm(root, env) {
       exec("mise", ["install", packageManager], root, miseEnv);
     } catch (installError) {
       if (installError.code !== "ENOENT") throw installError;
-      if (probeError.code !== "ENOENT") throw probeError;
-      throw new Error(`Install ${packageManager} or make mise available on PATH.`);
+      if (probeError.code !== "ENOENT" && !(windows && probeError.status === 1)) throw probeError;
+      throw new Error(`Install ${packageManager} or make mise available on PATH.`, { cause: probeError });
     }
     const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
       cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
@@ -105,7 +109,7 @@ function resolvePnpm(root, env) {
     env = { ...env, PATH: [path.dirname(binary), env.PATH].filter(Boolean).join(path.delimiter) };
     pnpmVersion = version();
   }
-  return { version: pnpmVersion, run: args => exec("pnpm", args, root, env) };
+  return { version: pnpmVersion, run: args => exec(command, [...prefix, ...args], root, env) };
 }
 
 export function installKey(root, pnpm) {

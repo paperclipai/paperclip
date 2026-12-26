@@ -20,7 +20,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const target = path.dirname(process.argv[3]);
 if (fs.existsSync("fail")) process.exit(2);
-fs.appendFileSync("builds", path.relative(process.cwd(), target) + "\\n");
+fs.appendFileSync("builds", path.relative(process.cwd(), target).split(path.sep).join("/") + "\\n");
 fs.mkdirSync(path.join(target, "dist"), { recursive: true });
 fs.writeFileSync(path.join(target, "dist/index.js"), "export {};\\n");
 `);
@@ -72,6 +72,26 @@ test("a failed build fails the preflight", t => {
 test("a build that reports success without its outputs fails the preflight", t => {
   const { root } = worktree(t);
   assert.throws(() => pluginSdkBuildStep(root, () => 0), /no completion marker/);
+});
+
+test("dependency-only setup uses a Windows pnpm.cmd shim for the probe and install", { skip: process.platform !== "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  const bin = path.join(root, "tools with spaces");
+  mkdirSync(bin);
+  const env = { ...process.env, PATH: bin };
+  const run = () => preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.throws(run, /Install pnpm@9.15.4 or make mise available/);
+
+  writeFileSync(path.join(bin, "pnpm.cmd"), [
+    "@echo off",
+    'if "%*"=="--version" (echo 9.15.4 & exit /b 0)',
+    'if not "%*"=="install --frozen-lockfile --prefer-offline" exit /b 2',
+    "echo installed>node_modules\\.modules.yaml",
+  ].join("\r\n"));
+  assert.equal(run()[0].action, "ran");
+  assert.equal(run()[0].action, "skipped");
 });
 
 test("dependency-only setup uses PATH or the pinned mise pnpm and never probes Rust", { skip: process.platform === "win32" }, t => {
