@@ -1,7 +1,12 @@
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { AcpPermissionRequest, AcpRuntimeTurnResult } from "acpx/runtime";
+import type {
+  AcpElicitationRequest,
+  AcpElicitationResponse,
+  AcpPermissionRequest,
+  AcpRuntimeTurnResult,
+} from "acpx/runtime";
 import { createProviderFailure } from "../provider-failure.js";
 import { acpRuntimeEventFromValidatedSessionUpdate } from "./acp-session-update-event.js";
 import {
@@ -57,6 +62,25 @@ export class AntigravityAcpError extends Error {
     this.name = "AntigravityAcpError";
     this.providerFailure = createProviderFailure({ provider: "antigravity", phase: "startup", message, category });
   }
+}
+
+function normalizeElicitationResponse(value: unknown): AcpElicitationResponse {
+  const response = jsonRecord(value);
+  if (response.action === "decline" || response.action === "cancel") {
+    return { action: response.action };
+  }
+  if (
+    response.action === "accept" &&
+    response.content !== null &&
+    typeof response.content === "object" &&
+    !Array.isArray(response.content)
+  ) {
+    return {
+      action: "accept",
+      content: response.content as Extract<AcpElicitationResponse, { action: "accept" }>["content"],
+    };
+  }
+  return { action: "cancel" };
 }
 
 function formatMcpServers(servers: readonly AcpxMcpServerBinding[]): Json[] {
@@ -293,7 +317,11 @@ export async function openAntigravityAcpRuntime(
       options.signal?.addEventListener("abort", onAbort, { once: true });
     });
   };
-  connection.onLost = notifySelectionWaiters;
+  let onConnectionLost: ((error: Error) => void) | null = null;
+  connection.onLost = () => {
+    notifySelectionWaiters();
+    onConnectionLost?.(connection.lost ?? new ProcessLostError());
+  };
 
   let updateListener: ((params: Json) => void) | null = null;
   connection.onNotification = (method, params) => {
@@ -317,6 +345,7 @@ export async function openAntigravityAcpRuntime(
 
   let sessionId: string;
   let availableModelIds: string[] = [];
+  const formElicitationEnabled = options.elicitationModes?.includes("form") === true;
   const mcpServers = formatMcpServers(options.mcpServers);
   const hasApiKey = typeof options.launchEnvironment.GEMINI_API_KEY === "string" && options.launchEnvironment.GEMINI_API_KEY.trim().length > 0;
   try {
@@ -326,7 +355,11 @@ export async function openAntigravityAcpRuntime(
     const initializeStartedAtMs = performance.now();
     const initialized = await connection.request("initialize", {
       protocolVersion: 1,
-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientCapabilities: {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+        ...(formElicitationEnabled ? { elicitation: { form: {} } } : {}),
+      },
       clientInfo: { name: "paperclip-runner", version: "1" },
     }, requestTimeoutMs);
     options.signal?.throwIfAborted();
@@ -455,11 +488,26 @@ export async function openAntigravityAcpRuntime(
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
     let wake: (() => void) | null = null;
-    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
+    const turnAbort = new AbortController();
+    const abortTurn = (reason?: unknown) => {
+      if (!turnAbort.signal.aborted) turnAbort.abort(reason);
+    };
+    active!.cancel = async () => {
+      cancelled = true;
+      abortTurn();
+      connection.notify("session/cancel", { sessionId });
+      wake?.();
+    };
     status.lastRequestId = input.requestId;
     let transcript = "";
     let streamedUsage: Json | null = null;
-    onModeDrift = () => { wake?.(); };
+    onModeDrift = (error) => {
+      abortTurn(error);
+      wake?.();
+    };
+    onConnectionLost = (error) => {
+      abortTurn(error);
+    };
 
     updateListener = params => {
       if (params.sessionId !== sessionId) return;
@@ -478,7 +526,52 @@ export async function openAntigravityAcpRuntime(
       events.push(event);
     };
 
-    connection.onRequest = async (method, params, { responseDelivery }) => {
+    connection.onRequest = async (method, params, { requestId, signal: requestSignal, responseDelivery }) => {
+      if (method === "elicitation/create") {
+        if (
+          !formElicitationEnabled ||
+          !input.onElicitation ||
+          params.sessionId !== sessionId ||
+          params.mode !== "form" ||
+          (params.message !== undefined && typeof params.message !== "string") ||
+          Object.keys(jsonRecord(params.requestedSchema)).length === 0
+        ) {
+          throw new Error("unsupported");
+        }
+        const signal = input.signal
+          ? AbortSignal.any([requestSignal, turnAbort.signal, input.signal])
+          : AbortSignal.any([requestSignal, turnAbort.signal]);
+        if (cancelled || connection.lost || signal.aborted) {
+          return { action: "cancel" };
+        }
+        let onAbort: (() => void) | undefined;
+        const aborted = new Promise<undefined>(resolve => {
+          onAbort = () => resolve(undefined);
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        });
+        let outcome: { kind: "response"; response: unknown } | { kind: "error" } | undefined;
+        try {
+          outcome = await Promise.race([
+            Promise.resolve()
+              .then(() => input.onElicitation!(
+                params as unknown as AcpElicitationRequest,
+                { requestId, signal, responseDelivery },
+              ))
+              .then(
+                response => ({ kind: "response" as const, response }),
+                () => ({ kind: "error" as const }),
+              ),
+            aborted,
+          ]);
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+        if (cancelled || connection.lost || signal.aborted || !outcome || outcome.kind === "error") {
+          return { action: "cancel" };
+        }
+        return normalizeElicitationResponse(outcome.response);
+      }
       if (method !== "session/request_permission" || params.sessionId !== sessionId) throw new Error("unsupported");
       const choices = Array.isArray(params.options) ? params.options.map(jsonRecord) : [];
       const pick = (outcome: "allow_once" | "reject_once" | "allow_always" | "reject_always") => {
@@ -605,8 +698,11 @@ export async function openAntigravityAcpRuntime(
         },
       };
     } finally {
+      abortTurn();
       updateListener = null;
       onModeDrift = null;
+      onConnectionLost = null;
+      connection.onRequest = async () => { throw new Error("unsupported"); };
       wake = null;
     }
   };
