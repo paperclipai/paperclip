@@ -16486,6 +16486,60 @@ describe("native warm session supervision", () => {
     } finally { await closeIdleWarmNativeSessionsForRestart(); }
   });
 
+  it("does not close a warm session over the limit while its next turn is being prepared", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-warm-limit-"));
+    const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = stateBase;
+    const closed: number[] = [];
+    let finishPreparing!: () => void;
+    const preparing = new Promise<void>(resolve => { finishPreparing = resolve; });
+    const input = (index: number, runId = `run-warm-reserved-${index}`) => ({ ...execution, binding: { ...execution.binding,
+      runId, issueId: `issue-warm-reserved-${index}`, executionWorkspaceId: `workspace-warm-reserved-${index}` },
+      session: { ...execution.session, normalizedSessionId: `session-warm-reserved-${index}`,
+        lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } }) as NativeExecutionInputV1;
+    const run = async (index: number) => {
+      const warmExecution = input(index);
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        await options.onSession?.({ close: async () => { closed.push(index); } });
+        return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" },
+          turnId: `turn-warm-reserved-${index}`, normalizedSessionId: warmExecution.session.normalizedSessionId,
+          providerSessionId: `provider-warm-reserved-${index}`, driverKind: "test", driverVersion: "1",
+          nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+      });
+      await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner", useRunnerd: index === 0 });
+      await new Promise(resolve => setTimeout(resolve, 5));
+    };
+    let continuation: Promise<unknown> | undefined;
+    try {
+      for (let index = 0; index < LOCAL_WARM_IDLE_SESSION_LIMIT; index += 1) await run(index);
+      const stopped = new Error("test stopped the follow-up");
+      state.stageNativeRunnerWakeAttachments.mockClear();
+      state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => { await preparing; throw stopped; });
+      const next = input(0, "run-warm-reserved-next");
+      continuation = executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "runner", useRunnerd: true })
+        .catch(error => error);
+      await vi.waitFor(() => expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledOnce());
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      await run(LOCAL_WARM_IDLE_SESSION_LIMIT);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const immediate = timers.mock.calls.filter(([, delay]) => delay === 0).length;
+      timers.mockRestore();
+      expect(immediate).toBe(0);
+      finishPreparing();
+      expect(await continuation).toBe(stopped);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(closed).toEqual([]);
+    } finally {
+      finishPreparing();
+      await continuation;
+      await closeIdleWarmNativeSessionsForRestart();
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      await rm(stateBase, { recursive: true, force: true });
+    }
+  });
+
   it.each(["controller restart", "idle timeout", "failed turn"])("retains a warm owner without an instruction working copy after rejected retirement: %s", async retirement => {
     await closeIdleWarmNativeSessionsForRestart();
     const failure = new Error("provider retirement unconfirmed");

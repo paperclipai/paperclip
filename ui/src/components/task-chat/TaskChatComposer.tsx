@@ -582,7 +582,19 @@ export function TaskChatComposer({
     setHeldMessages(next);
   }
   function unsentText() {
-    return [...heldMessagesRef.current, bodyRef.current].filter(Boolean).join("\n\n");
+    return [...heldMessagesRef.current, draftText()].filter(Boolean).join("\n\n");
+  }
+  function draftText() {
+    return queuedEditBackupRef.current?.body ?? bodyRef.current;
+  }
+  function setDraftText(value: string) {
+    if (queuedEditBackupRef.current) queuedEditBackupRef.current.body = value;
+    else setBody(value);
+  }
+  function setDraftFiles(update: (previous: ComposerAttachment[]) => ComposerAttachment[]) {
+    const edit = queuedEditBackupRef.current;
+    if (edit) edit.attachments = update(edit.attachments);
+    else setAttachments(update);
   }
   function changeBody(value: string) {
     bodyRef.current = value;
@@ -662,13 +674,16 @@ export function TaskChatComposer({
     previousQueuedEditIdRef.current = nextId;
   }, [draftKey, pendingModeOverride, queuedEdit]);
 
+  const loadedDraftKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
     updateHeldMessages([]);
+    loadedDraftKeyRef.current = null;
   }, [draftKey]);
 
   useEffect(() => {
-    if (!draftKey || queuedEdit) return;
-    updateHeldMessages([]);
+    if (!draftKey || queuedEdit || loadedDraftKeyRef.current === draftKey) return;
+    loadedDraftKeyRef.current = draftKey;
     bodyRef.current = loadDraft(draftKey);
     setBody(bodyRef.current);
   }, [draftKey, queuedEdit]);
@@ -1382,7 +1397,7 @@ export function TaskChatComposer({
         setUncertainSubmission(retainedAfterMode);
         const unsent = unsentText();
         updateHeldMessages([]);
-        setBody(unsent ? `${submittedBody}\n\n${unsent}` : submittedBody);
+        setDraftText(unsent ? `${submittedBody}\n\n${unsent}` : submittedBody);
         return;
       }
       attemptId = createUuid();
@@ -1434,7 +1449,7 @@ export function TaskChatComposer({
       if (mountedTaskKey.current !== draftKey) return;
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
-      setAttachments((current) =>
+      setDraftFiles((current) =>
         current.filter((item) => !submittedIds.has(item.id)),
       );
       if (held === undefined) {
@@ -1452,6 +1467,11 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
+      if (queuedEdit) {
+        const typed = bodyRef.current;
+        setBody(typed ? `${submittedBody}\n\n${typed}` : submittedBody);
+        return;
+      }
       const nextDraft = unsentText();
       updateHeldMessages([]);
       // Not delivered, or not known to be: keep it and resend with the same
@@ -1481,13 +1501,12 @@ export function TaskChatComposer({
       const restoredBody = nextDraft
         ? `${submittedBody}\n\n${nextDraft}`
         : submittedBody;
-      bodyRef.current = restoredBody;
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
       if (draftKey) saveDraft(draftKey, restoredBody, attemptId ?? undefined);
-      setBody(restoredBody);
+      setDraftText(restoredBody);
     } finally {
       if (pendingDraftRef.current?.attemptId === attemptId) pendingDraftRef.current = null;
       setSendingAttachmentIds(null);
@@ -1510,14 +1529,13 @@ export function TaskChatComposer({
     settledSubmissionIds.current.add(settlementKey);
     settleSentMode(submission.attemptId);
     const nextDraft = submission.nextDraftOffset === undefined
-      ? "" : bodyRef.current.slice(submission.nextDraftOffset);
+      ? "" : draftText().slice(submission.nextDraftOffset);
     if (draftKey) settleDraftSubmission(draftKey, submission.attemptId, nextDraft);
     setUncertainSubmission(null);
     setActionError(null);
-    bodyRef.current = nextDraft;
-    setBody(nextDraft);
+    setDraftText(nextDraft);
     const submittedIds = submission.submittedAttachmentIds;
-    setAttachments(current => submittedIds
+    setDraftFiles(current => submittedIds
       ? current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
       : []);
   }

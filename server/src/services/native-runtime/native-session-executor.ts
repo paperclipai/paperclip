@@ -1421,6 +1421,7 @@ const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const LOCAL_WARM_IDLE_SESSION_LIMIT = 8;
+const RESERVED_SESSION_IDLE_RETRY_MS = 100;
 const ABANDONED_LOCAL_RUNNER_EXIT_MS = 3_000;
 const abandonedLocalRunnerFamilies = new Map<string, LocalProcess[]>();
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
@@ -11718,7 +11719,7 @@ async function releaseWarmNativeSession(
 
 function closeOldestIdleLocalWarmSessions(): void {
   const idle = [...warmNativeSessions].filter(([sessionId, entry]) => entry.idleTimer !== null && !entry.busy
-    && !entry.released && !entry.preparingRunId && entry.idleCloseRetries === undefined
+    && !entry.released && !entry.preparingRunId && !executingRunnerdSessionScopes.has(sessionId) && entry.idleCloseRetries === undefined
     && !entry.providerLeaseId && !entry.pluginTaskId && !entry.sandboxRunner && !closingWarmNativeSessions.has(sessionId));
   idle.sort(([, left], [, right]) => left.lastActivityAt.localeCompare(right.lastActivityAt));
   for (const [sessionId, entry] of idle.slice(0, Math.max(0, idle.length - LOCAL_WARM_IDLE_SESSION_LIMIT))) {
@@ -11739,7 +11740,7 @@ function armWarmNativeSessionIdleTimer(
       // A continuation has reserved this scope and is still preparing. It
       // verifies this idle owner as the prior run's authority; suspending it
       // underneath that check makes the ready state look indeterminate.
-      armWarmNativeSessionIdleTimer(sessionId, current, idleTimeoutMs);
+      armWarmNativeSessionIdleTimer(sessionId, current, Math.max(idleTimeoutMs, RESERVED_SESSION_IDLE_RETRY_MS));
       return;
     }
     current.busy = true;

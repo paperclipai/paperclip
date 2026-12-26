@@ -751,6 +751,48 @@ beforeEach(() => {
     await flushAsync();
   });
 
+  it.each(["saved", "refused"])("keeps waiting messages apart from a queued message being edited while the first one is %s", async (outcome) => {
+    const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>((resolve, reject) => { settle.push({ resolve, reject }); }));
+    const composer = (editing: boolean) => (
+      <TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-edit"
+        queuedEdit={editing ? { commentId: "queued-1", body: "Queued text" } : null}
+        onSaveQueuedEdit={vi.fn()} onCancelQueuedEdit={vi.fn()} />
+    );
+    render(composer(false));
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    typeText("Next");
+    render(composer(true));
+    await flushAsync();
+    expect(editable().textContent).toBe("Queued text");
+    if (outcome === "saved") settle[0]!.resolve();
+    else settle[0]!.reject(new ApiError("Refused", 422, { error: "Refused" }));
+    await flushAsync();
+    await flushAsync();
+    expect(editable().textContent).toBe("Queued text");
+    expect(localStorage.getItem("held-edit")).toBe(outcome === "saved" ? "Second\n\nNext" : "First\n\nSecond\n\nNext");
+    render(composer(false));
+    await flushAsync();
+    await flushAsync();
+    if (outcome === "saved") {
+      expect(editable().textContent).toBe("Next");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+      expect(editable().textContent).toBe("Next");
+      expect(localStorage.getItem("held-edit")).toBe("Next");
+    } else {
+      expect(onAdd).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem("held-edit")).toBe("First\n\nSecond\n\nNext");
+      for (const text of ["First", "Second", "Next"]) expect(editable().textContent).toContain(text);
+    }
+  });
+
   it("keeps waiting messages apart from a draft restored by undo", async () => {
     const settle: Array<() => void> = [];
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
