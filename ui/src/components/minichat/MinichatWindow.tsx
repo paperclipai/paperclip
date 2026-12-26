@@ -43,11 +43,27 @@ import {
 } from "./SentFromContextBadge";
 import type { MinichatMessage, MinichatPageContext } from "./types";
 
-const FALLBACK_PANEL_WIDTH = 388;
-const FALLBACK_PANEL_HEIGHT = 516;
-const FALLBACK_PILL_WIDTH = 240;
-const FALLBACK_PILL_HEIGHT = 48;
-const SAFE_INSET = 16;
+function readCssNumberToken(name: string, fallback: number): number {
+  if (typeof window === "undefined") return fallback;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function readCssPxToken(name: string, fallbackPx: number): number {
+  if (typeof window === "undefined") return fallbackPx;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  if (!raw) return fallbackPx;
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed)) return fallbackPx;
+  if (raw.endsWith("rem")) {
+    const rootFontSize = Number.parseFloat(
+      window.getComputedStyle(document.documentElement).fontSize,
+    );
+    return parsed * (Number.isFinite(rootFontSize) ? rootFontSize : 16);
+  }
+  return parsed;
+}
 
 export interface MinichatWindowProps {
   open: boolean;
@@ -191,24 +207,27 @@ export function MinichatWindow({
         container?.clientWidth ?? window.visualViewport?.width ?? window.innerWidth;
       const viewportHeight =
         container?.clientHeight ?? window.visualViewport?.height ?? window.innerHeight;
+      const safeInset = readCssPxToken("--minichat-inset", 16);
+      const tokenWidth = readCssPxToken("--minichat-width", 388);
+      const tokenHeight = readCssPxToken("--minichat-height", 516);
       const measuredW = panelRef.current?.offsetWidth;
       const measuredH = panelRef.current?.offsetHeight;
       const panelW =
         measuredW && measuredW > 0
           ? measuredW
           : minimized
-            ? FALLBACK_PILL_WIDTH
-            : Math.min(FALLBACK_PANEL_WIDTH, Math.max(240, viewportWidth - SAFE_INSET * 2));
+            ? Math.min(tokenWidth, viewportWidth - safeInset * 2)
+            : Math.min(tokenWidth, Math.max(0, viewportWidth - safeInset * 2));
       const panelH =
         measuredH && measuredH > 0
           ? measuredH
           : minimized
-            ? FALLBACK_PILL_HEIGHT
-            : Math.min(FALLBACK_PANEL_HEIGHT, Math.max(240, viewportHeight - 72));
-      const minX = Math.min(0, -(viewportWidth - panelW - SAFE_INSET * 2));
+            ? safeInset * 3
+            : Math.min(tokenHeight, Math.max(0, viewportHeight - safeInset * 4.5));
+      const minX = Math.min(0, -(viewportWidth - panelW - safeInset * 2));
       const maxX = 0;
       const minY = 0;
-      const maxY = Math.max(0, viewportHeight - panelH - SAFE_INSET * 2 - 48);
+      const maxY = Math.max(0, viewportHeight - panelH - safeInset * 5);
       return {
         x: Math.min(maxX, Math.max(minX, nextX)),
         y: Math.min(maxY, Math.max(minY, nextY)),
@@ -282,13 +301,29 @@ export function MinichatWindow({
     }
   };
 
-  const springTransition = reducedMotion
-    ? { duration: 0 }
-    : { type: "spring" as const, stiffness: 420, damping: 32, mass: 0.85 };
+  const springTransition = useMemo(
+    () =>
+      reducedMotion
+        ? { duration: 0 }
+        : {
+            type: "spring" as const,
+            stiffness: readCssNumberToken("--minichat-spring-stiffness", 420),
+            damping: readCssNumberToken("--minichat-spring-damping", 32),
+            mass: readCssNumberToken("--minichat-spring-mass", 0.85),
+          },
+    [reducedMotion],
+  );
 
-  const expoTransition = reducedMotion
-    ? { duration: 0 }
-    : { duration: 0.2, ease: [0.16, 1, 0.3, 1] as const };
+  const expoTransition = useMemo(
+    () =>
+      reducedMotion
+        ? { duration: 0 }
+        : {
+            duration: readCssNumberToken("--minichat-fade-duration", 0.2),
+            ease: [0.16, 1, 0.3, 1] as const,
+          },
+    [reducedMotion],
+  );
 
   const positionClass =
     positioning === "fixed" ? "fixed top-14 right-4 z-50" : "absolute top-14 right-4 z-40";

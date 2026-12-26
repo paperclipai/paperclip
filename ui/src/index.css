@@ -4108,6 +4108,10 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --minichat-width: 24.25rem;
   --minichat-height: 32.25rem;
   --minichat-inset: 1rem;
+  --minichat-spring-stiffness: 420;
+  --minichat-spring-damping: 32;
+  --minichat-spring-mass: 0.85;
+  --minichat-fade-duration: 0.2;
   /* The onboarding arc's question. A quarter larger than the 36px it was, so
      the step's one question carries the screen it is alone on. Off Tailwind's
      scale (text-4xl is 36, text-5xl 48), hence a token rather than a step. */
