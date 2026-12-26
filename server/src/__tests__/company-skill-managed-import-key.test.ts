@@ -32,15 +32,54 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     return dir;
   }
 
-  async function waitForAdvisoryLockWaiter() {
+  async function waitForAdvisoryLockWaiter(waiters = 1, stop: () => boolean = () => false) {
     for (let attempt = 0; attempt < 500; attempt += 1) {
       const [row] = await db.execute<{ waiting: number }>(
         sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
       );
-      if ((row?.waiting ?? 0) > 0) return;
+      if ((row?.waiting ?? 0) >= waiters) return true;
+      if (stop()) return false;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     throw new Error("The import never waited on the slug lock");
+  }
+
+  // Takes the slug lock in another transaction and keeps it until released.
+  function holdSlugLock(lockKey: string) {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held!: () => void;
+    const acquired = new Promise<void>((resolve) => { held = resolve; });
+    const done = db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+      held();
+      await released;
+    });
+    return { acquired, release, done };
+  }
+
+  // Every attempt to create the row takes the slug lock first. Keep the lock
+  // held in front of the operation and count how many times it queues for it:
+  // each time it does, queue the next holder behind it before letting it in.
+  async function countSlugLockAttempts(lockKey: string, start: () => Promise<unknown>) {
+    let gate = holdSlugLock(lockKey);
+    await gate.acquired;
+    let settled = false;
+    const operation = start().finally(() => { settled = true; });
+    operation.catch(() => {});
+    let attempts = 0;
+    while (await waitForAdvisoryLockWaiter(1, () => settled)) {
+      attempts += 1;
+      const next = holdSlugLock(lockKey);
+      await waitForAdvisoryLockWaiter(2);
+      gate.release();
+      await gate.done;
+      gate = next;
+      await gate.acquired;
+    }
+    gate.release();
+    await gate.done;
+    return { attempts, operation };
   }
 
   beforeAll(async () => {
@@ -288,7 +327,13 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     const svc = companySkillService(db, { actor: { type: "board", userId: "importer", source: "local_implicit" } });
     expect(await svc.list(companyId)).toHaveLength(0);
 
-    await expect(svc.importFromSource(companyId, importDir)).rejects.toMatchObject({ status: 409 });
+    const { attempts, operation } = await countSlugLockAttempts(
+      `${companyId}:hidden-slug`,
+      () => svc.importFromSource(companyId, importDir),
+    );
+    await expect(operation).rejects.toMatchObject({ status: 409 });
+    // The first conflict is retried once; the second is reported.
+    expect(attempts).toBe(2);
     expect(await db.select().from(companySkills).where(eq(companySkills.sourceLocator, importDir))).toHaveLength(0);
   }, 30_000);
 });

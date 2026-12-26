@@ -3767,9 +3767,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       const directory = row.key.startsWith("local/") && row.sourceLocator ? path.resolve(row.sourceLocator) : null;
       if (directory && !byDirectory.has(directory)) byDirectory.set(directory, row);
     }
-    const skillsByDirectory = await Promise.all([...byDirectory].map(async ([directory, row]) =>
-      [directory, await enrichFolderPath(companyId, toCompanySkill(row))] as const));
-    return new Map(skillsByDirectory);
+    const folderPaths = [...byDirectory.values()].some((row) => row.folderId)
+      ? new Map((await folderService(database as Db).listViews(companyId, "skill")).map((folder) => [folder.id, folder.path]))
+      : new Map<string, string>();
+    return new Map([...byDirectory].map(([directory, row]) => {
+      const skill = toCompanySkill(row);
+      return [directory, { ...skill, folderPath: skill.folderId ? folderPaths.get(skill.folderId) ?? null : null }] as const;
+    }));
   }
 
   async function getBySlugIfUnique(companyId: string, slug: string) {
