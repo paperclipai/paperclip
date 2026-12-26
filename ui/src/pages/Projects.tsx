@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { Project } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
@@ -80,15 +80,20 @@ export function Projects() {
   const pins = usePinnedNavigation(selectedCompanyId, workspace.enabled && workspace.loaded ? workspace.userId : null);
   const pinButtonContainersRef = useRef<Map<string, HTMLSpanElement>>(new Map());
   const pendingFocusPinKeyRef = useRef<string | null>(null);
+  const togglePin = useCallback(
+    (pinKey: string) => {
+      pendingFocusPinKeyRef.current = pinKey;
+      pins.toggle(pinKey);
+    },
+    [pins.toggle],
+  );
   const pinControls = useMemo(
     () => ({
-      ...pins,
-      toggle: (pinKey: string) => {
-        pendingFocusPinKeyRef.current = pinKey;
-        pins.toggle(pinKey);
-      },
+      keys: pins.keys,
+      canPin: pins.canPin,
+      toggle: togglePin,
     }),
-    [pins],
+    [pins.canPin, pins.keys, togglePin],
   );
 
   useLayoutEffect(() => {
