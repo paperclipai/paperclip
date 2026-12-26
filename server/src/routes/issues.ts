@@ -32,7 +32,7 @@ import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.j
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, latestFailedRunsByAgent } from "@paperclipai/shared";
+import { INBOX_MINE_ISSUE_STATUS_FILTER, isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "@paperclipai/shared";
 import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../services/heartbeat-run-privacy.js";
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
@@ -9853,7 +9853,9 @@ export function issueRoutes(
           })),
           loadFailures: (failureOpts) => timing.time("failures", async () => {
             if (!canReadCompanyScope) throw new HttpError(403, "Run telemetry is outside this actor's authorization boundary");
-            const runs = latestFailedRunsByAgent(await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }));
+            const runs = latestFailedRunsByAgent(
+              await heartbeat.list(companyId, undefined, 200, { summary: true, latestFailuresOnly: true }),
+            ).filter((run) => isHeartbeatRunVisibleInMine(run, userId));
             if (runs.length === 0) return [];
             const preloadedRegistries = readPreloadedHeartbeatRunRedactions(runs);
             const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
