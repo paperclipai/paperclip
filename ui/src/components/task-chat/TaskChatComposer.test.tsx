@@ -11,6 +11,7 @@ import {
   instanceExperimentalSettingsSchema,
 } from "@paperclipai/shared";
 import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
+import { restoreToComposer } from "../../lib/composer-restore";
 import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
@@ -712,6 +713,27 @@ beforeEach(() => {
     expect(onAdd).toHaveBeenCalledTimes(2);
     expect(onWorkModeChange).not.toHaveBeenCalled();
     expect(selectedMode()).toBe(chosen);
+  });
+
+  it("keeps waiting messages apart from a draft restored by undo", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-restore" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    typeText("Next");
+    await act(async () => restoreToComposer("held-restore", { text: "Restored", attachments: [] }));
+    expect(localStorage.getItem("held-restore")).toBe("First\n\nSecond\n\nRestored\n\nNext");
+    for (const index of [0, 1]) {
+      settle[index]!();
+      await flushAsync();
+      await flushAsync();
+    }
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    expect(localStorage.getItem("held-restore")).toBe("Restored\n\nNext");
   });
 
   it("leaves the next message in the editor until the one before it is stored", async () => {

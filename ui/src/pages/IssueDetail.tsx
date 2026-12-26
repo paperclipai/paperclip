@@ -2632,8 +2632,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [issueId, issueQueryRef],
   );
   const undoableId = useMemo(
-    () => visibleQueuedCommentQueue ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
-    [commentsForThread, currentUserId, interactions, visibleQueuedCommentQueue],
+    () => visibleQueuedCommentQueue || livePlacements.size ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
+    [commentsForThread, currentUserId, interactions, livePlacements, visibleQueuedCommentQueue],
   );
 
   const storeQueuedCommentQueue = useCallback(

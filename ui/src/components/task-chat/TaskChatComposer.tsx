@@ -762,9 +762,9 @@ export function TaskChatComposer({
       return;
     }
     const body = mergeRestoredText(restored.text, bodyRef.current);
-    setBody(body);
+    changeBody(body);
     setAttachments(withFiles);
-    if (draftKey) saveDraft(draftKey, body);
+    if (draftKey && !pendingDraftRef.current) saveDraft(draftKey, unsentText());
     requestAnimationFrame(() => editorRef.current?.focus());
   };
   useEffect(() => {
