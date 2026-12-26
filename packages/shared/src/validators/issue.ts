@@ -16,6 +16,7 @@ import {
   ISSUE_EXECUTION_STATE_STATUSES,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
+  MINICHAT_CONTEXT_KINDS,
   ISSUE_COMMENT_PRESENTATION_KINDS,
   ISSUE_COMMENT_PRESENTATION_TONES,
   ISSUE_COMMENT_PRESENTATION_DENSITIES,
@@ -1299,6 +1300,35 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+export const minichatContextKindSchema = z.enum(MINICHAT_CONTEXT_KINDS);
+
+export const minichatContextParamSchema = z
+  .object({
+    label: z.string().trim().min(1).max(40),
+    value: z.string().trim().min(1).max(160),
+    mono: z.boolean().optional(),
+  })
+  .strict();
+
+export const minichatPageContextSchema = z
+  .object({
+    kind: minichatContextKindSchema,
+    kindLabel: z.string().trim().min(1).max(40),
+    entityTitle: z.string().trim().min(1).max(160),
+    entityId: z.string().trim().min(1).max(120).optional(),
+    pageUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine(
+        (value) => value.startsWith("/") && !value.startsWith("//") && !/[\r\n]/.test(value),
+        { message: "pageUrl must be a single-line app-relative path starting with /" },
+      ),
+    params: z.array(minichatContextParamSchema).max(8),
+  })
+  .strict();
+
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
@@ -1310,6 +1340,7 @@ export const issueCommentMetadataSchema = z
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
     onboardingWelcomeAgentId: z.uuid().optional(),
+    pageContext: minichatPageContextSchema.optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     sourceRunId: z.string().guid().nullable().optional(),
@@ -1331,10 +1362,16 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
-    path: ["sections"],
-    message: "Comment metadata requires at least one section",
-  });
+  .refine(
+    metadata =>
+      metadata.onboardingWelcomeAgentId !== undefined ||
+      metadata.pageContext !== undefined ||
+      metadata.sections.length > 0,
+    {
+      path: ["sections"],
+      message: "Comment metadata requires at least one section",
+    },
+  );
 
 export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
@@ -1355,6 +1392,7 @@ export const addIssueCommentSchema = z.object({
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
   metadata: issueCommentMetadataSchema.nullable().optional(),
+  pageContext: minichatPageContextSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),
