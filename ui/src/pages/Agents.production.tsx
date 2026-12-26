@@ -12,9 +12,8 @@ import { useDialogActions } from "../context/DialogContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
-import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
+import { AgentStatusBadge } from "../components/StatusBadge";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
-import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -132,7 +131,7 @@ function describeEnvironment(
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
   const detail = isPlatformManagedEnvironment(environment)
-    ? "Managed by Paperclip"
+    ? ""
     : environment.driver === "sandbox"
       ? `${getSandboxProviderLabel(environment, capabilities)} sandbox provider`
       : environment.driver === "local"
@@ -142,7 +141,7 @@ function describeEnvironment(
   return {
     label: environment.name,
     detail,
-    title: `${environment.name} - ${detail}`,
+    title: detail ? `${environment.name} - ${detail}` : environment.name,
   };
 }
 
@@ -376,51 +375,63 @@ export function Agents() {
       </>
     ) : null;
     return (
-      <EntityRow
+      <Link
         key={agent.id}
-        title={agent.name}
-        titleAccessory={<PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} />}
-        // Fixed (truncating) title width at xl so the `meta` group starts at a
-        // constant x on every row — that's what makes the model + timestamp
-        // columns line up vertically. Below xl the meta columns are hidden, so
-        // the title flexes instead: a fixed width there let the shrink-0
-        // trailing actions squeeze the name to zero width on mobile.
-        titleClassName="flex-1"
-        titleTextClassName="whitespace-normal break-words xl:truncate xl:whitespace-nowrap"
-        subtitleClassName="whitespace-normal break-words xl:truncate xl:whitespace-nowrap"
-        subtitle={`${roleLabels[agent.role] ?? agent.role}${agent.title ? ` - ${agent.title}` : ""}`}
         to={agentUrl(agent)}
-        className="agent-roster-identity group py-3"
-        leading={hasInvalidOrgChain ? (
-          <AlertTriangle className={uiStyle("h-3.5 w-3.5 text-amber-500", "h-3.5 w-3.5 text-warning")} aria-label="Invalid reporting chain" />
+        className="agent-roster-identity group flex min-w-0 items-center gap-3 py-2.5 text-left no-underline text-inherit focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        {hasInvalidOrgChain ? (
+          <span className="flex size-10 shrink-0 items-center justify-center">
+            <AlertTriangle className={uiStyle("h-4 w-4 text-amber-500", "h-4 w-4 text-warning")} aria-label="Invalid reporting chain" />
+          </span>
         ) : (
-          <AgentAvatar agent={agent} size={32} />
+          <AgentAvatar agent={agent} size={40} />
         )}
-        secondaryRowClassName={cn("pl-11", !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden")}
-        secondaryRow={(agent.status === "paused" || builtInCluster || showEnvironmentColumn || agent.lastHeartbeatAt) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {builtInCluster}
-            {showEnvironmentColumn && <span className="text-xs text-muted-foreground" title={resolveRenderedEnvironment(agent.id).title}>
-              {resolveRenderedEnvironment(agent.id).label} · {resolveRenderedEnvironment(agent.id).detail}
-            </span>}
-            {agent.lastHeartbeatAt && <span className="text-xs text-muted-foreground" title="Last heartbeat">{relativeTime(agent.lastHeartbeatAt)}</span>}
-          </div>
-        )}
-      />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-foreground">{agent.name}</span>
+            <PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} />
+          </span>
+          <span className="truncate text-xs text-muted-foreground">
+            {agent.title || (roleLabels[agent.role] ?? agent.role)}
+          </span>
+          {builtInCluster && (
+            <span className="mt-1 flex flex-wrap items-center gap-2">
+              {builtInCluster}
+            </span>
+          )}
+        </span>
+      </Link>
     );
   };
 
-  const renderAgentStatus = (agent: Agent) => (
-    <div className="flex items-center gap-3">
-      {liveRunByAgent.has(agent.id) && (
+  const renderAgentStatus = (agent: Agent) => {
+    const liveRun = liveRunByAgent.get(agent.id);
+    if (liveRun) {
+      return (
         <LiveRunIndicator
           agentRef={agentRouteRef(agent)}
-          runId={liveRunByAgent.get(agent.id)!.runId}
-          liveCount={liveRunByAgent.get(agent.id)!.liveCount}
+          runId={liveRun.runId}
+          liveCount={liveRun.liveCount}
         />
-      )}
-      <AgentStatusBadge status={agent.status} />
-    </div>
+      );
+    }
+    return <AgentStatusBadge status={agent.status} />;
+  };
+
+  const renderAgentEnvironment = (agent: Agent) => {
+    const env = resolveRenderedEnvironment(agent.id);
+    return (
+      <span title={env.title}>
+        {env.label === "—" ? env.detail : env.label}
+      </span>
+    );
+  };
+
+  const renderAgentLastRun = (agent: Agent) => (
+    <span title={agent.lastHeartbeatAt ? new Date(agent.lastHeartbeatAt).toLocaleString() : undefined}>
+      {agent.lastHeartbeatAt ? relativeTime(agent.lastHeartbeatAt) : "—"}
+    </span>
   );
 
   return (
@@ -478,7 +489,8 @@ export function Agents() {
       {effectiveView === "list" && agents && agents.length > 0 && (
         <AgentBulkRoster key={selectedCompanyId} companyId={selectedCompanyId}
           agents={agents}
-          visibleAgents={filtered} renderAgent={renderAgentRow} renderStatus={renderAgentStatus} />
+          visibleAgents={filtered} renderAgent={renderAgentRow} renderStatus={renderAgentStatus}
+          renderEnvironment={renderAgentEnvironment} renderLastRun={renderAgentLastRun} />
       )}
 
 
@@ -701,9 +713,11 @@ function AgentMetaColumns({
           <div className="truncate text-xs text-muted-foreground" title={environment.title}>
             {environment.label}
           </div>
-          <div className="truncate text-(length:--text-micro) text-muted-foreground/70">
-            {environment.detail}
-          </div>
+          {environment.detail && (
+            <div className="truncate text-(length:--text-micro) text-muted-foreground/70">
+              {environment.detail}
+            </div>
+          )}
         </div>
       )}
       <span className="w-24 whitespace-nowrap text-right text-xs text-muted-foreground">
