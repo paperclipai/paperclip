@@ -906,6 +906,7 @@ export interface WakeupOptions {
     statuses: string[];
     assigneeAgentId: string;
     statusVersion?: number;
+    withoutDeferredAssignment?: boolean;
     monitorNextCheckAt?: string;
     monitorWakeRequestedAt?: string;
     /** Skip when a wake or run that continues this run already exists. */
