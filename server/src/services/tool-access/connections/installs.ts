@@ -313,10 +313,9 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
       input: PutToolConnectionInstalls,
       actor?: ActorInfo,
       options?: {
-        expectedExistingInstalls?: ReadonlyArray<{
-          targetType: "company" | "agent";
-          targetId: string;
-        }>;
+        expectedExistingInstalls?: ReadonlyArray<
+          Pick<ToolConnectionInstall, "targetType" | "targetId">
+        >;
       },
     ): Promise<ToolConnectionInstallSnapshot> => {
       await actor?.managementContext?.reauthorize();
