@@ -182,13 +182,20 @@ describe("existingBranch issue create/update validation status", () => {
 describe("existingBranch issue mutation route registrations", () => {
   const routes = [
     {
-      source: readFileSync(new URL("../routes/issues.ts", import.meta.url), "utf8"),
-      schemas: [
-        "createIssueSchema",
-        "createChildIssueSchema",
-        "createAcceptedPlanDecompositionSchema",
-        "updateIssueRouteSchema",
-      ],
+      source: readFileSync(new URL("../routes/issue-create-routes.ts", import.meta.url), "utf8"),
+      schemas: ["createIssueSchema"],
+    },
+    {
+      source: readFileSync(new URL("../routes/issue-child-create-routes.ts", import.meta.url), "utf8"),
+      schemas: ["createChildIssueSchema"],
+    },
+    {
+      source: readFileSync(new URL("../routes/issue-accepted-plan-routes.ts", import.meta.url), "utf8"),
+      schemas: ["createAcceptedPlanDecompositionSchema"],
+    },
+    {
+      source: readFileSync(new URL("../routes/issue-update-routes.ts", import.meta.url), "utf8"),
+      schemas: ["updateIssueRouteSchema"],
     },
     {
       source: readFileSync(new URL("../routes/routines.ts", import.meta.url), "utf8"),

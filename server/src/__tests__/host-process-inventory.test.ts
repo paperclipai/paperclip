@@ -9,7 +9,7 @@ const GUARDED: Record<string, number> = {
   "packages/adapter-utils/src/acpx-engine/execute.ts": 3,
   "packages/adapter-utils/src/server-utils.ts": 2,
   "packages/adapters/hermes/src/server/test.ts": 4,
-  "server/src/services/native-runtime/native-session-executor.ts": 4,
+  "server/src/services/native-runtime/native-session-executor.ts": 3,
   "server/src/services/native-runtime/runner-bridge-tools.ts": 1,
   "server/src/services/workspace-runtime.ts": 2,
 };
@@ -58,6 +58,7 @@ const FIXED = [
   "server/src/services/native-runtime/artifact-transfer.ts",
   "server/src/services/native-runtime/native-codex-runner.ts",
   "server/src/services/native-runtime/native-runner-file-handoff.ts",
+  "server/src/services/native-runtime/native-session-authority-plan.ts",
   "server/src/services/native-runtime/native-workspace-owner-stop-proof.ts",
   "server/src/services/native-runtime/off-loop-file-work.ts",
   "server/src/services/native-runtime/remote-runner-recovery-diagnostics.ts",
@@ -87,6 +88,8 @@ const ELSEWHERE = [
   "server/src/services/plugin-loader.ts",
   "server/src/services/plugin-worker-manager.ts",
   "server/src/services/tool-gateway.ts",
+  "server/src/services/tool-gateway-helpers.ts",
+  "server/src/services/tool-gateway-local-stdio.ts",
 ];
 
 const roots = ["server/src", "packages/adapter-utils/src", ...readdirSync(path.join(repository, "packages/adapters")).map((name) => `packages/adapters/${name}/src`)];
