@@ -180,7 +180,7 @@ import {
   isAgentPositivelyLowTrust,
   teamContainsStandardTrustAgents,
 } from "../services/low-trust-privacy.js";
-import { logActivitiesBatch } from "../services/activity-log.js";
+import { logActivitiesBatch, type LogActivityInput } from "../services/activity-log.js";
 import {
   evaluateEffectivePermissions,
   resolveRecordServiceActor,
@@ -18260,6 +18260,90 @@ export function issueRoutes(
       }
 
       let cancelledStatusRunId: string | null = null;
+      if (shouldCancelActiveRunForCancelledStatus) {
+        const queuedRuns = await db
+          .select({
+            id: heartbeatRuns.id,
+            status: heartbeatRuns.status,
+            startedAt: heartbeatRuns.startedAt,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, existing.companyId),
+              eq(heartbeatRuns.status, "queued"),
+              isNull(heartbeatRuns.startedAt),
+              or(
+                eq(heartbeatRuns.issueId, existing.id),
+                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${existing.id}`,
+              ),
+            ),
+          );
+        // Each run needs its own settlement (wakeup, execution lock, next dispatch), as when an
+        // agent is paused. They stop before the active run, whose end would start one of them.
+        // An agent has at most a few waiting runs per issue. The activity rows are written together.
+        const activities: LogActivityInput[] = [];
+        for (const queuedRun of queuedRuns) {
+          if (
+            queuedRun.status !== "queued" ||
+            queuedRun.startedAt != null ||
+            queuedRun.id === interruptedRunId ||
+            queuedRun.id === runToCancelForCancelledStatus?.id
+          ) {
+            continue;
+          }
+          try {
+            const cancelled = await heartbeat.cancelRun(
+              queuedRun.id,
+              "Cancelled because the issue was set to cancelled",
+              {
+                errorCode: "issue_cancelled",
+                eventMessage: "queued run cancelled because the issue was set to cancelled",
+                eventPayload: { issueId: existing.id },
+              },
+            );
+            if (cancelled?.status === "cancelled") {
+              activities.push({
+                companyId: cancelled.companyId,
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                action: "heartbeat.cancelled",
+                entityType: "heartbeat_run",
+                entityId: cancelled.id,
+                issueId: existing.id,
+                details: {
+                  agentId: cancelled.agentId,
+                  source: "issue_status_cancelled",
+                  issueId: existing.id,
+                },
+              });
+            }
+          } catch (err) {
+            logger.warn(
+              { err, issueId: existing.id, runId: queuedRun.id },
+              "failed to cancel queued run for cancelled issue",
+            );
+            activities.push({
+              companyId: existing.companyId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              action: "heartbeat.cancel_failed",
+              entityType: "heartbeat_run",
+              entityId: queuedRun.id,
+              issueId: existing.id,
+              details: { source: "issue_status_cancelled", issueId: existing.id },
+            });
+          }
+        }
+        if (activities.length > 0) await logActivitiesBatch(db, activities);
+      }
+
       if (
         runToCancelForCancelledStatus &&
         runToCancelForCancelledStatus.id !== interruptedRunId
@@ -18274,7 +18358,7 @@ export function issueRoutes(
               eventPayload: { issueId: existing.id },
             },
           );
-          if (cancelled) {
+          if (cancelled?.status === "cancelled") {
             cancelledStatusRunId = cancelled.id;
             await logActivity(db, {
               companyId: cancelled.companyId,

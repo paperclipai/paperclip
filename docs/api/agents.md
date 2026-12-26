@@ -239,6 +239,7 @@ POST /api/agents/{agentId}/resume
 ```
 
 Resumes heartbeats for a paused agent.
+When an agent has `lifecycleState` set to `ready` and `status` set to `error`, this endpoint clears the error state directly without requiring a separate clear-error request.
 
 ## Clear Agent Error
 

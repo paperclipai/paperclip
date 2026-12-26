@@ -488,6 +488,49 @@ describe("agent cross-tenant route authorization", () => {
     }));
   });
 
+  it("clears status=error when resuming a ready agent in error", async () => {
+    const errorAgent = {
+      ...baseAgent,
+      lifecycleState: "ready",
+      status: "error",
+      pauseReason: null,
+      pausedAt: null,
+      errorReason: "HTTP 429: rate limit",
+    };
+    mockAgentService.getById.mockResolvedValue(errorAgent);
+    mockAgentService.clearError.mockResolvedValue({
+      ...errorAgent,
+      status: "idle",
+      errorReason: null,
+    });
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      companyIds: [companyId],
+      source: "local_implicit",
+      isInstanceAdmin: true,
+    });
+
+    const res = await requestApp(app, (baseUrl) =>
+      request(baseUrl).post(`/api/agents/${agentId}/resume`).send({}),
+    );
+
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: agentId, status: "idle", errorReason: null });
+    expect(mockAgentService.clearError).toHaveBeenCalledWith(agentId);
+    expect(mockAgentService.resume).not.toHaveBeenCalled();
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "agent.error_cleared",
+      entityType: "agent",
+      entityId: agentId,
+    }));
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "agent.resumed",
+      entityType: "agent",
+      entityId: agentId,
+    }));
+  });
+
   it("allows a same-company agent with a direct agents:configure grant to resume", async () => {
     mockAccessService.decide.mockResolvedValue({
       allowed: true,
