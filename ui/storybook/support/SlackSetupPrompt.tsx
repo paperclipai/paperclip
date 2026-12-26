@@ -1,4 +1,4 @@
-import { buildSetupPrompt, SetupPrompt } from "./SetupPrompt";
+import { buildSetupPrompt, SetupPrompt } from "@/pages/apps/chat/SetupPrompt";
 
 export const slackSetupPrompt = `Help me completely set up a Slack chat bot in Paperclip. Use your browser or computer-use tools to operate the real Paperclip app, Slack app settings, and Slack workspace in the browser. Complete the work through their normal UI, not a shell script, direct API calls, or a simulated demo. If you cannot operate these interfaces, tell me before starting.
 

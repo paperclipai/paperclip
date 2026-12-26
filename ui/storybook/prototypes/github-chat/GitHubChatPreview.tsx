@@ -1,5 +1,5 @@
 import { GitHubAgentTrustWarning } from "@/components/GitHubAgentTrustWarning";
-import { GitHubSetupPrompt } from "@/pages/apps/chat/GitHubSetupPrompt";
+import { GitHubSetupPrompt } from "../../support/GitHubSetupPrompt";
 import { AccessEditor } from "./AccessEditor";
 import { useState, type ReactNode } from "react";
 import {

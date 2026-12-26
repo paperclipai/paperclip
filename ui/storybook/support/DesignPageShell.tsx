@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
-import { SidebarShell } from "./SidebarShell";
-import { DesignPageAside } from "./DesignPageAside";
-import { useScrollbarWhileScrolling } from "./side-panel";
-import { FlyoutAppearanceProvider } from "./ui/flyout";
+import { SidebarShell } from "@/components/SidebarShell";
+import { DesignPageAside } from "@/components/DesignPageAside";
+import { useScrollbarWhileScrolling } from "@/components/side-panel";
+import { FlyoutAppearanceProvider } from "@/components/ui/flyout";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 export type DesignPageShellProps = {

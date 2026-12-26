@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { activatePreparedFixtures } from "../../support/capability-gaps/api";
-import meta, { Default, GroupedByFolder, ClassicSelection } from "./routines-list-view.stories";
+import meta, { Default, GroupedByFolder } from "./routines-list-view.stories";
 
 async function readStoryFixtures(parameters: Record<string, unknown> = {}) {
   const cleanup = meta.beforeEach?.({ parameters } as never);
@@ -33,7 +33,7 @@ describe("routines-list-view Storybook fixtures", () => {
   });
 
   it("keeps valid folder IDs in folder-enabled stories", async () => {
-    for (const story of [GroupedByFolder, ClassicSelection]) {
+    for (const story of [GroupedByFolder]) {
       const { routines, foldersPayload } = await readStoryFixtures(story.parameters ?? {});
       const folderIds = new Set(foldersPayload.folders.map((folder) => folder.id));
       expect(folderIds).toEqual(new Set(["folder-review", "folder-ops"]));

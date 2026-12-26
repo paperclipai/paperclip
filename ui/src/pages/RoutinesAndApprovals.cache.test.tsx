@@ -6,7 +6,6 @@ import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { Routines } from "./Routines";
-import { Routines as ProductionRoutines } from "./Routines.production";
 import { Approvals } from "./Approvals";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,7 +71,7 @@ function triggerWindowFocus() {
   act(() => { focusManager.setFocused(false); focusManager.setFocused(true); });
 }
 
-describe("Routines (streamlined & production) and Approvals focus & revisit cache", () => {
+describe("Routines and Approvals focus & revisit cache", () => {
   let client: QueryClient;
   let container: HTMLDivElement;
   let root: Root;
@@ -144,62 +143,6 @@ describe("Routines (streamlined & production) and Approvals focus & revisit cach
     await flush();
     expect(mocks.listRoutines).toHaveBeenCalledTimes(6);
     expect(mocks.listFolders).toHaveBeenCalledTimes(3);
-    expect(mocks.listUsers).toHaveBeenCalledTimes(3);
-  });
-
-  it("suppresses focus and fresh revisit refetches on legacy ProductionRoutines while refetching on expiry and invalidation", async () => {
-    mocks.streamlinedUiEnabled = false;
-    const renderRuns = () => (
-      <QueryClientProvider client={client}>
-        <MemoryRouter initialEntries={["/PAP/routines?tab=runs"]}>
-          <Routes><Route path="/PAP/routines" element={<ProductionRoutines />} /></Routes>
-        </MemoryRouter>
-      </QueryClientProvider>
-    );
-
-    await act(async () => { root.render(renderRuns()); });
-    await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssues.mock.calls[0]?.[2]?.signal).toBeInstanceOf(AbortSignal);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(1);
-    expect(mocks.listUsers).toHaveBeenCalledTimes(1);
-    expect(mocks.listUsers.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
-
-    await act(async () => { root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>); });
-    await act(async () => { root.render(renderRuns()); });
-    await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(1);
-    expect(mocks.listUsers).toHaveBeenCalledTimes(1);
-
-    nowMs += 120_000;
-    triggerWindowFocus();
-    await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(1);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(1);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(1);
-    expect(mocks.listUsers).toHaveBeenCalledTimes(1);
-
-    await act(async () => { root.render(<QueryClientProvider client={client}><div /></QueryClientProvider>); });
-    await act(async () => { root.render(renderRuns()); });
-    await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(2);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(2);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(2);
-    expect(mocks.listUsers).toHaveBeenCalledTimes(2);
-
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: queryKeys.routines.list(COMPANY_ID) });
-      await client.invalidateQueries({ queryKey: queryKeys.issues.list(COMPANY_ID) });
-      await client.invalidateQueries({ queryKey: queryKeys.liveRuns(COMPANY_ID) });
-      await client.invalidateQueries({ queryKey: queryKeys.access.companyUserDirectory(COMPANY_ID) });
-    });
-    await flush();
-    expect(mocks.listRoutines).toHaveBeenCalledTimes(3);
-    expect(mocks.listIssues).toHaveBeenCalledTimes(3);
-    expect(mocks.listLiveRuns).toHaveBeenCalledTimes(3);
     expect(mocks.listUsers).toHaveBeenCalledTimes(3);
   });
 

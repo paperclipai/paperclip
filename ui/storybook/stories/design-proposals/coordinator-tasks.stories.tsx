@@ -1,7 +1,7 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
 import { CoordinatorTasks } from "@/pages/CoordinatorTasks";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../support/DesignPageShell";
 import { SidebarAccountMenu } from "@/components/SidebarAccountMenu";
 import { SidebarConnectApps } from "@/components/SidebarConnectApps";
 import { NewIssueDialog } from "@/components/NewIssueDialog";
