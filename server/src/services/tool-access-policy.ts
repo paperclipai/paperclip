@@ -1167,7 +1167,8 @@ function evalConditionalListForPermit(
   for (let i = 0; i < list.length; i += 1) {
     const item = list[i]!;
     if (item.effect === "exclude") {
-      if (evaluatePolicyConditions(item.conditions, ctx).matched) return -1;
+      const evaluation = evaluatePolicyConditions(item.conditions, ctx);
+      if (evaluation.matched && !evaluation.argumentUnknown) return -1;
     } else if (item.effect === "include" && !inc) {
       if (evaluatePolicyConditions(item.conditions, ctx).matched) inc = true;
     }
@@ -1181,7 +1182,10 @@ function evalConditionalListAnyMatch(
 ): boolean {
   if (!list) return false;
   for (let i = 0; i < list.length; i += 1) {
-    if (evaluatePolicyConditions(list[i]!.conditions, ctx).matched) return true;
+    const item = list[i]!;
+    const evaluation = evaluatePolicyConditions(item.conditions, ctx);
+    if (item.effect === "exclude" && evaluation.argumentUnknown) continue;
+    if (evaluation.matched) return true;
   }
   return false;
 }
