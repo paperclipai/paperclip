@@ -218,7 +218,7 @@ import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
-import type { HeartbeatRetryDependencies } from "./retries.js";
+import type { HeartbeatRetryDependencies, createHeartbeatRetries } from "./retries.js";
 import type { HeartbeatRecoveryDependencies, createHeartbeatRecovery } from "./recovery.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./recovery.js";
 import { executeIssuePostCommitActions, type IssuePostCommitAction, type issueService } from "../issues.js";
@@ -687,6 +687,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
   resumeSavedLegacyComments: (companyId: string, queueId: string) => Promise<unknown>;
   formatIssueIdentifierLink: (identifier: string | null, fallback: string) => string;
+  retryScheduledRetryNow?: ReturnType<typeof createHeartbeatRetries>["retryScheduledRetryNow"];
 }
 
 
@@ -918,6 +919,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     getRoutineEnvForExecutionIssue,
     resolveResponsibleUserIdForRunSeed,
     formatIssueIdentifierLink,
+    retryScheduledRetryNow,
     wakeQueue,
     isSameTaskScope,
     runTaskKey,
@@ -4782,6 +4784,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
      * scheduled time. The recheck reads saved evidence only and holds the work
      * again, without provider work, while the same account is still limited.
      */
+    const pullScheduledRetryForwardOnReply = async <Run extends { id: string; status: string; scheduledRetryReason: string | null; issueId?: string | null }>(run: Run | null) => {
+      if (!run || run.status !== "scheduled_retry" || opts.requestedByActorType !== "user" || opts.scheduledRetryRunNow !== true ||
+        !run.issueId || !retryScheduledRetryNow) return run;
+      if (run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON || run.scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) return run;
+      await retryScheduledRetryNow({
+        issueId: run.issueId,
+        actor: { actorType: "user", actorId: opts.requestedByActorId ?? null },
+      }).catch((err: unknown) => logger.warn({ err, runId: run.id }, "failed to pull a scheduled retry forward after a reply"));
+      return run;
+    };
+
     const recheckUsageWaitOnReply = async <Run extends { id: string; status: string; scheduledRetryReason: string | null }>(run: Run | null) => {
       if (run?.status === "scheduled_retry" &&
         (run.scheduledRetryReason === PROVIDER_LIMIT_WAIT_RETRY_REASON || run.scheduledRetryReason === AI_CONNECTION_POOL_WAIT_RETRY_REASON) &&
@@ -4814,7 +4827,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         activeRunExecutions.size === 0,
       );
 
-      return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
+      return pullScheduledRetryForwardOnReply(await recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           if (executionWaitRequestId) {
@@ -6767,7 +6780,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             );
           },
         },
-      ));
+      )));
     }
 
     if (durableRequest) throw new Error("chat_inbound_wakeup_binding_denied");
@@ -6860,7 +6873,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         runId: mergedRun.id,
         finishedAt: new Date(),
       });
-      return recheckUsageWaitOnReply(mergedRun);
+      return pullScheduledRetryForwardOnReply(await recheckUsageWaitOnReply(mergedRun));
     }
 
     const queuedRunId = randomUUID();

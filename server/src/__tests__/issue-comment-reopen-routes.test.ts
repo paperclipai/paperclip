@@ -1003,6 +1003,46 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it.each([
+    { label: "a board user who may change the task", denyMutate: false, runNow: true },
+    { label: "a viewer who may only comment", denyMutate: true, runNow: false },
+  ])("lets a person's POST comment start a scheduled retry only with issue:mutate: $label", async ({ denyMutate, runNow }) => {
+    const issue = makeIssue("done");
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockImplementation(
+      async (_id: string, patch: Record<string, unknown>) =>
+        makeIssueUpdateReceipt(issue, patch),
+    );
+    mockAccessService.decide.mockImplementation(
+      async (input: { action?: string }) => ({
+        allowed: !(denyMutate && input.action === "issue:mutate"),
+        action: input.action,
+        reason: "allow_explicit_grant",
+        explanation: "Test decision.",
+      }),
+    );
+
+    const res = await request(await installActor(createApp(), {
+      type: "board",
+      userId: "person-1",
+      companyIds: ["company-1"],
+      source: "session",
+      isInstanceAdmin: false,
+    }))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "Any news?" });
+
+    expect(res.status).toBe(201);
+    await waitForWakeup(() =>
+      expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+        "22222222-2222-4222-8222-222222222222",
+        expect.objectContaining({ reason: "issue_reopened_via_comment", requestedByActorType: "user" }),
+      ),
+    );
+    const options = mockHeartbeatService.wakeup.mock.calls[0]![1] as Record<string, unknown>;
+    expect(options.scheduledRetryRunNow === true).toBe(runNow);
+  });
+
   it("allows default-open non-assignee POST comments on closed issues without reopening", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));
     mockIssueService.addComment.mockResolvedValue({
