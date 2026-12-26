@@ -34,6 +34,7 @@ import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspace
 import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
+import { taskCollectionPreferencesStorageKey } from "../lib/task-collection-preferences";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
@@ -234,7 +235,17 @@ function useProjectCollectionSupport(companyId: string) {
 }
 
 function readSavedBoardViewMode(viewStateKey: string, companyId: string): boolean {
-  try { const raw = localStorage.getItem(`${viewStateKey}:${companyId}`); return raw ? (JSON.parse(raw) as { viewMode?: string }).viewMode === "board" : false; } catch { return false; }
+  try {
+    const v1Raw = localStorage.getItem(taskCollectionPreferencesStorageKey({ companyId, collectionKey: viewStateKey }));
+    if (v1Raw) {
+      const parsed = JSON.parse(v1Raw) as { viewState?: { viewMode?: string } };
+      if (parsed?.viewState?.viewMode) return parsed.viewState.viewMode === "board";
+    }
+    const raw = localStorage.getItem(`${viewStateKey}:${companyId}`);
+    return raw ? (JSON.parse(raw) as { viewMode?: string }).viewMode === "board" : false;
+  } catch {
+    return false;
+  }
 }
 
 function useProjectBoardSearchScope(viewStateKey: string, companyId: string, issues: Issue[] | undefined) {
