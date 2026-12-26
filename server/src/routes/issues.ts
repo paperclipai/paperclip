@@ -109,6 +109,7 @@ import { reconstructWorkspaceSchema } from "@paperclipai/shared";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { deliverConversationComments, heldConversationComments, isConversation } from "../services/agent-conversations.js";
 import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
+import { lockAgentMcpMutation } from "../services/public-mcp/agent-mutation-fence.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
@@ -4304,7 +4305,7 @@ export function issueRoutes(
   ) {
     if (req.actor.type !== "agent") return true;
     if (
-      kind !== "interaction_resolution" && isDirectMcpAgent(req) && req.actor.authorizingUserId &&
+      kind !== "interaction_resolution" && isDirectMcpAgent(req) && req.actor.authorizingUserId && req.actor.mcpMutationReceiptId &&
       !req.actor.runId && !req.actor.keyId && !req.actor.keyScope
     ) return true;
     if (!req.actor.agentId || !req.actor.runId)
@@ -8339,6 +8340,7 @@ export function issueRoutes(
     generation: number | null;
   } | null> {
     const actor = getActorInfo(req);
+    if (options.deferForOtherTask && isDirectMcpAgent(req)) return { outcome: "deferred", generation: null };
     if (options.deferForOtherTask && req.actor.type === "agent" && req.actor.runId) {
       const run = await heartbeat.getRun(req.actor.runId);
       if (run?.status === "running" && run.companyId === issue.companyId && run.agentId === req.actor.agentId
@@ -14686,6 +14688,12 @@ export function issueRoutes(
         },
       };
       const createAcceptedIssue = (data: typeof createInput) => {
+        if (isDirectMcpAgent(req)) {
+          return db.transaction(async tx => {
+            await lockAgentMcpMutation(tx, companyId, req.actor, "create_task");
+            return svc.create(companyId, data, tx);
+          });
+        }
         if (!subscription && (actor.actorType !== "user" || isOnboardingFirstTask || !data.assigneeAgentId || ["backlog", "done", "cancelled"].includes(data.status ?? ""))) {
           return svc.create(companyId, data);
         }
@@ -17807,6 +17815,7 @@ export function issueRoutes(
                 lockedPatch: Partial<typeof issueRows.$inferInsert>,
               ) => {
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
+                await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }
@@ -22815,10 +22824,11 @@ export function issueRoutes(
             },
             {
               ...commentOptions,
-              ...(lowTrustAgentComment
+              ...(lowTrustAgentComment || isDirectMcpAgent(req)
                 ? {
                     beforeLockedWrite: async (tx: Db) => {
-                      await assertLowTrustTaskWriteAllowed(tx, currentIssue.companyId, currentIssue, req.actor);
+                      await lockAgentMcpMutation(tx, currentIssue.companyId, req.actor, "comment_task");
+                      if (lowTrustAgentComment) await assertLowTrustTaskWriteAllowed(tx, currentIssue.companyId, currentIssue, req.actor);
                     },
                   }
                 : {}),

@@ -6,13 +6,12 @@ import { CROSS_ISSUE_INFLUENCE_LIMIT } from "../../services/cross-issue-influenc
 import { budgetService, budgetServiceInTransaction } from "../../services/budgets.js";
 import { logger } from "../../middleware/logger.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
-import { withSingleAdvisoryLock } from "../../services/session-advisory-lock.js";
 import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
 import { grokRoutineService } from "../../services/grok-bot/routine.js";
 import { McpApiError, McpCapabilityError, object, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { executeMcpMutation } from "../../services/public-mcp/mutation-receipts.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
-import { directWriteLockKey, externalOverlapSubqueriesSql, extractSingleSqlRow, withExternalAdmissionGuard } from "./admission.js";
+import { externalOverlapSubqueriesSql, extractSingleSqlRow, withExternalAdmissionGuard } from "./admission.js";
 import { grokDirectReads, readTaskCore } from "./grok-direct-reads.js";
 import { grokDirectWrites } from "./grok-direct-writes.js";
 
@@ -87,17 +86,13 @@ async function admitWrite(
   publications.forEach(publishActivity);
 }
 
-async function withDirectWrite<T>(db: Db, { companyId, agentId }: Connection, dispatch: () => Promise<T>) {
-  try {
-    return await withSingleAdvisoryLock(db, directWriteLockKey(companyId, agentId), {}, dispatch);
-  } finally {
-    await db.transaction(async tx => {
-      const [queued] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued"),
-      )).limit(1);
-      if (queued) await notifyQueuedRunDispatch(tx, { companyId, agentId });
-    }).catch(err => logger.warn({ err, companyId, agentId }, "Failed to signal queued work after direct task change"));
-  }
+async function resumeQueuedWork(db: Db, { companyId, agentId }: Connection) {
+  await db.transaction(async tx => {
+    const [queued] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "queued"),
+    )).limit(1);
+    if (queued) await notifyQueuedRunDispatch(tx, { companyId, agentId });
+  }).catch(err => logger.warn({ err, companyId, agentId }, "Failed to signal queued work after direct task change"));
 }
 
 export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) {
@@ -127,16 +122,19 @@ export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) 
         eq(grokBotRoutines.companyId, companyId), eq(grokBotRoutines.bindingId, binding.id),
         eq(grokBotRoutines.bindingGeneration, binding.generation),
       ));
-      const run = () => tool.run(bound, args, api, origin());
+      let reserved = false;
+      const write = async (receiptId: string) => {
+        reserved = true;
+        await admitWrite(db, bound, binding, tool.name, args.requestId);
+        const actor = { ...bound.actor, mcpMutationReceiptId: receiptId };
+        return tool.run({ ...bound, actor }, args, api, origin());
+      };
       const result = tool.write
-        ? await executeMcpMutation(db, bound, tool.name, args, () => withDirectWrite(db, binding, async () => {
-          await admitWrite(db, bound, binding, tool.name, args.requestId);
-          return run();
-        }), async saved => {
+        ? await executeMcpMutation(db, bound, tool.name, args, write, async saved => {
           const id = z.uuid().parse(object(saved.task).id ?? object(saved.comment).issueId);
           await readTaskCore(bound, id, api);
-        }, admitNew)
-        : await run();
+        }, admitNew).finally(() => reserved ? resumeQueuedWork(db, binding) : undefined)
+        : await tool.run(bound, args, api, origin());
       if (result.outcome === "unknown" || result.outcome === "rejected") return result;
       const current = await authorizeExternalBotBinding(db, bound, { provider: "grok_bot" });
       if (current.id !== binding.id || current.generation !== binding.generation || current.operatorId !== operatorId) {

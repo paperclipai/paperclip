@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, createDb,
-  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues,
+  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues, mcpMutationReceipts,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -156,15 +156,28 @@ describe("direct Grok agent MCP through the task routes", () => {
     return { ...f, bindingGeneration: null };
   }
 
-  async function offerManagedWork(f: Awaited<ReturnType<typeof fixture>>) {
+  async function queueManagedRun(f: { companyId: string; agentId: string }) {
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system" }).returning();
+    return run!;
+  }
+
+  function guardedAdmissionChecks(run: Awaited<ReturnType<typeof queueManagedRun>>) {
+    const { companyId, agentId } = run;
+    return [
+      () => db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId, () => assertNoExternalOverlap(tx, companyId, agentId))),
+      () => db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId, () => assertNoExternalOverlapAndRunSlotFree(tx, run))),
+    ];
+  }
+
+  async function offerManagedWork(f: Awaited<ReturnType<typeof fixture>>) {
+    const run = await queueManagedRun(f);
     const [offer] = await db.insert(dotRunnerAssignments).values({
       companyId: f.companyId, agentId: f.agentId, bindingId: f.bindingId, bindingGeneration: f.bindingGeneration!,
-      runId: run!.id, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+      runId: run.id, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
       catalogDigest: "test", status: "offered", projection: {},
       acceptBy: new Date(Date.now() + 5 * 60_000), expiresAt: new Date(Date.now() + 10 * 60_000),
     }).returning();
-    return { run: run!, offer: offer! };
+    return { run, offer: offer! };
   }
 
   function rpc(app: ReturnType<typeof makeApp>, token: string, method: string, params = {}, path = "/mcp/runner") {
@@ -296,11 +309,9 @@ describe("direct Grok agent MCP through the task routes", () => {
     ]);
   });
 
-  it("keeps managed admission fenced while a direct request has been admitted and its task write is pending", async () => {
+  it("keeps managed admission fenced while a durable direct write reservation is pending", async () => {
     const f = await fixture();
-    const [run] = await db.insert(heartbeatRuns).values({
-      companyId: f.companyId, agentId: f.agentId, status: "queued", invocationSource: "assignment", triggerDetail: "system",
-    }).returning();
+    const run = await queueManagedRun(f);
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const dispatched = Promise.withResolvers<void>();
@@ -316,10 +327,7 @@ describe("direct Grok agent MCP through the task routes", () => {
       }
       return dispatch(principal, method, path, body);
     });
-    const admission = [
-      () => db.transaction(tx => withExternalAdmissionGuard(tx, f.companyId, f.agentId, () => assertNoExternalOverlap(tx, f.companyId, f.agentId))),
-      () => db.transaction(tx => withExternalAdmissionGuard(tx, f.companyId, f.agentId, () => assertNoExternalOverlapAndRunSlotFree(tx, run!))),
-    ];
+    const admission = guardedAdmissionChecks(run);
     for (const check of admission) await expect(check()).resolves.toBeUndefined();
     const queuedSignals = new Set<string>();
     const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
@@ -329,10 +337,13 @@ describe("direct Grok agent MCP through the task routes", () => {
       const signal = JSON.stringify({ companyId: f.companyId });
       await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: f.companyId, agentId: f.agentId }));
       expect(queuedSignals.has(signal)).toBe(true);
-      const write = direct(app, f.token, "paperclip_grok_create_task", { title: "Finish before managed admission", requestId: randomUUID() });
+      const input = { title: "Finish before managed admission", requestId: randomUUID() };
+      const scope = and(eq(mcpMutationReceipts.companyId, f.companyId), eq(mcpMutationReceipts.requestId, input.requestId));
+      const write = direct(app, f.token, "paperclip_grok_create_task", input);
       const earlyResult = write.then(() => { throw new Error("Write finished before reaching the dispatch barrier"); });
       try {
         await Promise.race([entered.promise, earlyResult]);
+        expect(await db.select().from(mcpMutationReceipts).where(scope)).toMatchObject([{ grantId: f.principal.grant.id, status: "reserved" }]);
         expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
         for (const check of admission) await expect(check()).rejects.toMatchObject({ status: 409 });
         release.resolve();
@@ -351,6 +362,59 @@ describe("direct Grok agent MCP through the task routes", () => {
     expect(await db.select({ title: issues.title }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([
       { title: "Finish before managed admission" },
     ]);
+  });
+
+  it("rejects a delayed direct write after its durable reservation expires", async () => {
+    const f = await fixture();
+    const admission = guardedAdmissionChecks(await queueManagedRun(f));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const app = makeApp(dispatch => async (principal, method, path, body) => {
+      if (method === "POST" && path === `/companies/${f.companyId}/issues`) {
+        entered.resolve();
+        await release.promise;
+      }
+      return dispatch(principal, method, path, body);
+    });
+    const input = { title: "Expired direct task", requestId: randomUUID() };
+    const write = send(app, f.token, "paperclip_grok_create_task", input).then(response => response);
+    try {
+      await Promise.race([entered.promise, write.then(() => { throw new Error("Write finished before reaching the dispatch barrier"); })]);
+      for (const check of admission) await expect(check()).rejects.toMatchObject({ status: 409 });
+      const [aged] = await db.update(mcpMutationReceipts).set({ createdAt: sql`statement_timestamp() - interval '1 hour'` }).where(and(
+        eq(mcpMutationReceipts.companyId, f.companyId), eq(mcpMutationReceipts.grantId, f.principal.grant.id),
+        eq(mcpMutationReceipts.requestId, input.requestId),
+      )).returning({ status: mcpMutationReceipts.status });
+      expect(aged).toEqual({ status: "reserved" });
+      for (const check of admission) await expect(check()).resolves.toBeUndefined();
+    } finally {
+      release.resolve();
+      await write;
+    }
+    const response = await write;
+    expect(response.status).toBe(200);
+    expect(response.body.result.isError).toBe(true);
+    expect(["rejected", "unknown"]).toContain(response.body.result.structuredContent?.outcome);
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
+  });
+
+  it("keeps managed admissions fenced by an aged reservation locked by a task transaction", async () => {
+    const f = await fixture();
+    const [reservation] = await db.insert(mcpMutationReceipts).values({
+      companyId: f.companyId, userId: f.userId, grantId: f.principal.grant.id,
+      operation: `paperclip_grok_create_task:${f.agentId}`, requestId: randomUUID(),
+      argumentsHash: "test", createdAt: sql`statement_timestamp() - interval '1 hour'`,
+    }).returning({ id: mcpMutationReceipts.id });
+    const admission = guardedAdmissionChecks(await queueManagedRun(f));
+    for (const check of admission) await expect(check()).resolves.toBeUndefined();
+    await db.transaction(async tx => {
+      const held = await tx.select({ id: mcpMutationReceipts.id }).from(mcpMutationReceipts).where(and(
+        eq(mcpMutationReceipts.companyId, f.companyId), eq(mcpMutationReceipts.id, reservation!.id),
+      )).for("update");
+      expect(held).toEqual([reservation]);
+      for (const check of admission) await expect(check()).rejects.toMatchObject({ status: 409 });
+    });
+    for (const check of admission) await expect(check()).resolves.toBeUndefined();
   });
 
   it("returns an authorized saved result during a managed assignment and denies a fresh write or a private receipt", async () => {

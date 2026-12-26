@@ -89,6 +89,12 @@ personal chat threads through these tools.
 A lookup creates no task or run. A direct write uses the regular task API.
 Paperclip admits up to 20 new direct task changes per agent in a rolling minute.
 A repeated request with the same ID and arguments reads the original receipt.
+This also works when the change itself started an assignment, provided the
+connection and task access are still valid. While a write is pending, managed
+work for the same agent waits. An abandoned reservation stops blocking work
+after five minutes. A transaction already writing the task keeps its reservation
+until it commits or rolls back. A delayed request cannot start a write after
+the reservation expires.
 Assigning a task or leaving feedback can wake its assignee through normal
 scheduling. Use the task UUID for comments and edits. Review decisions,
 approvals and active execution remain protected. Each change needs its own

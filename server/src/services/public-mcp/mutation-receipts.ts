@@ -8,7 +8,7 @@ export async function executeMcpMutation(
   principal: McpPrincipal,
   name: string,
   args: Record<string, unknown>,
-  execute: () => Promise<Record<string, unknown>>,
+  execute: (receiptId: string) => Promise<Record<string, unknown>>,
   authorizeReplay?: (result: Record<string, unknown>) => Promise<void>,
   admitNew?: (db: Db) => Promise<void>,
 ): Promise<Record<string, unknown>> {
@@ -46,7 +46,7 @@ export async function executeMcpMutation(
   }
   const reserved = and(eq(receipts.companyId, companyId), eq(receipts.id, receipt.id));
   try {
-    const result = await execute();
+    const result = await execute(receipt.id);
     await db.update(receipts).set({ status: "completed", result }).where(reserved);
     return result;
   } catch (error) {

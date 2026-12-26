@@ -1,7 +1,8 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, issues, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
+import { agents, heartbeatRuns, issues, dotAgentBindings, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden } from "../../errors.js";
+import { agentMutationInFlightSql } from "../../services/public-mcp/agent-mutation-fence.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 export type ExternalAdmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Acquire only after the queue's issue/wake/run locks. Generation/stop operations acquire this guard before binding locks. */
@@ -17,13 +18,13 @@ export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTran
   if(locked?.issueId!==run.issueId)throw conflict("Native run task changed during admission.");
   return withExternalAdmissionGuard(tx,companyId,agentId,action);
 }
-export function directWriteLockKey(companyId: string, agentId: string) {
-  return `paperclip:external-direct-write:${companyId}:${agentId}`;
-}
-
 export function externalOverlapSubqueriesSql(companyId: string, agentId: string, mode: "managed" | "direct" = "managed") {
   const directWrite = mode === "direct" ? sql`false`
-    : sql`not pg_try_advisory_xact_lock_shared(hashtextextended(${directWriteLockKey(companyId, agentId)}, 0))`;
+    : sql`case when exists (
+        select 1 from ${dotAgentBindings}
+        where ${dotAgentBindings.companyId} = ${companyId} and ${dotAgentBindings.agentId} = ${agentId}
+          and ${dotAgentBindings.providerKind} = 'grok_bot'
+      ) then ${agentMutationInFlightSql(companyId, agentId)} else false end`;
   return sql`
     ${directWrite} AS "hasDirectWrite",
     EXISTS (

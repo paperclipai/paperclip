@@ -3321,10 +3321,11 @@ describe("issue comment reopen routes", () => {
   });
 
   it.each([
-    { source: "agent_key", runId: "run-review-1", authorizingUserId: undefined, status: 201 },
-    { source: "mcp_oauth", runId: undefined, authorizingUserId: "local-board", status: 201 },
-    { source: "mcp_oauth", runId: undefined, authorizingUserId: undefined, status: 403 },
-  ] as const)("checks $source with authorizer $authorizingUserId for review comments", async ({ source, runId, authorizingUserId, status }) => {
+    { label: "run reviewer", source: "agent_key", runId: "run-review-1", authorizingUserId: undefined, mcpMutationReceiptId: undefined, status: 201 },
+    { label: "direct MCP feedback", source: "mcp_oauth", runId: undefined, authorizingUserId: "local-board", mcpMutationReceiptId: "99999999-9999-4999-8999-999999999999", status: 201 },
+    { label: "missing MCP authorizer", source: "mcp_oauth", runId: undefined, authorizingUserId: undefined, mcpMutationReceiptId: "99999999-9999-4999-8999-999999999999", status: 403 },
+    { label: "missing MCP receipt", source: "mcp_oauth", runId: undefined, authorizingUserId: "local-board", mcpMutationReceiptId: undefined, status: 403 },
+  ] as const)("checks $label for review comments", async ({ source, runId, authorizingUserId, mcpMutationReceiptId, status }) => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;
     const issue = createReviewIssue(policy, reviewerAgentId);
@@ -3360,6 +3361,7 @@ describe("issue comment reopen routes", () => {
         source,
         runId,
         authorizingUserId,
+        mcpMutationReceiptId,
       }),
     )
       .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
@@ -3377,6 +3379,8 @@ describe("issue comment reopen routes", () => {
       body: reviewBody,
     });
     if (source === "mcp_oauth") {
+      expect(mockIssueService.addComment).toHaveBeenCalledWith(issue.id, reviewBody, expect.anything(),
+        expect.objectContaining({ beforeLockedWrite: expect.any(Function) }), expect.anything());
       expect(mockIssueService.update).not.toHaveBeenCalled();
       return;
     }
