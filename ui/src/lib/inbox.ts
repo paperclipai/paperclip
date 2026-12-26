@@ -1096,6 +1096,112 @@ export function buildInboxNesting(items: InboxWorkItem[]): {
   return { displayItems, childrenByIssueId };
 }
 
+function groupInboxWorkItemsWithNesting(
+  items: InboxWorkItem[],
+  groupBy: InboxWorkItemGroupBy,
+  workspaceGrouping: InboxWorkspaceGroupingOptions,
+): InboxWorkItemGroup[] {
+  const issueItemsById = new Map<string, InboxWorkItem & { kind: "issue" }>();
+  for (const item of items) {
+    if (item.kind === "issue") issueItemsById.set(item.issue.id, item);
+  }
+
+  const rootIdByIssueId = new Map<string, string | null>();
+  const resolveRootId = (issueId: string, visiting: Set<string>): string | null => {
+    if (rootIdByIssueId.has(issueId)) return rootIdByIssueId.get(issueId) ?? null;
+    const item = issueItemsById.get(issueId);
+    if (!item) return null;
+    const parentId = item.issue.parentId;
+    if (!parentId || !issueItemsById.has(parentId)) {
+      rootIdByIssueId.set(issueId, issueId);
+      return issueId;
+    }
+    if (visiting.has(issueId)) return null;
+    visiting.add(issueId);
+    const rootId = resolveRootId(parentId, visiting);
+    visiting.delete(issueId);
+    rootIdByIssueId.set(issueId, rootId);
+    return rootId;
+  };
+
+  for (const issueId of issueItemsById.keys()) {
+    resolveRootId(issueId, new Set());
+  }
+
+  const rootItems: InboxWorkItem[] = [];
+  const unrootedItems: InboxWorkItem[] = [];
+  const descendantItemsByRootId = new Map<string, InboxWorkItem[]>();
+  for (const item of items) {
+    if (item.kind !== "issue") {
+      rootItems.push(item);
+      continue;
+    }
+    const rootId = rootIdByIssueId.get(item.issue.id) ?? null;
+    if (rootId === null) {
+      unrootedItems.push(item);
+    } else if (rootId === item.issue.id) {
+      rootItems.push(item);
+    } else {
+      const existing = descendantItemsByRootId.get(rootId) ?? [];
+      existing.push(item);
+      descendantItemsByRootId.set(rootId, existing);
+    }
+  }
+
+  const mergedGroups = new Map<string, {
+    key: string;
+    label: string | null;
+    items: InboxWorkItem[];
+    latestTimestamp: number;
+  }>();
+  const mergeGroup = (group: InboxWorkItemGroup, extraItems: InboxWorkItem[]) => {
+    const groupItems = [...group.items, ...extraItems];
+    const latestTimestamp = groupItems.reduce(
+      (latest, item) => Math.max(latest, item.timestamp),
+      Number.NEGATIVE_INFINITY,
+    );
+    const existing = mergedGroups.get(group.key);
+    if (existing) {
+      existing.items.push(...groupItems);
+      existing.latestTimestamp = Math.max(existing.latestTimestamp, latestTimestamp);
+      return;
+    }
+    mergedGroups.set(group.key, {
+      key: group.key,
+      label: group.label,
+      items: groupItems,
+      latestTimestamp,
+    });
+  };
+
+  for (const group of groupInboxWorkItems(rootItems, groupBy, workspaceGrouping)) {
+    const descendantItems = group.items.flatMap((item) => (
+      item.kind === "issue" ? descendantItemsByRootId.get(item.issue.id) ?? [] : []
+    ));
+    mergeGroup(group, descendantItems);
+  }
+  for (const group of groupInboxWorkItems(unrootedItems, groupBy, workspaceGrouping)) {
+    mergeGroup(group, []);
+  }
+
+  return [...mergedGroups.values()]
+    .sort((a, b) => {
+      if (groupBy === "type") {
+        const aIndex = inboxWorkItemKindOrder.indexOf(a.key as InboxWorkItem["kind"]);
+        const bIndex = inboxWorkItemKindOrder.indexOf(b.key as InboxWorkItem["kind"]);
+        if (aIndex !== bIndex) return aIndex - bIndex;
+      }
+      const timestampDiff = b.latestTimestamp - a.latestTimestamp;
+      if (timestampDiff !== 0) return timestampDiff;
+      return (a.label ?? "").localeCompare(b.label ?? "");
+    })
+    .map(({ key, label, items: groupItems }) => ({
+      key,
+      label,
+      items: groupItems,
+    }));
+}
+
 export function buildGroupedInboxSections(
   items: InboxWorkItem[],
   groupBy: InboxWorkItemGroupBy,
@@ -1109,7 +1215,11 @@ export function buildGroupedInboxSections(
     return [];
   }
 
-  return groupInboxWorkItems(items, groupBy, workspaceGrouping).map((group) => {
+  const groups = nestingEnabled
+    ? groupInboxWorkItemsWithNesting(items, groupBy, workspaceGrouping)
+    : groupInboxWorkItems(items, groupBy, workspaceGrouping);
+
+  return groups.map((group) => {
     const nestedGroup = nestingEnabled && group.items.some((item) => item.kind === "issue")
       ? buildInboxNesting(group.items)
       : { displayItems: group.items, childrenByIssueId: new Map<string, Issue[]>() };
