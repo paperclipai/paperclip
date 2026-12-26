@@ -2454,7 +2454,7 @@ class OpenCodeHarnessSession implements HarnessSession {
           this.#recordChildMessageOwnership(messageId, sessionId, childTurnId);
         }
         if (role === "assistant" && childTurnId) {
-          this.#recordAssistantUsage(info, messageId, childTurnId);
+          this.#recordAssistantUsage(info, messageId, childTurnId, true);
         }
         return;
       }
@@ -2502,7 +2502,7 @@ class OpenCodeHarnessSession implements HarnessSession {
             this.#emitAssistantPart(part, owningTurnId);
       }
       if (role === "assistant") {
-        this.#recordAssistantUsage(info, messageId, owningTurnId);
+        this.#recordAssistantUsage(info, messageId, owningTurnId, isChildSession);
       }
       if (isCompactionSummary) {
         const compactionId =
@@ -2846,6 +2846,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     info: Record<string, unknown>,
     messageId: string,
     owningTurnId: string,
+    isChildSession = false,
   ): void {
     const tokens = record(info.tokens);
     if (Object.keys(tokens).length === 0 && typeof info.cost !== "number") {
@@ -2868,7 +2869,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       nonNegativeInteger(cache.read) +
       nonNegativeInteger(cache.write);
     const contextUsage =
-      this.#runtime.contextWindowTokens !== null && usedContextTokens > 0
+      !isChildSession && this.#runtime.contextWindowTokens !== null && usedContextTokens > 0
         ? {
             usedTokens: usedContextTokens,
             windowTokens: this.#runtime.contextWindowTokens,

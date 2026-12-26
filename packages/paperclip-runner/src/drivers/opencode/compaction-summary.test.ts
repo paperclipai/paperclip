@@ -642,6 +642,29 @@ it("emits usage.context occupancy from OpenCode message tokens and configured co
   const { events } = await runControlledOpenCodeTurn(
     ({ emit, sessionID }) => {
       emit({
+        type: "session.created",
+        properties: {
+          info: {
+            id: `${sessionID}-child`,
+            parentID: sessionID,
+          },
+        },
+      });
+      emit({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg-ctx-child-1",
+            sessionID: `${sessionID}-child`,
+            role: "assistant",
+            finish: "stop",
+            time: { created: 1, completed: 2 },
+            tokens: { input: 4_000, output: 200, cache: { read: 1_000, write: 0 } },
+            cost: 0.002,
+          },
+        },
+      });
+      emit({
         type: "message.updated",
         properties: {
           info: {
@@ -679,10 +702,14 @@ it("emits usage.context occupancy from OpenCode message tokens and configured co
       },
     },
   );
-  const usageEvent = events.find(
+  const usageEvents = events.filter(
     (event) => event.eventType === "item.completed" && event.payload.kind === "usage",
   );
-  expect(usageEvent?.payload.usage).toMatchObject({
+  const childUsage = usageEvents.find((event) => event.payload.usageMessageId === "msg-ctx-child-1");
+  expect(childUsage?.payload.usage).toMatchObject({ input: 4_000, output: 200 });
+  expect((childUsage?.payload.usage as Record<string, unknown> | undefined)?.context).toBeUndefined();
+  const mainUsage = usageEvents.find((event) => event.payload.usageMessageId === "msg-ctx-1");
+  expect(mainUsage?.payload.usage).toMatchObject({
     context: {
       usedTokens: 20_532 + 36_352 + 128,
       windowTokens: 1_048_576,

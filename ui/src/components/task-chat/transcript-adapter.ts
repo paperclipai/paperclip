@@ -1382,7 +1382,7 @@ export function settledCompactionMarkers(
     if (entry.kind !== "provider_activity" || entry.eventType !== "context.compacted") return;
     markers.push(contextCompactedMarker(entry, `${runId}:compaction:${String(entry.payload.compactionId ?? "")}:${index}`));
   });
-  return collapseConsecutiveCompactionMarkers(markers);
+  return markers;
 }
 
 /**
@@ -2561,7 +2561,7 @@ export function assembleThreadItems(
     if (following) out.push(...following);
   }
   while (next < unanchored.length) out.push(unanchored[next++].turn);
-  return out;
+  return collapseConsecutiveCompactionMarkers(out);
 }
 
 /** Stable id of the description-as-first-bubble item (PAP-375). */
