@@ -9,6 +9,7 @@ import {
 import {
   directHumanCommentCondition,
   humanCreatedIssueCondition,
+  pendingUserRequestAddresseeCondition,
   pendingUserRequestCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
@@ -195,7 +196,7 @@ function buildIssueNavigationStateSql(
           where ${issueThreadInteractions.companyId} = ${companyId}
             and ${issueThreadInteractions.issueId} = pr.id
             and ${issueThreadInteractions.status} = 'pending'
-            and ${issueThreadInteractions.addresseeUserId} = ${userId}
+            and ${pendingUserRequestAddresseeCondition(userId)}
             and ${issueThreadInteractions.addresseeAgentId} is null
             and ${issueThreadInteractions.createdAt} > pr.last_read_at
         )
