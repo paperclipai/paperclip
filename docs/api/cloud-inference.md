@@ -140,7 +140,9 @@ resumes the latest blocked run.
 POST /api/companies/{companyId}/cloud-inference/telemetry
 ```
 
-Records Cloud-only PostHog funnel events (no-op on self-hosted instances).
+Emits vendor-neutral server telemetry plugin events for starter inference
+onboarding exposure and connect-provider modal impressions (no-op when no server
+telemetry plugin is installed).
 
 ### Request Body
 
