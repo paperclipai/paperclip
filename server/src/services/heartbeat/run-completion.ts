@@ -65,7 +65,7 @@ import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
-import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
+import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode, isSpawnLikeFailureMessage, isSpawnTargetNotFoundInPathMessage } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
 import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
@@ -240,7 +240,7 @@ export interface HeartbeatRunCompletionDependencies extends Pick<RunState,
     "finalizeIssueCommentPolicy" | "handleIssueReviewPathDisposition" | "handleRunLivenessContinuation" |
     "handleSuccessfulRunHandoff" | "updateRuntimeState">,
   Pick<ReturnType<typeof createHeartbeatRetries>,
-    "scheduleBoundedRetryForRun" | "scheduleInteractionContinuationInfrastructureRetryIfEligible" | "timerClaimWasFirstHeartbeat">,
+    "scheduleBoundedRetryForRun" | "scheduleInteractionContinuationInfrastructureRetryIfEligible" | "scheduleTransientSpawnLikeFailureRetryIfEligible" | "timerClaimWasFirstHeartbeat">,
   Pick<ReturnType<typeof createHeartbeatRunControl>, "releaseIssueExecutionAndPromote">,
   Pick<HeartbeatRetryDependencies, "finalizeAgentStatus">,
   Pick<ReturnType<typeof createHeartbeatQueue>, "enqueueWakeup"> {
@@ -665,6 +665,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     updateRuntimeState,
     scheduleBoundedRetryForRun,
     scheduleInteractionContinuationInfrastructureRetryIfEligible,
+    scheduleTransientSpawnLikeFailureRetryIfEligible,
     timerClaimWasFirstHeartbeat,
     releaseIssueExecutionAndPromote,
     finalizeAgentStatus,
@@ -1335,10 +1336,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         outcome === "failed" &&
         !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
       ) {
-        const retry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+        let retry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
           livenessRun,
           agent,
         );
+        if (retry === null) {
+          // The adapter can return a failed result instead of throwing (the
+          // `process` adapter does this when its command cannot start), so
+          // this ordinary-completion path needs the same spawn-like fallback
+          // as the thrown-error paths in failRun/failRunSetup.
+          retry = await scheduleTransientSpawnLikeFailureRetryIfEligible(
+            livenessRun,
+            agent,
+          );
+        }
         autoRetryScheduled = retry?.outcome === "scheduled";
       }
       const issueCommentPolicyResult = await finalizeIssueCommentPolicy(
@@ -1960,7 +1971,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             {}),
           ...(stoppedDuringFailure ? controllerLeaseLossResultJson(signal) : {}),
           ...nativePreDispatchFailure,
-          ...(!legacyAdapterEntered && run.runtimeMode !== "native"
+          // resolveSpawnTarget's "Command not found in PATH" throws
+          // synchronously before any process is created, so it proves no
+          // provider work started even when legacyAdapterEntered is already
+          // true — entering the adapter call is not the same as a child
+          // process actually launching. This lets
+          // scheduleTransientSpawnLikeFailureRetryIfEligible's
+          // scheduleBoundedRetryForRun call clear the legacy-reconciliation
+          // gate (legacyExecutionNeedsReconciliationWithEvidence) instead of
+          // falling into terminal reconciliation on the very failure class
+          // this retry lane exists for. Deliberately narrower than
+          // isSpawnLikeFailureMessage: that function's other patterns (bare
+          // `ENOENT`, `spawn\b`) can also match an unrelated late-stage
+          // filesystem error (e.g. an adapter's post-execution cleanup write
+          // failing with its own ENOENT after real provider work already
+          // happened), which must not fabricate "no work started" evidence.
+          ...(run.runtimeMode !== "native" &&
+            (!legacyAdapterEntered || isSpawnTargetNotFoundInPathMessage(thrownMessage))
             ? {
                 executionRecovery: {
                   kind: "bootstrap",
@@ -2183,6 +2210,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           && nativePreDispatchRetry === null
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+            livenessRun,
+            agent,
+          );
+        }
+        if (fallbackRetry === null && storageWait === null && runnerRevisionWait === null && workspaceStorageWait === null) {
+          fallbackRetry = await scheduleTransientSpawnLikeFailureRetryIfEligible(
             livenessRun,
             agent,
           );
@@ -2755,6 +2788,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
                   : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
+              .then(fallbackRetry => fallbackRetry
+                ?? scheduleTransientSpawnLikeFailureRetryIfEligible(livenessRun, failedAgent))
           ).catch((retryError) => {
             logger.warn(
               { err: retryError, runId: livenessRun.id },
