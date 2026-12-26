@@ -272,20 +272,11 @@ export function registerIssueContextDiagnosticsRoutes(ctx: Ctx) {
         actor: getActorInfo(req),
         activeRecoveryAction,
       });
-    const redactLowTrust = await shouldRedactLowTrustForHeartbeatContext(
-      issue,
-      getActorInfo(req),
-    );
     const safeWakeComment =
       wakeComment && wakeComment.issueId === issue.id
-        ? redactLowTrust
-          ? sanitizeQuarantinedCommentForHigherTrust(wakeComment)
-          : wakeComment
+        ? wakeComment
         : null;
-    const safeContinuationSummary =
-      continuationSummary && redactLowTrust
-        ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-        : continuationSummary;
+    const safeContinuationSummary = continuationSummary;
     const planReviewContext = await buildPlanReviewContext({
       db,
       companyId: issue.companyId,

@@ -363,28 +363,9 @@ export function registerIssueReadRecoveryRoutes(ctx: Ctx) {
       readableProjectIdSet.has(mentionedProject.id),
     );
     res.setHeader("Server-Timing", timing.header());
-    const hasQuarantinedArtifactInPayload =
-      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
-      (documentPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
-      (workProducts ?? []).some((wp) => isLowTrustQuarantined(wp.sourceTrust));
-    const [redactDocumentPayload, standardTrust] = await Promise.all([
-      hasQuarantinedArtifactInPayload && req.actor.type === "agent"
-        ? shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : Promise.resolve(false),
-      isStandardTrustRequest(db, req, issue.companyId),
-    ]);
-    const visibleDocumentPayload = redactDocumentPayload
-      ? {
-          ...documentPayload,
-          planDocument: documentPayload?.planDocument
-            ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
-            : null,
-          documentSummaries: (documentPayload?.documentSummaries ?? []).map(sanitizeQuarantinedDocumentForHigherTrust),
-        }
-      : documentPayload;
-    const visibleWorkProducts = redactDocumentPayload
-      ? (workProducts ?? []).map(sanitizeQuarantinedWorkProductForHigherTrust)
-      : workProducts;
+    const standardTrust = await isStandardTrustRequest(db, req, issue.companyId);
+    const visibleDocumentPayload = documentPayload;
+    const visibleWorkProducts = workProducts;
     const visibleGoal = standardTrust ? goal : null;
     const visibleAncestors = standardTrust
       ? ancestors

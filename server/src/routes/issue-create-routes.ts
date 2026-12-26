@@ -411,15 +411,6 @@ export function registerIssueCreateRoutes(ctx: Ctx) {
         Boolean(executionPolicy?.monitor),
       );
       const issueId = randomUUID();
-      const sourceTrust = await sourceTrustForActorWrite(
-        {
-          id: issueId,
-          companyId,
-          projectId: createAssignmentScope.projectId,
-          executionPolicy,
-        },
-        actor,
-      );
       let deduplicationReason: "idempotency_key" | "recent_open_title" | null =
         null;
       assertActorMayWriteIssueScope(req, createBody.scope);
@@ -456,7 +447,6 @@ export function registerIssueCreateRoutes(ctx: Ctx) {
         originRunId: createBody.originRunId ?? actor.runId,
         originIdentityContextId: req.actor.identityContextId ?? null,
         executionPolicy,
-        ...(sourceTrust ? { sourceTrust } : {}),
         createdByAgentId: actor.agentId,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId,

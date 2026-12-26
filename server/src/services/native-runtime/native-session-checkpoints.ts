@@ -46,12 +46,14 @@ export function matchesRemoteWarmExecution(
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const currentDigest = nativeSessionConfigDigest(current, {
     executionTargetKind: "remote",
+    installableRoutinesEnabled: options.installableRoutinesEnabled,
     codeModeEnabled: options.codeModeEnabled,
     interactiveDecisionViewsEnabled: options.interactiveDecisionViewsEnabled,
     recordedToolContractFingerprint: options.recordedCurrentToolContractFingerprint,
   });
   const previousOptions: NativeSessionConfigDigestOptions = {
     executionTargetKind: "remote",
+    installableRoutinesEnabled: options.previousInstallableRoutinesEnabled ?? options.installableRoutinesEnabled,
     codeModeEnabled: options.codeModeEnabled,
     interactiveDecisionViewsEnabled: options.interactiveDecisionViewsEnabled,
     recordedToolContractFingerprint: options.recordedPreviousToolContractFingerprint,
@@ -364,7 +366,10 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
   if (target?.kind !== "remote" || target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !durableIdentityMatchesSession(prior, input.execution) || prior.runId === input.execution.binding.runId
     || runnerdAuthorityLifecycle(root, prior) !== "absent") return;
-  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId && await priorRemoteSandboxLeasesEnded(input.db, {
+  // Skip retained-sandbox checkpoint reads when the resumed sandbox never
+  // belonged to `prior.runId` (for instance, a restart resuming this run's
+  // own bootstrap sandbox after a replaced workspace while `prior` stays retained).
+  if (!target.runnerTask && target.sandboxLeaseAcquisition.providerLeaseId && await priorRemoteSandboxLeasesExcludeCurrent(input.db, {
     companyId: input.execution.binding.companyId,
     runId: prior.runId,
     currentProviderLeaseId: target.sandboxLeaseAcquisition.providerLeaseId,
@@ -1895,6 +1900,7 @@ export function loadWarmNativeCheckpoint(
   configDigest: string,
   options: {
     executionTargetKind: NativeToolExecutionTargetKind;
+    installableRoutinesEnabled?: boolean;
     codeModeEnabled: boolean;
     interactiveDecisionViewsEnabled?: boolean;
     requireSettledPredecessor?: boolean;
@@ -1940,6 +1946,7 @@ export function loadWarmNativeCheckpoint(
     typeof persistedIdentity.runId === "string"
       ? nativeSessionConfigDigest(execution, {
           executionTargetKind: options.executionTargetKind,
+          installableRoutinesEnabled: options.installableRoutinesEnabled,
           codeModeEnabled: options.codeModeEnabled,
           interactiveDecisionViewsEnabled: options.interactiveDecisionViewsEnabled,
           legacyProjectlessRunId: persistedIdentity.runId,
@@ -1983,6 +1990,7 @@ export async function resolveReplacementWarmCheckpoint(input: {
   db: Db;
   execution: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
+  installableRoutinesEnabled?: boolean;
   codeModeEnabled: boolean;
   interactiveDecisionViewsEnabled?: boolean;
 }): Promise<{ checkpoint: PersistedNativeSession | null; refusal: string | null }> {
@@ -2055,6 +2063,7 @@ export async function resolveReplacementWarmCheckpoint(input: {
     previous.binding.runId !== priorIdentity.runId ||
     !matchesRemoteWarmExecution(previous, input.execution, {
       toolRefreshOnResume: input.toolRefreshOnResume,
+      installableRoutinesEnabled: input.installableRoutinesEnabled,
       codeModeEnabled: input.codeModeEnabled,
       interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       recordedPreviousToolContractFingerprint: recordedFingerprint,
@@ -2066,12 +2075,14 @@ export async function resolveReplacementWarmCheckpoint(input: {
     previous,
     nativeSessionConfigDigest(previous, {
       executionTargetKind: "remote",
+      installableRoutinesEnabled: input.installableRoutinesEnabled,
       codeModeEnabled: input.codeModeEnabled,
       interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
       recordedToolContractFingerprint: recordedFingerprint,
     }),
     {
       executionTargetKind: "remote",
+      installableRoutinesEnabled: input.installableRoutinesEnabled,
       codeModeEnabled: input.codeModeEnabled,
       interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
     },

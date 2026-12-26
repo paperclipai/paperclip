@@ -15,14 +15,11 @@ import { type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { and, eq, inArray } from "drizzle-orm";
 import { applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkersForIssues } from "../services/antigravity-swarm.js";
-import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import { issueThreadInteractionService, type IssueFilters, type IssueListOptions } from "../services/index.js";
 import { logger } from "../middleware/logger.js";
-import { forbidden, HttpError } from "../errors.js";
+import { HttpError } from "../errors.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
-import { isLowTrustQuarantined, redactQuarantinedActivityRowsForAgent, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
-import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import { listSuccessfulRunHandoffStates } from "./issue-workspace-activity.js";
 import { coordinateIssueListGet, issueListRequestKey, logIssueListRequest, serializeCompactIssueList, type IssueListPagination, type IssueListPreparedResponse } from "./issue-list-cache.js";
@@ -49,7 +46,6 @@ type Ctx = {
   resolveVisibleChannelPathsForIssues: (req: Request, companyId: string, rows: any) => Promise<Map<string, string>>;
   revalidateActiveSourceRecoveryForRead: (...args: any[]) => Promise<any>;
   runRedactions: ReturnType<typeof createRunSecretRedactionRegistry>;
-  shouldRedactLowTrustForHeartbeatContext: (issue: any, actor: any) => Promise<boolean>;
   stripIssueClaimTokenHash: (...args: any[]) => any;
   svc: ReturnType<typeof issueService>;
   toCompactIssue: (...args: any[]) => any;
@@ -58,7 +54,7 @@ type Ctx = {
 } & Record<string, any>;
 
 export function createIssueChatInboxHelpers(ctx: Ctx) {
-  const { access, activitySvc, actorCanReadCompanyScope, db, documentsSvc, filterIssuesForActor, heartbeat, issueRunPresence, opts, readIssueCore, readRecentComments, recoveryActionsSvc, redactIssueRelationEdgesOnRows, resolveVisibleChannelPathsForIssues, revalidateActiveSourceRecoveryForRead, runRedactions, shouldRedactLowTrustForHeartbeatContext, stripIssueClaimTokenHash, svc, toCompactIssue, withContentPath, workProductsSvc } = ctx;
+  const { access, activitySvc, actorCanReadCompanyScope, db, documentsSvc, filterIssuesForActor, heartbeat, issueRunPresence, opts, readIssueCore, readRecentComments, recoveryActionsSvc, redactIssueRelationEdgesOnRows, resolveVisibleChannelPathsForIssues, revalidateActiveSourceRecoveryForRead, runRedactions, stripIssueClaimTokenHash, svc, toCompactIssue, withContentPath, workProductsSvc } = ctx;
   async function withoutGoogleReviewsForSupportSession<T extends { id: string }>(req: Request, companyId: string, interactions: T[]) {
     if (!isCloudSupportSession(req.actor)) return interactions;
     const google = await interactionsCarryingGoogleWorkspaceAction(db, companyId, interactions.map(interaction => interaction.id));
@@ -76,7 +72,6 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
     commentInputFacts?: Awaited<ReturnType<typeof activitySvc.inputFactsForIssue>>;
     recentActivity?: Awaited<ReturnType<typeof activitySvc.withActorNames<Awaited<ReturnType<typeof activitySvc.forIssue>>[number]>>>;
     recentRuns?: Awaited<ReturnType<typeof activitySvc.runsForIssue>>;
-    redactLowTrust?: boolean;
   };
 
   /**
@@ -145,25 +140,6 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
             };
         recentCommentsByIssue.set(issue.id, redactForIssueInBatch(issue.id, payload));
       }
-      if (req.actor.type === "agent") {
-        const flatEntries: Array<{ issueId: string; count: number }> = [];
-        const flatFacts: Array<Awaited<ReturnType<typeof activitySvc.inputFactsForIssue>>[number]> = [];
-        for (const issue of readableIssues) {
-          const facts = inputFactsByIssue.get(issue.id) ?? [];
-          flatEntries.push({ issueId: issue.id, count: facts.length });
-          for (const fact of facts) flatFacts.push(fact);
-        }
-        if (flatFacts.length > 0) {
-          const redactedFacts = await redactQuarantinedActivityRowsForAgent(db, req.actor, companyId, flatFacts);
-          if (redactedFacts !== flatFacts) {
-            let offset = 0;
-            for (const { issueId, count } of flatEntries) {
-              inputFactsByIssue.set(issueId, redactedFacts.slice(offset, offset + count));
-              offset += count;
-            }
-          }
-        }
-      }
       return { recentCommentsByIssue, inputFactsByIssue };
     };
 
@@ -178,16 +154,11 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
       }
       const namedFlat = flatRows.length > 0
         ? await activitySvc.withActorNames(
-            await redactQuarantinedActivityRowsForAgent(
+            await redactUnauthorizedRecordActivityRows(
               db,
               req.actor,
               companyId,
-              await redactUnauthorizedRecordActivityRows(
-                db,
-                req.actor,
-                companyId,
-                await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
-              ),
+              await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, flatRows),
             ),
           )
         : [];
@@ -252,90 +223,6 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
         ? await interactionsCarryingGoogleWorkspaceAction(db, companyId, allInteractionIds)
         : new Set<string>();
     }
-    const redactLowTrustByProjectKey = new Map<string, boolean>();
-    if (req.actor.type === "agent") {
-      const projectsNeedingRedactionCheck = new Map<string, string | null>();
-      for (const issue of readableIssues) {
-        const docPayload = documentPayloadsByIssue.get(issue.id);
-        const wps = workProductsByIssue.get(issue.id) ?? [];
-        const comments = recentCommentsByIssue.get(issue.id)?.comments ?? [];
-        const hasQuarantined =
-          isLowTrustQuarantined(docPayload?.planDocument?.sourceTrust) ||
-          (docPayload?.documentSummaries ?? []).some((summary) => isLowTrustQuarantined(summary.sourceTrust)) ||
-          wps.some((wp) => isLowTrustQuarantined(wp.sourceTrust)) ||
-          comments.some((comment: any) => isLowTrustQuarantined(comment.sourceTrust));
-        if (hasQuarantined) {
-          projectsNeedingRedactionCheck.set(issue.projectId ?? "", issue.projectId ?? null);
-        }
-      }
-      if (projectsNeedingRedactionCheck.size > 0) {
-        const actorInfo = getActorInfo(req);
-        const actorAgentId = actorInfo.agentId;
-        const actorRunId = actorInfo.runId ?? null;
-        const distinctProjectIds = [...projectsNeedingRedactionCheck.values()].filter(
-          (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
-        );
-        const [agentRow, runRow, projectRows] = await Promise.all([
-          actorAgentId
-            ? db
-                .select({ companyId: agents.companyId, permissions: agents.permissions })
-                .from(agents)
-                .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
-                .then((rows) => rows[0] ?? null)
-            : Promise.resolve(null),
-          actorRunId
-            ? db
-                .select({
-                  companyId: heartbeatRuns.companyId,
-                  agentId: heartbeatRuns.agentId,
-                  contextSnapshot: heartbeatRuns.contextSnapshot,
-                })
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
-                .then((rows) => rows[0] ?? null)
-            : Promise.resolve(null),
-          distinctProjectIds.length > 0
-            ? db
-                .select({
-                  id: projects.id,
-                  companyId: projects.companyId,
-                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
-                })
-                .from(projects)
-                .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
-            : Promise.resolve([]),
-        ]);
-        const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
-        const runSnapshot =
-          runRow?.contextSnapshot && typeof runRow.contextSnapshot === "object" && !Array.isArray(runRow.contextSnapshot)
-            ? (runRow.contextSnapshot as Record<string, unknown>)
-            : null;
-        const runExecutionPolicy =
-          runSnapshot?.executionPolicy &&
-          typeof runSnapshot.executionPolicy === "object" &&
-          !Array.isArray(runSnapshot.executionPolicy)
-            ? (runSnapshot.executionPolicy as Record<string, unknown>)
-            : null;
-        const projectsById = new Map(projectRows.map((project) => [project.id, project]));
-        for (const [projectKey, projectId] of projectsNeedingRedactionCheck.entries()) {
-          if (!actorAgentId || !runVerified) {
-            redactLowTrustByProjectKey.set(projectKey, true);
-            continue;
-          }
-          const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
-          const resolution = resolveCoreTrustPreset({
-            companyId,
-            agent: agentRow,
-            project: projectRow,
-            run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
-          });
-          if (resolution.kind === "denied") {
-            throw forbidden(resolution.detail);
-          }
-          redactLowTrustByProjectKey.set(projectKey, resolution.kind !== "low_trust_review");
-        }
-      }
-    }
     const payloadEntries = await Promise.all(
       readableIssues.map(async (issue) => {
         const rawInteractions = rawInteractionsByIssue.get(issue.id) ?? [];
@@ -353,9 +240,6 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
           commentInputFacts: inputFactsByIssue.get(issue.id) ?? [],
           recentActivity: recentActivityByIssue.get(issue.id) ?? [],
           recentRuns: recentRunsByIssue.get(issue.id) ?? [],
-          ...(redactLowTrustByProjectKey.has(issue.projectId ?? "")
-            ? { redactLowTrust: redactLowTrustByProjectKey.get(issue.projectId ?? "") }
-            : {}),
         });
         return [issue.id, payload] as const;
       }),
@@ -438,11 +322,7 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
             latestCommentId: window.latestCommentId,
             hasMore: window.hasMore,
           };
-      const rawInputFacts = inputFactsByIssue.get(issue.id) ?? [];
-      const commentInputFacts =
-        req.actor.type === "agent"
-          ? await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, rawInputFacts)
-          : rawInputFacts;
+      const commentInputFacts = inputFactsByIssue.get(issue.id) ?? [];
       return {
         recentComments: redactForIssue(issue.id, payload),
         commentInputFacts,
@@ -452,13 +332,11 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
       if (typeof activitySvc.forIssueWithActorNames === "function") {
         const rows = await activitySvc.forIssueWithActorNames(issue.companyId, issue.id, 50);
         const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-        const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
-        return redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
+        return redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
       }
       const rows = await activitySvc.forIssue(issue.id, 50, issue.companyId);
       const filtered = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, issue.companyId, rows);
-      const recordRedacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
-      const redacted = await redactQuarantinedActivityRowsForAgent(db, req.actor, issue.companyId, recordRedacted);
+      const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, issue.companyId, filtered);
       return activitySvc.withActorNames(redacted);
     };
     const conversationIssueIds = issue.conversationAgentId ? new Set([issue.id]) : new Set<string>();
@@ -508,22 +386,9 @@ export function createIssueChatInboxHelpers(ctx: Ctx) {
         activeRun: result.activeRun && (await withoutGoogleRuns([result.activeRun], (run) => run.id))[0]!,
       })),
     ]);
-    const hasQuarantinedComments = recentCommentsAndFacts.recentComments.comments.some((comment: any) =>
-      isLowTrustQuarantined(comment.sourceTrust),
-    );
-    const redactComments =
-      hasQuarantinedComments && req.actor.type === "agent"
-        ? preloaded?.redactLowTrust ?? (await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)))
-        : false;
-    const visibleRecentComments = redactComments
-      ? {
-          ...recentCommentsAndFacts.recentComments,
-          comments: recentCommentsAndFacts.recentComments.comments.map(sanitizeQuarantinedCommentForHigherTrust),
-        }
-      : recentCommentsAndFacts.recentComments;
     return {
       issue: issueCore,
-      recentComments: visibleRecentComments,
+      recentComments: recentCommentsAndFacts.recentComments,
       commentInputFacts: recentCommentsAndFacts.commentInputFacts,
       recentActivity,
       recentRuns,

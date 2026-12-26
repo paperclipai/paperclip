@@ -51,12 +51,7 @@ export function registerIssueCommentMutationRoutes(ctx: Ctx) {
       res.status(404).json({ error: "Comment not found" });
       return;
     }
-    const redactLowTrust =
-      req.actor.type === "agent" && isLowTrustQuarantined(comment.sourceTrust)
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
-    const visibleComment = redactLowTrust ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
-    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [visibleComment]);
+    const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
     res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
   });
 

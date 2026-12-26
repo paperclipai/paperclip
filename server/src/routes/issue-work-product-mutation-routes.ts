@@ -69,254 +69,12 @@ export function registerIssueWorkProductMutationRoutes(ctx: Ctx) {
         return;
       }
       const actor = getActorInfo(req);
-      if (
-        isLowTrustQuarantined(workProduct.sourceTrust) &&
-        req.actor.type === "agent" &&
-        (await shouldRedactLowTrustForHeartbeatContext(issue, actor))
-      ) {
-        res.status(403).json({
-          error: "Quarantined low-trust work products cannot be materialized by standard agents",
-        });
-        return;
-      }
       const result = await ensureArtifactReviewDocumentForWorkProduct({
         issue,
         workProduct,
         actor,
       });
       res.status(result.created ? 201 : 200).json(result.document);
-    },
-  );
-
-  router.post(
-    "/issues/:id/low-trust/promotions",
-    validate(promoteLowTrustOutputSchema),
-    async (req, res) => {
-      const id = req.params.id as string;
-      const issue = await getAccessibleResource(
-        req,
-        res,
-        svc.getById(id),
-        "Issue not found",
-      );
-      if (!issue) return;
-      if (!(await assertIssueReadAllowed(req, res, issue))) return;
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
-      if (
-        !(await assertDeliverableMutationAllowedByRunContext(req, res, issue))
-      )
-        return;
-      const actor = getActorInfo(req);
-      if (await sourceTrustForActorWrite(issue, actor)) {
-        res.status(403).json({
-          error: "Low-trust actors cannot promote quarantined output",
-        });
-        return;
-      }
-      const sourceTrust = await lookupLowTrustSourceArtifact({
-        issueId: issue.id,
-        artifactKind: req.body.sourceArtifactKind,
-        artifactId: req.body.sourceArtifactId,
-      });
-      if (!sourceTrust) {
-        res.status(404).json({ error: "Low-trust source artifact not found" });
-        return;
-      }
-      if (!isLowTrustQuarantined(sourceTrust)) {
-        res.status(422).json({
-          error: "Source artifact is not quarantined low-trust output",
-        });
-        return;
-      }
-
-      const promotedAt = new Date();
-      const promotionTrust = buildPromotedSourceTrust({
-        sourceIssueId: issue.id,
-        sourceArtifactKind: req.body.sourceArtifactKind,
-        sourceArtifactId: req.body.sourceArtifactId,
-        promotedByActorType: actor.actorType,
-        promotedByActorId: actor.actorId,
-        promotedAt,
-      });
-      const { product, promotedIssueWakeTarget } = await db.transaction(async (tx) => {
-        await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
-        const markPromoted = {
-          sourceTrust: promotionTrust,
-          updatedAt: promotedAt,
-        };
-        const { updatedSource, promotedIssue } = await (async (): Promise<{
-          updatedSource: Array<{ id: string }>;
-          promotedIssue: {
-            id: string;
-            assigneeAgentId: string | null;
-            status: string;
-            executionRunId: string | null;
-          } | null;
-        }> => {
-          if (req.body.sourceArtifactKind === "issue") {
-            const [targetIssueRow] = await tx
-              .select({ executionPolicy: issueRows.executionPolicy })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.id, req.body.sourceArtifactId),
-                  eq(issueRows.sourceTrust, sourceTrust),
-                ),
-              )
-              .for("update");
-            if (!targetIssueRow) {
-              return { updatedSource: [], promotedIssue: null };
-            }
-            const nextExecutionPolicy = stripLowTrustExecutionPolicyForPromotion(
-              targetIssueRow.executionPolicy,
-            );
-            const promotedRows = await tx
-              .update(issueRows)
-              .set({
-                ...markPromoted,
-                // Strip only low_trust_review fields (reviewPreset, trustPreset, trustBoundary)
-                // while preserving unrelated executionPolicy and authorizationPolicy controls.
-                executionPolicy: nextExecutionPolicy,
-              })
-              .where(
-                and(
-                  eq(issueRows.id, req.body.sourceArtifactId),
-                  eq(issueRows.sourceTrust, sourceTrust),
-                ),
-              )
-              .returning({
-                id: issueRows.id,
-                assigneeAgentId: issueRows.assigneeAgentId,
-                status: issueRows.status,
-                executionRunId: issueRows.executionRunId,
-              });
-            return { updatedSource: promotedRows, promotedIssue: promotedRows[0] ?? null };
-          }
-          if (req.body.sourceArtifactKind === "comment") {
-            const rows = await tx
-              .update(issueComments)
-              .set(markPromoted)
-              .where(
-                and(
-                  eq(issueComments.id, req.body.sourceArtifactId),
-                  eq(issueComments.issueId, issue.id),
-                  eq(issueComments.sourceTrust, sourceTrust),
-                ),
-              )
-              .returning({ id: issueComments.id });
-            return { updatedSource: rows, promotedIssue: null };
-          }
-          if (req.body.sourceArtifactKind === "document") {
-            const rows = await tx
-              .update(documents)
-              .set(markPromoted)
-              .where(
-                and(
-                  eq(documents.id, req.body.sourceArtifactId),
-                  eq(documents.sourceTrust, sourceTrust),
-                ),
-              )
-              .returning({ id: documents.id });
-            return { updatedSource: rows, promotedIssue: null };
-          }
-          const rows = await tx
-            .update(issueWorkProducts)
-            .set(markPromoted)
-            .where(
-              and(
-                eq(issueWorkProducts.id, req.body.sourceArtifactId),
-                eq(issueWorkProducts.issueId, issue.id),
-                eq(issueWorkProducts.sourceTrust, sourceTrust),
-              ),
-            )
-            .returning({ id: issueWorkProducts.id });
-          return { updatedSource: rows, promotedIssue: null };
-        })();
-        if (!updatedSource[0]) return { product: null, promotedIssueWakeTarget: null };
-
-        const insertedProduct = await tx
-          .insert(issueWorkProducts)
-          .values({
-            companyId: issue.companyId,
-            issueId: issue.id,
-            projectId: issue.projectId ?? null,
-            type: "artifact",
-            provider: "paperclip",
-            externalId: req.body.sourceArtifactId,
-            title: req.body.title,
-            status: "approved",
-            reviewState: "approved",
-            isPrimary: false,
-            healthStatus: "unknown",
-            summary: req.body.summary,
-            metadata: {
-              promotion: {
-                sourceArtifactKind: req.body.sourceArtifactKind,
-                sourceArtifactId: req.body.sourceArtifactId,
-              },
-            },
-            sourceTrust: promotionTrust,
-            createdByRunId: actor.runId ?? null,
-          })
-          .returning()
-          .then((rows) => rows[0] ?? null);
-        return { product: insertedProduct, promotedIssueWakeTarget: promotedIssue };
-      });
-      if (!product) {
-        res.status(422).json({
-          error: "Source artifact is not quarantined low-trust output",
-        });
-        return;
-      }
-      emitArtifactCreatedAfterCommit({ companyId: product.companyId, type: product.type, provider: product.provider, creationFlow: "promotion",
-        taskId: issue.id, task: issue, runOwnerUserId: actor.actorType === "user" ? actor.actorId : null });
-
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action: "issue.low_trust_output_promoted",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          sourceArtifacts: [
-            {
-              artifactKind: req.body.sourceArtifactKind,
-              artifactId: req.body.sourceArtifactId,
-            },
-          ],
-          reviewerPrincipal: {
-            actorType: actor.actorType,
-            actorId: actor.actorId,
-            agentId: actor.agentId,
-          },
-          targetIssueId: issue.id,
-          promotedWorkProductId: product.id,
-          decision: "promoted",
-        },
-      });
-
-      if (
-        promotedIssueWakeTarget &&
-        promotedIssueWakeTarget.assigneeAgentId &&
-        promotedIssueWakeTarget.status === "todo" &&
-        !promotedIssueWakeTarget.executionRunId
-      ) {
-        void queueIssueAssignmentWakeup({
-          heartbeat,
-          issue: promotedIssueWakeTarget,
-          reason: "issue_assigned",
-          mutation: "low_trust_promotion",
-          contextSource: "issue.low_trust.promote",
-          requestedByActorType: actor.actorType,
-          requestedByActorId: actor.actorId,
-        });
-      }
-
-      res.status(201).json(product);
     },
   );
 
@@ -370,11 +128,7 @@ export function registerIssueWorkProductMutationRoutes(ctx: Ctx) {
           return;
         }
       }
-      const sourceTrust = await sourceTrustForActorWrite(issue, actor);
-      const product = await workProductsSvc.update(id, {
-        ...patch,
-        ...(sourceTrust ? { sourceTrust } : {}),
-      }, actor.agentId);
+      const product = await workProductsSvc.update(id, patch, actor.agentId);
       if (!product) {
         res.status(404).json({ error: "Work product not found" });
         return;
@@ -407,7 +161,7 @@ export function registerIssueWorkProductMutationRoutes(ctx: Ctx) {
         "title",
         "createdByRunId",
       ].some((key) => Object.prototype.hasOwnProperty.call(patch, key));
-      if (reviewDocumentInputChanged || sourceTrust) {
+      if (reviewDocumentInputChanged) {
         await materializeArtifactReviewDocumentBestEffort({
           issue,
           workProduct: product,

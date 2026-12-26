@@ -67,7 +67,6 @@ export function registerIssueDocumentWriteRoutes(ctx: Ctx) {
       }
 
       const actor = getActorInfo(req);
-      const sourceTrust = await sourceTrustForActorWrite(issue, actor);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const result = await documentsSvc.upsertIssueDocument({
@@ -81,7 +80,6 @@ export function registerIssueDocumentWriteRoutes(ctx: Ctx) {
         createdByAgentId: actor.agentId ?? null,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         createdByRunId: actor.runId ?? null,
-        sourceTrust,
         lockedDocumentStrategy:
           req.actor.type === "agent" ? "create_new_document" : "conflict",
       });
@@ -326,11 +324,7 @@ export function registerIssueDocumentWriteRoutes(ctx: Ctx) {
     if (!key.success || !revisionId.success) throw badRequest("Invalid document revision reference");
     const revision = await documentsSvc.getIssueDocumentRevision(issue.id, key.data, revisionId.data);
     if (!revision) throw notFound("Document revision not found");
-    const redactLowTrust =
-      req.actor.type === "agent" && isLowTrustQuarantined(revision.sourceTrust)
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
-    res.json(redactLowTrust ? sanitizeQuarantinedRevisionForHigherTrust(revision) : revision);
+    res.json(revision);
   });
 
   router.get("/issues/:id/documents/:key/revisions", async (req, res) => {
@@ -342,11 +336,7 @@ export function registerIssueDocumentWriteRoutes(ctx: Ctx) {
       return;
     }
     const revisions = await documentsSvc.listIssueDocumentRevisions(issue.id, keyParsed.data);
-    const redactLowTrust =
-      req.actor.type === "agent" && revisions.some((rev) => isLowTrustQuarantined(rev.sourceTrust))
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
-    res.json(redactLowTrust ? revisions.map(sanitizeQuarantinedRevisionForHigherTrust) : revisions);
+    res.json(revisions);
   });
 
   router.post(

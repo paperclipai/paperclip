@@ -731,11 +731,15 @@ export function createIssueCreateServiceMethods(ctx: Ctx) {
         }
 
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
-          if (!responsibleUserId) {
-            throw unprocessable("Private tasks require a responsible user");
-          }
-          // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // Private welcome chats and external chat-channel tasks without an
+          // explicit project stay unbound rather than hijacking a user's personal project.
+          if (
+            !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+            issueData.originKind !== "chat_channel"
+          ) {
+            if (!responsibleUserId) {
+              throw unprocessable("Private tasks require a responsible user");
+            }
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -861,6 +865,24 @@ export function createIssueCreateServiceMethods(ctx: Ctx) {
             source: "explicit",
             grantedByAgentId: issueData.createdByAgentId,
           }).onConflictDoNothing();
+          // Auto-grant a low-trust agent's single active team on newly created private tasks
+          // when the team has zero standard-trust agents so human reviewers and peer low-trust
+          // teammates immediately see the task (even in open projects).
+          if (await isAgentPositivelyLowTrust(tx, companyId, issueData.createdByAgentId)) {
+            const activeTeamIds = await getActorTeamIds(tx, companyId, "agent", issueData.createdByAgentId);
+            if (activeTeamIds.length === 1) {
+              const teamId = activeTeamIds[0]!;
+              if (!(await teamContainsStandardTrustAgents(tx, companyId, [teamId]))) {
+                await tx.insert(issueAccessGrants).values({
+                  issueId: issue.id,
+                  subjectType: "team",
+                  subjectId: teamId,
+                  source: "team",
+                  grantedByAgentId: issueData.createdByAgentId,
+                }).onConflictDoNothing();
+              }
+            }
+          }
         }
         await ensureAssignmentIssueAccessGrant(tx, issue, null, {
           agentId: issueData.createdByAgentId ?? null,

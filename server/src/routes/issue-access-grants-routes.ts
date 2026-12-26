@@ -116,9 +116,6 @@ export function registerIssueAccessGrantsRoutes(ctx: Ctx) {
           target: { resourceType: "issue", resourceId: managedIssue.id },
         });
       }
-      const grantingToStandardAgent =
-        subjectType === "agent" && !(await isAgentPositivelyLowTrust(db, issue.companyId, subjectId));
-
       const manageableReferencedIssues: Array<{ id: string }> = [];
       if (includeReferencedIssueIds.length > 0) {
         const refRows = await db
@@ -149,6 +146,19 @@ export function registerIssueAccessGrantsRoutes(ctx: Ctx) {
       }
       const actor = getActorInfo(req);
       const { primary: result, additionalGrants } = await db.transaction(async (tx) => {
+        if (subjectType === "team") {
+          // Lock team row FOR UPDATE before checking team membership or locking issues
+          // (lock order: agents -> teams -> issues) so concurrent addTeamMember /
+          // trust-preset changes serialize cleanly with team issue shares.
+          await tx
+            .select({ id: teams.id })
+            .from(teams)
+            .where(and(eq(teams.companyId, issue.companyId), eq(teams.id, subjectId)))
+            .for("update");
+        }
+        const grantingToStandardAgent =
+          (subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, issue.companyId, subjectId))) ||
+          (subjectType === "team" && (await teamContainsStandardTrustAgents(tx, issue.companyId, [subjectId])));
         const allRootIssueIds = [managedIssue.id, ...manageableReferencedIssues.map((r) => r.id)];
         const allSubtreeIssueIds = grantingToStandardAgent
           ? await findPrivateSubtreeIssueIdsForRoots(tx, issue.companyId, allRootIssueIds)
@@ -217,14 +227,11 @@ export function registerIssueAccessGrantsRoutes(ctx: Ctx) {
               agentId: actor.agentId,
               runId: actor.runId,
               agentApiKeyId: actor.agentApiKeyId,
-              reason: "issue_access_grant_standard_agent",
+              reason:
+                subjectType === "team"
+                  ? "issue_access_grant_standard_team"
+                  : "issue_access_grant_standard_agent",
             },
-          );
-          await promoteQuarantinedSourceTrustForIssues(
-            tx,
-            issue.companyId,
-            lockIssueIds,
-            { actorType: actor.actorType, actorId: actor.actorId },
           );
         }
         return { primary, additionalGrants: additional };

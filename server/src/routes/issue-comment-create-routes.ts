@@ -598,7 +598,6 @@ export function registerIssueCommentCreateRoutes(ctx: Ctx) {
           ...(transition.workflowControlledAssignment ? { workflowControlledAssignment: true } : {}),
         };
 
-        const sourceTrust = await sourceTrustForActorWrite(currentIssue, actor);
         const commentOptions = {
           authorType:
             req.body.authorType ??
@@ -615,7 +614,6 @@ export function registerIssueCommentCreateRoutes(ctx: Ctx) {
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",
-          sourceTrust,
         };
         let txResult: {
           comment: Awaited<ReturnType<typeof svc.addComment>>;
@@ -751,7 +749,6 @@ export function registerIssueCommentCreateRoutes(ctx: Ctx) {
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
-          sourceTrust: await sourceTrustForActorWrite(currentIssue, actor),
         };
         const lowTrustAgentComment =
           actor.actorType === "agent" &&
@@ -815,9 +812,7 @@ export function registerIssueCommentCreateRoutes(ctx: Ctx) {
         entityId: currentIssue.id,
         details: {
           commentId: comment.id,
-          bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-            ? LOW_TRUST_QUARANTINED_BODY
-            : comment.body.slice(0, 120),
+          bodySnippet: comment.body.slice(0, 120),
           identifier: currentIssue.identifier,
           issueTitle: currentIssue.title,
           authorizationReason: commentAuthorizationReason,

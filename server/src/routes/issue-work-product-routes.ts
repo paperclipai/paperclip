@@ -51,11 +51,7 @@ export function registerIssueWorkProductRoutes(ctx: Ctx) {
       companyId: issue.companyId,
       refreshPullRequests: req.query.refreshPullRequests === "true",
     });
-    const redactWorkProducts =
-      req.actor.type === "agent" && workProducts.some((wp) => isLowTrustQuarantined(wp.sourceTrust))
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
-    res.json(redactWorkProducts ? workProducts.map(sanitizeQuarantinedWorkProductForHigherTrust) : workProducts);
+    res.json(workProducts);
   });
 
   router.get("/companies/:companyId/issues/pull-request-work-products", async (req, res) => {
@@ -73,94 +69,6 @@ export function registerIssueWorkProductRoutes(ctx: Ctx) {
     const issueIds = query.data.issueIds.toLowerCase().split(",");
     const readableIds = await readableIssueIds(req, companyId, issueIds);
     const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, [...readableIds]);
-    if (req.actor.type === "agent") {
-      const quarantinedProjectKeys = new Map<string, string | null>();
-      for (const list of workProducts.values()) {
-        for (const wp of list) {
-          if (isLowTrustQuarantined(wp.sourceTrust)) {
-            quarantinedProjectKeys.set(wp.projectId ?? "", wp.projectId ?? null);
-          }
-        }
-      }
-      if (quarantinedProjectKeys.size > 0) {
-        const actorInfo = getActorInfo(req);
-        const actorAgentId = actorInfo.agentId;
-        const actorRunId = actorInfo.runId ?? null;
-        const distinctProjectIds = [...quarantinedProjectKeys.values()].filter(
-          (projectId): projectId is string => typeof projectId === "string" && projectId.length > 0,
-        );
-        const [agentRow, runRow, projectRows] = await Promise.all([
-          actorAgentId
-            ? db
-                .select({ companyId: agents.companyId, permissions: agents.permissions })
-                .from(agents)
-                .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
-                .then((rows) => rows[0] ?? null)
-            : Promise.resolve(null),
-          actorRunId
-            ? db
-                .select({
-                  companyId: heartbeatRuns.companyId,
-                  agentId: heartbeatRuns.agentId,
-                  contextSnapshot: heartbeatRuns.contextSnapshot,
-                })
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
-                .then((rows) => rows[0] ?? null)
-            : Promise.resolve(null),
-          distinctProjectIds.length > 0
-            ? db
-                .select({
-                  id: projects.id,
-                  companyId: projects.companyId,
-                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
-                })
-                .from(projects)
-                .where(and(eq(projects.companyId, companyId), inArray(projects.id, distinctProjectIds)))
-            : Promise.resolve([]),
-        ]);
-        const runVerified = !actorRunId || (runRow !== null && runRow.agentId === actorAgentId);
-        const runSnapshot =
-          runRow?.contextSnapshot && typeof runRow.contextSnapshot === "object" && !Array.isArray(runRow.contextSnapshot)
-            ? (runRow.contextSnapshot as Record<string, unknown>)
-            : null;
-        const runExecutionPolicy =
-          runSnapshot?.executionPolicy &&
-          typeof runSnapshot.executionPolicy === "object" &&
-          !Array.isArray(runSnapshot.executionPolicy)
-            ? (runSnapshot.executionPolicy as Record<string, unknown>)
-            : null;
-        const projectsById = new Map(projectRows.map((project) => [project.id, project]));
-        const redactByProjectKey = new Map<string, boolean>();
-        for (const [projectKey, projectId] of quarantinedProjectKeys.entries()) {
-          if (!actorAgentId || !runVerified) {
-            redactByProjectKey.set(projectKey, true);
-            continue;
-          }
-          const projectRow = projectId ? (projectsById.get(projectId) ?? null) : null;
-          const resolution = resolveCoreTrustPreset({
-            companyId,
-            agent: agentRow,
-            project: projectRow,
-            run: runRow ? { companyId: runRow.companyId, executionPolicy: runExecutionPolicy } : null,
-          });
-          if (resolution.kind === "denied") {
-            throw forbidden(resolution.detail);
-          }
-          redactByProjectKey.set(projectKey, resolution.kind !== "low_trust_review");
-        }
-        for (const [issueId, list] of workProducts.entries()) {
-          workProducts.set(
-            issueId,
-            list.map((wp) =>
-              isLowTrustQuarantined(wp.sourceTrust) && (redactByProjectKey.get(wp.projectId ?? "") ?? true)
-                ? sanitizeQuarantinedWorkProductForHigherTrust(wp)
-                : wp,
-            ),
-          );
-        }
-      }
-    }
     res.set("Cache-Control", "private, no-store");
     res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
   });

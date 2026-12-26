@@ -49,7 +49,6 @@ export function registerIssueWorkProductCreateRoutes(ctx: Ctx) {
       const createInput = {
         ...req.body,
         projectId: req.body.projectId ?? issue.projectId ?? null,
-        sourceTrust: await sourceTrustForActorWrite(issue, actor),
       };
       const createdByRunId = await resolveWorkProductCreatedByRunId(
         req,

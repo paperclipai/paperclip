@@ -3,11 +3,9 @@ import { isStandardTrustRequest } from "./agent-person-authz.js";
 import { and, eq, inArray } from "drizzle-orm";
 import { channels } from "@paperclipai/db";
 import { findInaccessibleChannelIds, resolveHeadlessActor } from "../services/headless-common.js";
-import { getActorInfo } from "./authz.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedDocumentForHigherTrust, sanitizeQuarantinedWorkProductForHigherTrust } from "../services/source-trust.js";
 
 export function createIssueCoreReadHelpers(ctx: Record<string, any>) {
-  const { db, documentsSvc, shouldRedactLowTrustForHeartbeatContext, workProductsSvc } = ctx as any;
+  const { db, documentsSvc, workProductsSvc } = ctx as any;
 
   function stripIssueClaimTokenHash<T extends Record<string, unknown>>(
     row: T,
@@ -104,7 +102,6 @@ export function createIssueCoreReadHelpers(ctx: Record<string, any>) {
       documentPayload?: Awaited<ReturnType<typeof documentsSvc.getIssueDocumentPayload>>;
       workProducts?: Awaited<ReturnType<typeof workProductsSvc.listForIssue>>;
       channelPath?: string | null;
-      redactLowTrust?: boolean;
     },
   ) {
     const [documentPayload, workProducts, channelPath, standardTrust] = await Promise.all([
@@ -119,31 +116,11 @@ export function createIssueCoreReadHelpers(ctx: Record<string, any>) {
         : resolveVisibleChannelPathForIssue(req, issue),
       isStandardTrustRequest(db, req, issue.companyId),
     ]);
-    const hasQuarantinedArtifact =
-      isLowTrustQuarantined(documentPayload?.planDocument?.sourceTrust) ||
-      (documentPayload?.documentSummaries ?? []).some((summary: any) => isLowTrustQuarantined(summary.sourceTrust)) ||
-      (workProducts ?? []).some((wp: any) => isLowTrustQuarantined(wp.sourceTrust));
-    const redactLowTrust =
-      hasQuarantinedArtifact && req.actor.type === "agent"
-        ? preloaded?.redactLowTrust ?? (await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req)))
-        : false;
-    const visibleDocumentPayload = redactLowTrust
-      ? {
-          ...documentPayload,
-          planDocument: documentPayload?.planDocument
-            ? sanitizeQuarantinedDocumentForHigherTrust(documentPayload.planDocument)
-            : null,
-          documentSummaries: (documentPayload?.documentSummaries ?? []).map((summary: any) => sanitizeQuarantinedDocumentForHigherTrust(summary)),
-        }
-      : documentPayload;
-    const visibleWorkProducts = redactLowTrust
-      ? (workProducts ?? []).map((wp: any) => sanitizeQuarantinedWorkProductForHigherTrust(wp))
-      : workProducts;
     return {
       ...stripIssueClaimTokenHash(issue),
       ...(standardTrust ? {} : { goalId: null }),
-      ...visibleDocumentPayload,
-      workProducts: visibleWorkProducts,
+      ...documentPayload,
+      workProducts,
       channelPath,
     };
   }

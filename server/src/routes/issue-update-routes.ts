@@ -348,18 +348,14 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
         updateFields.schemaBlocks !== undefined
           ? dedupeSchemaBlocks([
               ...updateFields.schemaBlocks,
-              ...(updateFields.description !== undefined &&
-              (!isLowTrustQuarantined(existing.sourceTrust) ||
-                updateFields.description !== existing.description)
+              ...(updateFields.description !== undefined
                 ? scanSchemaFences(updateFields.description, { strict: true })
                 : []),
             ])
           : undefined;
       const descriptionOnlyFenceBlocks =
         updateFields.schemaBlocks === undefined &&
-        updateFields.description !== undefined &&
-        (!isLowTrustQuarantined(existing.sourceTrust) ||
-          updateFields.description !== existing.description)
+        updateFields.description !== undefined
           ? scanSchemaFences(updateFields.description, { strict: true })
           : [];
       const preLockExplicitIssueSchemaBlocks =
@@ -898,15 +894,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
       const completesTaskOrFinalStage =
         (updateFields.status === "done" && existing.status !== "done") ||
         deferredNativeStageApproval;
-      const patchActorSourceTrust =
-        (req.actor.type === "agent" && completesTaskOrFinalStage) ||
-        commentBody ||
-        rawOutputBody !== undefined ||
-        explicitIssueSchemaBlocks !== undefined ||
-        descriptionOnlyFenceBlocks.length > 0
-          ? await sourceTrustForActorWrite(existing, actor)
-          : null;
-      const actorQuarantinedPreLock = isLowTrustQuarantined(patchActorSourceTrust);
       if (req.actor.type === "agent" && completesTaskOrFinalStage) {
         await assertAgentResultSchemaSatisfiedOnDone(db, {
           companyId: existing.companyId,
@@ -917,7 +904,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
           nextOutputBlock: preLockOutputBlock,
           incomingCommentBody: commentBody,
           incomingCommentSchemaBlocks: baseCandidateCommentSchemaBlocks,
-          actorSourceTrust: patchActorSourceTrust,
         });
       }
       const validatedExplicitIssueSchemaBlocks =
@@ -928,10 +914,8 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
               explicitIssueSchemaBlocks,
             )
           : undefined;
-      if (validatedExplicitIssueSchemaBlocks !== undefined && !actorQuarantinedPreLock) {
+      if (validatedExplicitIssueSchemaBlocks !== undefined) {
         updateFields.schemaBlocks = validatedExplicitIssueSchemaBlocks;
-      } else if (actorQuarantinedPreLock) {
-        delete updateFields.schemaBlocks;
       }
       const validatedDescriptionOnlyFenceBlocks =
         descriptionOnlyFenceBlocks.length > 0
@@ -1719,9 +1703,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
             validatedPatchCommentKvLabels !== undefined),
       );
       const agentCommentUpdate = Boolean(commentBody && actor.actorType === "agent");
-      const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate
-        ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
-        : undefined;
       const publishingPrivateIssue =
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
@@ -1856,12 +1837,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
                   reason: "issue_published_open",
                 },
               );
-              await promoteQuarantinedSourceTrustForIssues(
-                tx,
-                existing.companyId,
-                [...idsToAutoUnassign],
-                { actorType: actor.actorType, actorId: actor.actorId },
-              );
               if (unassigned.some((entry) => entry.issueId === updated.id)) {
                 updated.assigneeAgentId = null;
                 if (updated.status === "in_progress") updated.status = "todo";
@@ -1894,7 +1869,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
                   clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
                   mirrorToSlack: actor.actorType === "user",
                   authorizationReason: issueMutationAuthorizationReason,
-                  sourceTrust: transactionalCommentSourceTrust,
                 },
                 tx,
               );
@@ -2541,7 +2515,6 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
               : {}),
             clientRequestId: actor.actorType === "user" ? commentClientRequestId : undefined,
             mirrorToSlack: actor.actorType === "user",
-            sourceTrust: await sourceTrustForActorWrite(issue, actor),
           },
           tx as unknown as Db,
         );
@@ -2596,9 +2569,7 @@ export function registerIssueUpdateRoutes(ctx: Ctx) {
           entityId: issue.id,
           details: {
             commentId: comment.id,
-            bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-              ? LOW_TRUST_QUARANTINED_BODY
-              : comment.body.slice(0, 120),
+            bodySnippet: comment.body.slice(0, 120),
             identifier: issue.identifier,
             issueTitle: issue.title,
             authorizationReason: issueMutationAuthorizationReason,

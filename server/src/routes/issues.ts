@@ -119,6 +119,10 @@ import {
   markExecutionReconciliation,
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type RequestHandler, type Response } from "express";
 import multer from "multer";
@@ -174,7 +178,7 @@ import {
   findPrivateSubtreeIssueIdsForRoots,
   isActorLowTrustReview,
   isAgentPositivelyLowTrust,
-  promoteQuarantinedSourceTrustForIssues,
+  teamContainsStandardTrustAgents,
 } from "../services/low-trust-privacy.js";
 import { logActivitiesBatch } from "../services/activity-log.js";
 import {
@@ -408,11 +412,20 @@ import {
   GENERIC_ATTACHMENT_CONTENT_TYPES,
   isAllowedContentType,
   isInlineAttachmentContentType,
+  isVideoAttachmentContentType,
   MAX_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
+  MAX_VIDEO_ATTACHMENT_BYTES,
   normalizeContentType,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
+import {
+  createSpoolStorage,
+  type RecordUploadSpoolLease,
+  type SpooledUploadedFile,
+} from "../services/record-upload-spool-limiter.js";
+import { attachmentUploadSpoolLimiter } from "../services/upload-spool.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
@@ -489,19 +502,6 @@ import {
 } from "../services/issue-execution-policy.js";
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
-import {
-  buildPromotedSourceTrust,
-  isLowTrustQuarantined,
-  redactQuarantinedBodyForHigherTrust,
-  resolveActorSourceTrustForIssue,
-  LOW_TRUST_QUARANTINED_BODY,
-  redactQuarantinedActivityRowsForAgent,
-  sanitizeQuarantinedCommentForHigherTrust,
-  sanitizeQuarantinedDocumentForHigherTrust,
-  sanitizeQuarantinedRevisionForHigherTrust,
-  sanitizeQuarantinedWorkProductForHigherTrust,
-  stripLowTrustExecutionPolicyForPromotion,
-} from "../services/source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   resolveCoreTrustPreset,
@@ -724,13 +724,6 @@ const createIssueAccessGrantSchema = z.object({
   source: z.enum(["explicit", "team"]).optional(),
   includeReferencedIssueIds: z.array(z.string().guid()).max(50).optional(),
 }).strict();
-
-const promoteLowTrustOutputSchema = z.object({
-  sourceArtifactKind: z.enum(["comment", "document", "work_product", "issue"]),
-  sourceArtifactId: z.string().guid(),
-  title: z.string().trim().min(1).max(200),
-  summary: z.string().trim().min(1).max(8_000),
-});
 
 type IssueRouteSnapshot = typeof issueRows.$inferSelect;
 type RecoveryRevalidationTrigger =
@@ -1634,18 +1627,6 @@ export function issueRoutes(
       });
   }
 
-  async function sourceTrustForActorWrite(
-    issue: {
-      id: string;
-      companyId: string;
-      projectId?: string | null;
-      executionPolicy?: unknown;
-    },
-    actor: ReturnType<typeof getActorInfo>,
-  ) {
-    return resolveActorSourceTrustForIssue({ db, issue, actor });
-  }
-
   async function assertCrossIssueInfluenceWithinRunCap(
     req: Request,
     res: Response,
@@ -2074,132 +2055,6 @@ export function issueRoutes(
       error: "Low-trust actors cannot use this control-plane surface",
     });
     return true;
-  }
-
-  async function shouldRedactLowTrustForHeartbeatContext(
-    issue: {
-      id: string;
-      companyId: string;
-      projectId?: string | null;
-      executionPolicy?: unknown;
-    },
-    actor: ReturnType<typeof getActorInfo>,
-  ) {
-    // Board users are trusted reviewers and intentionally receive raw quarantined output for promotion decisions.
-    if (actor.actorType !== "agent") return false;
-    // Derive reader trust strictly from the reading agent, active run, and project — never from
-    // the target issue's retained executionPolicy (a promoted low-trust issue retains its
-    // low_trust_review executionPolicy, which must not exempt standard agents from redaction).
-    const resolution = await resolveAgentTrustForIssue(
-      {
-        agentId: actor.agentId,
-        runId: actor.runId,
-      },
-      issue.companyId,
-      {
-        companyId: issue.companyId,
-        projectId: issue.projectId ?? null,
-      },
-    );
-    if (resolution?.kind === "denied") {
-      throw forbidden(resolution.detail);
-    }
-    if (resolution?.kind === "low_trust_review") return false;
-    return true;
-  }
-
-  async function lookupLowTrustSourceArtifact(input: {
-    issueId: string;
-    artifactKind: "comment" | "document" | "work_product" | "issue";
-    artifactId: string;
-  }): Promise<SourceTrustMetadata | null> {
-    if (input.artifactKind === "issue") {
-      const row = await db
-        .select({
-          id: issueRows.id,
-          companyId: issueRows.companyId,
-          parentId: issueRows.parentId,
-          sourceTrust: issueRows.sourceTrust,
-        })
-        .from(issueRows)
-        .where(eq(issueRows.id, input.artifactId))
-        .then((rows) => rows[0] ?? null);
-      if (!row) return null;
-      const sourceIssue = await db
-        .select({ companyId: issueRows.companyId })
-        .from(issueRows)
-        .where(eq(issueRows.id, input.issueId))
-        .then((rows) => rows[0] ?? null);
-      if (!sourceIssue || row.companyId !== sourceIssue.companyId) return null;
-      if (row.id !== input.issueId) {
-        let cursor = row.parentId;
-        let isDescendant = false;
-        for (
-          let depth = 0;
-          cursor && depth < LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH;
-          depth += 1
-        ) {
-          if (cursor === input.issueId) {
-            isDescendant = true;
-            break;
-          }
-          const parent = await db
-            .select({
-              id: issueRows.id,
-              companyId: issueRows.companyId,
-              parentId: issueRows.parentId,
-            })
-            .from(issueRows)
-            .where(eq(issueRows.id, cursor))
-            .then((rows) => rows[0] ?? null);
-          if (!parent || parent.companyId !== row.companyId) return null;
-          cursor = parent.parentId;
-        }
-        if (!isDescendant) return null;
-      }
-      return row?.sourceTrust ?? null;
-    }
-
-    if (input.artifactKind === "comment") {
-      const row = await db
-        .select({ sourceTrust: issueComments.sourceTrust })
-        .from(issueComments)
-        .where(
-          and(
-            eq(issueComments.id, input.artifactId),
-            eq(issueComments.issueId, input.issueId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-      return row?.sourceTrust ?? null;
-    }
-
-    if (input.artifactKind === "document") {
-      const row = await db
-        .select({ sourceTrust: documents.sourceTrust })
-        .from(issueDocuments)
-        .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
-        .where(
-          and(
-            eq(documents.id, input.artifactId),
-            eq(issueDocuments.issueId, input.issueId),
-          ),
-        )
-        .then((rows) => rows[0] ?? null);
-      return row?.sourceTrust ?? null;
-    }
-
-    const row = await db
-      .select({ sourceTrust: issueWorkProducts.sourceTrust })
-      .from(issueWorkProducts)
-      .where(
-        and(
-          eq(issueWorkProducts.id, input.artifactId),
-          eq(issueWorkProducts.issueId, input.issueId),
-        ),
-      )
-      .then((rows) => rows[0] ?? null);
-    return row?.sourceTrust ?? null;
   }
 
   async function cancelScheduledRetrySupersededByComment(input: {
@@ -2877,13 +2732,16 @@ export function issueRoutes(
   async function runSingleFileUpload(
     req: Request,
     res: Response,
-    fileSizeLimit: number,
+    uploadDir: string,
+    spoolLease: RecordUploadSpoolLease,
+    maxBytesForFile: (file: Express.Multer.File) => number,
+    maxFileSizeLimit: number,
   ) {
     const upload = multer({
-      storage: multer.memoryStorage(),
+      storage: createSpoolStorage(uploadDir, spoolLease, { maxBytesForFile }),
       // Curl and browser FormData send unlabelled filenames as UTF-8.
       defParamCharset: "utf8",
-      limits: { fileSize: fileSizeLimit, files: 1 },
+      limits: { fileSize: maxFileSizeLimit, files: 1 },
     });
     await new Promise<void>((resolve, reject) => {
       upload.single("file")(req, res, (err: unknown) => {

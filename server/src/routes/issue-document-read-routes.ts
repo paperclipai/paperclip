@@ -41,12 +41,8 @@ export function registerIssueDocumentReadRoutes(ctx: Ctx) {
       companyId: issue.companyId,
       includeSystem: req.query.includeSystem === "true",
     });
-    const redactLowTrust =
-      req.actor.type === "agent" && docs.some((doc) => isLowTrustQuarantined(doc.sourceTrust))
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
     await recordAgentChildTaskRead(db, req, issue);
-    res.json(redactLowTrust ? docs.map(sanitizeQuarantinedDocumentForHigherTrust) : docs);
+    res.json(docs);
   });
 
   router.get("/issues/:id/documents/:key", async (req, res) => {
@@ -57,16 +53,11 @@ export function registerIssueDocumentReadRoutes(ctx: Ctx) {
       res.status(400).json({ error: "Invalid document key", details: keyParsed.error.issues });
       return;
     }
-    const rawDoc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
-    if (!rawDoc) {
+    const doc = await documentsSvc.getIssueDocumentByKey(issue.id, keyParsed.data);
+    if (!doc) {
       res.status(404).json({ error: "Document not found" });
       return;
     }
-    const redactLowTrust =
-      req.actor.type === "agent" && isLowTrustQuarantined(rawDoc.sourceTrust)
-        ? await shouldRedactLowTrustForHeartbeatContext(issue, getActorInfo(req))
-        : false;
-    const doc = redactLowTrust ? sanitizeQuarantinedDocumentForHigherTrust(rawDoc) : rawDoc;
     if (!shouldIncludeDocumentAnnotations(req)) {
       await recordAgentChildTaskRead(db, req, issue);
       res.json(doc);

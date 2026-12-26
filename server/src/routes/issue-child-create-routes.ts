@@ -205,15 +205,6 @@ export function registerIssueChildCreateRoutes(ctx: Ctx) {
         Boolean(executionPolicy?.monitor),
       );
       const issueId = randomUUID();
-      const sourceTrust = await sourceTrustForActorWrite(
-        {
-          id: issueId,
-          companyId: parent.companyId,
-          projectId: childAssignmentScope.projectId,
-          executionPolicy,
-        },
-        actor,
-      );
       const lowTrustChildCreation = await assertLowTrustTaskCreationAllowed(
         db,
         parent.companyId,
@@ -248,7 +239,6 @@ export function registerIssueChildCreateRoutes(ctx: Ctx) {
               ),
             }
           : {}),
-        ...(sourceTrust ? { sourceTrust } : {}),
         createdByAgentId: actor.agentId,
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         actorRunId: actor.runId,

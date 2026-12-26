@@ -125,22 +125,12 @@ export function registerIssueAcceptedPlanRoutes(ctx: Ctx) {
           Boolean(executionPolicy?.monitor),
         );
         const childIssueId = randomUUID();
-        const sourceTrust = await sourceTrustForActorWrite(
-          {
-            id: childIssueId,
-            companyId: sourceIssue.companyId,
-            projectId: child.projectId ?? sourceIssue.projectId ?? null,
-            executionPolicy,
-          },
-          actor,
-        );
         normalizedChildren.push({
           ...child,
           ...(Boolean(child.projectId) ? { projectIdExplicit: true } : {}),
           workspaceSelectionActor: req.actor,
           id: childIssueId,
           executionPolicy,
-          ...(sourceTrust ? { sourceTrust } : {}),
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
           actorRunId: actor.runId,
