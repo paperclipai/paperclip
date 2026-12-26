@@ -88,7 +88,7 @@ import type { IssueAttachment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
-import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
+import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, startsComposerCommand, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
@@ -1167,6 +1167,7 @@ export function TaskChatComposer({
       Boolean(bodyRef.current.trim()) &&
       (!draftKey || pendingDraftRef.current?.draftKey === draftKey) &&
       !bodyRef.current.trimStart().startsWith("/") &&
+      !startsComposerCommand(bodyRef.current) &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
       sentModeGeneration.current === modeChoiceGeneration.current &&
       pendingAssigneeRef.current === sentAssignee.current &&
@@ -1360,7 +1361,7 @@ export function TaskChatComposer({
         )
       )
         saveDraft(draftKey, submittedBody);
-      else clearDraft(draftKey);
+      else if (held === undefined) clearDraft(draftKey);
     }
     if (held === undefined) {
       sentModeGeneration.current = submittedModeGeneration;

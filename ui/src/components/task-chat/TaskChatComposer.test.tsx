@@ -721,6 +721,46 @@ beforeEach(() => {
     expect(selectedMode()).toBe(chosen);
   });
 
+  it("keeps a file added to the next draft while an earlier message is sent after waiting", async () => {
+    const settle: Array<() => void> = [];
+    const id = "5e5f9946-c706-4785-8988-d4d6f0f499ab";
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onAttachImage = vi.fn().mockResolvedValue({ id, contentPath: `/api/attachments/${id}/content`, originalFilename: "notes.pdf" });
+    const storedFile = () => localStorage.getItem("held-file:attachments:v1");
+    render(<TaskChatComposer onAdd={onAdd} onAttachImage={onAttachImage} workMode="standard" draftKey="held-file" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    pasteFiles([new File(["pdf"], "notes.pdf", { type: "application/pdf" })]);
+    await flushAsync();
+    expect(storedFile()).toContain(id);
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => [call[0], call[3]])).toEqual([["First", undefined], ["Second", undefined]]);
+    expect(storedFile()).toContain(id);
+    settle[1]!();
+    await flushAsync();
+    expect(storedFile()).toContain(id);
+  });
+
+  it.each(["[/pl](</plan Add a greeting>)", "[/go](/goal%20Ship%20it)", "/plan Add a greeting"])(
+    "keeps the command %s in the editor while another message is saving", async (command) => {
+      const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(() => undefined));
+      render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={vi.fn()} workMode="standard" draftKey="held-command" />);
+      typeText("First");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      typeText(command);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+      expect(editable().textContent).toBe(command);
+      expect(onAdd).toHaveBeenCalledTimes(1);
+    });
+
   it("does not hold a message for another mode when send is pressed twice while one is saving", async () => {
     const settle: Array<() => void> = [];
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
