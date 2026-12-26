@@ -149,6 +149,68 @@ function createFakeRecovery(): RecoveryEscalationPort {
 }
 
 describe("releaseIssueExecution", () => {
+  it.each(["person", "new_agent", "current_owner_finished", "stranded"])(
+    "does not promote a former owner's comment continuation after handoff (%s)", async (scenario) => {
+      const candidate = wakeCandidate({
+        agentId: "previous-agent",
+        payload: { mutation: "comment", resumeIntent: true, followUpRequested: true },
+        queuedCommentIds: ["follow-up-comment"],
+        deferredCommentIds: ["follow-up-comment"],
+        preservesIndependentContinuation: true,
+        deferredContextSeed: { resumeIntent: true, followUpRequested: true },
+      });
+      const queue = [candidate];
+      const transaction = createFakeTransaction({
+        findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      });
+      const issue = {
+        ...ISSUE,
+        status: "in_review",
+        assigneeAgentId: scenario === "person" ? null : ISSUE.assigneeAgentId,
+        assigneeUserId: scenario === "person" ? "reviewer" : null,
+      };
+      const run = { ...RUN, status: "succeeded", runtimeMode: "native",
+        agentId: scenario === "current_owner_finished" || scenario === "stranded" ? RUN.agentId : candidate.agentId };
+      const release = createReleaseIssueExecution({
+        issueLock: createFakeIssueLock(createFakeHost(), transaction, issue, run), recovery: createFakeRecovery(),
+      });
+      const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date(),
+        resumeStrandedQueue: scenario === "stranded", suppressImmediateRecovery: true });
+      expect(result.outcome.kind).not.toBe("promoted");
+      expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      if (scenario === "current_owner_finished") {
+        expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({ wakeId: candidate.id }));
+      } else {
+        expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+        expect(transaction.findNextDeferredWake).toHaveBeenLastCalledWith(expect.objectContaining({ excludedWakeIds: [candidate.id] }));
+      }
+    },
+  );
+
+  it.each(["assignee", "mention", "interaction", "retry"])(
+    "retains authorized comment continuations (%s)", async (authority) => {
+      const queue = [wakeCandidate({
+        agentId: authority === "assignee" ? ISSUE.assigneeAgentId! : AGENT.id,
+        payload: { mutation: authority === "interaction" ? "interaction" : "comment", resumeIntent: true },
+        wakeReason: authority === "mention" ? "issue_comment_mentioned" : "issue_commented",
+        authorizedFailedChatRetry: authority === "retry",
+        queuedCommentIds: ["follow-up-comment"],
+        preservesIndependentContinuation: true,
+        deferredContextSeed: { resumeIntent: true },
+      })];
+      const transaction = createFakeTransaction({
+        findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+        getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: ["follow-up-comment"], containedSelfAuthoredComment: false })),
+      });
+      const release = createReleaseIssueExecution({
+        issueLock: createFakeIssueLock(createFakeHost(), transaction), recovery: createFakeRecovery(),
+      });
+      expect((await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() })).outcome.kind).toBe("promoted");
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([true, false])("settles an already-reported chat wake without a run (%s)", async reported => {
     const completion = wakeCandidate({ id: "completion-wake", reason: "chat_task_completed", wakeReason: "chat_task_completed" });
     const queue = [completion];
