@@ -45,6 +45,7 @@ export interface ProjectContextActivityActor {
   agentId?: string | null;
   runId?: string | null;
   agentApiKeyId?: string | null;
+  actorSource?: string | null;
 }
 
 export interface TaskProjectContextSummaryItem {
@@ -496,11 +497,8 @@ export async function attachProjectContextInTransaction(
       }
     }
 
-    if (values.length > 0) {
-      await tx.insert(projectContextItems).values(values).onConflictDoNothing();
-      chatCount = values.length;
-    }
-
+    // Move eligible projectless board tasks BEFORE inserting project_context_items so the
+    // company privacy advisory lock and issue row locks are acquired before any FK lock on issues.
     if (movableBoardIssueIds.length > 0) {
       const updateDecisions = await access.decideIssueActions(
         actor,
@@ -529,7 +527,8 @@ export async function attachProjectContextInTransaction(
               actorId: actorInfo?.actorId ?? createdByUserId ?? createdByAgentId ?? "system",
               userId: createdByUserId,
               agentId: actorInfo?.agentId ?? createdByAgentId ?? null,
-              runId: actorInfo?.runId ?? null,
+              runId: actorInfo?.runId ?? actor.runId ?? null,
+              authSource: actor.source ?? actorInfo?.actorSource ?? null,
               agentApiKeyId: actorInfo?.agentApiKeyId ?? null,
             },
             activitySource: "project_context_attach",
@@ -538,6 +537,11 @@ export async function attachProjectContextInTransaction(
           postCommitActivityPublications,
         );
       }
+    }
+
+    if (values.length > 0) {
+      await tx.insert(projectContextItems).values(values).onConflictDoNothing();
+      chatCount = values.length;
     }
   }
 

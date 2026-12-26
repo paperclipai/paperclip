@@ -157,6 +157,9 @@ export function NewProjectForm({
     attachedAssetIds: ReadonlySet<string>;
     attachedChatIds: ReadonlySet<string>;
     attachedArtifactKeys: ReadonlySet<string>;
+    uncertainAssetIds: ReadonlySet<string>;
+    uncertainChatIds: ReadonlySet<string>;
+    uncertainArtifactKeys: ReadonlySet<string>;
   } | null>(null);
   const [hasUncertainCreate, setHasUncertainCreate] = useState(false);
   const hasPendingCreated = pendingProgress !== null;
@@ -179,6 +182,9 @@ export function NewProjectForm({
     attachedAssetIds: Set<string>;
     attachedChatIds: Set<string>;
     attachedArtifactKeys: Set<string>;
+    uncertainAssetIds: Set<string>;
+    uncertainChatIds: Set<string>;
+    uncertainArtifactKeys: Set<string>;
   } | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -498,6 +504,9 @@ export function NewProjectForm({
           attachedAssetIds: new Set(state.attachedAssetIds),
           attachedChatIds: new Set(state.attachedChatIds),
           attachedArtifactKeys: new Set(state.attachedArtifactKeys),
+          uncertainAssetIds: new Set(state.uncertainAssetIds),
+          uncertainChatIds: new Set(state.uncertainChatIds),
+          uncertainArtifactKeys: new Set(state.uncertainArtifactKeys),
         });
       };
 
@@ -574,10 +583,56 @@ export function NewProjectForm({
           attachedArtifactKeys: new Set(
             submission.initialArtifacts.map((artifact) => `${artifact.source}:${artifact.sourceId}`),
           ),
+          uncertainAssetIds: new Set(),
+          uncertainChatIds: new Set(),
+          uncertainArtifactKeys: new Set(),
         };
         pendingCreatedRef.current = pending;
         syncPendingProgress(pending);
         void client.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
+      }
+
+      if (
+        pending.uncertainAssetIds.size > 0 ||
+        pending.uncertainChatIds.size > 0 ||
+        pending.uncertainArtifactKeys.size > 0
+      ) {
+        let offset = 0;
+        let reconciledAllPages = false;
+        const maxReconcilePages = 100;
+        for (let pageIndex = 0; pageIndex < maxReconcilePages; pageIndex += 1) {
+          const page = await projectsApi.listContextPage(
+            pending.project.id,
+            { limit: 200, offset },
+            companyId,
+          );
+          for (const item of page.items) {
+            if (item.kind === "file" && item.assetId) {
+              pending.attachedAssetIds.add(item.assetId);
+              pending.uncertainAssetIds.delete(item.assetId);
+            } else if (item.kind === "chat" && item.issueId) {
+              pending.attachedChatIds.add(item.issueId);
+              pending.uncertainChatIds.delete(item.issueId);
+            } else if (item.kind === "artifact" && item.artifactSource && item.artifactSourceId) {
+              const key = `${item.artifactSource}:${item.artifactSourceId}`;
+              pending.attachedArtifactKeys.add(key);
+              pending.uncertainArtifactKeys.delete(key);
+            }
+          }
+          if (!page.hasMore || page.nextOffset === null) {
+            reconciledAllPages = true;
+            break;
+          }
+          offset = page.nextOffset;
+        }
+        if (!reconciledAllPages) {
+          syncPendingProgress(pending);
+          throw new Error("Could not verify saved project context; please retry.");
+        }
+        pending.uncertainAssetIds.clear();
+        pending.uncertainChatIds.clear();
+        pending.uncertainArtifactKeys.clear();
+        syncPendingProgress(pending);
       }
 
       const remainingFiles = fileUploads.filter(
@@ -585,24 +640,46 @@ export function NewProjectForm({
       );
       for (let i = 0; i < remainingFiles.length; i += MAX_CONTEXT_FILES_PER_BATCH) {
         const batch = remainingFiles.slice(i, i + MAX_CONTEXT_FILES_PER_BATCH);
-        await projectsApi.addContextLinks(
-          pending.project.id,
-          { fileUploads: batch },
-          companyId,
-        );
-        for (const file of batch) pending.attachedAssetIds.add(file.assetId);
+        try {
+          await projectsApi.addContextLinks(
+            pending.project.id,
+            { fileUploads: batch },
+            companyId,
+          );
+        } catch (err) {
+          if (!isConfirmedCreateRejection(err)) {
+            for (const file of batch) pending.uncertainAssetIds.add(file.assetId);
+            syncPendingProgress(pending);
+          }
+          throw err;
+        }
+        for (const file of batch) {
+          pending.uncertainAssetIds.delete(file.assetId);
+          pending.attachedAssetIds.add(file.assetId);
+        }
         syncPendingProgress(pending);
       }
 
       const remainingChats = chatIssueIds.filter((chatId) => !pending!.attachedChatIds.has(chatId));
       for (let i = 0; i < remainingChats.length; i += MAX_CONTEXT_LINKS_PER_BATCH) {
         const batch = remainingChats.slice(i, i + MAX_CONTEXT_LINKS_PER_BATCH);
-        await projectsApi.addContextLinks(
-          pending.project.id,
-          { chatIssueIds: batch },
-          companyId,
-        );
-        for (const chatId of batch) pending.attachedChatIds.add(chatId);
+        try {
+          await projectsApi.addContextLinks(
+            pending.project.id,
+            { chatIssueIds: batch },
+            companyId,
+          );
+        } catch (err) {
+          if (!isConfirmedCreateRejection(err)) {
+            for (const chatId of batch) pending.uncertainChatIds.add(chatId);
+            syncPendingProgress(pending);
+          }
+          throw err;
+        }
+        for (const chatId of batch) {
+          pending.uncertainChatIds.delete(chatId);
+          pending.attachedChatIds.add(chatId);
+        }
         syncPendingProgress(pending);
       }
 
@@ -611,13 +688,25 @@ export function NewProjectForm({
       );
       for (let i = 0; i < remainingArtifacts.length; i += MAX_CONTEXT_LINKS_PER_BATCH) {
         const batch = remainingArtifacts.slice(i, i + MAX_CONTEXT_LINKS_PER_BATCH);
-        await projectsApi.addContextLinks(
-          pending.project.id,
-          { artifacts: batch },
-          companyId,
-        );
+        try {
+          await projectsApi.addContextLinks(
+            pending.project.id,
+            { artifacts: batch },
+            companyId,
+          );
+        } catch (err) {
+          if (!isConfirmedCreateRejection(err)) {
+            for (const artifact of batch) {
+              pending.uncertainArtifactKeys.add(`${artifact.source}:${artifact.sourceId}`);
+            }
+            syncPendingProgress(pending);
+          }
+          throw err;
+        }
         for (const artifact of batch) {
-          pending.attachedArtifactKeys.add(`${artifact.source}:${artifact.sourceId}`);
+          const key = `${artifact.source}:${artifact.sourceId}`;
+          pending.uncertainArtifactKeys.delete(key);
+          pending.attachedArtifactKeys.add(key);
         }
         syncPendingProgress(pending);
       }
@@ -1058,19 +1147,21 @@ export function NewProjectForm({
 
                       {/* Uploaded files & folders */}
                       {uploads.map((item) => {
-                        const attachedFiles = pendingProgress
-                          ? item.files.filter((file) =>
-                              pendingProgress.attachedAssetIds.has(file.assetId),
+                        const lockedFiles = pendingProgress
+                          ? item.files.filter(
+                              (file) =>
+                                pendingProgress.attachedAssetIds.has(file.assetId) ||
+                                pendingProgress.uncertainAssetIds.has(file.assetId),
                             )
                           : [];
-                        const unattachedCount = item.files.length - attachedFiles.length;
-                        const alreadyAttached =
+                        const unattachedCount = item.files.length - lockedFiles.length;
+                        const alreadyLocked =
                           pendingProgress !== null &&
                           item.files.length > 0 &&
                           unattachedCount === 0;
-                        const partiallyAttached =
+                        const partiallyLocked =
                           pendingProgress !== null &&
-                          attachedFiles.length > 0 &&
+                          lockedFiles.length > 0 &&
                           unattachedCount > 0;
                         return (
                           <div key={item.id} className="flex flex-col gap-1 px-3.5 py-2.5">
@@ -1104,23 +1195,23 @@ export function NewProjectForm({
                                 type="button"
                                 variant="ghost"
                                 size="icon-xs"
-                                disabled={create.isPending || hasUncertainCreate || alreadyAttached}
+                                disabled={create.isPending || hasUncertainCreate || alreadyLocked}
                                 aria-label={
-                                  partiallyAttached
+                                  partiallyLocked
                                     ? `Skip ${unattachedCount} unsaved files in ${item.name}`
                                     : `Remove ${item.name}`
                                 }
                                 title={
-                                  partiallyAttached
-                                    ? `Keep ${attachedFiles.length} saved files and skip ${unattachedCount} unsaved files`
+                                  partiallyLocked
+                                    ? `Keep ${lockedFiles.length} saved files and skip ${unattachedCount} unsaved files`
                                     : undefined
                                 }
                                 onClick={() =>
                                   setUploads((prev) =>
-                                    partiallyAttached
+                                    partiallyLocked
                                       ? prev.map((entry) =>
                                           entry.id === item.id
-                                            ? { ...entry, files: attachedFiles }
+                                            ? { ...entry, files: lockedFiles }
                                             : entry,
                                         )
                                       : prev.filter((entry) => entry.id !== item.id),
@@ -1141,7 +1232,10 @@ export function NewProjectForm({
 
                       {/* Linked chats & tasks */}
                       {selectedChats.map((chat) => {
-                        const alreadyAttached = Boolean(pendingProgress?.attachedChatIds.has(chat.id));
+                        const alreadyLocked = Boolean(
+                          pendingProgress?.attachedChatIds.has(chat.id) ||
+                            pendingProgress?.uncertainChatIds.has(chat.id),
+                        );
                         return (
                           <div key={chat.id} className="flex items-center gap-2.5 px-3.5 py-2.5">
                             <ChatItemIcon
@@ -1158,7 +1252,7 @@ export function NewProjectForm({
                               type="button"
                               variant="ghost"
                               size="icon-xs"
-                              disabled={create.isPending || hasUncertainCreate || alreadyAttached}
+                              disabled={create.isPending || hasUncertainCreate || alreadyLocked}
                               aria-label={`Remove ${chat.title}`}
                               onClick={() =>
                                 setSelectedChats((prev) => prev.filter((c) => c.id !== chat.id))
@@ -1172,8 +1266,9 @@ export function NewProjectForm({
 
                       {/* Linked artifacts */}
                       {selectedArtifacts.map((artifact) => {
-                        const alreadyAttached = Boolean(
-                          pendingProgress?.attachedArtifactKeys.has(artifact.key),
+                        const alreadyLocked = Boolean(
+                          pendingProgress?.attachedArtifactKeys.has(artifact.key) ||
+                            pendingProgress?.uncertainArtifactKeys.has(artifact.key),
                         );
                         return (
                           <div key={artifact.key} className="flex items-center gap-2.5 px-3.5 py-2.5">
@@ -1191,7 +1286,7 @@ export function NewProjectForm({
                               type="button"
                               variant="ghost"
                               size="icon-xs"
-                              disabled={create.isPending || hasUncertainCreate || alreadyAttached}
+                              disabled={create.isPending || hasUncertainCreate || alreadyLocked}
                               aria-label={`Remove ${artifact.title}`}
                               onClick={() =>
                                 setSelectedArtifacts((prev) =>

@@ -1538,4 +1538,209 @@ const support = await getEmbeddedPostgresTestSupport();
       workspaceBindingRevision: 0,
     });
   });
+
+  it("handles two concurrent project context attachments to the same projectless task without deadlocking", async () => {
+    const app = createApp();
+
+    const [openProjectRes, privateProjectRes] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({ name: "Dual Race Open Project", visibility: "open" }),
+      request(app)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({ name: "Dual Race Private Project", visibility: "private" }),
+    ]);
+    expect(openProjectRes.status).toBe(201);
+    expect(privateProjectRes.status).toBe(201);
+    const openProject = openProjectRes.body as { id: string };
+    const privateProject = privateProjectRes.body as { id: string };
+
+    const [task] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Concurrent Dual Attach Task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        issueNumber: 1350,
+        identifier: "CTX-1350",
+      })
+      .returning();
+
+    let signalHold!: () => void;
+    const lockHeld = new Promise<void>((resolve) => {
+      signalHold = resolve;
+    });
+    let releaseHold!: () => void;
+    const holdCanRelease = new Promise<void>((resolve) => {
+      releaseHold = resolve;
+    });
+
+    const holderTx = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`,
+      );
+      signalHold();
+      await holdCanRelease;
+    });
+
+    await lockHeld;
+
+    const reqA = request(app)
+      .post(`/api/projects/${openProject.id}/context/links`)
+      .send({ chatIssueIds: [task.id] })
+      .then((res) => res);
+    const reqB = request(app)
+      .post(`/api/projects/${privateProject.id}/context/links`)
+      .send({ chatIssueIds: [task.id] })
+      .then((res) => res);
+
+    let bothQueued = false;
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const [{ waiting }] = (await db.execute(
+          sql`select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted`,
+        )) as unknown as Array<{ waiting: number }>;
+        if (Number(waiting) >= 2) {
+          bothQueued = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    } finally {
+      releaseHold();
+    }
+
+    const [, resA, resB] = await Promise.all([holderTx, reqA, reqB]);
+    expect(bothQueued).toBe(true);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+
+    const [afterTask] = await db
+      .select({
+        projectId: issues.projectId,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+      })
+      .from(issues)
+      .where(eq(issues.id, task.id));
+    expect([openProject.id, privateProject.id]).toContain(afterTask?.projectId);
+    if (afterTask?.projectId === openProject.id) {
+      expect(afterTask.visibility).toBe("open");
+      expect(afterTask.privacyRootIssueId).toBeNull();
+    } else {
+      expect(afterTask?.visibility).toBe("private");
+      expect(afterTask?.privacyRootIssueId).toBe(task.id);
+    }
+
+    const linkedRows = await db
+      .select({ projectId: projectContextItems.projectId })
+      .from(projectContextItems)
+      .where(and(eq(projectContextItems.companyId, companyId), eq(projectContextItems.issueId, task.id)));
+    expect(linkedRows.map((row) => row.projectId).sort()).toEqual(
+      [openProject.id, privateProject.id].sort(),
+    );
+  });
+
+  it("rejects moving a projectless board task when an agent_jwt run is already finished", async () => {
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Finished Run Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    const [finishedRun] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agent.id,
+        invocationSource: "on_demand",
+        status: "succeeded",
+        runtimeMode: "native",
+        finishedAt: new Date(),
+      })
+      .returning();
+
+    const [project] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Finished Run Target Project",
+        status: "in_progress",
+        visibility: "open",
+      })
+      .returning();
+
+    const [task] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Finished Run Guarded Task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        assigneeAgentId: agent.id,
+        issueNumber: 1360,
+        identifier: "CTX-1360",
+      })
+      .returning();
+
+    await expect(
+      db.transaction(async (tx) => {
+        await attachProjectContextInTransaction(tx as unknown as ReturnType<typeof createDb>, {
+          companyId,
+          projectId: project.id,
+          actor: {
+            type: "agent",
+            agentId: agent.id,
+            companyId,
+            runId: finishedRun.id,
+            source: "agent_jwt",
+          },
+          createdByUserId: null,
+          createdByAgentId: agent.id,
+          actorInfo: {
+            actorType: "agent",
+            actorId: agent.id,
+            agentId: agent.id,
+            runId: finishedRun.id,
+            actorSource: "agent_jwt",
+          },
+          context: { chatIssueIds: [task.id] },
+        });
+      }),
+    ).rejects.toMatchObject({
+      status: 403,
+      message: "This run is no longer active",
+    });
+
+    const [afterTask] = await db
+      .select({ projectId: issues.projectId })
+      .from(issues)
+      .where(eq(issues.id, task.id));
+    expect(afterTask?.projectId).toBeNull();
+
+    const linkedRows = await db
+      .select({ id: projectContextItems.id })
+      .from(projectContextItems)
+      .where(
+        and(
+          eq(projectContextItems.companyId, companyId),
+          eq(projectContextItems.projectId, project.id),
+          eq(projectContextItems.issueId, task.id),
+        ),
+      );
+    expect(linkedRows).toHaveLength(0);
+  });
 });

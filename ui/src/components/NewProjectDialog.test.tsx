@@ -18,6 +18,7 @@ vi.mock("@/api/projects", () => ({
     gitAuthorizationOptions: vi.fn(),
     repositoryOptions: vi.fn(),
     list: vi.fn(),
+    listContextPage: vi.fn(),
     uploadDraftContextFile: vi.fn(),
     addContextLinks: vi.fn(),
     create: vi.fn(),
@@ -41,6 +42,11 @@ vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFl
 
 beforeEach(() => {
   vi.mocked(projectsApi.list).mockResolvedValue([]);
+  vi.mocked(projectsApi.listContextPage).mockResolvedValue({
+    items: [],
+    hasMore: false,
+    nextOffset: null,
+  });
   vi.mocked(projectsApi.addContextLinks).mockResolvedValue([]);
   vi.mocked(agentChatsApi.list).mockResolvedValue([]);
   vi.mocked(agentChatsApi.listPicker).mockResolvedValue({ items: [], hasMore: false });
@@ -381,7 +387,7 @@ it("retains the created project and resumes unfinished batches after a follow-up
   });
   vi.mocked(projectsApi.create).mockResolvedValue({ id: "proj-resumed" } as never);
   vi.mocked(projectsApi.addContextLinks)
-    .mockRejectedValueOnce(new Error("Temporary network error"))
+    .mockRejectedValueOnce(new ApiError("Uploaded file was rejected", 422, null))
     .mockResolvedValueOnce([]);
 
   const harness = renderForm();
@@ -494,7 +500,9 @@ it("keeps already-saved files visible and skips only unsaved files when clearing
     };
   });
   vi.mocked(projectsApi.create).mockResolvedValue({ id: "proj-partial-folder" } as never);
-  vi.mocked(projectsApi.addContextLinks).mockRejectedValueOnce(new Error("Remaining 5 files failed"));
+  vi.mocked(projectsApi.addContextLinks).mockRejectedValueOnce(
+    new ApiError("Remaining 5 files rejected", 422, null),
+  );
 
   const harness = renderForm();
   try {
@@ -551,6 +559,132 @@ it("keeps already-saved files visible and skips only unsaved files when clearing
     });
 
     expect(projectsApi.create).toHaveBeenCalledTimes(1);
+    expect(projectsApi.addContextLinks).toHaveBeenCalledTimes(1);
+    expect(harness.onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("locks removal on lost-response context batches and reconciles saved items from the server on retry", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [],
+    defaultEnvironmentId: null,
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [],
+    connectionCount: 0,
+    failedConnectionCount: 0,
+  });
+  let uploadSeq = 0;
+  vi.mocked(projectsApi.uploadDraftContextFile).mockImplementation(async (_companyId, file) => {
+    uploadSeq += 1;
+    const hex = String(uploadSeq).padStart(12, "0");
+    return {
+      assetId: `44444444-4444-4444-8444-${hex}`,
+      originalFilename: file.name,
+      contentType: "text/plain",
+      byteSize: 4,
+      sha256: "e".repeat(64),
+      contentPath: `/api/assets/44444444-4444-4444-8444-${hex}/content`,
+    };
+  });
+  vi.mocked(projectsApi.create).mockResolvedValue({ id: "proj-uncertain-batch" } as never);
+  // Lost response (non-4xx network drop) after server actually committed batch 2
+  vi.mocked(projectsApi.addContextLinks).mockRejectedValueOnce(new Error("Connection reset"));
+  const extraAssetId = `44444444-4444-4444-8444-${String(201).padStart(12, "0")}`;
+  vi.mocked(projectsApi.listContextPage).mockResolvedValueOnce({
+    items: [
+      {
+        id: "ctx-saved-201",
+        companyId: "company",
+        projectId: "proj-uncertain-batch",
+        kind: "file",
+        title: "spillover.txt",
+        assetId: extraAssetId,
+        relativePath: "spillover.txt",
+        contentType: "text/plain",
+        byteSize: 4,
+        contentPath: `/api/assets/${extraAssetId}/content`,
+        issueId: null,
+        issueIdentifier: null,
+        issueScope: null,
+        artifactSource: null,
+        artifactSourceId: null,
+        mediaKind: null,
+        href: null,
+        metadata: null,
+        createdByUserId: null,
+        createdByAgentId: null,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ],
+    hasMore: false,
+    nextOffset: null,
+  });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const name = document.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(name, "Uncertain Batch Project");
+      name.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const folderInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload folder"]')!;
+    const folderFiles = Array.from({ length: 200 }, (_, index) => {
+      const file = new File(["data"], `base-${index + 1}.txt`, { type: "text/plain" });
+      Object.defineProperty(file, "webkitRelativePath", {
+        value: `base/base-${index + 1}.txt`,
+        configurable: true,
+      });
+      return file;
+    });
+    Object.defineProperty(folderInput, "files", { value: folderFiles, configurable: true });
+    await act(async () => {
+      folderInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const fileInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload files"]')!;
+    const spilloverFile = new File(["extra"], "spillover.txt", { type: "text/plain" });
+    Object.defineProperty(fileInput, "files", { value: [spilloverFile], configurable: true });
+    await act(async () => {
+      fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const submitBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Create project")!;
+    await act(async () => {
+      submitBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Spillover file had an uncertain (lost-response) batch failure, so removal MUST be locked
+    const removeSpilloverBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove spillover.txt"]',
+    )!;
+    expect(removeSpilloverBtn).not.toBeNull();
+    expect(removeSpilloverBtn.disabled).toBe(true);
+
+    // Retrying reconciles from server via listContextPage, sees spillover.txt is already saved, and finishes without re-sending
+    const retryBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("Retry remaining context"),
+    )!;
+    await act(async () => {
+      retryBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(projectsApi.listContextPage).toHaveBeenCalledWith(
+      "proj-uncertain-batch",
+      { limit: 200, offset: 0 },
+      "company",
+    );
     expect(projectsApi.addContextLinks).toHaveBeenCalledTimes(1);
     expect(harness.onClose).toHaveBeenCalledTimes(1);
   } finally {

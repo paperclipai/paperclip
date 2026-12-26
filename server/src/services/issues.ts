@@ -18287,7 +18287,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             .from(issues)
             .where(and(eq(issues.companyId, input.companyId), inUuidArray(issues.id, sortedIds)))
             .orderBy(asc(issues.id))
-            .for("update") as Promise<Array<typeof issues.$inferSelect>>,
+            .for("no key update") as Promise<Array<typeof issues.$inferSelect>>,
         ]);
 
         if (!projectRow) {
