@@ -33,7 +33,7 @@ test("toolbar outlines remain opaque and consistent across control fills without
   await page.getByRole("button", { name: "Board view", exact: true }).click();
   await expect(page.getByRole("button", { name: "Board view", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(controls[2]).toHaveCSS("border-top-color", border);
-  await page.getByRole("textbox", { name: "Search tasks", exact: true }).focus();
+  await page.getByRole("searchbox", { name: "Search tasks", exact: true }).focus();
   await expect(controls[0]).toHaveCSS("border-top-color", "oklch(0.985 0 0)");
   await expect(controls[0]).toHaveCSS("outline-style", "none");
   await expect.poll(() => controls[0].evaluate(element => getComputedStyle(element).boxShadow)).toContain("/ 0.2)");
@@ -51,7 +51,7 @@ test("toolbar outlines remain opaque and consistent across control fills without
 test("tabbing through the toolbar shows the shared foreground edge and halo on every control", async ({ page }, testInfo) => {
   await openPage(page);
   const toolbar = page.getByRole("toolbar", { name: "Task list controls", exact: true });
-  const search = toolbar.getByRole("textbox", { name: "Search tasks", exact: true });
+  const search = toolbar.getByRole("searchbox", { name: "Search tasks", exact: true });
   await search.focus();
   for (const control of [
     toolbar.getByRole("button", { name: "List view", exact: true }),
@@ -140,16 +140,16 @@ test("search preserves ancestor context, recovers from no results, and expansion
   await expect(rows(page)).toHaveCount(6);
   await page.getByRole("button", { name: "Expand all tasks" }).click();
   await expect(rows(page)).toHaveCount(10);
-  await page.getByRole("textbox", { name: "Search tasks", exact: true }).fill("expired credential");
+  await page.getByRole("searchbox", { name: "Search tasks", exact: true }).fill("expired credential");
   await expect(rows(page)).toHaveCount(3);
   await expect(page.locator(".design-task-results")).toHaveText("1 matching task · Parent tasks included for context");
   await expect(rows(page).locator('[data-slot="task-row-title"]')).toHaveText(["Improve connector reliability", "Design reconnect and recovery flows", /Document connector recovery behavior/]);
-  await page.getByRole("textbox", { name: "Search tasks", exact: true }).fill("no matching task exists");
+  await page.getByRole("searchbox", { name: "Search tasks", exact: true }).fill("no matching task exists");
   await expect(rows(page)).toHaveCount(0);
   await expect(page.getByText("No tasks match this view", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Clear filters", exact: true }).click();
   await expect(rows(page)).toHaveCount(10);
-  await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+  await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toHaveValue("");
 });
 
 test("views change the collection while keeping task families together", async ({ page }) => {
@@ -483,7 +483,7 @@ test("separate sidebar search target opens the production global palette", async
   await expect(page.getByRole("option", { name: /CodexCoder/ })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(input).toBeHidden();
-  await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+  await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toHaveValue("");
 });
 
 test("sidebar truncated labels share the table marquee and fade without extra tab stops", async ({ page }) => {

@@ -69,7 +69,7 @@ export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQue
   return (
     <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Artifacts controls" className="flex flex-col items-start gap-4">
       <div className="design-toolbar-controls flex w-full flex-wrap items-center gap-4">
-        <ToolbarSearch query={draftQuery} onQueryChange={setDraftQuery} label="Search artifacts" placeholder="Search artifacts…" clearLabel="Clear artifact search" />
+        <ToolbarSearch query={draftQuery} onQueryChange={setDraftQuery} inputType="search" label="Search artifacts" placeholder="Search artifacts…" clearLabel="Clear artifact search" />
 
         {viewControls ?? <DropdownMenu>
           <DropdownMenuTrigger asChild>

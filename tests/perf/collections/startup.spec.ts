@@ -93,7 +93,7 @@ test("a failed speculative preload keeps the collection usable and permits task 
   await expect(first).toBeVisible();
   await first.focus();
   await failure;
-  await expect(page.getByRole("textbox", { name: "Search tasks", exact: true })).toBeEditable();
+  await expect(page.getByRole("searchbox", { name: "Search tasks", exact: true })).toBeEditable();
   expect(navigations).toBe(1);
   await page.unroute(pattern);
   await first.press("Enter");

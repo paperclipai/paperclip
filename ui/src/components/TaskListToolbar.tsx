@@ -35,7 +35,7 @@ export function TaskListToolbar({ view, onViewChange, viewOptions = views, viewC
           </FlyoutOptions></DropdownMenuRadioGroup>
         </DropdownMenuContent>
       </DropdownMenu>}
-      <ToolbarSearch query={query} onQueryChange={onQueryChange} inputRef={searchRef} label="Search tasks" placeholder="Search tasks…" />
+      <ToolbarSearch query={query} onQueryChange={onQueryChange} inputRef={searchRef} inputType="search" label="Search tasks" placeholder="Search tasks…" />
       <div className="design-view-toggle" role="group" aria-label="Task layout">
         {[{ value: "list", label: "List view", icon: List }, { value: "board", label: "Board view", icon: Columns3 }].map(({ value, label, icon: Icon }) => (
           <Tooltip key={value}><TooltipTrigger asChild><Button variant="ghost" className="design-toolbar-button design-toolbar-icon" aria-label={label} aria-pressed={layout === value} onClick={() => onLayoutChange(value as "list" | "board")}><Icon aria-hidden /></Button></TooltipTrigger><TooltipContent>{label}</TooltipContent></Tooltip>

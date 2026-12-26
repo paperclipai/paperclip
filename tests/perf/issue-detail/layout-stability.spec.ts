@@ -173,7 +173,7 @@ test("reading anchor survives late media, composer resizing, older history and b
 
   await page.getByRole("link", { name: "Tasks", exact: true }).first().click();
   await page.waitForURL(`**/${prefix}/issues`);
-  await expect(page.getByRole("main").getByRole("textbox", { name: "Search tasks", exact: true })).toBeEditable();
+  await expect(page.getByRole("main").getByRole("searchbox", { name: "Search tasks", exact: true })).toBeEditable();
   await expect(page.getByTestId("task-chat-thread")).toHaveCount(0);
   await page.goBack();
   await ready(page);

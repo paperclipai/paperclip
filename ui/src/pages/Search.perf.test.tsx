@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
-import type { ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { MemoryRouter, Route, Routes, useNavigate as useRouterNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -65,14 +64,6 @@ vi.mock("@/lib/router", async () => {
 });
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-
-async function act(callback: () => void | Promise<void>) {
-  let result: void | Promise<void> = undefined;
-  flushSync(() => {
-    result = callback();
-  });
-  await result;
-}
 
 async function flushReact() {
   for (let i = 0; i < 4; i += 1) {
@@ -146,8 +137,8 @@ describe("Search page scope tab dedup and preserved counts", () => {
     document.body.appendChild(container);
   });
 
-  afterEach(() => {
-    flushSync(() => root?.unmount());
+  afterEach(async () => {
+    await act(() => root?.unmount());
     container.remove();
     store?.dispose();
     vi.restoreAllMocks();
@@ -194,6 +185,23 @@ describe("Search page scope tab dedup and preserved counts", () => {
     );
     return tab?.textContent?.replace(/\s+/g, " ").trim() ?? null;
   }
+
+  it("exposes a native search field and keeps its clear action", async () => {
+    vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path.includes("/search")) return Promise.resolve(makeSearchResponse());
+      if (path.includes("/auth/get-session")) return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+    await renderSearch("/TST/search?q=alpha");
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Search query"]');
+    expect(input?.type).toBe("search");
+    expect(input?.getAttribute("enterkeyhint")).toBe("search");
+    const clear = container.querySelector<HTMLButtonElement>('button[aria-label="Clear search"]');
+    expect(clear).not.toBeNull();
+    await act(() => clear!.click());
+    expect(input?.value).toBe("");
+  });
 
   it("fires exactly 1x GET /search per scope tab click and preserves sibling tab counts on a 0-hit Projects tab", async () => {
     const searchCalls: Array<{ path: string; signal?: AbortSignal }> = [];

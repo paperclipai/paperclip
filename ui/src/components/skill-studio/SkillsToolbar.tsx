@@ -51,7 +51,7 @@ export function SkillsToolbar({ viewTitle, viewDescription, searchLabel, search,
         <h1 className="text-lg font-semibold text-foreground">{viewTitle}</h1>
         <p className="text-xs text-muted-foreground">{viewDescription}</p>
       </div>
-      <ToolbarSearch query={search} onQueryChange={onSearchChange} label={searchLabel} placeholder={`${searchLabel}…`} />
+      <ToolbarSearch query={search} onQueryChange={onSearchChange} inputType="search" label={searchLabel} placeholder={`${searchLabel}…`} />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="outline" size="sm">

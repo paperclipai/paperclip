@@ -374,7 +374,7 @@ describe("ProjectDetail board and repository query performance", () => {
     await flush();
 
     const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search tasks"]');
-    expect(searchInput).not.toBeNull();
+    expect(searchInput?.type).toBe("search");
 
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
     await act(async () => {

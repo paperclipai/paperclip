@@ -110,6 +110,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
         <Input
           {...fieldProps}
           type={inputType}
+          enterKeyHint={inputType === "search" ? "search" : undefined}
           data-page-search-target={pageSearchTarget}
           onChange={event => onQueryChange(event.target.value)}
         />

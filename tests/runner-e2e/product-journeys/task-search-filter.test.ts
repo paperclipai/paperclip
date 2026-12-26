@@ -79,7 +79,7 @@ function fixture(fault?: Fault, shell: "coordinator" | "streamlined" | "legacy" 
           if (fault !== "ignore-named-view") selectedView = "backlog";
           collection = { query: "", backlog: true }; viewMenu = false;
         } },
-      { key: "search", role: "textbox", name: "Search tasks", visible: allTasks && !displayedId,
+      { key: "search", role: "searchbox", name: "Search tasks", visible: allTasks && !displayedId,
         fill: value => { collection.query = value; }, value: () => collection.query },
       { key: "layout", role: "button", name: "List view", visible: allTasks && !displayedId, click: () => {} },
       { key: "filter", role: "button", name: collection.backlog ? "1" : "Filter",

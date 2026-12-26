@@ -242,7 +242,7 @@ export const ProjectDetailMobile: Story = {
   render: () => <PrivacyPage projectIssues />,
   play: async () => {
     const page = within(document.body);
-    await expect(await page.findByRole("textbox", { name: "Search tasks" }, { timeout: 15000 })).toBeVisible();
+    await expect(await page.findByRole("searchbox", { name: "Search tasks" }, { timeout: 15000 })).toBeVisible();
     await waitFor(() => expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth));
   },
 };

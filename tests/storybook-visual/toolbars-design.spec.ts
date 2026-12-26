@@ -25,9 +25,11 @@ test("task toolbar retains real view, search, layout, expansion and filter contr
   await toolbar.getByRole("button", { name: "Task view: All tasks", exact: true }).click();
   await page.getByRole("menuitemradio", { name: "Unread", exact: true }).click();
   await expect(toolbar.getByRole("button", { name: "Task view: Unread", exact: true })).toBeVisible();
-  await toolbar.getByRole("textbox", { name: "Search tasks", exact: true }).fill("connector");
+  const search = toolbar.getByRole("searchbox", { name: "Search tasks", exact: true });
+  await expect(search).toHaveAttribute("enterkeyhint", "search");
+  await search.fill("connector");
   await toolbar.getByRole("button", { name: "Clear search", exact: true }).click();
-  await expect(toolbar.getByRole("textbox", { name: "Search tasks", exact: true })).toHaveValue("");
+  await expect(search).toHaveValue("");
   await toolbar.getByRole("button", { name: "Board view", exact: true }).click();
   await expect(toolbar.getByRole("button", { name: "Board view", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(toolbar.getByRole("button", { name: /all tasks/ })).toBeDisabled();
@@ -67,7 +69,7 @@ test("width controls expose narrow wrapping and keyboard focus", async ({ page }
   const specimens = preview.getByTestId("toolbar-specimens");
   await expect(specimens).toHaveAttribute("data-container-width", "narrow");
   expect(await specimens.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-  const search = preview.getByRole("textbox", { name: "Search tasks", exact: true });
+  const search = preview.getByRole("searchbox", { name: "Search tasks", exact: true });
   await search.focus();
   await page.keyboard.press("Tab");
   const list = preview.getByRole("button", { name: "List view", exact: true });
@@ -77,7 +79,7 @@ test("width controls expose narrow wrapping and keyboard focus", async ({ page }
 
 test("Skills and Artifacts use their shared production controls with local preview state", async ({ page }) => {
   let preview = await openToolbars(page, "skills");
-  await preview.getByRole("textbox", { name: "Search installed skills", exact: true }).fill("review");
+  await preview.getByRole("searchbox", { name: "Search installed skills", exact: true }).fill("review");
   await preview.getByRole("button", { name: "Sort Most agents", exact: true }).click();
   await page.getByRole("menuitemradio", { name: "Alphabetical", exact: true }).click();
   await expect(preview.getByRole("status")).toContainText("Search: review · Sort: alphabetical");
@@ -95,7 +97,7 @@ test("Skills and Artifacts use their shared production controls with local previ
   await preview.getByRole("button", { name: "New folder", exact: true }).click();
   await expect(preview.getByRole("status")).toContainText("New folder requested");
   preview = await openToolbars(page, "artifacts");
-  await preview.getByRole("textbox", { name: "Search artifacts", exact: true }).fill("mockup");
+  await preview.getByRole("searchbox", { name: "Search artifacts", exact: true }).fill("mockup");
   await preview.getByRole("radio", { name: "Images", exact: true }).click();
   await expect(preview.getByRole("radio", { name: "Images", exact: true })).toHaveCSS("font-size", "14px");
   await expect(preview.getByRole("radio", { name: "Images", exact: true })).toHaveCSS("height", "32px");
@@ -103,7 +105,7 @@ test("Skills and Artifacts use their shared production controls with local previ
   await page.getByTestId("artifact-group-option-parent_task").click();
   await expect(preview.getByRole("status")).toHaveText("Search: mockup · Group: parent_task · Type: image");
   await preview.getByRole("button", { name: "Clear artifact search", exact: true }).click();
-  await expect(preview.getByRole("textbox", { name: "Search artifacts", exact: true })).toHaveValue("");
+  await expect(preview.getByRole("searchbox", { name: "Search artifacts", exact: true })).toHaveValue("");
 });
 
 test("canonical toolbars share control geometry and keep the requested keyboard order", async ({ page }) => {
