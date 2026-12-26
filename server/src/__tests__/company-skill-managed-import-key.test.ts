@@ -295,6 +295,50 @@ describeEmbeddedPostgres("company skill import key namespace", () => {
     expect(loserRows[0]?.key).not.toBe(companyKey);
   }, 30_000);
 
+  it("updates a fallback-key row written by a concurrent import instead of failing", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Fallback Race Co",
+      issuePrefix: `F${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const managedRoot = path.join(paperclipHome!, "instances", "default", "skills", companyId);
+    const holderDir = await writeSkill(path.join(managedRoot, "fallback-a"), "fallback-slug");
+    const importDir = await writeSkill(path.join(managedRoot, "fallback-b"), "fallback-slug");
+    const service = companySkillService(db);
+    await service.importFromSource(companyId, holderDir);
+    const fallbackKey = `local/${createHash("sha256").update(importDir).digest("hex").slice(0, 10)}/fallback-slug`;
+
+    // The import reads the fallback key as free, then waits on the slug lock
+    // while another writer commits a row for the same directory at that key.
+    const gate = holdSlugLock(`${companyId}:fallback-slug`);
+    await gate.acquired;
+    const importing = service.importFromSource(companyId, importDir);
+    importing.catch(() => {});
+    await waitForAdvisoryLockWaiter();
+    await db.insert(companySkills).values({
+      companyId,
+      key: fallbackKey,
+      slug: "fallback-slug",
+      name: "fallback-slug",
+      markdown: "# fallback-slug\n",
+      sourceType: "local_path",
+      sourceLocator: importDir,
+      trustLevel: "markdown_only",
+      compatibility: "compatible",
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
+      metadata: { sourceKind: "local_path" },
+    });
+    gate.release();
+    await gate.done;
+
+    const result = await importing;
+    expect(result.imported[0]?.key).toBe(fallbackKey);
+    expect(await db.select().from(companySkills).where(eq(companySkills.sourceLocator, importDir))).toHaveLength(1);
+  }, 30_000);
+
   it("retries a key conflict once and then reports it", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({

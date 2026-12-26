@@ -6540,11 +6540,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
         })
         : await publish(database, existing).then(({ skill }) => toCompanySkill(skill), (error) => {
-          // A concurrent import of another directory can claim the company key
-          // between the read above and this insert. Yield it the same way.
+          // A concurrent import can write the company key or the fallback key
+          // between the reads above and this insert. Re-read and yield to it.
           // Retry once: a row this actor cannot see keeps the key taken, and
           // the lookup above would miss it on every attempt.
-          if (!existing && fallbackKey && skill.key !== fallbackKey && !options.keyConflictRetried
+          if (!existing && fallbackKey && !options.keyConflictRetried
             && error instanceof HttpError && error.status === 409) return null;
           throw error;
         });
