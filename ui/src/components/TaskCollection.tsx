@@ -22,6 +22,7 @@ import { useTaskArchiveAction } from "@/hooks/useTaskArchiveAction";
 import { useTaskListCollection } from "@/hooks/useTaskListCollection";
 import { EmptyState } from "./EmptyState";
 import { KanbanBoard } from "./KanbanBoard";
+import { useQueryView } from "./QueryView";
 import { TaskList, type TaskListItem } from "./TaskList";
 import { TaskListPagination } from "./TaskListPagination";
 import { TaskListToolbar } from "./TaskListToolbar";
@@ -295,6 +296,7 @@ export function TaskCollection({
     staleTime: 15_000,
   });
 
+  const serverSearchView = useQueryView(serverSearchQuery);
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const labels = useQuery({
     ...companyLabelsQuery(companyId ?? "__no-company__"),
@@ -461,23 +463,23 @@ export function TaskCollection({
     [liveIssueIds],
   );
   const shouldHideProjectFilter = hideProjectFilter ?? Boolean(projectId);
-  const serverSearchError = serverSearchEnabled && serverSearchQuery.isError
-    ? (serverSearchQuery.error instanceof Error ? serverSearchQuery.error : new Error("Search failed"))
+  const serverSearchError = serverSearchEnabled && serverSearchView.kind === "error"
+    ? (serverSearchView.error instanceof Error ? serverSearchView.error : new Error("Search failed"))
     : null;
   const effectiveError = error ?? serverSearchError;
   const effectiveOnRetry = error
     ? onRetry
     : serverSearchError
-      ? () => void serverSearchQuery.refetch()
+      ? () => void serverSearchView.retry()
       : onRetry;
   const effectiveRetrying = error
     ? retrying
     : serverSearchError
-      ? serverSearchQuery.isFetching
+      ? serverSearchView.isFetching
       : retrying;
   const collectionLoading = Boolean(
     isLoading
-    || (serverSearchEnabled && serverSearchQuery.isLoading)
+    || (serverSearchEnabled && (serverSearchView.kind === "loading" || serverSearchView.kind === "reconnecting"))
     || (hierarchyEnabled && hierarchy.isLoading),
   );
 
