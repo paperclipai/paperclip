@@ -159,8 +159,6 @@ describe("privateHostnameGuard", () => {
       .set("Host", `${unknownHostname}:3100`)
       .set("X-Forwarded-Host", "allowed-host.internal");
     expect(spoofAllowed.status).toBe(403);
-
-    // Trusting a non-matching proxy CIDR must still ignore X-Forwarded-Host from loopback
     const wrongProxyApp = createApp({
       enabled: true,
       allowedHostnames: ["allowed-host.internal"],
