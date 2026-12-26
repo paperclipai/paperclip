@@ -157,6 +157,94 @@ describeEmbeddedPostgres("task watchdog reconciliation", () => {
     expect(wakes).toHaveLength(2);
   });
 
+  it("does not reopen a review when the subtree returns to a stop reviewed earlier", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent(companyId);
+    const sourceId = await seedIssue(companyId, { status: "done" });
+    const childId = await seedIssue(companyId, { parentId: sourceId, status: "done" });
+    await seedWatchdog(companyId, sourceId, agentId);
+    const { service, wakes } = createService();
+    const finishReview = async () => {
+      const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+      await db.update(issues).set({
+        status: "done", assigneeAgentId: null, assigneeUserId: "watchdog-reviewer",
+      }).where(eq(issues.id, row!.watchdogIssueId!));
+      await service.reconcileTaskWatchdogs({ companyId });
+    };
+
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
+    await finishReview();
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, childId));
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
+    await finishReview();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, childId));
+
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 0, alreadyReviewed: 1 });
+    expect(wakes).toHaveLength(2);
+    const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+    expect(row!.lastReviewedStopSnapshot).toMatchObject({ version: 3 });
+    expect((row!.lastReviewedStopSnapshot as { entries: unknown[] }).entries).toHaveLength(2);
+  });
+
+  it("keeps a review another reconciliation saved after this one loaded the watchdog", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent(companyId);
+    const sourceId = await seedIssue(companyId, { status: "done" });
+    await seedIssue(companyId, { parentId: sourceId, status: "done" });
+    await seedWatchdog(companyId, sourceId, agentId);
+    expect(await createService().service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 1 });
+    const [observed] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+    await db.update(issues).set({
+      status: "done", assigneeAgentId: null, assigneeUserId: "watchdog-reviewer",
+    }).where(eq(issues.id, observed!.watchdogIssueId!));
+
+    const otherFingerprint = `task_watchdog_stop:${"a".repeat(64)}`;
+    let otherSave: Promise<unknown> | null = null;
+    const saveOtherReview = () => otherSave ??= db.update(issueWatchdogs).set({
+      lastReviewedFingerprint: otherFingerprint,
+      lastReviewedStopSnapshot: {
+        version: 3,
+        entries: [{ fingerprint: otherFingerprint, snapshot: null, reviewedAt: new Date().toISOString() }],
+      },
+    }).where(eq(issueWatchdogs.id, observed!.id)).then(() => undefined);
+    const overlappingDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<typeof db.transaction>) => {
+            await saveOtherReview();
+            return target.transaction(...args);
+          };
+        }
+        if (prop === "update") {
+          return (table: Parameters<typeof db.update>[0]) => {
+            const builder = target.update(table);
+            if (table !== issueWatchdogs) return builder;
+            return {
+              set: (values: Parameters<typeof builder.set>[0]) => {
+                const query = builder.set(values);
+                const execute = query.execute.bind(query);
+                query.execute = (async (...args: Parameters<typeof execute>) => {
+                  await saveOtherReview();
+                  return execute(...args);
+                }) as typeof query.execute;
+                return query;
+              },
+            };
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const service = taskWatchdogService(overlappingDb, { enqueueWakeup: async () => ({ id: randomUUID() }) });
+
+    expect(await service.reconcileTaskWatchdogs({ companyId })).toMatchObject({ triggered: 0, alreadyReviewed: 1 });
+    expect(otherSave).not.toBeNull();
+    const [row] = await db.select().from(issueWatchdogs).where(eq(issueWatchdogs.issueId, sourceId));
+    expect((row!.lastReviewedStopSnapshot as { entries: Array<{ fingerprint: string }> }).entries
+      .map((entry) => entry.fingerprint)).toEqual([otherFingerprint, observed!.lastObservedFingerprint]);
+  });
+
   it.each(["batch", "ancestors"] as const)("isolates a failed watchdog and retries it on the next %s reconciliation", async (mode) => {
     const companyId = await seedCompany();
     const otherCompanyId = await seedCompany();
