@@ -678,7 +678,10 @@ describe("resolveExecutionRunAdapterConfig codex_local credential pre-dispatch g
     return { root, managedAgentHome };
   }
 
-  it("does not gate sandbox-destined runs on host credentials — the sandbox image may carry its own login", async () => {
+  it.each([
+    { environmentDriver: "sandbox", useSshHostAuth: false },
+    { environmentDriver: "ssh", useSshHostAuth: true },
+  ])("defers Codex credential checks to the $environmentDriver target when it can supply its own login", async (environment) => {
     const { managedAgentHome } = await stubManagedCodexEnv({ seedSharedAuth: false });
     const resolveAdapterConfigForRuntime = vi.fn().mockResolvedValue({
       config: { command: "codex", env: { CODEX_HOME: managedAgentHome, OPENAI_API_KEY: "" } },
@@ -693,7 +696,7 @@ describe("resolveExecutionRunAdapterConfig codex_local credential pre-dispatch g
         adapterType: "codex_local",
         issueId: "issue-1",
         responsibleUserId: "user-1",
-        environmentDriver: "sandbox",
+        ...environment,
         executionRunConfig: { command: "codex", env: { CODEX_HOME: managedAgentHome, OPENAI_API_KEY: "" } },
         projectEnv: null,
         secretsSvc: {
@@ -707,7 +710,7 @@ describe("resolveExecutionRunAdapterConfig codex_local credential pre-dispatch g
     });
   });
 
-  it("surfaces a configuration-incomplete blocker when a managed home has no auth and OPENAI_API_KEY is empty", async () => {
+  it.each(["local", "ssh"])("blocks %s runs without host auth or credentials for the managed home", async (environmentDriver) => {
     const { managedAgentHome } = await stubManagedCodexEnv({ seedSharedAuth: false });
     const resolveAdapterConfigForRuntime = vi.fn().mockResolvedValue({
       config: { command: "codex", env: { CODEX_HOME: managedAgentHome, OPENAI_API_KEY: "" } },
@@ -722,6 +725,8 @@ describe("resolveExecutionRunAdapterConfig codex_local credential pre-dispatch g
         adapterType: "codex_local",
         issueId: "issue-1",
         responsibleUserId: "user-1",
+        environmentDriver,
+        useSshHostAuth: false,
         executionRunConfig: { command: "codex", env: { CODEX_HOME: managedAgentHome, OPENAI_API_KEY: "" } },
         projectEnv: null,
         secretsSvc: {
