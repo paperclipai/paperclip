@@ -1070,6 +1070,9 @@ export function TaskChatComposer({
   const addSlotRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
   const sendButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dictation = useSpeechDictation({
+    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
+  });
   const canBeCompact = Boolean(
     compactWhenEmpty &&
     !creation &&
@@ -1082,7 +1085,10 @@ export function TaskChatComposer({
     !stopControl.error &&
     !pendingTakeover &&
     !(takeover && !takeoverVisible) &&
-    !(disabled && disabledReason),
+    !(disabled && disabledReason) &&
+    // The single-line bar clips the live preview and has no room for the error row.
+    !dictation.listening &&
+    !dictation.error,
   );
   const isCompact = canBeCompact && !compactExpanded;
   const { captureSnapshot: captureCompactFlip } = useCompactComposerFlip({
@@ -1109,9 +1115,6 @@ export function TaskChatComposer({
   const editorReadOnly = disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly));
   // A pause replaces the whole composer (see the early return below), including the stop control.
   const pauseHidesComposer = Boolean(pause && (!conversationMode || queuedEdit));
-  const dictation = useSpeechDictation({
-    onFinalText: (text) => changeBody(appendDictatedText(bodyRef.current, text)),
-  });
   const cancelDictation = dictation.cancel;
   // The composer re-renders on every interim result, so the draft ref is current here
   // without subscribing the whole composer to each keystroke.
@@ -2221,7 +2224,11 @@ export function TaskChatComposer({
               <ComposerDictationButton
                 listening={dictation.listening}
                 disabled={editorReadOnly}
-                onToggle={dictation.toggle}
+                onToggle={() => {
+                  // Starting dictation expands the compact bar; snapshot it so the change animates.
+                  if (isCompact) captureCompactFlip();
+                  dictation.toggle();
+                }}
                 testId="task-chat-composer-dictate"
               />
             ) : null}
