@@ -271,6 +271,18 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
   it("blocks agent actors from setting or restoring changed routine env while allowing board actors and unchanged env restores", async () => {
     const f = await seedFixture();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId: f.companyId,
+      name: "OtherCoder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
     const agent = { requester: null, agentId: f.agentId };
     const board = { requester: null, userId: "board-user" };
 
@@ -299,17 +311,30 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const revWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
     await f.svc.update(f.routine.id, { title: "Same env title edit" }, board);
     const revSameEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
-    // Restoring a revision with identical env succeeds for the agent
     const restoredSame = await f.svc.restoreRevision(f.routine.id, revWithEnv, agent);
     expect(restoredSame.routine.title).toBe(f.routine.title);
     expect(revSameEnv).toBeTruthy();
 
-    // Clearing env as board then trying to restore revWithEnv as agent fails with 403
+    await expect(
+      f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.runRoutine(f.routine.id, { source: "manual", assigneeAgentId: otherAgentId }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { assigneeAgentId: otherAgentId }, board);
+    const revOtherAssigneeWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { assigneeAgentId: f.agentId }, board);
+    await expect(
+      f.svc.restoreRevision(f.routine.id, revOtherAssigneeWithEnv, agent),
+    ).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.assigneeAgentId).toBe(f.agentId);
+
     await f.svc.update(f.routine.id, { env: null }, board);
     await expect(f.svc.restoreRevision(f.routine.id, revWithEnv, agent)).rejects.toMatchObject({ status: 403 });
     expect((await f.svc.get(f.routine.id))!.env).toBeNull();
 
-    // Board can still restore the revision with env
     const restoredBoard = await f.svc.restoreRevision(f.routine.id, revWithEnv, board);
     expect(restoredBoard.routine.env).toEqual({ SAFE_FLAG: { type: "plain", value: "1" } });
   });

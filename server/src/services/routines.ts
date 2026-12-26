@@ -216,6 +216,10 @@ function areRoutineEnvsEqual(a: unknown, b: unknown): boolean {
   return JSON.stringify(canonicalizeJsonValue(normA)) === JSON.stringify(canonicalizeJsonValue(normB));
 }
 
+function hasNonEmptyRoutineEnv(env: unknown): boolean {
+  return Boolean(env && typeof env === "object" && !Array.isArray(env) && Object.keys(env).length > 0);
+}
+
 function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
   if (actor.agentId && env !== undefined) {
     throw forbidden("Agents cannot configure routine environment variables");
@@ -3298,6 +3302,14 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        if (
+          actor.agentId &&
+          patch.assigneeAgentId !== undefined &&
+          patch.assigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables");
+        }
         await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
           targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
@@ -4026,6 +4038,13 @@ export function routineService(
         if (actor.agentId && !areRoutineEnvsEqual(locked.env, routineSnapshot.env)) {
           throw forbidden("Agents cannot modify routine environment variables by restoring a revision");
         }
+        if (
+          actor.agentId &&
+          routineSnapshot.assigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables by restoring a revision");
+        }
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })
@@ -4176,6 +4195,13 @@ export function routineService(
       if (routine.status === "archived") throw conflict("Routine is archived");
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
+      if (
+        actor?.agentId &&
+        assigneeAgentId !== routine.assigneeAgentId &&
+        hasNonEmptyRoutineEnv(routine.env)
+      ) {
+        throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+      }
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");

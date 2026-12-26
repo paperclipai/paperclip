@@ -1014,12 +1014,11 @@ export function routineRoutes(
     const runsRoutineSelf =
       routine.assigneeAgentId === req.actor.agentId &&
       effectiveAssigneeAgentId === req.actor.agentId;
-    // Starting another agent's routine, or redirecting a run to another agent, starts that agent's work, as an assignment does.
+    // Starting another agent's routine starts that agent's work, as an assignment does.
     await assertAgentCanAssign(req, routine, runsRoutineSelf);
     if (
       req.actor.type === "agent" &&
-      req.body.assigneeAgentId !== undefined &&
-      req.body.assigneeAgentId !== routine.assigneeAgentId &&
+      effectiveAssigneeAgentId !== routine.assigneeAgentId &&
       routine.env &&
       typeof routine.env === "object" &&
       Object.keys(routine.env).length > 0
