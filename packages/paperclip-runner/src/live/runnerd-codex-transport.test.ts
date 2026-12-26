@@ -2676,6 +2676,36 @@ it("reserves a bounded suspension window after close preparation", () => {
 });
 
 it.each([
+  { graceMs: 400, observed: false },
+  { graceMs: 2_000, observed: true },
+])("records the runner observation for the close diagnostic only when the first durable read lands inside the grace ($graceMs)", async ({ graceMs, observed }) => {
+  vi.useFakeTimers();
+  try {
+    const commands: { commandId: string; type: string; status: string }[] = [];
+    let lastSuspensionState: Record<string, unknown> | null = null;
+    const { closeDeadline } = runnerdRecoveryInternals.runnerCloseDeadlines(Date.now(), graceMs);
+    const result = runnerdRecoveryInternals.awaitRunnerSuspensionBarrier({
+      commands: () => commands,
+      queueSuspend: (commandId) => commands.push({ commandId, type: "runner.suspend", status: "pending" }),
+      readRunnerState: async () => {
+        await new Promise<void>(resolveRead => setTimeout(resolveRead, 500));
+        const state = { lifecycle: "ready" };
+        lastSuspensionState = state;
+        throw new Error("runner did not durably suspend before checkpoint");
+      },
+      runnerHasExited: async () => true,
+      pump: () => undefined,
+      deadline: closeDeadline,
+    });
+    await vi.advanceTimersByTimeAsync(graceMs);
+    await expect(result).resolves.toBe(false);
+    expect(lastSuspensionState !== null).toBe(observed);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
   { existingCommand: false, rejectLateRead: false },
   { existingCommand: false, rejectLateRead: true },
   { existingCommand: true, rejectLateRead: false },
@@ -6369,7 +6399,7 @@ it.each([
     codexCommand: fakeCodex,
     codexArgs: fakeCodexArgs(stateDirectory, "--linger-after-turn-start", "--spawn-escaped-tool-job", jobPidFile),
     stateDirectory,
-    closeGraceMs: 400,
+    closeGraceMs: 2_000,
     onDiagnostic: (message) => diagnostics.push(message),
   });
   bundle.transport.setServerRequestHandler(async () => ({

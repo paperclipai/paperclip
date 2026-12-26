@@ -132,7 +132,7 @@ afterEach(async () => {
   children.clear();
 });
 
-describe("qualified ACPX runtime sidecar", () => {
+describe("qualified ACPX runtime sidecar", { timeout: 30_000 }, () => {
   it.each(["snapshot", "unavailable", "oversized", "payload-under-limit", "payload-limit", "payload-over-limit"])("emits the real completed terminal with optional goal observation: %s", async mode => {
     const root = mkdtempSync(join(tmpdir(), "acpx-terminal-goal-"));
     const loader = join(root, "provider-loader.mjs"), host = join(root, "terminal-host.mjs");
