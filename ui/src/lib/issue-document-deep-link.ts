@@ -30,6 +30,20 @@ export function resolveIssueDocumentDeepLink(hash: string): IssueDocumentDeepLin
   return { kind: "properties-pane", tab: "document", documentKey: target.documentKey, maximize };
 }
 
+export type TaskSidePanelCloseState = {
+  open: boolean;
+  scope: string | null;
+};
+
+export function shouldDropDocumentHashOnPanelClose(
+  previous: TaskSidePanelCloseState,
+  current: TaskSidePanelCloseState,
+  hash: string,
+): boolean {
+  if (!previous.open || current.open || !current.scope || previous.scope !== current.scope) return false;
+  return resolveIssueDocumentDeepLink(hash) !== null;
+}
+
 /** Resolve document links to this task, including its UUID/identifier aliases. */
 export function sameIssueDocumentHash(href: string, currentUrl: URL, issueReferences: string[]): string | null {
   let target: URL;

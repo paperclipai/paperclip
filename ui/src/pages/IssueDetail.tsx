@@ -400,7 +400,7 @@ import {
   buildAnsweredQuestionsDeliveryText,
   buildIssueThreadInteractionSummary,
 } from "../lib/issue-thread-interactions";
-import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "../lib/issue-document-deep-link";
+import { chatSidebarDocumentHash, resolveIssueDocumentDeepLink, sameIssueDocumentHash, shouldDropDocumentHashOnPanelClose } from "../lib/issue-document-deep-link";
 import {
   buildIssueSiblingNavigation,
   shouldRenderRichSubIssuesSection,
@@ -7669,6 +7669,31 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     location.pathname,
     routeIssueDocumentDeepLink,
     clearPanelMaximizeRequest,
+  ]);
+
+  const taskSidePanelOpen = isMobile ? mobilePropsOpen : panelVisible;
+  const taskSidePanelScope = taskInterfaceSettingsLoaded && taskChatShellEnabled
+    ? `${isMobile ? "mobile" : "desktop"}:${taskPanelAccountScope}:${issue?.id ?? ""}`
+    : null;
+  const previousTaskSidePanelRef = useRef({ open: taskSidePanelOpen, scope: taskSidePanelScope });
+  useEffect(() => {
+    const previous = previousTaskSidePanelRef.current;
+    const current = { open: taskSidePanelOpen, scope: taskSidePanelScope };
+    previousTaskSidePanelRef.current = current;
+    if (!shouldDropDocumentHashOnPanelClose(previous, current, location.hash)) return;
+    navigate(`${location.pathname}${location.search}`, {
+      replace: true,
+      preventScrollReset: true,
+      state: location.state,
+    });
+  }, [
+    location.hash,
+    location.pathname,
+    location.search,
+    location.state,
+    navigate,
+    taskSidePanelOpen,
+    taskSidePanelScope,
   ]);
 
   // Leaving the issue page entirely also ends the deep link's lifetime.
