@@ -60,7 +60,7 @@ describe("AWP plugin", () => {
     const all = await harness.ctx.issues.list({ companyId, limit: 200 });
     expect(all.filter((issue) => issue.parentId === stopped.rootIssueId)).toHaveLength(3);
     expect(all.filter((issue) => issue.parentId === null || issue.parentId === undefined)).toHaveLength(1);
-    await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId })).rejects.toThrow("not an import of this manifest");
+    await expect(harness.performAction("import", { companyId, manifest: STARTER_MANIFEST, rootIssueId: stopped.rootIssueId })).rejects.toThrow("The task is not an import of this manifest");
   });
 
   it("refuses each action for an agent actor", async () => {

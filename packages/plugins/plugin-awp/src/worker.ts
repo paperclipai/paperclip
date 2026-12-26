@@ -115,7 +115,7 @@ const plugin = definePlugin({
       if (resumeRootIssueId) {
         const existingRoot = await ctx.issues.get(resumeRootIssueId, companyId);
         if (!existingRoot || existingRoot.originKind !== rootOriginKind || existingRoot.originId !== workflow.digest) {
-          throw new Error("rootIssueId is not an import of this manifest");
+          throw new Error("The task is not an import of this manifest");
         }
         rootId = existingRoot.id;
         const prefix = `${rootId}:`;
@@ -187,7 +187,7 @@ const plugin = definePlugin({
       const issueId = stringField(params.issueId);
       if (!issueId) throw new Error("issueId is required");
       const root = await ctx.issues.get(issueId, companyId);
-      if (!root) throw new Error(`Issue not found: ${issueId}`);
+      if (!root) throw new Error(`Task not found: ${issueId}`);
       const all = await listAll((page) => ctx.issues.list({ companyId, ...page }));
       const children = all.filter((issue) => issue.parentId === root.id && issue.status !== "cancelled");
       const childIds = new Set(children.map((issue) => issue.id));
