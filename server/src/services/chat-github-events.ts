@@ -33,12 +33,200 @@ const person = z.object({
   type: z.string().optional(),
 });
 
+const escapablePunctuation = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+
+function stripInlineCodeSpansInParagraph(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    // A backslash escapes ASCII punctuation, so \` is literal, not a delimiter.
+    // (Escapes do not apply inside code spans, so the close scan below must
+    // not skip them.)
+    if (text[i] === "\\" && i + 1 < text.length && escapablePunctuation.test(text[i + 1])) {
+      out += text[i] + text[i + 1];
+      i += 2;
+      continue;
+    }
+    if (text[i] !== "`") {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+    let open = 0;
+    while (text[i + open] === "`") open += 1;
+    let close = -1;
+    for (let j = i + open; j < text.length; j += 1) {
+      if (text[j] !== "`") continue;
+      let run = 0;
+      while (text[j + run] === "`") run += 1;
+      if (run === open) {
+        close = j;
+        break;
+      }
+      j += run - 1;
+    }
+    if (close === -1) {
+      out += text.slice(i, i + open);
+      i += open;
+    } else {
+      out += " ";
+      i = close + open;
+    }
+  }
+  return out;
+}
+
+// Code spans cannot cross a paragraph boundary, so each paragraph is scanned
+// on its own; a stray backtick in one paragraph must not swallow a real
+// mention in another.
+function stripInlineCodeSpans(text: string): string {
+  return text
+    .split(/\n[ \t]*\n/)
+    .map(stripInlineCodeSpansInParagraph)
+    .join("\n\n");
+}
+
+function leadingWhitespaceColumns(leading: string): number {
+  let columns = 0;
+  for (const char of leading) columns = char === "\t" ? columns + (4 - (columns % 4)) : columns + 1;
+  return columns;
+}
+
+// Blockquote markers do not change what the quoted content is: a fenced block
+// inside a quote is still code, and quoted text still counts as text. Strip
+// them before measuring a line so quoted code stays code.
+function stripQuoteMarkers(line: string): string {
+  return line.replace(/^(?: {0,3}>[ \t]?)+/, "");
+}
+
+function stripGitHubCommentCodeSpans(body: string): string {
+  const kept: string[] = [];
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let fenceListIndent: number | null = null;
+  let fenceQuoted = false;
+  let indentedCode = false;
+  let blankContext = true;
+  let listIndent: number | null = null;
+  for (const line of body.split(/\r\n|\r|\n/)) {
+    const logical = stripQuoteMarkers(line);
+    const leading = (logical.match(/^[ \t]*/) ?? [""])[0];
+    const indent = leadingWhitespaceColumns(leading);
+    // A fence opened inside a quote keeps its quote markers on each line and
+    // ends with its blockquote: fences have no lazy continuation lines, so the
+    // first non-blank line without a `>` marker closes the fence implicitly
+    // and is re-examined as outside content below.
+    if (fenceChar !== null && fenceQuoted && logical === line && line.trim() !== "") {
+      fenceChar = null;
+      fenceListIndent = null;
+      fenceQuoted = false;
+    }
+    if (fenceChar !== null) {
+      const scanned = fenceQuoted ? logical : line;
+      const scannedIndent = fenceQuoted
+        ? indent
+        : leadingWhitespaceColumns((line.match(/^[ \t]*/) ?? [""])[0]);
+      if (fenceListIndent !== null && scanned.trim() !== "" && scannedIndent < fenceListIndent) {
+        fenceChar = null;
+        fenceListIndent = null;
+        fenceQuoted = false;
+      } else {
+        const run = scanned.match(/^[ \t]*(`{3,}|~{3,})/);
+        // The closing fence may be indented up to three spaces beyond its
+        // container; deeper indentation is literal fence content.
+        if (run && scannedIndent <= (fenceListIndent ?? 0) + 3 && run[1][0] === fenceChar && run[1].length >= fenceLen && /^[ \t]*(`+|~+)[ \t]*$/.test(scanned)) {
+          fenceChar = null;
+          fenceListIndent = null;
+          fenceQuoted = false;
+        }
+        continue;
+      }
+    }
+    const indented = indent >= 4;
+    if (indentedCode) {
+      if (logical.trim() === "" || indented) continue;
+      indentedCode = false;
+    }
+    if (logical.trim() === "") {
+      // Keep paragraph boundaries for the inline scan: code spans cannot
+      // cross them, so backticks in separate paragraphs must not pair.
+      kept.push("");
+      blankContext = true;
+      continue;
+    }
+    // A non-empty line after a break that is less indented than the list's
+    // content column leaves the list; re-evaluate it at top level, where it
+    // may be indented code. A paragraph continuation line can be lazily
+    // indented and keeps the list open.
+    if (blankContext && listIndent !== null && indent < listIndent) listIndent = null;
+    const run = logical.match(/^[ \t]*(`{3,}|~{3,})/);
+    // A backtick fence's info string cannot contain backticks, so a line like
+    // "```foo`bar" is prose, not a fence opener.
+    const validFenceOpener =
+      run !== null && !(run[1][0] === "`" && logical.includes("`", run[0].length));
+    if (indented && blankContext && indent >= (listIndent ?? 0) + 4) {
+      indentedCode = true;
+      continue;
+    }
+    if (run && validFenceOpener && (!indented || (listIndent !== null && indent >= listIndent && indent < listIndent + 4))) {
+      fenceChar = run[1][0];
+      fenceLen = run[1].length;
+      fenceListIndent = listIndent !== null && indent >= listIndent ? listIndent : null;
+      fenceQuoted = logical !== line;
+      if (listIndent !== null && indent < listIndent) listIndent = null;
+      continue;
+    }
+    kept.push(logical);
+    blankContext = false;
+    if (!indented) {
+      const marker = logical.match(/^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+)/);
+      if (marker) {
+        const contentColumn = marker[1].length + marker[2].length;
+        let endColumn = contentColumn;
+        for (const char of marker[3]) endColumn = char === "\t" ? endColumn + (4 - (endColumn % 4)) : endColumn + 1;
+        // Five or more padding columns count as a single space; the item's
+        // content column otherwise ends where the padding ends.
+        listIndent = endColumn - contentColumn > 4 ? contentColumn + 1 : endColumn;
+      } else {
+        listIndent = null;
+      }
+    }
+  }
+  return stripInlineCodeSpans(kept.join("\n"));
+}
+
+export function githubCommentMarkdownBody(message: { raw?: unknown; text?: string }): string {
+  const raw = message?.raw;
+  if (raw && typeof raw === "object") {
+    const comment = (raw as { comment?: unknown }).comment;
+    if (comment && typeof comment === "object" && typeof (comment as { body?: unknown }).body === "string")
+      return (comment as { body: string }).body;
+  }
+  return message?.text ?? "";
+}
+
+function githubMentionPattern(username: string): RegExp | null {
+  const name = username.replace(/\[bot\]$/i, "");
+  if (!name) return null;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w-])@${escaped}(?:\\[bot\\])?(?![\\w-])`, "i");
+}
+
 export function githubBodyMentionsBot(body: string, username: string | null): boolean {
   if (!username) return false;
-  const name = username.replace(/\[bot\]$/i, "");
-  if (!name) return false;
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![\\w-])@${escaped}(?:\\[bot\\])?(?![\\w-])`, "i").test(body);
+  const mention = githubMentionPattern(username);
+  return mention !== null && mention.test(stripGitHubCommentCodeSpans(body));
+}
+
+export function githubCommentMentionsOnlyInCode(
+  message: { raw?: unknown; text?: string },
+  username: string | null,
+): boolean {
+  if (!username) return false;
+  const mention = githubMentionPattern(username);
+  if (!mention) return false;
+  const body = githubCommentMarkdownBody(message);
+  return mention.test(body) && !mention.test(stripGitHubCommentCodeSpans(body));
 }
 
 /**

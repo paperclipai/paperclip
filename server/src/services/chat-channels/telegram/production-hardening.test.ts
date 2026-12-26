@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createTelegramAdapter } from "@chat-adapter/telegram";
 import type { SafeChatPublicationPayload } from "@paperclipai/shared";
 import { redactSensitiveText } from "../../../redaction.js";
+import { githubCommentMentionsOnlyInCode } from "../../chat-github-events.js";
 import { createInboundEnvelope } from "../inbound/envelope.js";
 import { definiteAttachmentProviderRejection } from "../publications/policy.js";
 import { hardenTelegramAdapter } from "./adapter-hardening.js";
@@ -486,6 +487,7 @@ describe("Telegram production hardening regressions (unit)", () => {
       githubManualMessages: new WeakMap(),
       githubAutomaticMessages: new WeakMap(),
       githubIssueMessages: new WeakMap(),
+      githubCommentMentionsOnlyInCode,
     });
     const endpoint = {
       id: "ep-1",
