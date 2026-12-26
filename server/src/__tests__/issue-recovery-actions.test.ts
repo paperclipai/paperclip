@@ -1089,6 +1089,35 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     },
   );
 
+  it("keeps an oversized input blocked with a specific action and no automatic wake", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    const runId = randomUUID();
+    const startedAt = new Date(Date.now() - 120_000);
+    await db.update(issues).set({ updatedAt: startedAt }).where(eq(issues.id, sourceIssueId));
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId: coderId, issueId: sourceIssueId, invocationSource: "manual",
+      status: "failed", errorCode: "provider_input_too_large",
+      error: "Codex input is too large (1100000 characters, limit 1048576).",
+      resultJson: { phase: "prepare_turn", errorFamily: "configuration",
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      createdAt: startedAt, startedAt, finishedAt: new Date(Date.now() - 90_000),
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+    expect(await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId }))
+      .toMatchObject({ escalated: 1, issueIds: [sourceIssueId] });
+    expect(await issueService(db).getById(sourceIssueId)).toMatchObject({ status: "blocked", monitorNextCheckAt: null });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run?.errorCode).toBe("provider_input_too_large");
+    const [notice] = await db.select().from(issueComments).where(eq(issueComments.issueId, sourceIssueId));
+    expect(notice?.presentation?.title).toBe("Input too large");
+    expect(notice?.body).toContain("Shorten");
+    const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, sourceIssueId));
+    expect(action?.nextAction).toContain("Shorten");
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
   it("holds a task with an incompatible bundled Claude Code until its configuration is repaired", async () => {
     const bundle = vi.spyOn(claudeCliCapabilities, "readBundledClaudeCodeVersion").mockResolvedValue("2.1.257");
     try {

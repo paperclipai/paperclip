@@ -3,6 +3,8 @@ import { isOpenRouterUrl, openRouterAttributionHeaders, OPENROUTER_ATTRIBUTION_H
 import fs from "node:fs/promises";
 import path from "node:path";
 
+export const CODEX_PROMPT_LIMIT = { provider: "Codex", maxChars: 1 << 20 } as const;
+
 type PreparedCodexRuntimeConfig = {
   notes: string[];
   cleanup: () => Promise<void>;

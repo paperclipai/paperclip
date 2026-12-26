@@ -212,6 +212,7 @@ import {
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+  INPUT_TOO_LARGE_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
 import {
@@ -789,7 +790,7 @@ function resolveStrandedRecoveryCause(
   explicitCause?: StrandedRecoveryCause,
 ): StrandedRecoveryCause {
   if (explicitCause) return explicitCause;
-  if (isClaudeCodeVersionFailure(latestRun)) return "configuration_incomplete";
+  if (isClaudeCodeVersionFailure(latestRun) || latestRun?.errorCode === "provider_input_too_large") return "configuration_incomplete";
   if (isProviderQuotaRecovery(latestRun)) return "provider_quota";
   if (isPreDispatchEnvironmentProviderFailure(latestRun)) return ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
   if (latestRun?.errorCode === "process_lost") return "process_lost";
@@ -913,6 +914,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "configuration_incomplete",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
+  "provider_input_too_large",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",
   CLAUDE_CODE_VERSION_FAILURE,
@@ -1004,6 +1006,7 @@ export function classifyAdapterFailureForRecovery(
   // An engine prerequisite cannot be repaired by asking the same unavailable
   // engine to retry. Use the existing configuration-blocker path.
   if (latestRun.errorCode === "adapter_engine_unavailable" || latestRun.errorCode === "provider_tool_definition_invalid"
+      || latestRun.errorCode === "provider_input_too_large"
       || latestRun.errorCode === "native_provider_model_rejected" || latestRun.errorCode === CLAUDE_CODE_VERSION_FAILURE
       || latestRun.errorCode === "dot_remote_workspace_access_unavailable") {
     return { kind: "configuration_incomplete" };
@@ -3240,6 +3243,8 @@ export function recoveryService(
       nextAction:
         isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
+          : input.latestRun?.errorCode === "provider_input_too_large"
+          ? INPUT_TOO_LARGE_NEXT_ACTION
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
           : recoveryCause === "process_lost"
@@ -5095,7 +5100,9 @@ export function recoveryService(
             providerQuotaRetryNotBefore: classification.retryAt.toISOString(),
           }
         : { errorFamily: "configuration_incomplete" };
-    const errorCode = isClaudeCodeVersionFailure(latestRun) ? latestRun.errorCode : classification.kind;
+    const errorCode = isClaudeCodeVersionFailure(latestRun) || latestRun.errorCode === "provider_input_too_large"
+      ? latestRun.errorCode
+      : classification.kind;
 
     return {
       ...latestRun,

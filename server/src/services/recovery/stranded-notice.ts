@@ -107,7 +107,16 @@ const WORKSPACE_SCAN_NOTICES: Record<string, { title: string; nextAction: string
   workspace_git_scan_cancelled: { title: "Workspace scan was cancelled", nextAction: "Preparing the task's files was stopped, so no agent work started. Press Retry to start it again." },
 };
 
+export const INPUT_TOO_LARGE_NEXT_ACTION =
+  "Shorten the instructions or task context before retrying. For a long discussion, start a new task with a summary and a link to the original.";
+
 const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
+  provider_input_too_large: {
+    title: "Input too large",
+    body: "The input exceeded the provider limit. " + INPUT_TOO_LARGE_NEXT_ACTION,
+    nextAction: INPUT_TOO_LARGE_NEXT_ACTION,
+    tone: "danger",
+  },
   runner_revision_mismatch: {
     title: "Remote Runner is out of date",
     body: "The remote Runner does not match this Paperclip version, which is expected for a few minutes while a release updates the Runner. "

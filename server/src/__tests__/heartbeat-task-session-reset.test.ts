@@ -5,10 +5,16 @@ import {
   agents,
   agentRuntimeState,
   agentTaskSessions,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
+  issueComments,
   issues,
 } from "@paperclipai/db";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { getServerAdapter, registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -32,6 +38,82 @@ describePostgres("task-scoped runtime session reset", () => {
   afterAll(async () => {
     await database?.cleanup();
   });
+
+  it.each([
+    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true, missing: false },
+    { adapterType: "codex_local", errorCode: "provider_input_too_large", bootstrap: true, missing: true },
+    { adapterType: "claude_local", errorCode: "provider_input_too_large", bootstrap: false, missing: false },
+    { adapterType: "gemini_local", errorCode: "request_too_large", bootstrap: false, missing: false },
+  ])("delivers unread input after $adapterType rejects a turn (missing session $missing)", async ({ adapterType, errorCode, bootstrap, missing }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const userId = randomUUID();
+    const issueId = randomUUID();
+    const sessionId = randomUUID();
+    const issuePrefix = `R${companyId.slice(0, 8).toUpperCase()}`;
+    await db.insert(authUsers).values({
+      id: userId, name: "Reviewer", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    });
+    await db.insert(companies).values({ id: companyId, name: "Review", issuePrefix, defaultResponsibleUserId: userId });
+    await db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: userId, membershipRole: "member", status: "active",
+    });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Reviewer", status: "idle", adapterType,
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Review", assigneeAgentId: agentId, responsibleUserId: userId,
+      issueNumber: 1, identifier: `${issuePrefix}-1`,
+    });
+
+    const heartbeat = heartbeatService(db);
+    const turns: Array<{ resumed: boolean; prompt: string }> = [];
+    registerServerAdapter({
+      ...getServerAdapter(adapterType),
+      execute: async ({ context, runtime }) => {
+        const resumed = runtime.sessionId === sessionId || runtime.sessionParams?.sessionId === sessionId;
+        const prompt = renderPaperclipWakePrompt(context.paperclipWake, { resumedSession: resumed });
+        turns.push({ resumed, prompt });
+        if (turns.length === 2) {
+          return {
+            exitCode: 1, signal: null, timedOut: false, errorCode,
+            errorFamily: "configuration", errorMessage: "Input is too large",
+            ...(bootstrap
+              ? { clearSession: missing, executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } }
+              : { inputRejectedBeforeWork: true as const, sessionId }),
+          };
+        }
+        await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, issueId));
+        return { exitCode: 0, signal: null, timedOut: false, sessionId };
+      },
+    });
+
+    async function comment(body: string) {
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      const commentId = randomUUID();
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: userId, body });
+      const run = await heartbeat.wakeup(agentId, {
+        source: "assignment", triggerDetail: "system", reason: "issue_commented",
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented", commentId, wakeCommentId: commentId },
+      });
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+      return heartbeat.getRun(run!.id);
+    }
+
+    try {
+      expect(await comment("Initial review request")).toMatchObject({ status: "succeeded" });
+      expect(await comment("Check the new validation")).toMatchObject({ status: "failed", errorCode: "provider_input_too_large" });
+      expect(await comment("Check the latest commit")).toMatchObject({ status: "succeeded" });
+      expect(turns.map(turn => turn.resumed)).toEqual([false, true, !missing]);
+      expect(turns[2]!.prompt).toContain("Check the new validation");
+      expect(turns[2]!.prompt).toContain("Check the latest commit");
+      if (missing) expect(turns[2]!.prompt).toContain("Initial review request");
+      else expect(turns[2]!.prompt).not.toContain("Initial review request");
+    } finally {
+      unregisterServerAdapter(adapterType);
+    }
+  }, 60_000);
 
   async function fixture() {
     const companyId = randomUUID();

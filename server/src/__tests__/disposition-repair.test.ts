@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ISSUE_RECOVERY_ACTION_KINDS } from "@paperclipai/shared";
+import { continuationCauseIsSystemOwned } from "../services/continuation-cause.js";
 import { classifyContinuationFailure } from "../services/recovery/service.ts";
 import {
   DISPOSITION_REPAIR_BASE_DELAYS_MS,
@@ -20,6 +21,12 @@ const deliberateWaitRun = {
 };
 
 describe("owner-sticky disposition repair", () => {
+  it("requires a smaller input instead of automatic continuation or a fresh session", () => {
+    const run = { ...deliberateWaitRun, status: "failed" as const, errorCode: "provider_input_too_large" };
+    expect(classifyContinuationFailure(run)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
+    expect(continuationCauseIsSystemOwned(run)).toBe(false);
+  });
+
   it("classifies a deliberate wait without a target into its dedicated bounded lane", () => {
     expect(ISSUE_RECOVERY_ACTION_KINDS).toContain("deliberate_wait_without_target");
     expect(classifyContinuationFailure(deliberateWaitRun)).toEqual({

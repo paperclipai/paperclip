@@ -261,6 +261,31 @@ GitHub publication reconciliation stays with its dedicated receipt owner.
 
 ## Retry policy and historical adoption
 
+For GitHub reviews, the prompt keeps one copy of repeated instructions for
+the same author and trust level in the selected history. For sponsored guests,
+Paperclip uses the GitHub sender ID within the quarantined issue. Each request
+keeps its own message and sender. The saved discussion stays intact.
+
+Any adapter can report `provider_input_too_large`. Paperclip also recognizes
+`request_too_large`, `input_too_large`, `prompt_too_long` and
+`context_length_exceeded` as adapter error codes. The shared ACP engine and
+Claude CLI adapter check terminal failures. Only local Codex checks the
+complete prompt before dispatch against its limit of 1,048,576 Unicode
+code points. Other providers keep their own limits.
+Claude's token count includes the saved conversation. A full session keeps
+its existing context recovery unless Claude explicitly identifies a single
+exchange that cannot be compacted or rejects the request size in bytes.
+
+Paperclip stops automatic retries for these failures. Shorten the instructions
+or task context before trying again. A new task can link to the original
+discussion. For a resumable task session, a failed local size check or an
+adapter reporting `inputRejectedBeforeWork: true` leaves the unread request
+for the next turn. Only set that flag for a confirmed initial rejection.
+An error after output or tool use does not qualify. Explicit session resets
+still apply. If Codex reports a missing session, Paperclip discards that
+session even when the fresh prompt exceeds the limit. A generic error alone
+does not establish an input limit.
+
 Maintenance allows an initial attempt and five retries at 30, 60, 120, 240 and
 480 seconds with persisted ±20% jitter. Scheduling stops 30 minutes after the
 first failure. A longer provider cooldown takes precedence. Restarts, phase

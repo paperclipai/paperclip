@@ -42,6 +42,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { normalizeCodexModel } from "../index.js";
+import { CODEX_PROMPT_LIMIT } from "./runtime-config.js";
 import { classifyCodexAuthRefreshFailure, extractCodexRetryNotBefore } from "./parse.js";
 import { copyBackCodexAuth } from "./codex-auth-copyback.js";
 import {
@@ -320,6 +321,7 @@ function withCodexAcpDefaults(options: CodexAcpExecutorOptions): AcpxEngineExecu
     prepareRemoteManagedHome: prepareCodexRemoteManagedHome,
     classifyTerminalSessionFailure: classifyCodexTerminalSessionFailure,
     ...options,
+    promptLimit: CODEX_PROMPT_LIMIT,
     adapterType: "codex_local",
     moduleDir,
     packageRootDir,

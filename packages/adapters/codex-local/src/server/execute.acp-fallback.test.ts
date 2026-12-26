@@ -101,7 +101,7 @@ vi.mock("./runtime-config.js", async () => {
 
 import { execute } from "./execute.js";
 
-function buildContext(config: Record<string, unknown> = {}) {
+function buildContext(config: Record<string, unknown> = {}, sessionId: string | null = null) {
   return {
     runId: "run-1",
     agent: {
@@ -112,7 +112,7 @@ function buildContext(config: Record<string, unknown> = {}) {
       adapterConfig: {},
     },
     runtime: {
-      sessionId: null,
+      sessionId,
       sessionParams: null,
       sessionDisplayId: null,
       taskKey: null,
@@ -130,6 +130,37 @@ function buildContext(config: Record<string, unknown> = {}) {
 describe("codex_local ACP startup fallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("refuses oversized CLI input before launching a Codex turn", async () => {
+    const ctx = buildContext({ engine: "cli", promptTemplate: "x".repeat(1_048_577) });
+    expect(await execute(ctx as never)).toMatchObject({
+      exitCode: 1, errorCode: "provider_input_too_large", errorFamily: "configuration",
+      errorMeta: { maxChars: 1_048_576 },
+    });
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+  });
+
+  it("keeps the saved session when an oversized resume is rejected locally", async () => {
+    const ctx = buildContext({ engine: "cli", promptTemplate: "x".repeat(1_048_577) }, "11111111-1111-4111-8111-111111111111");
+    const result = await execute(ctx as never);
+    expect(result.errorCode).toBe("provider_input_too_large");
+    expect(result.clearSession).not.toBe(true);
+    expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+  });
+
+  it("clears a missing session even when the fresh prompt is too large to launch", async () => {
+    const ctx = buildContext({ engine: "cli", bootstrapPromptTemplate: "x".repeat(1_048_577) }, "11111111-1111-4111-8111-111111111111");
+    runAdapterExecutionTargetProcess.mockResolvedValueOnce({
+      exitCode: 1, signal: null, timedOut: false, stdout: "", stderr: "unknown thread",
+      pid: 123, startedAt: new Date().toISOString(),
+    });
+    const result = await execute(ctx as never);
+    expect(runAdapterExecutionTargetProcess).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      errorCode: "provider_input_too_large", clearSession: true,
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    });
   });
 
   it("does not start CLI after default ACP fails", async () => {

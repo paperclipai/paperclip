@@ -1,4 +1,5 @@
 import { withoutServerEnvironmentMarker } from "../remote-command-environment.js";
+import { assertPromptFits, isInputSizeCode, isInputSizeFailure, ProviderInputTooLargeError, type PromptLimit } from "../prompt-limit.js";
 import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import { findWithinFolder, isOutsideFolderError, readFileWithinFolder, readInstructionsFile, replaceFileWithinFolder } from "../folder-files.js";
 import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentForRuns } from "../host-process-policy.js";
@@ -411,6 +412,7 @@ export interface AcpxCompactionLoopGuard {
 }
 
 export interface AcpxEngineExecutorOptions {
+  promptLimit?: PromptLimit;
   createRuntime?: AcpxRuntimeFactory;
   now?: () => number;
   /** Inspect terminal provider text in memory; return only recovery labels and a timestamp. */
@@ -3763,6 +3765,9 @@ function classifyError(
     ...(stackPreview ? { stackPreview } : {}),
     ...(phase ? { phase } : {}),
   };
+  if (err instanceof ProviderInputTooLargeError) {
+    return { errorCode: err.errorCode, errorMeta: { ...baseMeta, ...err.errorMeta } };
+  }
   // A host-generated handshake-guard error is classified by its type, never
   // by message text, and runs before the message-driven heuristics below. A
   // startup timeout or a duplex control-channel loss must report its own
@@ -5231,6 +5236,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       let observedUsage: Pick<AdapterExecutionResult, "usage" | "usageBasis" | "costUsd" | "usageComplete"> = { usageComplete: false };
       let lastRuntimeEventAt: number | null = null;
       let observedRuntimeEvents = 0;
+      let observedWork = false;
       // Activity as of the moment the turn's stop (wall-clock timeout or
       // operator stop) fired. The cancel can make the agent emit closing
       // events (including updates that close the stalled tool), so the
@@ -5272,6 +5278,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         preparePhaseStart = now();
         const { prompt, promptMetrics, commandNotes } = await buildPrompt(ctx, resumedSession, prepared.env);
         runPrompt = joinPromptSections([prepared.skillPromptInstructions, prompt]);
+        if (deps.promptLimit) assertPromptFits(runPrompt, deps.promptLimit);
         await emitAcpxLog(ctx, {
           type: "acpx.session",
           agent: prepared.acpxAgent,
@@ -5342,7 +5349,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
           terminalFailureClassification = classifyToolDefinitionFailure(failure)
-            ?? deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null;
+            ?? ([failure.title, failure.details].some(isInputSizeFailure)
+              ? { errorCode: "provider_input_too_large", errorFamily: "configuration" }
+              : deps.classifyTerminalSessionFailure?.(failure, new Date(now())) ?? null);
           terminalSessionFailure = sanitizeTerminalSessionFailure(
             failure, prepared.env, ctx.authToken, parseObject(ctx.config.env),
           );
@@ -5489,6 +5498,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             lastRuntimeEventAt = now();
             if (turnStopRequestedAt === null) lastRuntimeEventBeforeStopAt = lastRuntimeEventAt;
             observedRuntimeEvents += 1;
+            if (event.type === "text_delta" || event.type === "tool_call") observedWork = true;
             // ACPX currently flattens client-side filesystem/terminal receipts
             // into status text. They cannot establish complete action outcomes.
             if (event.type === "status" && /^(fs|terminal)\//.test(event.text)) incompleteToolInventory = true;
@@ -5712,6 +5722,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               : compactionLoopTripped
                 ? compactionExhausted!.message
                 : formatTerminalSessionFailure(resultErrorMessage(terminal), failureDiagnostic);
+        const terminalSizeError = terminal.status === "failed" && (
+          isInputSizeCode(terminal.error.detailCode) || isInputSizeCode(terminal.error.code) || isInputSizeFailure(terminal.error.message)
+        );
         const contextWindowExhausted = compactionLoopTripped
           || (!timedOut && !channelLost && !toolStalled && terminal.status === "failed"
             && Boolean(compactionGuard?.isExhaustedFailureMessage?.(errorMessage)));
@@ -5728,8 +5741,14 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // fallback only labels a failure nothing else claimed.
         const classifiedFailure: AcpxTerminalFailureClassification | null =
           !timedOut && !channelLost && !toolStalled && !contextWindowExhausted && terminal.status === "failed"
-            ? terminalFailureClassification ?? classifyTransportStallFallback(terminal.error, failureDiagnostic)
+            ? terminalFailureClassification ?? (
+              terminalSizeError
+                ? { errorCode: "provider_input_too_large", errorFamily: "configuration" }
+                : classifyTransportStallFallback(terminal.error, failureDiagnostic))
             : null;
+        const inputRejectedBeforeWork = classifiedFailure?.errorCode === "provider_input_too_large"
+          && !observedWork && !incompleteToolInventory && !permissionRequestedToolCallIds.size
+          && !turnUsage.costUsd && !turnUsage.usage?.inputTokens && !turnUsage.usage?.outputTokens && !turnUsage.usage?.cachedInputTokens;
         await emitAcpxLog(ctx, {
           type: turnSucceeded ? "acpx.result" : "acpx.error",
           summary: channelLost
@@ -5762,6 +5781,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
                   : terminal.status === "failed"
                     ? classifiedFailure?.errorCode ?? "acpx_turn_failed"
                     : null,
+          ...(inputRejectedBeforeWork ? { inputRejectedBeforeWork: true as const } : {}),
           ...(classifiedFailure?.errorFamily ? { errorFamily: classifiedFailure.errorFamily } : {}),
           ...(classifiedFailure?.retryNotBefore ? { retryNotBefore: classifiedFailure.retryNotBefore } : {}),
           sessionId: sessionHandle.backendSessionId ?? sessionHandle.runtimeSessionName,
@@ -5918,20 +5938,22 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           emitted = null;
         }
         const message = emitted?.message ?? preEmitMessage;
+        const oversized = err instanceof ProviderInputTooLargeError ? err : null;
         capturedResult = {
           exitCode: 1,
           signal: timedOut ? "SIGTERM" : null,
           timedOut,
           errorMessage: message,
-          errorCode: timedOut ? "acpx_timeout" : (emitted?.classified.errorCode ?? null),
-          errorMeta: emitted?.classified.errorMeta,
+          errorCode: timedOut ? "acpx_timeout" : (oversized?.errorCode ?? emitted?.classified.errorCode ?? null),
+          errorMeta: oversized?.errorMeta ?? emitted?.classified.errorMeta,
+          ...(oversized ? { errorFamily: oversized.errorFamily } : {}),
           ...observedUsage,
           ...(!turnDispatchAttempted ? { executionRecovery: { kind: "bootstrap" as const, providerWorkStarted: false as const } } : {}),
           ...billingFields,
           ...referencedProjectStagingFailuresField,
           model: accountingModel,
           clearSession: clearSession || timedOut,
-          resultJson: { phase, ...activityDiagnostics },
+          resultJson: { phase, ...activityDiagnostics, ...(oversized ? { errorFamily: oversized.errorFamily } : {}) },
           summary: message,
         };
         // Return a typed failed completion so the coordinator settles for a cause

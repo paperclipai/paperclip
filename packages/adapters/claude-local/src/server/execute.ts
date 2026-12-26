@@ -87,6 +87,7 @@ import {
   isClaudeContextWindowExhaustedError,
   claudeStreamHasToolUse,
   isClaudeImageProcessingError,
+  isClaudeInputSizeFailure,
   isClaudeModelNotFoundError,
 } from "./parse.js";
 import {
@@ -1101,6 +1102,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       attempt: {
         proc: RunProcessResult;
         parsedStream: ReturnType<typeof parseClaudeStreamJson>;
+        hadToolUseOrIncompleteHistory: boolean;
         parsed: Record<string, unknown> | null;
       },
       opts: { fallbackSessionId: string | null; clearSessionOnMissingSession?: boolean },
@@ -1249,7 +1251,6 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         (asString(parsed.session_id, opts.fallbackSessionId ?? "") || opts.fallbackSessionId);
       const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);
       const poisonedPreviousMessageId = isClaudePoisonedPreviousMessageIdError(parsed);
-      const contextWindowExhausted = isClaudeContextWindowExhaustedError(parsed);
       // Fable 5 policy refusals exit cleanly (exitCode=0, is_error=false), so this
       // is intentionally independent of `failed` — otherwise a refusal looks like a
       // successful run to Paperclip and the heartbeat stalls silently. See RY-604.
@@ -1259,6 +1260,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const parsedSubtype = asString(parsed.subtype, "").trim().toLowerCase();
       const parsedSucceeded = parsedSubtype === "success" && !parsedIsError;
       const failed = !parsedSucceeded && ((proc.exitCode ?? 0) !== 0 || parsedIsError);
+      const oversized = failed && !proc.errorCode && !proc.signal && !loginMeta.requiresLogin && !promptBlockedReason
+        && !clearSessionForMaxTurns && !poisonedPreviousMessageId && !claudeRefusal && isClaudeInputSizeFailure(parsed);
+      const contextWindowExhausted = !oversized && isClaudeContextWindowExhaustedError(parsed);
       // Validate-before-persist guard: never persist a sessionId whose transcript
       // is known-poisoned. The Claude CLI keeps an on-disk JSONL keyed by the
       // session id; if the last entry contains a non-`msg_`-prefixed
@@ -1290,8 +1294,13 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : failed
         ? describeClaudeFailure(parsed) ?? `Claude exited with code ${proc.exitCode ?? -1}`
         : null;
+      const receipt = parseObject(parsed.usage);
+      const inputRejectedBeforeWork = oversized && !attempt.hadToolUseOrIncompleteHistory
+        && !parsedStream.observedWork && asNumber(parsed.num_turns, 0) <= 1
+        && receipt.input_tokens === 0 && receipt.output_tokens === 0 && !parsedStream.costUsd
+        && !usage.inputTokens && !usage.outputTokens && !usage.cachedInputTokens;
       const providerQuota =
-        failed &&
+        !oversized && failed &&
         !loginMeta.requiresLogin &&
         !clearSessionForMaxTurns &&
         !poisonedPreviousMessageId &&
@@ -1302,7 +1311,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           errorMessage,
         });
       const transientUpstream =
-        failed &&
+        !oversized && failed &&
         !loginMeta.requiresLogin &&
         !clearSessionForMaxTurns &&
         !poisonedPreviousMessageId &&
@@ -1328,6 +1337,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? proc.errorCode
         : loginMeta.requiresLogin
         ? "claude_auth_required"
+        : oversized
+        ? "provider_input_too_large"
         // Structured CLI signals outrank the model-not-found detector, which
         // scans the run's full stdout for a literal "model not found" phrase.
         // An agent's own tool output (grepping runtime source, tailing logs,
@@ -1357,7 +1368,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         : claudeRefusal
         ? "claude_refusal"
         : null;
-      const errorFamily = providerQuota
+      const errorFamily = oversized
+        ? "configuration"
+        : providerQuota
         ? "provider_quota"
         : transientUpstream
         ? "transient_upstream"
@@ -1387,6 +1400,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         usageComplete: parsedStream.resultJson !== null || parsed.type === "result",
         errorMessage,
         errorCode: resolvedErrorCode,
+        ...(inputRejectedBeforeWork ? { inputRejectedBeforeWork: true as const } : {}),
         errorFamily,
         retryNotBefore: transientRetryNotBefore ? transientRetryNotBefore.toISOString() : null,
         errorMeta,
@@ -1499,6 +1513,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           ? "unknown"
           : isClaudePoisonedPreviousMessageIdError(initial.parsed)
           ? "poisoned"
+          : isClaudeInputSizeFailure(initial.parsed)
+          ? null
           : isClaudeImageProcessingError(initial.parsed)
           ? "image"
           : isClaudeContextWindowExhaustedError(initial.parsed) && !initial.hadToolUseOrIncompleteHistory

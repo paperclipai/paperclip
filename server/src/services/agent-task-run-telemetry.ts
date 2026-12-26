@@ -203,6 +203,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_provider_model_rejected: "provider_error",
   model_not_found: "provider_error",
   provider_tool_definition_invalid: "provider_error",
+  provider_input_too_large: "provider_error",
   provider_transport_failed: "provider_error",
   provider_process_exited: "provider_error",
   provider_stdout_closed: "provider_error",

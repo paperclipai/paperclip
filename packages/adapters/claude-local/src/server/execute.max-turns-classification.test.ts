@@ -84,6 +84,68 @@ describe("claude_local failure classification precedence", () => {
     vi.clearAllMocks();
   });
 
+  it.each([
+    { api_error_status: 400, terminal_reason: "prompt_too_long", api_error_type: "invalid_request_error" },
+    { api_error_status: 413, terminal_reason: "image_error", api_error_type: "request_too_large" },
+  ])("recognizes a synthetic Claude CLI rejection as unread: %j", async (failure) => {
+    const proc = buildProcResult({
+      subtype: "success", is_error: true, num_turns: 1, ...failure,
+      result: failure.api_error_status === 400 ? "Prompt is too long · the request is ~201000 tokens (limit 200000). A single-exchange conversation cannot be compacted." : "Reduce the attached files",
+      usage: { input_tokens: 0, output_tokens: 0 },
+    });
+    const lines = proc.stdout.split("\n");
+    lines.splice(1, 0, JSON.stringify({
+      type: "assistant", is_api_error_message: true, error: "invalid_request",
+      message: { model: "<synthetic>", content: [{ type: "text", text: "Reduce the attached files" }] },
+    }));
+    mockExecutionResult({ ...proc, stdout: lines.join("\n") });
+    const ctx = buildContext();
+    ctx.runtime.sessionId = "11111111-1111-4111-8111-111111111111" as never;
+    const result = await execute(ctx as never);
+    expect(result).toMatchObject({ errorCode: "provider_input_too_large", inputRejectedBeforeWork: true });
+    expect(result.clearSession).toBe(false);
+    expect(runAdapterExecutionTargetProcess.mock.calls.filter(call => call[3].includes("--print"))).toHaveLength(1);
+  });
+
+  it.each([
+    { result: "Request too large" },
+    { errors: ["request_too_large"] },
+    { result: 'API Error: 413 {"error":{"type":"request_too_large","message":"Too many bytes"}}' },
+    { api_error_status: 413 },
+  ])("reports oversized Claude input before any work: %j", async (failure) => {
+    mockExecutionResult(buildProcResult({
+      subtype: "error_during_execution", is_error: true, usage: { input_tokens: 0, output_tokens: 0 }, ...failure,
+    }));
+    const result = await execute(buildContext() as never);
+    expect(result).toMatchObject({
+      errorCode: "provider_input_too_large", errorFamily: "configuration", inputRejectedBeforeWork: true,
+    });
+    expect(result.executionRecovery).toBeUndefined();
+    expect(result.retryNotBefore).toBeFalsy();
+  });
+
+  it.each([
+    { extra: "previous output", usage: { input_tokens: 0, output_tokens: 0 } },
+    { extra: "", usage: { input_tokens: 20, output_tokens: 1 } },
+    { extra: "", usage: undefined },
+  ])("blocks oversized Claude input without replaying uncertain work: %j", async ({ extra, usage }) => {
+    mockExecutionResult(buildProcResult({ is_error: true, result: "Request too large", usage }, extra));
+    const result = await execute(buildContext() as never);
+    expect(result.errorCode).toBe("provider_input_too_large");
+    expect(result.inputRejectedBeforeWork).toBeUndefined();
+  });
+
+  it.each([
+    { subtype: "error", result: "Internal error" },
+    { subtype: "error", result: "Tool returned HTTP 413" },
+    { subtype: "error_max_turns", result: "Prompt is too long" },
+  ])("ignores quoted input limits and other Claude failures: %j", async (failure) => {
+    mockExecutionResult(buildProcResult({ is_error: true, ...failure }, "Prompt is too long"));
+    const result = await execute(buildContext() as never);
+    expect(result.errorCode).not.toBe("provider_input_too_large");
+    expect(result.inputRejectedBeforeWork).toBeUndefined();
+  });
+
   it("keeps max_turns_exhausted when stdout mentions model_not_found", async () => {
     mockExecutionResult(
       buildProcResult({ is_error: true, subtype: "error_max_turns" }, POISONED_TOOL_OUTPUT),
@@ -212,7 +274,12 @@ describe("claude_local failure classification precedence", () => {
     expect(result.resultJson).toMatchObject({ stopReason: "context_window_exhausted" });
   });
 
-  it("retries once in a fresh session when a resumed CLI session exhausts context before tool work", async () => {
+  it.each([
+    { result: "Prompt is too long" },
+    { result: "prompt is too long: 202000 tokens > 200000 maximum", terminal_reason: "prompt_too_long" },
+    { errors: ["API Error: 400 prompt is too long: 202000 tokens > 200000 maximum"] },
+    { result: 'API Error: 400 {"error":{"type":"invalid_request_error","message":"prompt is too long: 20 tokens > 10 maximum"}}' },
+  ])("retries once in a fresh session when a resumed CLI session exhausts context before tool work: %j", async failure => {
     let call = 0;
     runAdapterExecutionTargetProcess.mockImplementation(async (_runId: string, _target: unknown, _command: string, args: string[]) => {
       if (args.includes("--version")) {
@@ -220,7 +287,7 @@ describe("claude_local failure classification precedence", () => {
       }
       call += 1;
       if (call === 1) {
-        return buildProcResult({ subtype: "error", is_error: true, result: "Prompt is too long" });
+        return buildProcResult({ subtype: "error", is_error: true, ...failure });
       }
       return {
         ...buildProcResult({ subtype: "success", is_error: false, session_id: "claude-session-fresh", result: "Recovered in fresh session." }),
