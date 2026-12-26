@@ -3059,9 +3059,9 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       await mkdir(resolve(root, "control-plane"), { recursive: true, mode: 0o700 });
       await writeMarker(fixture.runId);
       expect(runnerdStateProvesIncompleteBootstrap(root)).toBe(false);
-      // Only a bootstrap recovery on a classic sandbox restores the checkpoint.
+      // Only a bootstrap recovery on a remote sandbox restores the checkpoint.
       for (const other of [{ restartRecovery: undefined, runnerExecutionTarget: target },
-        { restartRecovery: claim, runnerExecutionTarget: { ...target, runnerTask: vi.fn() } as AdapterExecutionTarget }]) {
+        { restartRecovery: claim, runnerExecutionTarget: { kind: "local" } as AdapterExecutionTarget }]) {
         await restoreRemoteBootstrapCheckpointForRecovery({ db: fixture.db, execution, root, ...other });
         expect(runnerdStateProvesIncompleteBootstrap(root)).toBe(false);
       }
@@ -3560,7 +3560,6 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
         },
       },
     }).where(eq(heartbeatRuns.id, fixture.runId));
-    // Re-save the registration checkpoint with the matching normalizedSessionId.
     const identity = {
       runnerInstanceId: fixture.native.runnerInstanceId,
       environmentLeaseId: fixture.taskLeaseId,
@@ -3734,6 +3733,99 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       runId: fixture.runId,
       remote: { kind: "plugin_task", leaseId: fixture.taskLeaseId },
     })]);
+  });
+
+  it.each([
+    { label: "pre-open bootstrap", mutate: undefined },
+    { label: "session opened without turn", mutate: (core: DurablePrpControlPlane) => openSession(core) },
+    { label: "turn issued stays fail-closed", mutate: (core: DurablePrpControlPlane) => { core.queueCommand("turn.start", { prompt: "Prior work" }); }, failClosed: true },
+  ])("executes claimed plugin-task bootstrap recovery with an intact external controller marker ($label)", async ({ mutate, failClosed }) => {
+    const fixture = await seedClaimedPluginTaskBootstrap(`EXEC-${failClosed ? "HELD" : mutate ? "OPENED" : "PREOPEN"}`, {
+      mutate,
+    });
+    const execution = buildNativeExecutionInput({
+      companyId,
+      agentId,
+      runId: fixture.runId,
+      issue: { id: fixture.issueId, identifier: null, title: "Plugin bootstrap", description: null, workMode: "standard" },
+      taskPrompt: "Plugin bootstrap",
+      provider: "codex",
+      workspace: { id: randomUUID(), cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: fixture.native.normalizedSessionId,
+      runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: {
+        id: randomUUID(),
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Plugin bootstrap", criteria: [{ id: "result", requirement: "Complete work" }] },
+      },
+    });
+    const scoped = scopedRunnerdStateRoot(execution);
+    const runnerTask = vi.fn();
+    const target = {
+      kind: "remote",
+      transport: "sandbox",
+      remoteCwd: "/workspace",
+      environmentId: randomUUID(),
+      leaseId: fixture.taskLeaseId,
+      providerKey: "plugin",
+      runnerTask,
+    } as unknown as AdapterExecutionTarget;
+    try {
+      await mkdir(resolve(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+      await writeFile(resolve(scoped, "control-plane", "control-plane-state.json"), JSON.stringify({
+        schema: "paperclip.runner.external-control-plane-state.v1",
+        identity: {
+          runnerInstanceId: fixture.native.runnerInstanceId,
+          environmentLeaseId: fixture.taskLeaseId,
+          runId: fixture.runId,
+          normalizedSessionId: fixture.native.normalizedSessionId,
+          turnId: `turn-${fixture.runId}`,
+          itemId: `item-${fixture.runId}`,
+        },
+      }));
+      if (failClosed) {
+        const claim = {
+          kind: "bootstrap_incomplete" as const,
+          runId: fixture.runId,
+          leaseOwner: "successor",
+          controllerGeneration: 2,
+          providerAttempt: 1,
+          restartKind: "hard" as const,
+          recoveryRequestId: null,
+        };
+        await expect(migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          restartRecovery: claim,
+          runnerExecutionTarget: target,
+        })).rejects.toThrow("runner_state_identity_mismatch: bootstrap_not_proven_incomplete");
+        expect(runnerTask).not.toHaveBeenCalled();
+        return;
+      }
+      const [claim] = await claimNativeRestartRecoveries({
+        db: fixture.db,
+        controller: successor,
+        restartKind: "hard",
+        runIds: [fixture.runId],
+      });
+      expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId });
+      if (claim?.kind !== "bootstrap_incomplete") throw new Error("Expected bootstrap_incomplete claim");
+      await expect(migrateRunnerdStateRootForExecution({
+        db: fixture.db,
+        execution,
+        allowVerifiedBackup: true,
+        allowLocalRecovery: false,
+        restartRecovery: claim,
+        runnerExecutionTarget: target,
+      })).resolves.toEqual({ binding: undefined, priorOwnerRetired: false });
+      expect(existsSync(scoped)).toBe(false);
+      expect(runnerTask).not.toHaveBeenCalled();
+    } finally {
+      await rm(scoped, { recursive: true, force: true });
+    }
   });
 
   // RC-29b: a restart while the executor was still preparing a claimed Daytona
