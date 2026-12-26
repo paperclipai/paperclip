@@ -95,6 +95,13 @@ describe("assigned tool result capture", () => {
     expect(Buffer.byteLength(JSON.stringify(paged))).toBeLessThanOrEqual(RUNNER_TOOL_RESULT_MAX_BYTES);
   });
 
+  it("keeps a whole saved JSON string as text so readers parse it once", () => {
+    const data = JSON.stringify("123");
+    const page = fitRunnerToolResultPage({ ok: true,
+      responseText: { offsetBytes: 0, nextOffsetBytes: null, totalBytes: Buffer.byteLength(data) }, data });
+    expect(page.data).toBe(data);
+  });
+
   it("keeps a denied saved result as text evidence", () => {
     const data = JSON.stringify({ error: "not found" });
     const page = fitRunnerToolResultPage({ ok: false, status: 404,

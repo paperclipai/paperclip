@@ -452,7 +452,7 @@ export async function executeRunnerApi(input: RunnerApiCall, context: RunnerApiC
         ? await saveResponse(captured.body, type) : undefined;
       let parsedData: unknown = data;
       if (response.ok && io.responseTextPageBytes === undefined && offsetBytes === 0 && nextOffset >= totalBytes && /json/i.test(type)) {
-        try { parsedData = JSON.parse(data) as unknown; } catch { parsedData = data; }
+        try { const parsed = JSON.parse(data) as unknown; if (typeof parsed !== "string") parsedData = parsed; } catch { parsedData = data; }
       }
       return { ...base, data: parsedData, ...(artifact ? { artifact, guidance: "Continue reading this saved artifact with GET /api/assets/{assetId}/content and responseText.nextOffsetBytes for a stable snapshot." } : {}), responseText: { offsetBytes, nextOffsetBytes: nextOffset < totalBytes ? nextOffset : null, totalBytes } };
     }

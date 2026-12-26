@@ -94,7 +94,7 @@ export function fitRunnerToolResultPage(response: {
     let parsedData: unknown;
     let isJson = true;
     try { parsedData = JSON.parse(data) as unknown; } catch { isJson = false; }
-    if (isJson) {
+    if (isJson && typeof parsedData !== "string") {
       const parsed = { ...metadata, data: parsedData };
       if (Buffer.byteLength(JSON.stringify(parsed)) <= maxBytes) return parsed;
     }
