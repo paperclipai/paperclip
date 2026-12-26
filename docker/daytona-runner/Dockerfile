@@ -73,9 +73,9 @@ RUN if ! printf '%s' "${PAPERCLIP_RUNNER_LOCK_SHA256}" | grep -Eqx '[0-9a-f]{64}
     && du -sk /workspace /provider-pack \
     && rm -rf /workspace /root/.local/share/pnpm/store
 
-# Fleet sandbox base image. Keep this section aligned with
-# paperclipai/paperclip-cloud/fleet-sandbox-image/Dockerfile. The only Paperclip
-# runner-specific addition is /usr/local/bin/paperclip-runnerd below.
+# Sandbox base image and pinned agent CLI layer. Keep this section aligned with
+# any downstream fleet sandbox image; the Paperclip runner-specific additions
+# are /usr/local/bin/paperclip-runnerd and the provider pack below.
 FROM daytonaio/sandbox:0.8.0@sha256:eadf88e4391072b7ad4bed27d9cadfc9fe9d8ed375d9219d34c2ccb518f213e3
 
 USER root

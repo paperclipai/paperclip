@@ -30,9 +30,10 @@ the owner is this process or predates it, the owner's age, and the contender's
 wait in milliseconds (each capped at seven days). Unknown labels and invalid
 values are omitted. The record never includes the owner's PID or file paths.
 Run-failure reports use it for their `restoreLock*` fields. When the server
-reports an uncaught timeout to Sentry, the event gets this record as an
-event-local `directory_merge_lock` context and an
-`error_code=workspace_restore_lock_timeout` tag. The error message, which names
+reports an uncaught timeout through the external server error-reporting hook
+(see [doc/observability.md](observability.md#external-error-reporting-hooks)),
+the event carries this record for an event-local `directory_merge_lock` context
+and an `error_code=workspace_restore_lock_timeout` tag. The error message, which names
 the lock file, and default grouping are unchanged. An owner much older than the
 contender's wait points to a stuck holder; a recent owner points to contention.
 Reporting does not change acquisition, timeouts, or retries.

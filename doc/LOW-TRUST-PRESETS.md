@@ -80,9 +80,10 @@ When a low-trust agent's task is in a project outside its boundary, setup fails
 the run with the typed `project_access_denied` code and the denied project ID
 before provider work starts. The task notice links Manage project access. That
 exact pre-dispatch shape is an owner action, so it stays on the task instead of
-the unexpected Sentry run-failure stream. The legacy `setup_failed` code and the
-denial message alone never suppress a report, and
-`PAPERCLIP_SENTRY_RUN_FAILURES=all` still reports it.
+the unexpected external run-failure stream (see
+[doc/observability.md](observability.md#external-error-reporting-hooks)). The
+legacy `setup_failed` code and the denial message alone never suppress a report,
+and `PAPERCLIP_RUN_FAILURE_REPORTING=all` still reports it.
 
 ## Direct-chat instruction edits
 

@@ -27,7 +27,10 @@ The immediate receiving routine and its upstream routines remain separate
 records. Calling a second routine does not overwrite the first routine's
 involvement. Moving a task does not erase its recorded creator run.
 
-Before sending a run-failure event to Sentry, Paperclip adds these tags:
+Before sending a run-failure event through the external server error-reporting
+hook (see [External Error Reporting Hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks)),
+Paperclip supplies these provenance fields so your Sentry reporter can attach
+them as tags:
 
 | Tag | Meaning |
 | --- | --- |
@@ -44,9 +47,11 @@ task, start an agent, or perform a repair.
 
 ## 1. Check the prerequisites
 
-- Backend run failures must already reach your Sentry project. For self-hosted
-  instances, configure the backend Sentry DSN and a supported
-  `PAPERCLIP_SENTRY_RUN_FAILURES` mode, such as `unexpected`.
+- Backend run failures must already reach your Sentry project via a configured
+  server error reporter attached to Core's vendor-neutral
+  `Symbol.for("paperclip.serverErrorReporter")` hook (see
+  [doc/observability.md#external-error-reporting-hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks))
+  and a supported `PAPERCLIP_RUN_FAILURE_REPORTING` mode, such as `unexpected`.
 - Set the instance's canonical `PAPERCLIP_PUBLIC_URL` so events have usable
   `task_url` and `run_url` tags.
 - Choose an agent with access to the source tasks and repository. Install the
@@ -233,13 +238,13 @@ answers whether a delivery already has an execution receipt.
 ## Missing or retained history
 
 Paperclip bounds the ancestry walk to 100 tasks, 16 levels, and 32 database reads.
-The Sentry lookup stops starting ancestry reads after a 750 ms budget; an
-in-flight query can finish, but the walk then stops. The SDK still waits at most
-one second for enrichment. Exhausted budgets, missing, foreign,
+The provenance lookup stops starting ancestry reads after a 750 ms budget; an
+in-flight query can finish, but the walk then stops. The reporter still waits at
+most one second for enrichment. Exhausted budgets, missing, foreign,
 cyclic, or unresolved legacy creation records produce `unknown`. Five UUIDs fit
 in the routine-ID tag; longer routine ancestry is available in bounded event
 context but is also marked `unknown` for alert filtering. Slow or unavailable
-enrichment leaves the original Sentry error intact with unknown provenance.
+enrichment leaves the original error event intact with unknown provenance.
 
 The **complete** filter prevents these cases from creating repair tasks. Inspect
 the source in Paperclip instead of removing that filter to make an alert fire.

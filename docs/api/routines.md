@@ -283,7 +283,7 @@ For app-webhook triggers, the sender's JSON is also copied into the execution
 task. Normal webhook intake does not apply a provider-specific field allowlist
 or a general payload scrubber. Send only data suitable for company-readable
 routine history; authentication and creation provenance do not certify the
-payload's privacy. See the [Sentry tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
+payload's privacy. See the [external error-reporter repair tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
 for source-side scrubbing and setup checks.
 
 For bearer, GitHub HMAC, and unsigned triggers, send a stable `Idempotency-Key`
@@ -332,7 +332,11 @@ Timestamped HMAC always uses trigger-scoped anti-replay receipts and rejects a
 routine-scope request with `400`. Setup checks create no routine runs; their
 content-free test receipts remain associated with the setup trigger.
 
-For a worked example that uses the normal webhook with Sentry, see
+For a worked example that wires an external error reporter (using Sentry via
+Core's vendor-neutral `Symbol.for("paperclip.serverErrorReporter")` hook and
+`PAPERCLIP_RUN_FAILURE_REPORTING`; see
+[doc/observability.md#external-error-reporting-hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks))
+to a normal routine webhook, see
 [Repair Failed Runs from Sentry](../guides/board-operator/sentry-run-failure-repairs.md).
 
 ## List Runs
