@@ -31,6 +31,12 @@ vi.mock("../middleware/logger.js", () => {
   return { logger: mockLogger, httpLogger: vi.fn() };
 });
 
+vi.mock("../services/ai-provider-plugin.js", () => ({
+  aiProviderPluginService: () => ({ revokeAllForPlugin: async () => {}, ensureManagedConnectionsForPlugin: async () => {} }),
+}));
+vi.mock("../services/plugin-app-catalog.js", () => ({ refreshPluginConnectionCatalogs: async () => {} }));
+vi.mock("../services/plugin-connector-legacy-access.js", () => ({ completeLegacyPluginToolAccess: async () => {} }));
+
 import { logger } from "../middleware/logger.js";
 import { pluginLifecycleManager } from "../services/plugin-lifecycle.js";
 import { runDetachedWithPluginReloadLock, runWithPluginReloadLock } from "../services/plugin-reload-lock.js";

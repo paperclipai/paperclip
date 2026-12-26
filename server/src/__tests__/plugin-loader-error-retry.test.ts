@@ -69,7 +69,7 @@ function createRuntimeServices() {
     lifecycleManager: {
       markError: vi.fn(async () => createPluginRecord()),
     },
-    workerManager: {},
+    workerManager: { isRunning: vi.fn(() => false) },
     eventBus: {},
     jobScheduler: {},
     jobStore: {},
@@ -99,6 +99,7 @@ describe("pluginLoader.loadAll error retry", () => {
       return [];
     });
     mockRegistry.updateStatus.mockResolvedValue({ ...erroredPlugin, status: "ready", lastError: null });
+    mockRegistry.getById.mockResolvedValue({ ...erroredPlugin, status: "ready", lastError: null });
 
     const runtimeServices = createRuntimeServices();
     const loader = createLoader(runtimeServices);
@@ -132,6 +133,7 @@ describe("pluginLoader.loadAll error retry", () => {
       return [];
     });
     mockRegistry.updateStatus.mockRejectedValue(new Error("db write refused"));
+    mockRegistry.getById.mockResolvedValue(readyPlugin);
 
     const loader = createLoader(createRuntimeServices());
 

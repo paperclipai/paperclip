@@ -58,7 +58,8 @@ import type { DistributionPlugin } from "./distribution-plugin-catalog.js";
 import { resolveBundledCatalogRoot } from "./bundled-plugins.js";
 import { managedPluginWorkerEnvGrant } from "./managed-plugin-worker-env.js";
 import { createWorkScheduler } from "./work-scheduler.js";
-import { runDetachedWithPluginReloadLock } from "./plugin-reload-lock.js";
+import { runDetachedWithPluginReloadLock, runWithPluginReloadLock } from "./plugin-reload-lock.js";
+import { PluginWorkerStartOvertakenError } from "./plugin-worker-unavailable-error.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1226,23 +1227,43 @@ export function pluginLoader(
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
     const lockOwner = runtimeServices?.workerManager;
+    const tracked = async () => {
+      if (shuttingDown) return;
+      const running = work();
+      activeActivationRecoveries.add(running);
+      try { await running; } finally { activeActivationRecoveries.delete(running); }
+    };
     const locked = lockOwner
-      ? () => runDetachedWithPluginReloadLock(lockOwner, pluginId, work, () => {
+      ? () => runDetachedWithPluginReloadLock(lockOwner, pluginId, tracked, () => {
         log.info({ pluginId },
           "plugin-loader: activation-timeout recovery waiting for another reload of this plugin to finish");
       })
-      : work;
-    const running = locked().catch((err: unknown) => {
+      : tracked;
+    void locked().catch((err: unknown) => {
       log.warn({ pluginId, err: err instanceof Error ? err.message : String(err) }, label);
     });
-    activeActivationRecoveries.add(running);
-    void running.finally(() => activeActivationRecoveries.delete(running));
   }
 
   async function stopActivationTimeoutRecovery() {
     shuttingDown = true;
     activationRetryScheduler.stop();
     while (activeActivationRecoveries.size > 0) await Promise.allSettled([...activeActivationRecoveries]);
+  }
+
+  function activateAtBoot(plugin: PluginRecord, workerManager: PluginWorkerManager): Promise<PluginLoadResult> {
+    return runWithPluginReloadLock(workerManager, plugin.id, async () => {
+      const current = (await registry.getById(plugin.id)) as PluginRecord | null;
+      const running = current?.status === "ready" && workerManager.isRunning(plugin.id);
+      if (current?.status === "ready" && !running) return activatePlugin(current);
+      log.info({ pluginId: plugin.id, pluginKey: plugin.pluginKey, status: current?.status ?? null, running },
+        "plugin-loader: skipping boot activation of a plugin that changed while it waited");
+      return {
+        plugin: current ?? plugin,
+        success: running,
+        ...(running ? {} : { error: `Plugin is '${current?.status ?? "removed"}', not 'ready'` }),
+        registered: { worker: running, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+      };
+    });
   }
 
   async function activateForRecovery(plugin: PluginRecord, activationTimeoutRetry: number) {
@@ -2115,7 +2136,7 @@ export function pluginLoader(
 
       // Load plugins in parallel
       const results = await Promise.allSettled(
-        pluginsToLoad.map((plugin) => activatePlugin(plugin))
+        pluginsToLoad.map((plugin) => activateAtBoot(plugin, runtimeServices.workerManager))
       );
 
       const loadResults = results.map((r, i) => {
@@ -2371,6 +2392,9 @@ export function pluginLoader(
         error: "No runtime services available",
         registered,
       };
+    }
+    if (shuttingDown) {
+      return { plugin, success: false, error: "Plugin loader is shutting down", registered };
     }
 
     const {
@@ -2645,6 +2669,12 @@ export function pluginLoader(
       return { plugin: activePlugin, success: true, registered };
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
+
+      if (err instanceof PluginWorkerStartOvertakenError) {
+        log.info({ pluginId, pluginKey, err: errorMessage },
+          "plugin-loader: plugin activation abandoned because its worker start was overtaken");
+        return { plugin: activePlugin, success: false, error: errorMessage, registered };
+      }
 
       log.error(
         { pluginId, pluginKey, err: errorMessage },
