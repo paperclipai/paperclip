@@ -2,6 +2,7 @@
 
 import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { Agent } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MinichatProvider,
@@ -12,6 +13,7 @@ import {
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { saveExperimentalMinichat } from "@/lib/experimental-minichat";
 import { orderMinichatAgents } from "./MinichatHost";
+import { MinichatWindow } from "./MinichatWindow";
 import { SentFromContextBadge } from "./SentFromContextBadge";
 import { toMinichatPageContextPayload, type MinichatPageContext } from "./types";
 
@@ -233,5 +235,109 @@ describe("MinichatProvider and SentFromContextBadge", () => {
       });
     }
     expect(sortCalls).toBe(1);
+  });
+
+  it("renders MinichatWindow without a composer context chip, prevents horizontal scroll, and hides/disables dragging on mobile", () => {
+    const sampleAgent = {
+      id: "agent-1",
+      name: "Mayer",
+      role: "engineer",
+      title: "Staff Engineer",
+      status: "idle",
+    } as unknown as Agent;
+
+    const onSendMessage = vi.fn();
+    const onOffsetChange = vi.fn();
+    const matchMediaMock = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(max-width: 767px)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    vi.stubGlobal("matchMedia", matchMediaMock);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MinichatWindow
+          open
+          minimized={false}
+          agents={[sampleAgent]}
+          activeAgentId="agent-1"
+          onSelectAgent={vi.fn()}
+          context={SAMPLE_RECORD_CONTEXT}
+          messages={[
+            {
+              id: "msg-1",
+              author: "user",
+              body: "https://example.com/" + "very-long-unbroken-segment-".repeat(8),
+              timestamp: "Just now",
+              pageContext: SAMPLE_RECORD_CONTEXT,
+            },
+          ]}
+          onSendMessage={onSendMessage}
+          onMinimizeChange={vi.fn()}
+          onClose={vi.fn()}
+          onOffsetChange={onOffsetChange}
+          reducedMotion
+        />,
+      );
+    });
+
+    // No extra info chip or detach button in composer
+    expect(
+      container.querySelector('[aria-label="Detach page context from next message"]'),
+    ).toBeNull();
+    expect(container.textContent).not.toContain("Attach record context");
+
+    // Drag grip is hidden on mobile (< md)
+    const dragGrip = container.querySelector('[data-testid="minichat-drag-grip"]');
+    expect(dragGrip).not.toBeNull();
+    expect(dragGrip?.getAttribute("class")).toContain("hidden");
+    expect(dragGrip?.getAttribute("class")).toContain("md:block");
+
+    // Pointer drag is ignored on mobile viewports
+    const dragHandle = container.querySelector('[data-testid="minichat-drag-handle"]');
+    expect(dragHandle).not.toBeNull();
+    act(() => {
+      dragHandle!.dispatchEvent(
+        new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 100, clientY: 100 }),
+      );
+      dragHandle!.dispatchEvent(
+        new MouseEvent("pointermove", { bubbles: true, clientX: 50, clientY: 140 }),
+      );
+    });
+    expect(onOffsetChange).not.toHaveBeenCalled();
+
+    // Thread container prevents horizontal scrolling
+    const thread = container.querySelector('[data-testid="minichat-thread"]');
+    expect(thread?.className).toContain("overflow-x-hidden");
+    expect(thread?.className).toContain("min-w-0");
+
+    // Sending a message invokes onSendMessage with body only (context always passed by host)
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    expect(textarea).not.toBeNull();
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+      HTMLTextAreaElement.prototype,
+      "value",
+    )?.set;
+    act(() => {
+      nativeSetter?.call(textarea, "Check this record");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const sendButton = container.querySelector(
+      'button[aria-label="Send message"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      sendButton.click();
+    });
+    expect(onSendMessage).toHaveBeenCalledTimes(1);
+    expect(onSendMessage).toHaveBeenCalledWith("Check this record");
+
+    vi.unstubAllGlobals();
   });
 });

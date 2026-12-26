@@ -36,12 +36,18 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
-import {
-  ContextKindIcon,
-  MinichatContextDetailsCard,
-  SentFromContextBadge,
-} from "./SentFromContextBadge";
+import { SentFromContextBadge } from "./SentFromContextBadge";
 import type { MinichatMessage, MinichatPageContext } from "./types";
+
+const MOBILE_MEDIA_QUERY = "(max-width: 767px)";
+
+function isMobileViewport(): boolean {
+  if (typeof window === "undefined") return false;
+  if (typeof window.matchMedia === "function") {
+    return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+  }
+  return window.innerWidth < 768;
+}
 
 function readCssNumberToken(name: string, fallback: number): number {
   if (typeof window === "undefined") return fallback;
@@ -73,7 +79,7 @@ export interface MinichatWindowProps {
   onSelectAgent: (agentId: string) => void;
   context: MinichatPageContext;
   messages: MinichatMessage[];
-  onSendMessage: (body: string, attachContext: boolean) => void;
+  onSendMessage: (body: string) => void;
   onRetryMessage?: (
     messageId: string,
     payload: NonNullable<MinichatMessage["retryPayload"]>,
@@ -146,7 +152,6 @@ export function MinichatWindow({
   boundsRef,
 }: MinichatWindowProps) {
   const [pickerOpen, setPickerOpen] = useState(initialPickerOpen);
-  const [attachContext, setAttachContext] = useState(true);
   const [draft, setDraft] = useState("");
   const [uncontrolledOffset, setUncontrolledOffset] = useState(initialOffset);
   const [isDragging, setIsDragging] = useState(false);
@@ -162,11 +167,6 @@ export function MinichatWindow({
     },
     [onOffsetChange],
   );
-
-  // Re-attach context automatically whenever the user navigates to a different page context.
-  useEffect(() => {
-    setAttachContext(true);
-  }, [context.pageUrl]);
 
   const dragOriginRef = useRef<{
     pointerId: number;
@@ -240,6 +240,12 @@ export function MinichatWindow({
   useEffect(() => {
     if (!open || typeof window === "undefined") return;
     const reclamp = () => {
+      if (isMobileViewport()) {
+        if (offset.x !== 0 || offset.y !== 0) {
+          setOffset({ x: 0, y: 0 });
+        }
+        return;
+      }
       const clamped = clampOffset(offset.x, offset.y);
       if (clamped.x !== offset.x || clamped.y !== offset.y) {
         setOffset(clamped);
@@ -254,7 +260,7 @@ export function MinichatWindow({
   }, [clampOffset, offset.x, offset.y, open, setOffset]);
 
   const handleHeaderPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || isMobileViewport()) return;
     const target = event.target as HTMLElement;
     if (target.closest("button, a, input, textarea, [data-no-drag='true']")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -289,7 +295,7 @@ export function MinichatWindow({
   const handleSend = () => {
     const trimmed = draft.trim();
     if (!trimmed || sending) return;
-    onSendMessage(trimmed, attachContext);
+    onSendMessage(trimmed);
     setDraft("");
   };
 
@@ -394,31 +400,38 @@ export function MinichatWindow({
             animate={{ opacity: 1, scale: 1, x: offset.x, y: offset.y }}
             exit={{ opacity: 0, scale: 0.92, x: offset.x, y: offset.y - 6 }}
             transition={isDragging ? { duration: 0 } : springTransition}
-            className={positionClass}
+            className={cn(
+              positionClass,
+              positioning === "fixed" ? "max-w-[calc(100vw-2rem)]" : "max-w-[calc(100%-2rem)]",
+            )}
           >
             <div
               onPointerDown={handleHeaderPointerDown}
               onPointerMove={handleHeaderPointerMove}
               onPointerUp={handleHeaderPointerUp}
               className={cn(
-                "flex items-center gap-2 rounded-full border border-border bg-popover/95 py-1.5 pr-2 pl-2 text-popover-foreground backdrop-blur-md",
-                isDragging ? "cursor-grabbing shadow-(--shadow-dialog)" : "cursor-grab shadow-(--shadow-menu)",
+                "flex min-w-0 max-w-full items-center gap-2 rounded-full border border-border bg-popover/95 py-1.5 pr-2 pl-2 text-popover-foreground backdrop-blur-md",
+                isDragging
+                  ? "md:cursor-grabbing shadow-(--shadow-dialog)"
+                  : "md:cursor-grab shadow-(--shadow-menu)",
               )}
             >
               <button
                 type="button"
                 onClick={() => onMinimizeChange(false)}
-                className="flex items-center gap-2 rounded-full pr-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex min-w-0 items-center gap-2 rounded-full pr-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                <div className="relative">
+                <div className="relative shrink-0">
                   <AgentAvatar agent={activeAgent} size={24} />
                   {isAgentWorking && (
                     <span className="absolute -right-0.5 -bottom-0.5 size-2 rounded-full bg-(--interactive) ring-2 ring-popover animate-pulse" />
                   )}
                 </div>
-                <div className="flex flex-col leading-tight">
-                  <span className="text-xs font-medium text-foreground">{activeAgent.name}</span>
-                  <span className="text-(length:--text-micro) text-muted-foreground">
+                <div className="flex min-w-0 flex-col leading-tight">
+                  <span className="truncate text-xs font-medium text-foreground">
+                    {activeAgent.name}
+                  </span>
+                  <span className="truncate text-(length:--text-micro) text-muted-foreground">
                     {isAgentWorking ? "Working…" : context.kindLabel}
                   </span>
                 </div>
@@ -458,7 +471,7 @@ export function MinichatWindow({
             className={cn(
               positionClass,
               panelSizeClass,
-              "flex flex-col overflow-hidden rounded-2xl border border-border bg-background text-foreground",
+              "flex max-w-full flex-col overflow-hidden rounded-2xl border border-border bg-background text-foreground",
               isDragging
                 ? "shadow-(--shadow-dialog) ring-1 ring-ring/40"
                 : "shadow-(--shadow-dialog)",
@@ -470,15 +483,18 @@ export function MinichatWindow({
               onPointerDown={handleHeaderPointerDown}
               onPointerMove={handleHeaderPointerMove}
               onPointerUp={handleHeaderPointerUp}
-              onDoubleClick={() => setOffset({ x: 0, y: 0 })}
+              onDoubleClick={() => {
+                if (!isMobileViewport()) setOffset({ x: 0, y: 0 });
+              }}
               className={cn(
-                "flex select-none items-center justify-between gap-2 border-b border-border bg-card/80 px-2.5 py-2 backdrop-blur-sm",
-                isDragging ? "cursor-grabbing" : "cursor-grab",
+                "flex min-w-0 select-none items-center justify-between gap-2 border-b border-border bg-card/80 px-2.5 py-2 backdrop-blur-sm",
+                isDragging ? "md:cursor-grabbing" : "md:cursor-grab",
               )}
             >
               <div className="flex min-w-0 items-center gap-1">
                 <GripHorizontal
-                  className="size-3.5 shrink-0 text-muted-foreground/60"
+                  data-testid="minichat-drag-grip"
+                  className="hidden size-3.5 shrink-0 text-muted-foreground/60 md:block"
                   aria-hidden="true"
                 />
 
@@ -595,7 +611,7 @@ export function MinichatWindow({
                           size="icon-xs"
                           aria-label="Reset position to top right"
                           onClick={() => setOffset({ x: 0, y: 0 })}
-                          className="size-7 rounded-md text-muted-foreground hover:text-foreground"
+                          className="hidden size-7 rounded-md text-muted-foreground hover:text-foreground md:inline-flex"
                         >
                           <RotateCcw className="size-3.5" aria-hidden="true" />
                         </Button>
@@ -659,7 +675,8 @@ export function MinichatWindow({
             {/* Conversation Thread */}
             <div
               ref={scrollRef}
-              className="flex-1 space-y-3.5 overflow-y-auto px-3.5 py-3.5"
+              data-testid="minichat-thread"
+              className="min-w-0 flex-1 space-y-3.5 overflow-x-hidden overflow-y-auto px-3.5 py-3.5"
             >
               {loading && messages.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
@@ -668,8 +685,8 @@ export function MinichatWindow({
               ) : messages.length === 0 && !error ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2.5 px-4 text-center">
                   <AgentAvatar agent={activeAgent} size={40} />
-                  <div className="space-y-1">
-                    <p className="text-sm font-medium text-foreground">
+                  <div className="min-w-0 max-w-full space-y-1">
+                    <p className="break-words text-sm font-medium text-foreground">
                       Ask {activeAgent.name} about {context.entityTitle}
                     </p>
                     <p className="text-xs text-muted-foreground">
@@ -688,14 +705,14 @@ export function MinichatWindow({
                         animate={{ opacity: 1, y: 0 }}
                         transition={expoTransition}
                         className={cn(
-                          "flex flex-col gap-1",
+                          "flex min-w-0 max-w-full flex-col gap-1",
                           isUser ? "items-end" : "items-start",
                         )}
                       >
                         {!isUser && (
-                          <div className="flex items-center gap-1.5 px-0.5">
+                          <div className="flex min-w-0 max-w-full items-center gap-1.5 px-0.5">
                             <AgentAvatar agent={activeAgent} size={20} />
-                            <span className="text-xs font-medium text-foreground">
+                            <span className="truncate text-xs font-medium text-foreground">
                               {activeAgent.name}
                             </span>
                           </div>
@@ -704,7 +721,7 @@ export function MinichatWindow({
                         {isUser ? (
                           <div
                             className={cn(
-                              "max-w-[85%] rounded-2xl rounded-br-(--radius-tail) bg-(--liveness-blue) px-3.5 py-2 text-sm leading-relaxed text-white",
+                              "min-w-0 max-w-[85%] whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-2xl rounded-br-(--radius-tail) bg-(--liveness-blue) px-3.5 py-2 text-sm leading-relaxed text-white",
                               msg.optimistic && !msg.failed && "opacity-80",
                               msg.failed && "ring-1 ring-destructive",
                             )}
@@ -712,16 +729,18 @@ export function MinichatWindow({
                             {msg.body}
                           </div>
                         ) : (
-                          <div className="max-w-[94%] space-y-1.5 px-0.5 text-sm leading-relaxed text-foreground">
-                            <MarkdownBody className="text-sm leading-relaxed">{msg.body}</MarkdownBody>
-                            <div className="flex items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
+                          <div className="w-full min-w-0 max-w-[94%] space-y-1.5 px-0.5 text-sm leading-relaxed text-foreground">
+                            <MarkdownBody className="min-w-0 max-w-full overflow-x-hidden break-words [overflow-wrap:anywhere] text-sm leading-relaxed [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto">
+                              {msg.body}
+                            </MarkdownBody>
+                            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-(length:--text-micro) text-muted-foreground">
                               <span>{msg.timestamp}</span>
                               {msg.workSummary && (
                                 <>
                                   <span>·</span>
-                                  <span className="inline-flex items-center gap-1 text-(--success)">
-                                    <Check className="size-3" aria-hidden="true" />
-                                    <span className="text-muted-foreground">{msg.workSummary}</span>
+                                  <span className="inline-flex min-w-0 items-center gap-1 text-(--success)">
+                                    <Check className="size-3 shrink-0" aria-hidden="true" />
+                                    <span className="truncate text-muted-foreground">{msg.workSummary}</span>
                                   </span>
                                 </>
                               )}
@@ -730,7 +749,7 @@ export function MinichatWindow({
                         )}
 
                         {isUser && (
-                          <div className="flex items-center gap-1.5 pr-0.5">
+                          <div className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1.5 pr-0.5">
                             {msg.pageContext && (
                               <SentFromContextBadge
                                 context={msg.pageContext}
@@ -808,74 +827,9 @@ export function MinichatWindow({
             </div>
 
             {/* Composer Dock */}
-            <div className="border-t border-border/70 bg-background px-3 pt-2 pb-3">
-              {/* Quiet Context Attachment Bar */}
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <AnimatePresence mode="wait">
-                  {attachContext ? (
-                    <motion.div
-                      key="context-attached"
-                      initial={{ opacity: 0, y: 2 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -2 }}
-                      transition={expoTransition}
-                      className="flex min-w-0 items-center gap-1"
-                    >
-                      <Popover>
-                        <PopoverTrigger asChild>
-                          <button
-                            type="button"
-                            className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-(length:--text-micro) text-foreground transition-colors hover:bg-muted"
-                          >
-                            <ContextKindIcon
-                              kind={context.kind}
-                              className="size-3 shrink-0 text-muted-foreground"
-                            />
-                            <span className="shrink-0 text-muted-foreground">
-                              {context.kindLabel}:
-                            </span>
-                            <span className="truncate font-medium">{context.entityTitle}</span>
-                          </button>
-                        </PopoverTrigger>
-                        <PopoverContent
-                          side="top"
-                          align="start"
-                          sideOffset={6}
-                          className="w-72 rounded-xl border border-border bg-popover p-3 shadow-(--shadow-menu)"
-                        >
-                          <MinichatContextDetailsCard
-                            context={context}
-                            heading="Will attach to next message"
-                          />
-                        </PopoverContent>
-                      </Popover>
-                      <button
-                        type="button"
-                        aria-label="Detach page context from next message"
-                        onClick={() => setAttachContext(false)}
-                        className="inline-flex size-5 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
-                      >
-                        <X className="size-3" aria-hidden="true" />
-                      </button>
-                    </motion.div>
-                  ) : (
-                    <motion.button
-                      key="context-detached"
-                      type="button"
-                      initial={{ opacity: 0, y: 2 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -2 }}
-                      transition={expoTransition}
-                      onClick={() => setAttachContext(true)}
-                      className="inline-flex items-center gap-1 rounded-full border border-dashed border-border px-2 py-0.5 text-(length:--text-micro) text-muted-foreground hover:border-foreground/30 hover:text-foreground"
-                    >
-                      <ContextKindIcon kind={context.kind} className="size-3" />
-                      <span>Attach {context.kindLabel.toLowerCase()} context</span>
-                    </motion.button>
-                  )}
-                </AnimatePresence>
-
-                {suggestedPrompt && !draft && (
+            <div className="min-w-0 border-t border-border/70 bg-background px-3 pt-2.5 pb-3">
+              {suggestedPrompt && !draft && (
+                <div className="mb-1.5 flex justify-end">
                   <button
                     type="button"
                     onClick={() => setDraft(suggestedPrompt)}
@@ -883,11 +837,11 @@ export function MinichatWindow({
                   >
                     Try example
                   </button>
-                )}
-              </div>
+                </div>
+              )}
 
               {/* Composer Shell */}
-              <div className="flex items-end gap-2 rounded-2xl border border-border bg-(--composer-surface,var(--card)) px-3 py-2 shadow-(--shadow-task-composer) focus-within:border-ring">
+              <div className="flex min-w-0 items-end gap-2 rounded-2xl border border-border bg-(--composer-surface,var(--card)) px-3 py-2 shadow-(--shadow-task-composer) focus-within:border-ring">
                 <textarea
                   rows={1}
                   value={draft}
@@ -895,7 +849,7 @@ export function MinichatWindow({
                   onKeyDown={handleKeyDown}
                   placeholder={`Message ${activeAgent.name}…`}
                   aria-label={`Message ${activeAgent.name}`}
-                  className="max-h-24 min-h-6 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
+                  className="max-h-24 min-h-6 min-w-0 flex-1 resize-none bg-transparent text-sm leading-6 text-foreground placeholder:text-muted-foreground focus:outline-none"
                 />
                 <Button
                   type="button"
