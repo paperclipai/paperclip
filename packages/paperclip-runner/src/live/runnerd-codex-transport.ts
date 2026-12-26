@@ -9553,7 +9553,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#adoptedRunnerMonitor !== null && this.options.runnerReconnectGraceMs && !this.#closed
+        && (!this.#releaseEpisode || this.#releaseEpisode.claimed)
+        ? Promise.resolve(this.#evidence.runnerExited)
+        : this.#runnerHasExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;

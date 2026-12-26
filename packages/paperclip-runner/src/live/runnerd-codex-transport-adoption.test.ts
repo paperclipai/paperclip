@@ -28,7 +28,7 @@ async function verifyLiveRunnerAdoption(
   uncertainAtClose = false,
   semanticRecoveryMode?: "denied-before-cancel" | "cleanup-only",
   stopExitProofFault?: "missing" | "false",
-  livenessProbe?: "within-grace" | "past-grace" | "reset-by-success" | "disconnected" | "disconnected-past-grace",
+  livenessProbe?: "within-grace" | "past-grace" | "reset-by-success" | "disconnected" | "disconnected-past-grace" | "disconnected-cap",
 ) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-live-adopt-"));
   const pendingCompletion = toolHandlerOrder?.startsWith("completion-") === true;
@@ -208,6 +208,7 @@ async function verifyLiveRunnerAdoption(
     const signal = vi.fn(() => true);
     const probeError = new Error("fixture remote process identity is unavailable");
     let rejectLiveness = false;
+    let onRejection: (() => void) | undefined;
     const intervals = uncertainAtClose ? vi.spyOn(globalThis, "setInterval") : null;
     const clearedIntervals = uncertainAtClose ? vi.spyOn(globalThis, "clearInterval") : null;
     restoreIntervalSpies = () => { intervals?.mockRestore(); clearedIntervals?.mockRestore(); };
@@ -215,7 +216,7 @@ async function verifyLiveRunnerAdoption(
       ...options,
       ...(preparedTask && !adoptionAuthorization.startsWith("legacy") ? { authorizeRunnerAdoption } : {}),
       ...(uncertainAtClose || stopExitProofFault !== undefined ? { closeGraceMs: 2_000 } : {}),
-      ...(livenessProbe ? { runnerReconnectGraceMs: livenessProbe === "within-grace" || livenessProbe === "disconnected" ? 60_000 : 2_000 } : {}),
+      ...(livenessProbe ? { runnerReconnectGraceMs: livenessProbe.endsWith("past-grace") || livenessProbe === "reset-by-success" ? 2_000 : 60_000 } : {}),
       ...(semanticRecoveryMode === "cleanup-only" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
       // Hash different stable bytes without replacing the real runner artifact
       // used by concurrent tests. Adoption must never execute this path.
@@ -240,7 +241,10 @@ async function verifyLiveRunnerAdoption(
         startedAt: runnerStartedAt,
         signal,
         isAlive: () => {
-          if (rejectLiveness) return Promise.reject(probeError);
+          if (rejectLiveness) {
+            onRejection?.();
+            return Promise.reject(probeError);
+          }
           try {
             process.kill(runnerPid!, 0);
             return true;
@@ -316,7 +320,7 @@ async function verifyLiveRunnerAdoption(
     if (livenessProbe) {
       const pause = (ms: number) => new Promise(resolveWait => setTimeout(resolveWait, ms));
       expect(authority?.activeRunnerConnectionCount()).toBe(1);
-      const pastGrace = livenessProbe.endsWith("past-grace");
+      const pastGrace = livenessProbe.endsWith("past-grace") || livenessProbe === "disconnected-cap";
       const disconnected = livenessProbe.startsWith("disconnected");
       const controller = authority!;
       if (disconnected) {
@@ -324,7 +328,25 @@ async function verifyLiveRunnerAdoption(
         controller.disconnectActiveRunner();
       }
       rejectLiveness = true;
-      if (livenessProbe === "reset-by-success") {
+      const pendingRead = livenessProbe === "disconnected"
+        ? adopted.transport.request("thread/read", {}).catch(error => error)
+        : undefined;
+      if (livenessProbe === "disconnected-cap") {
+        const start = Date.now();
+        const clock = vi.spyOn(Date, "now");
+        const probeAt = (elapsed: number) => {
+          clock.mockReturnValue(start + elapsed);
+          return new Promise<void>(resolve => { onRejection = () => setImmediate(resolve); });
+        };
+        try {
+          await probeAt(0);
+          await probeAt(29_999);
+          expect(adopted.evidence().diagnostics.join("\n")).not.toContain("native_adopted_runner_identity_unverifiable");
+          await probeAt(30_000);
+        } finally {
+          clock.mockRestore();
+        }
+      } else if (livenessProbe === "reset-by-success") {
         await pause(1_400);
         rejectLiveness = false;
         await pause(500);
@@ -341,7 +363,7 @@ async function verifyLiveRunnerAdoption(
       if (pastGrace) {
         await expect(adopted.transport.request("thread/read", {})).rejects.toThrow("native_adopted_runner_identity_unverifiable");
       } else {
-        await expect(adopted.transport.request("thread/read", {})).resolves.toEqual(
+        await expect(pendingRead ?? adopted.transport.request("thread/read", {})).resolves.toEqual(
           expect.objectContaining({ thread: expect.objectContaining({ id: "codex-thread-1" }) }));
         expect(adopted.evidence().diagnostics.join("\n")).not.toContain("native_adopted_runner_identity_unverifiable");
       }
@@ -558,7 +580,7 @@ it("adopts a prepared runner after losing its controller launch cache without pr
 it.each(["deny", "legacy", "legacy-missing", "missing-binding"] as const)("preserves adoption authorization with %s",
   mode => verifyLiveRunnerAdoption(false, false, false, false, false, true, mode), 30_000);
 
-it.each(["within-grace", "past-grace", "reset-by-success", "disconnected", "disconnected-past-grace"] as const)(
+it.each(["within-grace", "past-grace", "reset-by-success", "disconnected", "disconnected-past-grace", "disconnected-cap"] as const)(
   "bounds a rejected liveness probe of an adopted runner by the reconnect grace (%s)",
   mode => verifyLiveRunnerAdoption(false, false, false, false, false, false, "allow", undefined, false, undefined, undefined, mode), 30_000);
 
