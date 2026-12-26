@@ -131,6 +131,7 @@ export function HermesGatewayConfigFields({
   };
 
   const apiBaseUrl = String(readValue("apiBaseUrl", "") ?? "");
+  const expectedProfile = String(readValue("expectedProfile", "") ?? "");
   const paperclipApiUrl = String(readValue("paperclipApiUrl", "") ?? "");
   const sessionKeyStrategy = String(readValue("sessionKeyStrategy", DEFAULT_SESSION_KEY_STRATEGY) ?? DEFAULT_SESSION_KEY_STRATEGY);
   const timeoutSec = Number(readValue("timeoutSec", DEFAULT_TIMEOUT_SEC) ?? DEFAULT_TIMEOUT_SEC);
@@ -163,6 +164,19 @@ export function HermesGatewayConfigFields({
         placeholder="Hermes API_SERVER_KEY, not PAPERCLIP_API_KEY"
         stored={!isCreate && hasStoredApiKey && !editApiKeyValue}
       />
+
+      <Field
+        label="Expected Hermes profile"
+        hint="Optional profile name. The API base URL must end with the matching /p/<profile> path. Testing the connection then checks the API key and that this profile is ready."
+      >
+        <DraftInput
+          value={expectedProfile}
+          onCommit={(v) => writeValue("expectedProfile", v.trim() || undefined)}
+          immediate
+          className={inputClass}
+          placeholder="researcher"
+        />
+      </Field>
 
       <Field
         label="Paperclip API URL"
