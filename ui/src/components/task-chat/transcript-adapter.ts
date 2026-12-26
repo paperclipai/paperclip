@@ -1382,7 +1382,58 @@ export function settledCompactionMarkers(
     if (entry.kind !== "provider_activity" || entry.eventType !== "context.compacted") return;
     markers.push(contextCompactedMarker(entry, `${runId}:compaction:${String(entry.payload.compactionId ?? "")}:${index}`));
   });
-  return markers;
+  return collapseConsecutiveCompactionMarkers(markers);
+}
+
+/**
+ * Collapse back-to-back `context_compacted` dividers that have no visible
+ * message or activity between them into a single counted divider, keeping
+ * the latest timestamp and the most recent token transition detail.
+ */
+function collapseConsecutiveCompactionMarkers<T extends TaskChatItem | TaskChatTurnChildItem>(
+  items: readonly T[],
+): T[] {
+  const result: T[] = [];
+  let index = 0;
+  while (index < items.length) {
+    const item = items[index]!;
+    if (item.kind !== "marker" || item.variant !== "context_compacted") {
+      result.push(item);
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < items.length) {
+      const next = items[end]!;
+      if (next.kind === "marker" && next.variant === "context_compacted") {
+        end += 1;
+      } else {
+        break;
+      }
+    }
+    const count = end - index;
+    if (count === 1) {
+      result.push(item);
+    } else {
+      const last = items[end - 1] as TaskChatMarkerItem;
+      let detail: string | undefined;
+      for (let cursor = end - 1; cursor >= index; cursor -= 1) {
+        const candidate = (items[cursor] as TaskChatMarkerItem).detail;
+        if (candidate) {
+          detail = candidate;
+          break;
+        }
+      }
+      result.push({
+        ...item,
+        label: `Context compacted (${count}×)`,
+        ...(detail ? { detail } : {}),
+        createdAtIso: last.createdAtIso ?? item.createdAtIso,
+      } as T);
+    }
+    index = end;
+  }
+  return result;
 }
 
 /**
@@ -2327,7 +2378,7 @@ export function buildTurnTimelineRows(
     if (row.kind === "activity_phase") row.summary = phaseSummary(row.items);
   }
   if (running && current && meaningful.includes(current)) current.active = true;
-  return meaningful;
+  return collapseConsecutiveCompactionMarkers(meaningful);
 }
 
 /**

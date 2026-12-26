@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   OpenCodeProxyUsageLedger,
+  openCodeProxyContextUsage,
   openCodeProxyUpstreamUsage,
   openCodeProxyUsageMeasurement,
 } from "./opencode-proxy-usage.js";
@@ -142,5 +143,12 @@ describe("OpenCode proxy upstream usage", () => {
     expect(openCodeProxyUpstreamUsage({ upstreamProvider: "Novita", providerRequestId: 7 })).toEqual({ upstreamProvider: "Novita" });
     expect(openCodeProxyUpstreamUsage({ providerRequestId: "gen-1" })).toEqual({});
     expect(openCodeProxyUpstreamUsage(null)).toEqual({});
+  });
+
+  it("forwards explicit context occupancy when usedTokens and positive windowTokens are present", () => {
+    expect(openCodeProxyContextUsage({ context: { usedTokens: 57_012, windowTokens: 1_048_576 } }))
+      .toEqual({ context: { usedTokens: 57_012, windowTokens: 1_048_576 } });
+    expect(openCodeProxyContextUsage({ context: { usedTokens: 57_012, windowTokens: 0 } })).toEqual({});
+    expect(openCodeProxyContextUsage({ input: 100 })).toEqual({});
   });
 });

@@ -21,6 +21,8 @@ async function runControlledOpenCodeTurn(
     emit: (value: unknown) => void;
   }) => void,
   options?: {
+    model?: string;
+    environment?: NodeJS.ProcessEnv;
     beforeStartTurn?: () => void;
     whileRunning?: () => Promise<void>;
   },
@@ -44,12 +46,13 @@ async function runControlledOpenCodeTurn(
   };
 
   const driver = new OpenCodeServerDriver({
-    model: "openrouter/controlled-model",
+    model: options?.model ?? "openrouter/controlled-model",
     runtimeDirectory: join(root, "runtime"),
     command,
     environment: {
       PATH: process.env.PATH,
       OPENROUTER_API_KEY: "controlled-fixture-key",
+      ...options?.environment,
     },
     fetch: async (input, init) => {
       const url = new URL(String(input));
@@ -633,4 +636,56 @@ it("keeps empty-response recovery alive across a slow compaction triggered by th
     if (slowCompactionTimer) clearTimeout(slowCompactionTimer);
     vi.useRealTimers();
   }
+});
+
+it("emits usage.context occupancy from OpenCode message tokens and configured context window", async () => {
+  const { events } = await runControlledOpenCodeTurn(
+    ({ emit, sessionID }) => {
+      emit({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: "msg-ctx-1",
+            sessionID,
+            role: "assistant",
+            finish: "stop",
+            time: { created: 1, completed: 2 },
+            tokens: { input: 20_532, output: 1_200, reasoning: 400, cache: { read: 36_352, write: 128 } },
+            cost: 0.01,
+          },
+        },
+      });
+      emit({
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "part-ctx-1",
+            messageID: "msg-ctx-1",
+            sessionID,
+            type: "text",
+            text: "Done.",
+            time: { start: 1, end: 2 },
+          },
+        },
+      });
+      emit({ type: "session.idle", properties: { sessionID } });
+    },
+    {
+      model: "paperclip/boundless/deepseek-v4.1-flash-1214-abliterated",
+      environment: {
+        PAPERCLIP_AI_PROVIDER_URL: "https://api.inference.boundless.network/v1",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+        PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+      },
+    },
+  );
+  const usageEvent = events.find(
+    (event) => event.eventType === "item.completed" && event.payload.kind === "usage",
+  );
+  expect(usageEvent?.payload.usage).toMatchObject({
+    context: {
+      usedTokens: 20_532 + 36_352 + 128,
+      windowTokens: 1_048_576,
+    },
+  });
 });

@@ -274,6 +274,7 @@ interface OpenCodeRuntime {
   baseUrl: string;
   authHeader: string;
   version: string;
+  contextWindowTokens: number | null;
   permissionMode: "allow" | "ask" | "deny";
   process: ChildProcess;
   memoryKillProbe: OpenCodeMemoryKillProbe | null;
@@ -2861,8 +2862,21 @@ class OpenCodeHarnessSession implements HarnessSession {
         : reportedModelId
       : this.#model;
     const resolvedProvider = reportedProviderId || resolvedModel.split("/", 1)[0];
+    const cache = record(tokens.cache);
+    const usedContextTokens =
+      nonNegativeInteger(tokens.input) +
+      nonNegativeInteger(cache.read) +
+      nonNegativeInteger(cache.write);
+    const contextUsage =
+      this.#runtime.contextWindowTokens !== null && usedContextTokens > 0
+        ? {
+            usedTokens: usedContextTokens,
+            windowTokens: this.#runtime.contextWindowTokens,
+          }
+        : undefined;
     const measuredUsage = bounded({
       ...tokens,
+      ...(contextUsage ? { context: contextUsage } : {}),
       costUsd: info.cost ?? null,
       model: resolvedModel,
       provider: resolvedProvider,
@@ -3817,6 +3831,7 @@ async function startRuntime(input: {
       baseUrl,
       authHeader,
       version,
+      contextWindowTokens: modelLimit?.context ?? null,
       permissionMode: input.options.permissionMode ?? "allow",
       process: child,
       memoryKillProbe,
@@ -4611,6 +4626,12 @@ function createOpenCodeListeningWake(child: {
     hasListeningBanner: () => listeningSignaled,
     preBannerSignal: preBannerAbort.signal,
   });
+}
+
+function nonNegativeInteger(value: unknown): number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : 0;
 }
 
 function isOpenCodeCompactionSummaryMessage(

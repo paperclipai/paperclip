@@ -11,7 +11,10 @@ import {
   ACPX_CREDENTIAL_BINDING_ENV, ACPX_CREDENTIAL_NAMES, createAcpxCredentialBinding, createAcpxSidecarHostEnvironment, createSanitizedAcpxSpawnInput,
 } from "../../../packages/paperclip-runner/src/drivers/acpx/environment.js";
 import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../../../packages/paperclip-runner/src/drivers/opencode/provider-proxy.js";
-import { OPEN_CODE_RUNNER_ENVIRONMENT_KEYS } from "../../../packages/paperclip-runner/src/live/runnerd-codex-transport.js";
+import {
+  OPEN_CODE_RUNNER_ENVIRONMENT_KEYS,
+  createSanitizedOpenCodeRunnerEnvironment,
+} from "../../../packages/paperclip-runner/src/live/runnerd-codex-transport.js";
 
 const runnerSource = (file: string) =>
   readFileSync(resolve(import.meta.dirname, "../../../packages/paperclip-runner/runner/crates/runner-core/src", file), "utf8");
@@ -86,6 +89,34 @@ describe("plugin Runner provider credential names", () => {
     }
     for (const name of PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS) {
       expect(rustConfiguredReservedNames, `${name} in Rust configured_environment::RESERVED`).toContain(name);
+    }
+  });
+
+  it("forwards OpenCode model context and output limits from source without inheriting process.env", () => {
+    for (const name of ["PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT"] as const) {
+      expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has(name), `${name} in OPEN_CODE_RUNNER_ENVIRONMENT_KEYS`).toBe(true);
+      expect(rustOpenCodeNames, `${name} in Rust OPENCODE_PROVIDER_ENVIRONMENT_KEYS`).toContain(name);
+    }
+    const prevWindow = process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW;
+    const prevOutput = process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT;
+    process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = "999999";
+    process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = "88888";
+    try {
+      const inherited = createSanitizedOpenCodeRunnerEnvironment({});
+      expect(inherited.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBeUndefined();
+      expect(inherited.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBeUndefined();
+
+      const explicit = createSanitizedOpenCodeRunnerEnvironment({
+        PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+        PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+      });
+      expect(explicit.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1048576");
+      expect(explicit.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBe("65536");
+    } finally {
+      if (prevWindow === undefined) delete process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW;
+      else process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = prevWindow;
+      if (prevOutput === undefined) delete process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT;
+      else process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = prevOutput;
     }
   });
 
