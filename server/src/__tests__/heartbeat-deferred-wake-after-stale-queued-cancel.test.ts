@@ -43,8 +43,10 @@ vi.mock("../adapters/index.ts", async () => {
   };
 });
 
+import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { heartbeatService } from "../services/heartbeat.ts";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.ts";
+import { recoveryService } from "../services/recovery/service.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -113,13 +115,12 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     await tempDb?.cleanup();
   });
 
-  async function seed() {
+  async function seedIssue(status = "in_progress") {
     const companyId = randomUUID();
     const assigneeAgentId = randomUUID();
     const otherAgentId = randomUUID();
     const issueId = randomUUID();
     const holderRunId = randomUUID();
-    const holderWakeId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
 
     await db.insert(companies).values({
@@ -156,6 +157,25 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
       },
     ]);
 
+    const createdAt = status === "todo" ? new Date(Date.now() - 10 * 60_000) : new Date();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      createdAt, updatedAt: createdAt,
+      title: "Deferred wake behind a withdrawn queued run",
+      status,
+      priority: "medium",
+      assigneeAgentId,
+      executionRunId: null,
+      issueNumber: 1,
+      identifier: `${issuePrefix}-1`,
+    });
+
+    return { companyId, assigneeAgentId, otherAgentId, issueId, holderRunId };
+  }
+
+  async function queueHolder({ companyId, otherAgentId, issueId, holderRunId }: Awaited<ReturnType<typeof seedIssue>>) {
+    const holderWakeId = randomUUID();
     await db.insert(agentWakeupRequests).values({
       id: holderWakeId,
       companyId,
@@ -177,19 +197,12 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" },
     });
     await db.update(agentWakeupRequests).set({ runId: holderRunId }).where(eq(agentWakeupRequests.id, holderWakeId));
-    await db.insert(issues).values({
-      id: issueId,
-      companyId,
-      title: "Deferred wake behind a withdrawn queued run",
-      status: "in_progress",
-      priority: "medium",
-      assigneeAgentId,
-      executionRunId: null,
-      issueNumber: 1,
-      identifier: `${issuePrefix}-1`,
-    });
+  }
 
-    return { companyId, assigneeAgentId, otherAgentId, issueId, holderRunId };
+  async function seed() {
+    const fixture = await seedIssue();
+    await queueHolder(fixture);
+    return fixture;
   }
 
   async function deferredWakesFor(agentId: string) {
@@ -207,6 +220,104 @@ describeEmbeddedPostgres("deferred wake promotion after a queued holder is withd
     const rows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
     return rows.filter((row) => row.id !== holderRunId);
   }
+
+  async function deferWakeAndCancelHolder(fixture: Awaited<ReturnType<typeof seedIssue>>, reason = "issue_assigned") {
+    const { companyId, assigneeAgentId, issueId, holderRunId } = fixture;
+    await queueHolder(fixture);
+    await heartbeat.wakeup(assigneeAgentId, {
+      source: "assignment", triggerDetail: "system", reason,
+      payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: reason },
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+    });
+    const deferred = await deferredWakesFor(assigneeAgentId);
+    expect(deferred).toMatchObject([{
+      source: "assignment", reason: "issue_execution_deferred", payload: { issueId, _paperclipWakeContext: { wakeReason: reason } },
+    }]);
+    expect(await createRunDispatch(db).cancelStaleQueuedRun({
+      companyId, runId: holderRunId, expectedStatus: "queued",
+    })).toMatchObject({ outcome: "cancelled" });
+    return deferred[0]!.id;
+  }
+
+  it.each(["initial read", "eligibility check"])("keeps a deferred assignment that commits after the stranded todo sweep's %s", async (stage) => {
+    const fixture = await seedIssue("todo");
+    const { companyId, assigneeAgentId, issueId, holderRunId } = fixture;
+    let assignmentId: string | undefined;
+    const recovery = recoveryService(db, {
+      afterStrandedLatestRunRead: async () => {
+        if (stage === "initial read") assignmentId = await deferWakeAndCancelHolder(fixture);
+      },
+      enqueueWakeup: async (agentId, options) => {
+        expect(agentId).toBe(assigneeAgentId);
+        expect(options?.payload).toMatchObject({ issueId, mutation: "assigned_todo_liveness_dispatch" });
+        if (stage === "eligibility check") {
+          expect(await deferredWakesFor(agentId)).toHaveLength(0);
+          assignmentId = await deferWakeAndCancelHolder(fixture);
+        }
+        return heartbeat.wakeup(agentId, options);
+      },
+    });
+
+    const result = await recovery.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    expect(assignmentId).toBeDefined();
+    await heartbeat.resumeQueuedRuns();
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const assignments = (await assigneeRuns(assigneeAgentId, holderRunId))
+      .filter((run) => run.invocationSource === "assignment")
+      .map(({ id, status, wakeupRequestId }) => ({ id, status, wakeupRequestId }));
+    expect(assignments).toMatchObject([{ wakeupRequestId: assignmentId, status: "succeeded" }]);
+    expect(result.assignmentDispatched).toBe(0);
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, assignmentId!));
+    expect(receipt).toMatchObject({ runId: assignments[0]!.id, status: "completed" });
+  });
+
+  it("skips the stale sweep when a todo is reassigned away and back before admission", async () => {
+    const { companyId, issueId, assigneeAgentId, otherAgentId, holderRunId } = await seedIssue("todo");
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async (agentId, options) => {
+        await db.update(issues).set({ assigneeAgentId: otherAgentId }).where(eq(issues.id, issueId));
+        await db.update(issues).set({ assigneeAgentId }).where(eq(issues.id, issueId));
+        return heartbeat.wakeup(agentId, options);
+      },
+    });
+    const result = await recovery.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    const [issue] = await db.select({ version: issues.statusVersion }).from(issues).where(eq(issues.id, issueId));
+    expect(issue?.version).toBe(2);
+    expect(result.assignmentDispatched).toBe(0);
+    expect(await assigneeRuns(assigneeAgentId, holderRunId)).toHaveLength(0);
+  });
+
+  it("dispatches the initial assignment when a deferred wake for the same task has a different intent", async () => {
+    const fixture = await seedIssue("todo");
+    const { companyId, issueId } = fixture;
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async (agentId, options) => {
+        await deferWakeAndCancelHolder(fixture, "issue_commented");
+        return heartbeat.wakeup(agentId, options);
+      },
+    });
+    const result = await recovery.reconcileStrandedAssignedIssues({ companyId, issueId, skipRelatedRecovery: true });
+    expect(result.assignmentDispatched).toBe(1);
+  });
+
+  it("dispatches another stranded todo while the same agent has a deferred assignment", async () => {
+    const fixture = await seedIssue("todo");
+    const { companyId, assigneeAgentId } = fixture;
+    await deferWakeAndCancelHolder(fixture);
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, assigneeAgentId, title: "Independent assignment", status: "todo", issueNumber: 2,
+    });
+    const result = await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    expect(result.assignmentDispatched).toBe(1);
+    await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    const runs = await assigneeRuns(assigneeAgentId, fixture.holderRunId);
+    expect(runs).toContainEqual(expect.objectContaining({
+      status: "succeeded", contextSnapshot: expect.objectContaining({ issueId, wakeReason: "issue_assigned" }),
+    }));
+  });
 
   it("promotes the assignee's deferred wake when the claim gate withdraws the queued holder", async () => {
     const { companyId, assigneeAgentId, otherAgentId, issueId, holderRunId } = await seed();

@@ -564,6 +564,8 @@ type RecoveryWakeupOptions = {
   issueStateGuard?: {
     statuses: string[];
     assigneeAgentId: string;
+    statusVersion?: number;
+    withoutDeferredAssignment?: boolean;
     withoutSuccessorOfRunId?: string;
   };
   allowRunCoalescing?: boolean;
@@ -2740,6 +2742,12 @@ export function recoveryService(
       source: "assignment",
       triggerDetail: "system",
       reason: "issue_assigned",
+      issueStateGuard: {
+        statuses: ["todo"],
+        assigneeAgentId: agentId,
+        statusVersion: issue.statusVersion,
+        withoutDeferredAssignment: true,
+      },
       payload: withRecoveryContext(
         {
           issueId: issue.id,

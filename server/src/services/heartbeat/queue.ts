@@ -5164,6 +5164,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          if (issueStateGuard?.withoutDeferredAssignment) {
+            const [assignment] = await tx.select({ id: agentWakeupRequests.id })
+              .from(agentWakeupRequests)
+              .where(and(
+                eq(agentWakeupRequests.companyId, issue.companyId),
+                eq(agentWakeupRequests.agentId, agentId),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+                eq(agentWakeupRequests.source, "assignment"),
+                eq(agentWakeupRequests.reason, "issue_execution_deferred"),
+                isNull(agentWakeupRequests.runId),
+                assignmentWakePayloadSql,
+              )).limit(1);
+            if (assignment) return { kind: "skipped" as const };
+          }
+
           if (opts.failedRunId) {
             // The issue lock makes double-clicks and network retries adopt the
             // same successor, including after it has already finished.
