@@ -114,15 +114,14 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
 
   return (
     <nav
-      className={cn(
-        `mobile-bottom-nav fixed bottom-0 left-0 right-0 z-30 ${uiStyle("bg-muted", "border-t border-sidebar-border bg-sidebar")} md:hidden pb-(--sz-safe-bottom)`,
-      )}
+      className="mobile-bottom-nav fixed inset-x-0 bottom-0 z-30 md:hidden"
       data-visible={visible}
       inert={!visible}
       aria-label="Mobile navigation"
     >
       <div
-        className="grid h-16 px-1"
+        data-slot="mobile-nav-pill"
+        className="mobile-bottom-nav-pill mx-auto grid w-full items-center gap-0.5"
         style={{ gridTemplateColumns: `repeat(${items.length}, minmax(0, 1fr))` }}
       >
         {items.map((item) => {
@@ -134,15 +133,16 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
                 key={item.label}
                 type="button"
                 onClick={item.onClick}
+                data-active={active ? "true" : undefined}
                 className={cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
+                  "mobile-bottom-nav-item relative flex h-full min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-(length:--text-nano) font-medium",
                   active
                     ? uiStyle("text-foreground", "text-info")
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <Icon className={uiStyle("h-(--sz-18px) w-(--sz-18px)", "size-5")} />
-                <span className="truncate">{item.label}</span>
+                <Icon className={cn(uiStyle("h-(--sz-18px) w-(--sz-18px)", "size-5"), active && "stroke-(length:--sw-2_3)")} />
+                <span className="truncate leading-tight">{item.label}</span>
               </button>
             );
           }
@@ -156,7 +156,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
               state={SIDEBAR_SCROLL_RESET_STATE}
               className={({ isActive }) =>
                 cn(
-                  "relative flex min-w-0 flex-col items-center justify-center gap-1 rounded-md text-(length:--text-nano) font-medium transition-colors",
+                  "mobile-bottom-nav-item relative flex h-full min-w-0 flex-col items-center justify-center gap-0.5 px-1 text-(length:--text-nano) font-medium",
                   isActive
                     ? uiStyle("text-foreground", "text-info")
                     : "text-muted-foreground hover:text-foreground",
@@ -177,7 +177,7 @@ export function MobileBottomNav({ visible }: MobileBottomNavProps) {
                       </Badge>
                     )}
                   </span>
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate leading-tight">{item.label}</span>
                 </>
               )}
             </NavLink>

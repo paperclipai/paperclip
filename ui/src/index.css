@@ -663,6 +663,33 @@
   --mobile-chat-viewport-height: 100dvh;
   --tc-composer-editor-max-height: min(var(--sz-28dvh), calc(var(--mobile-chat-viewport-height) * 0.4));
   --mobile-nav-height: 4rem;
+  --mobile-nav-float-offset: calc(var(--spacing) * 2);
+  --mobile-nav-float-inset: calc(var(--spacing) * 3.5);
+  --mobile-nav-pill-height: calc(var(--spacing) * 14);
+  --mobile-nav-pill-max-w: 28rem;
+  --mobile-nav-glass-blur: 22px;
+  --mobile-nav-glass-saturate: 195%;
+  --mobile-nav-glass-bg: linear-gradient(
+    180deg,
+    color-mix(in srgb, #ffffff 74%, transparent) 0%,
+    color-mix(in srgb, var(--background) 56%, transparent) 100%
+  );
+  --mobile-nav-glass-border: color-mix(in srgb, #ffffff 80%, var(--border));
+  --mobile-nav-glass-sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.62) 0%,
+    rgba(255, 255, 255, 0.12) 40%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 12px 32px -8px rgba(15, 23, 42, 0.18),
+    0 2px 8px -2px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 0 rgba(15, 23, 42, 0.07);
+  --mobile-nav-active-bg: color-mix(in srgb, var(--info) 11%, rgba(255, 255, 255, 0.72));
+  --mobile-nav-active-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    0 1px 4px rgba(15, 23, 42, 0.08);
   --tc-composer-visible-nav-offset: calc(var(--mobile-nav-height) + var(--spacing) * 1.5 + var(--sz-safe-bottom));
   /* With the dock's pb-1, leave 12px below the card when the nav hides. */
   --tc-composer-hidden-nav-offset: calc(var(--sz-safe-bottom) + var(--spacing) * 2);
@@ -800,6 +827,27 @@
 
 .dark {
   --background: oklch(0.205 0 0);
+  --mobile-nav-glass-bg: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--card) 74%, rgba(255, 255, 255, 0.07)) 0%,
+    color-mix(in srgb, var(--sidebar) 66%, transparent) 100%
+  );
+  --mobile-nav-glass-border: rgba(255, 255, 255, 0.17);
+  --mobile-nav-glass-sheen: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.14) 0%,
+    rgba(255, 255, 255, 0.025) 45%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  --mobile-nav-glass-shadow:
+    0 14px 36px -8px rgba(0, 0, 0, 0.62),
+    0 4px 12px -2px rgba(0, 0, 0, 0.36),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.22),
+    inset 0 -1px 0 0 rgba(0, 0, 0, 0.38);
+  --mobile-nav-active-bg: rgba(255, 255, 255, 0.13);
+  --mobile-nav-active-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.2),
+    0 1px 4px rgba(0, 0, 0, 0.3);
   --composer-mention-surface: color-mix(in srgb, var(--foreground) 10%, var(--composer-surface, var(--background)));
   --foreground: oklch(0.985 0 0);
   --artifact-shadow-sheet: drop-shadow(0 3.406px 10px rgba(26, 26, 26, 0.18));
@@ -1220,19 +1268,87 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   }
 }
 
-/* Keep the nav on the compositor; the composer follows the same easing and
-   duration while the page retains its reserved bottom space. */
+/* Keep the floating Liquid Glass nav on the compositor; avoid opacity/isolation
+   on the outer wrapper so it never creates a backdrop root that blocks
+   backdrop-filter refraction on the glass pill. */
 .mobile-bottom-nav {
+  padding-inline: var(--mobile-nav-float-inset);
+  padding-bottom: calc(var(--mobile-nav-float-offset) + var(--sz-safe-bottom));
+  pointer-events: none;
   transform: translateY(0);
   transition: transform var(--motion-mobile-nav-enter) var(--motion-ease-out-expo);
   will-change: transform;
 }
 
 .mobile-bottom-nav[data-visible="false"] {
-  transform: translateY(100%);
+  transform: translateY(calc(100% + var(--mobile-nav-float-offset) + var(--spacing) * 6));
   transition-duration: var(--motion-mobile-nav-exit);
   transition-timing-function: var(--motion-ease-standard);
   pointer-events: none;
+}
+
+.mobile-bottom-nav-pill {
+  position: relative;
+  height: var(--mobile-nav-pill-height);
+  max-width: var(--mobile-nav-pill-max-w);
+  padding: var(--spacing);
+  border-radius: 9999px;
+  border: 1px solid var(--mobile-nav-glass-border);
+  background: var(--mobile-nav-glass-bg);
+  box-shadow: var(--mobile-nav-glass-shadow);
+  -webkit-backdrop-filter: blur(var(--mobile-nav-glass-blur)) saturate(var(--mobile-nav-glass-saturate));
+  backdrop-filter: blur(var(--mobile-nav-glass-blur)) saturate(var(--mobile-nav-glass-saturate));
+  pointer-events: auto;
+  overflow: hidden;
+}
+
+.mobile-bottom-nav-pill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--mobile-nav-glass-sheen);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.mobile-bottom-nav-item {
+  position: relative;
+  z-index: 1;
+  border-radius: 9999px;
+  transition:
+    color var(--motion-duration-fast, 160ms) ease,
+    background-color var(--motion-duration-fast, 160ms) ease,
+    box-shadow var(--motion-duration-fast, 160ms) ease,
+    transform var(--motion-duration-fast, 140ms) var(--motion-ease-out-expo);
+}
+
+.mobile-bottom-nav-item:active {
+  transform: scale(0.95);
+}
+
+.mobile-bottom-nav-item:is([data-active="true"], [aria-current="page"]) {
+  background: var(--mobile-nav-active-bg);
+  box-shadow: var(--mobile-nav-active-shadow);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .mobile-bottom-nav-pill {
+    background: color-mix(in srgb, var(--sidebar) 94%, transparent);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .mobile-bottom-nav-pill {
+    background: var(--sidebar);
+    border-color: var(--border);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .mobile-bottom-nav-pill::before {
+    display: none;
+  }
 }
 
 .mobile-nav-composer {

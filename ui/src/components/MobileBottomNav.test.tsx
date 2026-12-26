@@ -143,4 +143,17 @@ describe("MobileBottomNav", () => {
     expect(badge?.className).toContain("left-full");
     expect(badge?.className).not.toContain("-right-2");
   });
+
+  it("renders a floating Liquid Glass capsule with active-destination styling", () => {
+    renderNav();
+
+    const nav = container.querySelector("nav.mobile-bottom-nav");
+    const pill = container.querySelector('[data-slot="mobile-nav-pill"]');
+    const activeTab = container.querySelector('a[aria-current="page"]');
+    expect(nav).not.toBeNull();
+    expect(pill).not.toBeNull();
+    expect(pill?.className).toContain("mobile-bottom-nav-pill");
+    expect(activeTab?.className).toContain("mobile-bottom-nav-item");
+    expect(activeTab?.textContent).toContain("Tasks");
+  });
 });
