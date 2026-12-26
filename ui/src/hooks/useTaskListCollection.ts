@@ -10,7 +10,7 @@ const expanded: ReadonlySet<string> = new Set();
 
 /** Shared collection behavior for the proposed task UI. Supply accessible data;
  * this hook scopes presentation, and does not replace server authorization. */
-export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds }: {
+export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds, enableAgentCreatedVisibilityFilter = false }: {
   items: readonly TaskListItem[];
   companyId: string | null;
   userId: string | null;
@@ -25,6 +25,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   /** Server results may match comments, documents, or normalized identifiers. */
   searchMode?: "local" | "server";
   liveIssueIds?: ReadonlySet<string>;
+  enableAgentCreatedVisibilityFilter?: boolean;
 }) {
   const [queryState, setQueryState] = useState(initialQuery);
   const query = controlledQuery ?? queryState;
@@ -55,7 +56,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
     () => new Map(companyLabelCatalog.map((label) => [label.id, label])),
     [companyLabelCatalog],
   );
-  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, false, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
+  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const matchingItems = companyItems.filter(item => filteredIds.has(item.issue.id)
     && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
@@ -65,7 +66,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   const visibleItems = includeTaskListAncestors(companyItems, matchingItems);
   const parentIds = new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : []));
   const allExpanded = ![...parentIds].some(id => collapsedIds.has(id));
-  const activeFilterCount = countActiveIssueFilters(filters);
+  const activeFilterCount = countActiveIssueFilters(filters, enableAgentCreatedVisibilityFilter);
 
   const setQuery = (next: string) => { setQueryState(next); onQueryChange?.(next); resetExpansion(); };
   const setView = (next: TaskListView) => {

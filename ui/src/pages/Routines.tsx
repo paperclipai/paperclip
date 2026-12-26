@@ -29,7 +29,7 @@ import { groupBy } from "../lib/groupBy";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { EmptyState } from "../components/EmptyState";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
@@ -628,7 +628,8 @@ export function Routines() {
             ]}
           />
         </Tabs>
-        <IssuesList
+        <TaskCollection
+          companyId={selectedCompanyId}
           issues={routineExecutionIssues ?? []}
           isLoading={recentRunsLoading || recentRunsView.kind === "reconnecting"}
           error={recentRunsView.kind === "error" ? (recentRunsView.error as Error) : null}
@@ -637,8 +638,12 @@ export function Routines() {
           agents={agents}
           projects={projects}
           liveIssueIds={liveIssueIds}
-          viewStateKey="paperclip:routine-recent-runs-view"
+          collectionKey="routine-recent-runs"
+          ariaLabel="Recent routine runs"
           issueLinkState={recentRunsIssueLinkState}
+          enableRoutineTasksFilter={false}
+          showNewTask={false}
+          emptyMessage="No routine runs yet."
           onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
         />
       </div>

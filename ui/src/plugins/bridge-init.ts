@@ -35,7 +35,7 @@ import { InlineEntitySelector, type InlineEntityOption } from "@/components/Inli
 import type { ManagedRoutinesListProps as HostManagedRoutinesListProps } from "@/components/ManagedRoutinesList";
 import { accessApi } from "@/api/access";
 
-type HostIssuesListProps = ComponentProps<(typeof import("@/components/IssuesList"))["IssuesList"]>;
+type HostTaskCollectionProps = ComponentProps<(typeof import("@/components/TaskCollection"))["TaskCollection"]>;
 import { agentsApi } from "@/api/agents";
 import { authApi } from "@/api/auth";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -284,7 +284,7 @@ function PluginSdkChunkLoadError({
 const loadMarkdownBody = () => import("@/components/MarkdownBody").then((module) => module.MarkdownBody);
 const loadManagedRoutinesList = () =>
   import("@/components/ManagedRoutinesList").then((module) => module.ManagedRoutinesList);
-const loadIssuesList = () => import("@/components/IssuesList").then((module) => module.IssuesList);
+const loadTaskCollection = () => import("@/components/TaskCollection").then((module) => module.TaskCollection);
 
 function PluginSdkMarkdownBlock({
   content,
@@ -441,10 +441,10 @@ function PluginSdkIssuesList({
   });
 
   const {
-    LoadedComponent: HostIssuesList,
+    LoadedComponent: HostTaskCollection,
     failed: issuesListFailed,
     retry: retryIssuesList,
-  } = useLazyPluginHostComponent(loadIssuesList);
+  } = useLazyPluginHostComponent(loadTaskCollection);
 
   if (!companyId) {
     return createElement("div", { className: "text-sm text-muted-foreground" }, "Select an organization to view tasks.");
@@ -457,11 +457,12 @@ function PluginSdkIssuesList({
     });
   }
 
-  if (!HostIssuesList) {
+  if (!HostTaskCollection) {
     return createElement("div", { className: "text-sm text-muted-foreground" }, "Loading tasks...");
   }
 
-  return createElement(HostIssuesList, {
+  return createElement(HostTaskCollection, {
+    companyId,
     issues: issues ?? [],
     isLoading,
     error: error as Error | null,
@@ -469,12 +470,11 @@ function PluginSdkIssuesList({
     projects,
     liveIssueIds,
     projectId: resolvedProjectId ?? undefined,
-    viewStateKey,
+    collectionKey: viewStateKey,
     initialSearch,
-    createIssueLabel,
-    searchWithinLoadedIssues,
+    newTaskLabel: createIssueLabel ? `New ${createIssueLabel}` : undefined,
     onUpdateIssue: (id: string, data: Record<string, unknown>) => updateIssue.mutate({ id, data }),
-  });
+  } satisfies HostTaskCollectionProps);
 }
 
 function PluginSdkAssigneePicker({
