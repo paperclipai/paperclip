@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, agents, authUsers, caseHandoffs, cases, companies, companyMemberships, createDb,
+  agents, authUsers, companies, companyMemberships, createDb,
   environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -121,16 +121,6 @@ describeEmbeddedPostgres("source-lock wait settles a native recovery claim", () 
       principalId: userId, membershipRole: "owner" });
     await f.db.update(heartbeatRuns).set({ responsibleUserId: userId })
       .where(eq(heartbeatRuns.id, f.runId));
-    // A pending case handoff owns successor work, so the bounded retry is
-    // refused and the wait's outcome is a failed run with a live claim.
-    const [wake] = await f.db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand",
-      idempotencyKey: randomUUID() }).returning();
-    const [kase] = await f.db.insert(cases).values({ companyId, caseNumber: 1, identifier: "CASE-1",
-      caseType: "standard", title: "Handoff holder" }).returning();
-    await f.db.insert(caseHandoffs).values({ companyId, caseId: kase.id, issueId: f.issueId,
-      sourceRunId: f.runId, version: 1, destinationKind: "agent", toAgentId: agentId, phase: "work",
-      instructions: "Continue the task", actorType: "system", actorId: "system", wakeupRequestId: wake.id,
-      idempotencyKey: randomUUID(), inputFingerprint: randomUUID(), state: "pending_dispatch" });
     let releaseHolder!: () => void;
     let holderEntered!: () => void;
     const entered = new Promise<void>((resolve) => { holderEntered = resolve; });
@@ -144,6 +134,9 @@ describeEmbeddedPostgres("source-lock wait settles a native recovery claim", () 
       await entered;
       const { claims } = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [f.runId]);
       expect(claims.length).toBeGreaterThan(0);
+      // A paused agent is not invokable, so the bounded retry is refused and
+      // the wait's outcome is a failed run with a live claim.
+      await f.db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
       await heartbeat.drainActiveRunExecutions();
       await waitForCondition("source-lock wait ends the recovery run", async () => {
         const [row] = await f.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
