@@ -1029,6 +1029,22 @@ beforeEach(() => {
     expect(editor?.textContent).toBe("Keep this draft");
   });
 
+  it("loads a steered run on open, because its saved reply does not hold what came before the message", async () => {
+    const [user, , , agent] = createLongThreadComments();
+    transcriptState.hydratedRunIds = new Set(["steered-run"]);
+    nativeTranscriptState.hydratedRunIds = new Set(["steered-run"]);
+    render(<TaskChatThread issueId="saved-steered-task" compactHistory onAdd={async () => {}} onExpandHistory={vi.fn()}
+      linkedRuns={[{ ...retryRun, runId: "steered-run", status: "succeeded", startedAt: retryRun.createdAt },
+        { ...retryRun, runId: "plain-run", status: "succeeded", startedAt: retryRun.createdAt }]}
+      comments={[
+        { ...user, id: "joined", steeredIntoRunId: "steered-run", conversationAnchorAt: new Date(user!.createdAt) },
+        { ...agent, id: "steered-answer", authorType: "agent" as const, authorAgentId: "agent-1", body: "Saved steered reply", runId: "steered-run" },
+        { ...agent, id: "plain-answer", authorType: "agent" as const, authorAgentId: "agent-1", body: "Saved plain reply", runId: "plain-run" },
+      ]} />);
+    await settleThreadLayout();
+    expect((runtimeMode === "native" ? transcriptHookRuns.native : transcriptHookRuns.legacy).at(-1)).toMatchObject([{ id: "steered-run" }]);
+  });
+
   it("defers completed saved-reply runs in persistent agent chats while still hydrating required chat runs", async () => {
     const savedProps = {
       issueId: "saved-chat", compactHistory: true, conversationMode: true, onAdd: async () => {},
@@ -3811,6 +3827,37 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
       if (!live) expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
     });
+
+  it("keeps the work before a steered message on screen while the finished run is loaded", () => {
+    const runId = "steered-handover";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit the lamp.", "progress"), itemId: "story" },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "final"), itemId: "reply" },
+    ]);
+    const run = { runtimeMode: "native" as const, invocationSource: "issue", triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z",
+      createdAt: "2026-08-25T18:00:00.000Z", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" };
+    const props = {
+      issueId: "steered-handover", onAdd: async () => {}, issueStatus: "in_progress",
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    const expectStoryAbove = () => {
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.split("Marisol it is.")).toHaveLength(2);
+      expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
+      expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
+    };
+    renderThread({ ...props, activeRun: { ...run, id: runId, status: "running", finishedAt: null } });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [], linkedRuns: [{ ...run, runId, status: "running", finishedAt: null }] });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [],
+      linkedRuns: [{ ...run, runId, status: "succeeded", finishedAt: "2026-08-25T18:00:05.000Z" }] });
+    expectStoryAbove();
+  });
 
   it("labels the live tail as a continuation after the steering bubble", () => {
     nativeTranscriptState.transcriptByRun.set("native-live-steered", [
