@@ -164,7 +164,7 @@ function SettingsSection({
         >
           {title}
         </h2>
-        {hint ? <HintIcon text={hint} /> : null}
+        {hint ? <HintIcon text={hint} ariaLabel={`${title} help`} /> : null}
         {status ? <SaveIndicator state={status} /> : null}
       </div>
       <div className="space-y-4">{children}</div>
@@ -885,9 +885,15 @@ export function ProjectProperties({
               </div>
 
               {workspaceError && <p className="text-xs text-destructive">{workspaceError}</p>}
-              {createWorkspace.isError && <p className="text-xs text-destructive">Failed to save workspace.</p>}
-              {removeWorkspace.isError && <p className="text-xs text-destructive">Failed to delete workspace.</p>}
-              {updateWorkspace.isError && <p className="text-xs text-destructive">Failed to update workspace.</p>}
+              {createWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to save workspace.</p>
+              )}
+              {removeWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to delete workspace.</p>
+              )}
+              {updateWorkspace.isError && ( // query-error-ok: mutation result
+                <p className="text-xs text-destructive">Failed to update workspace.</p>
+              )}
             </SettingsSection>
           ) : null}
 
