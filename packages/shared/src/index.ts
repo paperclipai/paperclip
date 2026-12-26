@@ -1082,6 +1082,10 @@ export type {
   Project,
   ProjectAccessMember,
   ProjectAccessSubjectType,
+  ProjectContextArtifactSource,
+  ProjectContextItem,
+  ProjectContextItemKind,
+  ProjectContextUploadResponse,
   ProjectDiscoverySummary,
   ProjectDiscoveryPage,
   ProjectBudgetSummary,
@@ -2159,12 +2163,18 @@ export {
   type TestAdapterEnvironment,
   type UpdateAgentPermissions,
   projectDiscoverySchema,
+  projectContextFileUploadSchema,
+  projectContextArtifactLinkSchema,
+  projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
   isProjectWorkspaceSourceConfigured,
+  type ProjectContextFileUploadInput,
+  type ProjectContextArtifactLinkInput,
+  type ProjectContextInput,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -3292,7 +3302,7 @@ export {
   type EnvironmentAccessMember,
   type EnvironmentAccessSubjectType,
 } from "./types/environment.js";
-export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./types/project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
 export {
   TOOL_CONNECTION_INSTALL_TARGET_TYPES,

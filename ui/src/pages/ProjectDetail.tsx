@@ -1,11 +1,11 @@
-import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { uiStyle } from "@/lib/ui-refresh";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef, type MouseEvent } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
+import { isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
@@ -22,7 +22,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
 import { StatusBadge } from "../components/StatusBadge";
-import { ProjectTile } from "../components/ProjectTile";
+import { ProjectIconColorPicker } from "../components/ProjectIconColorPicker";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
 import { IssuesList } from "../components/IssuesList";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -37,12 +37,8 @@ import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
-import { PROJECT_ICONS } from "../lib/project-icons";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
-import { ColorSwatch } from "@/components/ui/color-swatch";
-import { Input } from "@/components/ui/input";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { Tabs } from "@/components/ui/tabs";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
@@ -80,107 +76,8 @@ function resolveProjectTab(pathname: string, projectId: string): ProjectTab | nu
   return null;
 }
 
-/* ── Combined icon + color picker popover (PAP-72 / PAP-68 part 4) ── */
-
-const DEFAULT_PROJECT_ICON = "folder";
 const EMPTY_PROJECT_ISSUES: Issue[] = [];
 const EMPTY_PROJECT_EXECUTION_WORKSPACES: Array<ExecutionWorkspace | ExecutionWorkspaceSummary> = [];
-
-function ProjectTilePicker({
-  color,
-  icon,
-  onSelectIcon,
-  onSelectColor,
-}: {
-  color: string | null;
-  icon: string | null;
-  onSelectIcon: (icon: string) => void;
-  onSelectColor: (color: string | null) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
-
-  const filteredIcons = useMemo(() => {
-    const entries = PROJECT_ICON_NAMES.map((name) => [name, PROJECT_ICONS[name]] as const);
-    if (!search) return entries;
-    const q = search.toLowerCase();
-    return entries.filter(([name]) => name.includes(q));
-  }, [search]);
-
-  // Keep the popover open across selections so the user can pick both an icon
-  // and a color in one pass; reset the search when it closes.
-  return (
-    <Popover
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next);
-        if (!next) setSearch("");
-      }}
-    >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className="shrink-0 rounded-lg cursor-pointer hover:ring-2 hover:ring-foreground/20 transition-(--tp-box-shadow)"
-          aria-label="Change project icon and color"
-        >
-          <ProjectTile color={color} icon={icon} size="md" />
-        </button>
-      </PopoverTrigger>
-      <PopoverContent className="w-72 p-3" align="start">
-        {/* Icon search + grid */}
-        <p className="text-xs font-medium text-muted-foreground mb-2">Icon</p>
-        <Input
-          aria-label={uiRefresh ? "Search icons" : undefined}
-          placeholder="Search icons..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="mb-2 h-8 text-sm"
-          autoFocus
-        />
-        <div className={`grid grid-cols-7 ${uiStyle("gap-1", "pointer-coarse:grid-cols-5 gap-1 p-1")} max-h-40 overflow-y-auto`}>
-          {filteredIcons.map(([name, Icon]) => (
-            <button
-              key={name}
-              type="button"
-              onClick={() => onSelectIcon(name)}
-              className={cn(
-                `flex items-center justify-center ${uiStyle("h-8 w-8 rounded", "size-8 pointer-coarse:size-11 rounded-md")} hover:bg-accent transition-colors`,
-                (icon ?? DEFAULT_PROJECT_ICON) === name && uiStyle("bg-accent ring-1 ring-primary", "bg-selected text-foreground ring-1 ring-input"),
-              )}
-              aria-pressed={uiRefresh ? ((icon ?? DEFAULT_PROJECT_ICON) === name) : undefined}
-              title={name}
-            >
-              <Icon className="h-4 w-4" />
-            </button>
-          ))}
-          {filteredIcons.length === 0 && (
-            <p className={`${uiStyle("col-span-7", "col-span-full")} text-xs text-muted-foreground text-center py-2`}>No icons match</p>
-          )}
-        </div>
-
-        {/* Color swatches */}
-        <div className="mt-3 border-t border-border pt-3">
-          <p className="text-xs font-medium text-muted-foreground mb-2">Color</p>
-          <div className="grid grid-cols-5 gap-1.5">
-            {[null, ...PROJECT_COLORS].map((swatch) => (
-              <ColorSwatch
-                key={swatch ?? "neutral"}
-                variant="project"
-                color={swatch}
-                selected={swatch === color}
-                onSelect={() => onSelectColor(swatch)}
-                label={swatch ? `Select color ${swatch}` : "Reset to neutral gray"}
-                title={swatch ? undefined : "Neutral (default)"}
-              >
-                {!swatch && <ProjectTile color={null} size="sm" />}
-              </ColorSwatch>
-            ))}
-          </div>
-        </div>
-      </PopoverContent>
-    </Popover>
-  );
-}
 
 function matchesProjectRef(project: Project, lookupCompanyId: string | undefined, routeProjectRef: string): boolean {
   if (!routeProjectRef || (lookupCompanyId && project.companyId !== lookupCompanyId)) return false;
@@ -818,9 +715,10 @@ export function ProjectDetail() {
       ) : null}
       <div className="flex items-start gap-3">
         <div className="h-7 flex items-center">
-          <ProjectTilePicker
+          <ProjectIconColorPicker
             color={project.color ?? null}
             icon={project.icon ?? null}
+            size="md"
             onSelectIcon={(icon) => updateProject.mutate({ icon })}
             onSelectColor={(color) => updateProject.mutate({ color })}
           />

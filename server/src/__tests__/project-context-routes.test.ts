@@ -1,0 +1,858 @@
+import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
+import express from "express";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agents,
+  assets,
+  companies,
+  companyMemberships,
+  createDb,
+  documents,
+  goals,
+  heartbeatRuns,
+  issueAttachments,
+  issueDocuments,
+  issues,
+  issueWorkProducts,
+  projectContextItems,
+  projects,
+} from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { errorHandler } from "../middleware/index.js";
+import { projectRoutes } from "../routes/projects.js";
+import { listConversationsForPicker } from "../services/agent-chat-read-state.js";
+import { canActorReadAssetContent } from "../services/asset-content-access.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { attachProjectContextInTransaction } from "../services/project-context.js";
+import type { StorageService } from "../storage/types.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+function createMemoryStorage(): StorageService {
+  const blobs = new Map<string, { buffer: Buffer; contentType: string }>();
+  return {
+    provider: "local_disk",
+    async putFile(input) {
+      const chunks: Buffer[] = [];
+      if (Buffer.isBuffer(input.body)) {
+        chunks.push(input.body);
+      } else {
+        for await (const chunk of input.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+      }
+      const buffer = Buffer.concat(chunks);
+      const sha256 = createHash("sha256").update(buffer).digest("hex");
+      const objectKey = `${input.companyId}/${input.namespace}/${sha256}-${input.originalFilename ?? "file"}`;
+      blobs.set(objectKey, { buffer, contentType: input.contentType });
+      return {
+        provider: "local_disk",
+        objectKey,
+        contentType: input.contentType,
+        byteSize: buffer.byteLength,
+        sha256,
+        originalFilename: input.originalFilename,
+      };
+    },
+    async getObject(_companyId, objectKey) {
+      const entry = blobs.get(objectKey);
+      if (!entry) throw new Error(`Missing object ${objectKey}`);
+      return {
+        stream: Readable.from([entry.buffer]),
+        contentType: entry.contentType,
+        contentLength: entry.buffer.byteLength,
+      };
+    },
+    async headObject(_companyId, objectKey) {
+      const entry = blobs.get(objectKey);
+      return { exists: Boolean(entry), contentLength: entry?.buffer.byteLength, contentType: entry?.contentType };
+    },
+    async deleteObject(_companyId, objectKey) {
+      blobs.delete(objectKey);
+    },
+  };
+}
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("project context routes & access", () => {
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let storage: StorageService;
+  let companyId: string;
+  let otherCompanyId: string;
+  const userId = "user-alice";
+  const otherUserId = "user-bob";
+
+  function createApp(actorUserId = userId, isAdmin = false) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: actorUserId,
+        companyIds: [companyId, otherCompanyId],
+        source: "session",
+        isInstanceAdmin: isAdmin,
+      };
+      next();
+    });
+    app.use("/api", projectRoutes(db, storage));
+    app.use(errorHandler);
+    return app;
+  }
+
+  beforeAll(async () => {
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-project-context-");
+    db = createDb(temp.connectionString);
+    storage = createMemoryStorage();
+    const [co] = await db.insert(companies).values({ name: "Context Co", issuePrefix: "CTX" }).returning();
+    const [other] = await db.insert(companies).values({ name: "Other Co", issuePrefix: "OTH" }).returning();
+    companyId = co.id;
+    otherCompanyId = other.id;
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: userId, membershipRole: "admin", status: "active" },
+      { companyId, principalType: "user", principalId: otherUserId, membershipRole: "member", status: "active" },
+      { companyId: otherCompanyId, principalType: "user", principalId: userId, membershipRole: "admin", status: "active" },
+    ]);
+  }, 20_000);
+
+  afterAll(async () => {
+    await temp?.cleanup();
+  });
+
+  it("uploads draft files/folders, attaches files, chats, and artifacts on project create, and enforces access", async () => {
+    const app = createApp(userId);
+
+    // Seed a board issue (chat/task) + a document artifact + a work product artifact + an attachment artifact
+    const [chatIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "API latency audit",
+        identifier: "CTX-1",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+      })
+      .returning();
+
+    const [doc] = await db
+      .insert(documents)
+      .values({
+        companyId,
+        title: "Architecture Spec",
+        format: "markdown",
+        latestBody: "# Spec",
+      })
+      .returning();
+
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: chatIssue.id,
+      documentId: doc.id,
+      key: "spec",
+    });
+
+    const [wp] = await db
+      .insert(issueWorkProducts)
+      .values({
+        companyId,
+        issueId: chatIssue.id,
+        type: "artifact",
+        provider: "paperclip",
+        title: "Latency report",
+        status: "ready",
+      })
+      .returning();
+
+    const [attAsset] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: "local_disk",
+        objectKey: `${companyId}/assets/issues/${chatIssue.id}/trace.txt`,
+        contentType: "text/plain",
+        byteSize: 12,
+        sha256: "a".repeat(64),
+        originalFilename: "trace.txt",
+        createdByUserId: userId,
+      })
+      .returning();
+
+    const [issueAtt] = await db
+      .insert(issueAttachments)
+      .values({
+        companyId,
+        issueId: chatIssue.id,
+        assetId: attAsset.id,
+      })
+      .returning();
+
+    // 1. Upload draft single file and folder file
+    const singleUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/project-context/uploads`)
+      .field("relativePath", "notes.md")
+      .attach("file", Buffer.from("# Project notes\n"), { filename: "notes.md", contentType: "text/markdown" });
+    expect(singleUploadRes.status).toBe(201);
+    expect(singleUploadRes.body.assetId).toBeTruthy();
+
+    const folderUploadRes = await request(app)
+      .post(`/api/companies/${companyId}/project-context/uploads`)
+      .field("relativePath", "design-docs/wireframe.md")
+      .attach("file", Buffer.from("wireframe content"), { filename: "wireframe.md", contentType: "text/markdown" });
+    expect(folderUploadRes.status).toBe(201);
+
+    // Draft asset is readable by uploader, NOT by another non-admin user before binding
+    const [draftAsset] = await db
+      .select()
+      .from(assets)
+      .where(eq(assets.id, singleUploadRes.body.assetId));
+    expect(
+      await canActorReadAssetContent(db, { type: "board", userId, source: "session", companyIds: [companyId] }, draftAsset!),
+    ).toBe(true);
+    expect(
+      await canActorReadAssetContent(db, { type: "board", userId: otherUserId, source: "session", companyIds: [companyId] }, draftAsset!),
+    ).toBe(false);
+
+    // 2. Create project with icon, color, description, and full context
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({
+        name: "API Performance",
+        description: "Reduce p95 latency under 200ms",
+        icon: "sparkles",
+        color: "#ec4899",
+        context: {
+          fileUploads: [
+            { assetId: singleUploadRes.body.assetId, relativePath: "notes.md", title: "notes.md" },
+            { assetId: folderUploadRes.body.assetId, relativePath: "design-docs/wireframe.md", title: "wireframe.md" },
+          ],
+          chatIssueIds: [chatIssue.id],
+          artifacts: [
+            { source: "document", sourceId: doc.id, issueId: chatIssue.id, title: "Architecture Spec", mediaKind: "document", href: "/CTX/issues/CTX-1#document-spec" },
+            { source: "work_product", sourceId: wp.id, issueId: chatIssue.id, title: "Latency report" },
+            { source: "attachment", sourceId: issueAtt.id, issueId: chatIssue.id, title: "trace.txt" },
+          ],
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+    expect(createRes.body.icon).toBe("sparkles");
+    expect(createRes.body.color).toBe("#ec4899");
+    expect(createRes.body.description).toBe("Reduce p95 latency under 200ms");
+
+    // Linked unassigned board issue should have been associated with the new project
+    const [movedIssue] = await db.select().from(issues).where(eq(issues.id, chatIssue.id));
+    expect(movedIssue?.projectId).toBe(projectId);
+
+    // 3. Read project context back
+    const listRes = await request(app).get(`/api/projects/${projectId}/context`);
+    expect(listRes.status).toBe(200);
+    expect(listRes.body).toHaveLength(6);
+    expect(listRes.body.filter((i: { kind: string }) => i.kind === "file")).toHaveLength(2);
+    expect(listRes.body.find((i: { relativePath: string | null }) => i.relativePath === "design-docs/wireframe.md")).toBeTruthy();
+    expect(listRes.body.filter((i: { kind: string }) => i.kind === "chat")).toHaveLength(1);
+    expect(listRes.body.filter((i: { kind: string }) => i.kind === "artifact")).toHaveLength(3);
+
+    // Once bound to an open project, company member bob can read the bound asset
+    expect(
+      await canActorReadAssetContent(db, { type: "board", userId: otherUserId, source: "session", companyIds: [companyId] }, draftAsset!),
+    ).toBe(true);
+
+    // 4. Upload a file directly to the existing project
+    const directRes = await request(app)
+      .post(`/api/projects/${projectId}/context/files`)
+      .field("relativePath", "bench.txt")
+      .attach("file", Buffer.from("p95=180ms"), { filename: "bench.txt", contentType: "text/plain" });
+    expect(directRes.status).toBe(201);
+    expect(directRes.body.title).toBe("bench.txt");
+
+    // 5. Reject non-UUID itemId cleanly with 404, then delete a real item
+    const badDel = await request(app).delete(`/api/projects/${projectId}/context/not-a-uuid`);
+    expect(badDel.status).toBe(404);
+
+    const delRes = await request(app).delete(`/api/projects/${projectId}/context/${directRes.body.id}`);
+    expect(delRes.status).toBe(200);
+    expect(delRes.body).toEqual({ id: directRes.body.id, removed: true });
+
+    // 6. Production PaperclipRunnerToolAuthority delivers authorized projectContext in get_task_context
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Context Worker",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    const [run] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agent.id,
+        invocationSource: "assignment",
+        runtimeMode: "native",
+        nativeIssueId: chatIssue.id,
+        status: "running",
+        contextSnapshot: { issueId: chatIssue.id },
+      })
+      .returning();
+
+    await db
+      .update(issues)
+      .set({ assigneeAgentId: agent.id, executionRunId: run.id })
+      .where(eq(issues.id, chatIssue.id));
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId: agent.id,
+      issueId: chatIssue.id,
+      runId: run.id,
+    });
+    const ctxResult = (await authority.execute({
+      callId: "call-project-ctx",
+      tool: "get_task_context",
+      arguments: {},
+    })) as { projectContext?: Array<{ kind: string; title: string; relativePath?: string }> };
+    expect(Array.isArray(ctxResult.projectContext)).toBe(true);
+    expect(ctxResult.projectContext).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ kind: "file", title: "notes.md" }),
+        expect.objectContaining({ kind: "file", relativePath: "design-docs/wireframe.md" }),
+        expect.objectContaining({ kind: "chat", title: "API latency audit" }),
+        expect.objectContaining({ kind: "artifact", title: "Architecture Spec" }),
+      ]),
+    );
+
+    // 7. Private project hides its bound assets from non-members
+    await db.update(projects).set({ visibility: "private", privacyOwnerUserId: userId }).where(eq(projects.id, projectId));
+    expect(
+      await canActorReadAssetContent(db, { type: "board", userId: otherUserId, source: "session", companyIds: [companyId] }, draftAsset!),
+    ).toBe(false);
+  });
+
+  it("reconciles goalId and writes issue.updated activity when moving a projectless task into a project with its own goal", async () => {
+    const app = createApp();
+    const [companyGoal] = await db
+      .insert(goals)
+      .values({
+        companyId,
+        title: "Company Default Goal",
+        level: "company",
+        status: "active",
+      })
+      .returning();
+    const [projectGoal] = await db
+      .insert(goals)
+      .values({
+        companyId,
+        title: "Dedicated Project Goal",
+        level: "team",
+        status: "active",
+      })
+      .returning();
+    const [unassignedTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Orphan board task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        goalId: companyGoal.id,
+        issueNumber: 99,
+        identifier: "CTX-99",
+      })
+      .returning();
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({
+        name: "Goal-Scoped Project",
+        goalIds: [projectGoal.id],
+        context: {
+          chatIssueIds: [unassignedTask.id],
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    const [moved] = await db.select().from(issues).where(eq(issues.id, unassignedTask.id));
+    expect(moved?.projectId).toBe(projectId);
+    expect(moved?.goalId).toBe(projectGoal.id);
+
+    const moveActivities = await db
+      .select()
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, unassignedTask.id),
+          eq(activityLog.action, "issue.updated"),
+        ),
+      );
+    expect(moveActivities).toHaveLength(1);
+    expect(moveActivities[0]?.details).toMatchObject({
+      projectId,
+      goalId: projectGoal.id,
+      source: "project_context_attach",
+    });
+  });
+
+  it("returns bounded lean chat picker pages filtered by search query", async () => {
+    const [agentA] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Alpha Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+    const [agentB] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Beta Agent",
+        role: "engineer",
+        status: "active",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    await db.insert(issues).values([
+      {
+        companyId,
+        title: "Older architecture thread",
+        status: "todo",
+        priority: "medium",
+        scope: "chat",
+        assigneeAgentId: agentA.id,
+        conversationAgentId: agentA.id,
+        conversationUserId: userId,
+        conversationState: "active",
+        issueNumber: 101,
+        identifier: "CTX-101",
+      },
+      {
+        companyId,
+        title: "Recent deploy check",
+        status: "todo",
+        priority: "medium",
+        scope: "chat",
+        assigneeAgentId: agentB.id,
+        conversationAgentId: agentB.id,
+        conversationUserId: userId,
+        conversationState: "active",
+        issueNumber: 102,
+        identifier: "CTX-102",
+      },
+    ]);
+
+    const readCondition = sql<boolean>`${issues.companyId} = ${companyId}`;
+    const firstPage = await listConversationsForPicker(db, {
+      companyId,
+      userId,
+      readCondition,
+      limit: 1,
+      offset: 0,
+    });
+    expect(firstPage.items).toHaveLength(1);
+    expect(firstPage.hasMore).toBe(true);
+
+    const searchRes = await listConversationsForPicker(db, {
+      companyId,
+      userId,
+      readCondition,
+      q: "architecture",
+      limit: 10,
+      offset: 0,
+    });
+    expect(searchRes.items).toHaveLength(1);
+    expect(searchRes.items[0]?.title).toBe("Older architecture thread");
+    expect(searchRes.hasMore).toBe(false);
+  });
+
+  it("enforces single-project ownership under concurrent draft asset attachments and pages context results", async () => {
+    const app = createApp();
+    const uploadRes = await request(app)
+      .post(`/api/companies/${companyId}/project-context/uploads`)
+      .field("relativePath", "shared-draft.txt")
+      .attach("file", Buffer.from("draft bytes"), { filename: "shared-draft.txt", contentType: "text/plain" });
+    expect(uploadRes.status).toBe(201);
+    const assetId = uploadRes.body.assetId as string;
+
+    const [resA, resB] = await Promise.all([
+      request(app)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          name: "Concurrent Owner A",
+          context: { fileUploads: [{ assetId, relativePath: "shared-draft.txt", title: "shared-draft.txt" }] },
+        }),
+      request(app)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          name: "Concurrent Owner B",
+          context: { fileUploads: [{ assetId, relativePath: "shared-draft.txt", title: "shared-draft.txt" }] },
+        }),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([201, 403]);
+
+    const bindings = await db
+      .select()
+      .from(projectContextItems)
+      .where(eq(projectContextItems.assetId, assetId));
+    expect(bindings).toHaveLength(1);
+
+    // Paged context endpoint returns bounded slices with nextOffset
+    const winnerProjectId = (resA.status === 201 ? resA.body.id : resB.body.id) as string;
+    for (let i = 1; i <= 2; i += 1) {
+      const f = await request(app)
+        .post(`/api/projects/${winnerProjectId}/context/files`)
+        .field("relativePath", `folder/file-${i}.txt`)
+        .attach("file", Buffer.from(`body-${i}`), { filename: `file-${i}.txt`, contentType: "text/plain" });
+      expect(f.status).toBe(201);
+    }
+
+    const page1 = await request(app).get(`/api/projects/${winnerProjectId}/context?view=paged&limit=2&offset=0`);
+    expect(page1.status).toBe(200);
+    expect(page1.body.items).toHaveLength(2);
+    expect(page1.body.hasMore).toBe(true);
+    expect(page1.body.nextOffset).toBe(2);
+
+    const page2 = await request(app).get(`/api/projects/${winnerProjectId}/context?view=paged&limit=2&offset=2`);
+    expect(page2.status).toBe(200);
+    expect(page2.body.items).toHaveLength(1);
+    expect(page2.body.hasMore).toBe(false);
+    expect(page2.body.nextOffset).toBeNull();
+  });
+
+  it("revokes cached full-context snapshot pages when access to a projectContext linked task is revoked", async () => {
+    const app = createApp();
+    const [linkedTask] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Linked Sensitive Spec Thread",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        issueNumber: 201,
+        identifier: "CTX-201",
+      })
+      .returning();
+
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({
+        name: "Snapshot Revocation Project",
+        context: {
+          chatIssueIds: [linkedTask.id],
+        },
+      });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Paging Worker",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    const [activeIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        projectId,
+        title: "Active Large Context Task",
+        description: "x".repeat(40_000),
+        status: "in_progress",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        assigneeAgentId: agent.id,
+        issueNumber: 202,
+        identifier: "CTX-202",
+      })
+      .returning();
+
+    const [run] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agent.id,
+        invocationSource: "assignment",
+        runtimeMode: "native",
+        nativeIssueId: activeIssue.id,
+        status: "running",
+        contextSnapshot: { issueId: activeIssue.id },
+      })
+      .returning();
+
+    await db
+      .update(issues)
+      .set({ executionRunId: run.id })
+      .where(eq(issues.id, activeIssue.id));
+
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId: agent.id,
+      issueId: activeIssue.id,
+      runId: run.id,
+    });
+
+    const firstPage = (await authority.execute({
+      callId: "call-full-page-0",
+      tool: "get_task_context",
+      arguments: { view: "full", offset: 0 },
+    })) as { contextDigest?: string; nextOffset?: number | null };
+    expect(typeof firstPage.contextDigest).toBe("string");
+    expect(typeof firstPage.nextOffset).toBe("number");
+
+    // Revoke agent access to the linked project-context task by making it private
+    await db
+      .update(issues)
+      .set({ visibility: "private", privacyRootIssueId: linkedTask.id })
+      .where(eq(issues.id, linkedTask.id));
+
+    await expect(
+      authority.execute({
+        callId: "call-full-page-1",
+        tool: "get_task_context",
+        arguments: {
+          view: "full",
+          offset: firstPage.nextOffset,
+          contextDigest: firstPage.contextDigest,
+        },
+      }),
+    ).rejects.toThrow(/no longer accessible/i);
+  });
+
+  it("skips unreadable private tasks when paging, removes entire folders server-side, and returns a single item on >200 file uploads", async () => {
+    const app = createApp();
+    const createRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({ name: "Paged & Folder Project" });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    // Seed 2 private tasks owned by userId before readable files
+    const privateIssues = await db
+      .insert(issues)
+      .values([
+        {
+          companyId,
+          title: "Hidden Private Task 1",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "private",
+          createdByUserId: userId,
+          issueNumber: 301,
+          identifier: "CTX-301",
+        },
+        {
+          companyId,
+          title: "Hidden Private Task 2",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "private",
+          createdByUserId: userId,
+          issueNumber: 302,
+          identifier: "CTX-302",
+        },
+      ])
+      .returning();
+
+    await db.insert(projectContextItems).values(
+      privateIssues.map((issue) => ({
+        companyId,
+        projectId,
+        kind: "chat",
+        title: issue.title,
+        issueId: issue.id,
+      })),
+    );
+
+    // Upload 3 files in "specs/" and 1 file in "keep/"
+    for (const rel of ["specs/a.md", "specs/b.md", "specs/sub/c.md", "keep/readme.md"]) {
+      const up = await request(app)
+        .post(`/api/projects/${projectId}/context/files`)
+        .field("relativePath", rel)
+        .attach("file", Buffer.from(`content:${rel}`), {
+          filename: rel.split("/").pop()!,
+          contentType: "text/markdown",
+        });
+      expect(up.status).toBe(201);
+      expect(Array.isArray(up.body)).toBe(false);
+      expect(up.body.relativePath).toBe(rel);
+    }
+
+    // Non-admin company member (otherUserId) who cannot read userId's 2 private tasks still gets readable items on page 1
+    const memberApp = createApp(otherUserId, false);
+    const pagedRes = await request(memberApp).get(`/api/projects/${projectId}/context?view=paged&limit=2&offset=0`);
+    expect(pagedRes.status).toBe(200);
+    expect(pagedRes.body.items).toHaveLength(2);
+    expect(pagedRes.body.items.map((item: { relativePath: string }) => item.relativePath)).toEqual([
+      "specs/a.md",
+      "specs/b.md",
+    ]);
+    expect(pagedRes.body.hasMore).toBe(true);
+
+    // Remove the entire "specs" folder server-side (all 3 files, regardless of loaded page size)
+    const delFolderRes = await request(app).delete(`/api/projects/${projectId}/context/folders?folder=specs`);
+    expect(delFolderRes.status).toBe(200);
+    expect(delFolderRes.body).toEqual({ folder: "specs", removed: true, deletedCount: 3 });
+
+    const remainingRes = await request(app).get(`/api/projects/${projectId}/context`);
+    expect(remainingRes.status).toBe(200);
+    expect(remainingRes.body.filter((item: { kind: string }) => item.kind === "file")).toHaveLength(1);
+    expect(remainingRes.body.find((item: { kind: string }) => item.kind === "file")?.relativePath).toBe(
+      "keep/readme.md",
+    );
+
+    // Seed >200 context items and verify uploading file #202 still returns a single ProjectContextItem object
+    const extraTasks = await db
+      .insert(issues)
+      .values(
+        Array.from({ length: 205 }, (_, index) => ({
+          companyId,
+          title: `Bulk Context Task ${index + 1}`,
+          status: "todo" as const,
+          priority: "medium" as const,
+          scope: "board" as const,
+          visibility: "open" as const,
+          issueNumber: 400 + index,
+          identifier: `CTX-${400 + index}`,
+        })),
+      )
+      .returning();
+    await db.insert(projectContextItems).values(
+      extraTasks.map((issue) => ({
+        companyId,
+        projectId,
+        kind: "chat",
+        title: issue.title,
+        issueId: issue.id,
+      })),
+    );
+
+    const upload206 = await request(app)
+      .post(`/api/projects/${projectId}/context/files`)
+      .field("relativePath", "after-200.md")
+      .attach("file", Buffer.from("past page 1"), {
+        filename: "after-200.md",
+        contentType: "text/markdown",
+      });
+    expect(upload206.status).toBe(201);
+    expect(Array.isArray(upload206.body)).toBe(false);
+    expect(upload206.body.kind).toBe("file");
+    expect(upload206.body.relativePath).toBe("after-200.md");
+  });
+
+  it("bounds multi-file attachment lock statements and waits independently of file count via meterDatabaseStatements", async () => {
+    const app = createApp();
+    const createProjectRes = await request(app)
+      .post(`/api/companies/${companyId}/projects`)
+      .send({ name: "Metered Batch Lock Project" });
+    expect(createProjectRes.status).toBe(201);
+    const projectId = createProjectRes.body.id as string;
+
+    async function uploadDraftBatch(count: number, prefix: string) {
+      const uploads: Array<{ assetId: string; relativePath: string; title: string }> = [];
+      for (let i = 0; i < count; i += 1) {
+        const res = await request(app)
+          .post(`/api/companies/${companyId}/project-context/uploads`)
+          .field("relativePath", `${prefix}/file-${i + 1}.txt`)
+          .attach("file", Buffer.from(`payload-${prefix}-${i + 1}`), {
+            filename: `file-${i + 1}.txt`,
+            contentType: "text/plain",
+          });
+        expect(res.status).toBe(201);
+        uploads.push({
+          assetId: res.body.assetId as string,
+          relativePath: `${prefix}/file-${i + 1}.txt`,
+          title: `file-${i + 1}.txt`,
+        });
+      }
+      return uploads;
+    }
+
+    const smallBatch = await uploadDraftBatch(2, "small");
+    const largeBatch = await uploadDraftBatch(16, "large");
+
+    const meteredDb = createDb(temp.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, temp.connectionString);
+    const actor = {
+      type: "board" as const,
+      userId,
+      companyIds: [companyId],
+      source: "session" as const,
+      isInstanceAdmin: false,
+    };
+
+    try {
+      async function measureAttach(
+        fileUploads: Array<{ assetId: string; relativePath: string; title: string }>,
+      ) {
+        const before = meter.read();
+        meter.startLog();
+        await meteredDb.transaction(async (tx) => {
+          await attachProjectContextInTransaction(tx as unknown as typeof meteredDb, {
+            companyId,
+            projectId,
+            actor,
+            createdByUserId: userId,
+            createdByAgentId: null,
+            context: { fileUploads },
+          });
+        });
+        const recorded = meter.stopLog();
+        const after = meter.read();
+        return {
+          statements: after.statements - before.statements,
+          waits: after.waits - before.waits,
+          lockStatements: recorded.filter((entry) => entry.sql.includes("pg_advisory_xact_lock")),
+        };
+      }
+
+      const small = await measureAttach(smallBatch);
+      const large = await measureAttach(largeBatch);
+
+      // Single batched lock statement regardless of file count (2 vs 16 files)
+      expect(small.lockStatements).toHaveLength(1);
+      expect(large.lockStatements).toHaveLength(1);
+      expect(large.statements).toBe(small.statements);
+      expect(large.waits).toBe(small.waits);
+      expect(large.statements).toBeLessThanOrEqual(10);
+      expect(large.waits).toBeLessThanOrEqual(8);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+  });
+});

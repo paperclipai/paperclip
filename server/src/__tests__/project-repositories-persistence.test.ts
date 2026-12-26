@@ -33,6 +33,20 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(fetched?.workspaces.filter((workspace) => workspace.isPrimary)).toHaveLength(1);
     expect(fetched?.workspaces.every((workspace) => workspace.companyId === companyId)).toBe(true);
   });
+  it("persists defaultRepositoryId and per-repository base branches during project creation", async () => {
+    const svc = projectService(db);
+    const created = await svc.createWithRepositories(
+      companyId,
+      { name: "Configured Multi" },
+      [repo("50"), repo("51")],
+      {},
+      { defaultRepositoryId: "51", repositoryRefs: { "50": "develop", "51": "release/v2" } },
+    );
+    const ws50 = created.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "50");
+    const ws51 = created.workspaces.find((workspace) => workspace.metadata?.githubRepositoryId === "51");
+    expect(ws50).toMatchObject({ isPrimary: false, repoRef: "develop", defaultRef: "develop" });
+    expect(ws51).toMatchObject({ isPrimary: true, repoRef: "release/v2", defaultRef: "release/v2" });
+  });
   it("retains and refreshes repository visibility without replacing the workspace", async () => {
     const svc = projectService(db);
     const source = { ...repo("30"), private: true };

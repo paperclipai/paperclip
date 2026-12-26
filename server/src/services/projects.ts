@@ -1024,12 +1024,32 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       };
     },
 
-    createWithRepositories: async (companyId: string, data: Parameters<typeof createProject>[1], repositories: import("@paperclipai/shared").ProjectRepository[], environment: ProjectCreationEnvironment = {}): Promise<ProjectWithGoals> => {
+    createWithRepositories: async (
+      companyId: string,
+      data: Parameters<typeof createProject>[1],
+      repositories: import("@paperclipai/shared").ProjectRepository[],
+      environment: ProjectCreationEnvironment = {},
+      repositoryOptions?: { defaultRepositoryId?: string; repositoryRefs?: Record<string, string> },
+    ): Promise<ProjectWithGoals> => {
       return db.transaction(async (tx) => {
         const service = projectService(tx as unknown as Db, { captureWorkspaceUpdates: false });
         const project = await service.create(companyId, data, environment);
         for (const repo of repositories) {
-          await service.createWorkspace(project.id, { name: repo.fullName, repoUrl: repo.url, metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private } });
+          const repoRef = repositoryOptions?.repositoryRefs?.[repo.id]?.trim() || null;
+          await service.createWorkspace(project.id, {
+            name: repo.fullName,
+            repoUrl: repo.url,
+            ...(repoRef ? { repoRef, defaultRef: repoRef } : {}),
+            metadata: { githubRepositoryId: repo.id, githubRepositoryUrl: repo.url, githubRepositoryPrivate: repo.private },
+          });
+        }
+        if (repositoryOptions?.defaultRepositoryId) {
+          const target = (await service.listWorkspaces(project.id)).find(
+            (workspace) => workspace.metadata?.githubRepositoryId === repositoryOptions.defaultRepositoryId,
+          );
+          if (target && !target.isPrimary) {
+            await service.updateWorkspace(project.id, target.id, { isPrimary: true });
+          }
         }
         return (await service.getById(project.id))!;
       });
