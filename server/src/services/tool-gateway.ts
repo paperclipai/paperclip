@@ -4209,10 +4209,14 @@ export function createToolGatewayService(
         );
       }
     }
-    return mapWithConcurrency(tools, LISTING_DECISION_CONCURRENCY, async (tool) => ({
-      tool,
-      decision: await policyService.decide(inputForTool(tool), { cache }),
-    }), signal);
+    return mapWithConcurrency(tools, LISTING_DECISION_CONCURRENCY, async (tool) => {
+      const input = inputForTool(tool);
+      input.request.argumentsUnknown = true;
+      return {
+        tool,
+        decision: await policyService.decide(input, { cache }),
+      };
+    }, signal);
   }
 
   function policyErrorStatus(decision: ToolAccessDecision) {
