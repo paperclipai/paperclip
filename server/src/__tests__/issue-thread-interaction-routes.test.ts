@@ -1802,7 +1802,7 @@ describe("issue thread interaction routes", () => {
     const res = await request(app).post(`/api/issues/${ISSUE_ID}/interactions/interaction-secret-fallback/accept`).send({});
     expect(res.status).toBe(200);
     expect(mockSecretProposals.approve).toHaveBeenCalledWith("company-1", proposalId,
-      expect.objectContaining({ resolvedByUserId: "local-board" }));
+      expect.objectContaining({ resolvedByUserId: "local-board", cascade: true }));
     expect(res.body.result.secretProposal.status).toBe("executed");
     expect.soft(mockIssueService.addComment).not.toHaveBeenCalled();
     expect.soft(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);

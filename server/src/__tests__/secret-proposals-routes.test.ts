@@ -13,6 +13,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   companySecretBindings,
@@ -31,6 +32,7 @@ import {
 import { conflict } from "../errors.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { secretRoutes } from "../routes/secrets.js";
+import { issueRoutes } from "../routes/issues.js";
 import { awsSecretsManagerProvider } from "../secrets/aws-secrets-manager-provider.js";
 import type { IssueAssignmentWakeupDeps } from "../services/issue-assignment-wakeup.js";
 import { issueService } from "../services/issues.js";
@@ -76,6 +78,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     await db.delete(companySecretProviderConfigs);
     await db.delete(issues);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -867,6 +870,103 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(JSON.stringify(env.KEEP)).toContain("kept");
     expect(await db.select().from(companySecretBindings)).toEqual([
       expect.objectContaining({ secretId: saved.id, targetId: fixture.agentId, configPath: "env.BLANK_TOKEN" }),
+    ]);
+  });
+
+  function createIssueAcceptApp(fixture: Awaited<ReturnType<typeof seedRun>>) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId: "board-user",
+        companyIds: [fixture.companyId],
+        source: "local_implicit",
+      };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as any));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function seedCascadeCard(fixture: Awaited<ReturnType<typeof seedRun>>, configPath: string, secretName: string) {
+    const agentApp = createAgentApp(fixture);
+    const secret = await request(agentApp).post("/api/agents/me/secret-proposals").send({
+      kind: "secret", name: secretName, value: "card-fixture-value", justification: "Needed by task",
+    });
+    const binding = await request(agentApp).post("/api/agents/me/secret-proposals").send({
+      kind: "binding", secretProposalId: secret.body.id, configPath, justification: "Use saved secret",
+    });
+    expect(secret.status).toBe(201);
+    expect(binding.status).toBe(201);
+    const [card] = await db.select().from(issueThreadInteractions);
+    expect(card).toMatchObject({ issueId: fixture.issueId, kind: "request_confirmation", status: "pending" });
+    return { secretId: secret.body.id as string, bindingId: binding.body.id as string, cardId: card.id as string };
+  }
+
+  it("accepting the confirmation card cascades approval of the pending dependent secret proposal", async () => {
+    const fixture = await seedRun();
+    await db.update(issues).set({ assigneeAgentId: fixture.agentId }).where(eq(issues.id, fixture.issueId));
+    const { secretId, bindingId, cardId } = await seedCascadeCard(fixture, "env.CARD_TOKEN", "dev/card/token");
+
+    const res = await request(createIssueAcceptApp(fixture))
+      .post(`/api/issues/${fixture.issueId}/interactions/${cardId}/accept`)
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.result.secretProposal).toMatchObject({ status: "executed" });
+    expect(await db.select().from(companySecretProposals)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: secretId, status: "approved", valueCiphertext: null }),
+      expect.objectContaining({ id: bindingId, status: "approved" }),
+    ]));
+    const [saved] = await db.select().from(companySecrets);
+    expect(saved).toMatchObject({ name: "dev/card/token", status: "active" });
+    expect(await db.select().from(companySecretBindings)).toEqual([
+      expect.objectContaining({ secretId: saved.id, targetId: fixture.agentId, configPath: "env.CARD_TOKEN" }),
+    ]);
+    expect((await db.select().from(agents))[0].adapterConfig).toMatchObject({
+      env: { CARD_TOKEN: { type: "secret_ref", secretId: saved.id, version: "latest" } },
+    });
+    expect((await db.select().from(issueThreadInteractions))[0]).toMatchObject({
+      id: cardId,
+      status: "accepted",
+      result: expect.objectContaining({
+        outcome: "accepted",
+        secretProposal: expect.objectContaining({ status: "executed" }),
+      }),
+    });
+  });
+
+  it("card accept still surfaces a genuine binding conflict as a failed execution", async () => {
+    const fixture = await seedRun();
+    await db.update(issues).set({ assigneeAgentId: fixture.agentId }).where(eq(issues.id, fixture.issueId));
+    await db.update(agents).set({ adapterConfig: { env: { CARD_TOKEN: "occupied" } } })
+      .where(eq(agents.id, fixture.agentId));
+    const { secretId, bindingId, cardId } = await seedCascadeCard(fixture, "env.CARD_TOKEN", "dev/conflict/token");
+
+    const res = await request(createIssueAcceptApp(fixture))
+      .post(`/api/issues/${fixture.issueId}/interactions/${cardId}/accept`)
+      .send({});
+
+    expect(res.status).toBe(200);
+    expect(res.body.result.secretProposal).toMatchObject({ status: "failed", errorCode: "http_409" });
+    expect(await db.select().from(companySecretProposals)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: secretId, status: "approved" }),
+      expect.objectContaining({
+        id: bindingId,
+        status: "rejected",
+        resolutionReason: expect.stringContaining("http_409"),
+        valueCiphertext: null,
+      }),
+    ]));
+    expect(await db.select().from(companySecretBindings)).toHaveLength(0);
+    expect((await db.select().from(agents))[0].adapterConfig).toEqual({ env: { CARD_TOKEN: "occupied" } });
+    expect(await db.select().from(issueComments)).toEqual([
+      expect.objectContaining({
+        issueId: fixture.issueId,
+        body: expect.stringContaining("Binding created: **no**"),
+      }),
     ]);
   });
 
