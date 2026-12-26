@@ -618,6 +618,8 @@ export async function copyCloneTree(source: string, target: string): Promise<voi
   }
 }
 
+const SHALLOW_GIT_CLONE_STEP_TIMEOUT_MS = 180_000;
+
 export async function withShallowGitWorkspaceClone<T>(
   input: {
     localDir: string;
@@ -651,7 +653,7 @@ export async function withShallowGitWorkspaceClone<T>(
       }).catch(() => undefined);
     }
     await runLocalGit(cloneDir, ["fetch", "--depth=1", input.localDir, tempRef], {
-      timeout: 60_000,
+      timeout: SHALLOW_GIT_CLONE_STEP_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     });
     await runLocalGit(
@@ -660,12 +662,12 @@ export async function withShallowGitWorkspaceClone<T>(
         ? ["checkout", "--force", "-B", input.snapshot.branchName, "FETCH_HEAD"]
         : ["checkout", "--force", "--detach", "FETCH_HEAD"],
       {
-        timeout: 60_000,
+        timeout: SHALLOW_GIT_CLONE_STEP_TIMEOUT_MS,
         maxBuffer: 1024 * 1024,
       },
     );
     await runLocalGit(cloneDir, ["reset", "--hard", input.snapshot.headCommit], {
-      timeout: 60_000,
+      timeout: SHALLOW_GIT_CLONE_STEP_TIMEOUT_MS,
       maxBuffer: 1024 * 1024,
     });
     for (const repository of input.snapshot.repositories ?? []) {
