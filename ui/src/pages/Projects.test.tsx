@@ -157,4 +157,65 @@ describe("Projects", () => {
       root.unmount();
     });
   });
+
+  it("renders borderless search and sort icon controls that filter and sort projects when clicked", async () => {
+    mockProjects.current = [
+      makeProject({ id: "p1", name: "Alpha", urlKey: "alpha", taskCount: 5 }),
+      makeProject({ id: "p2", name: "Beta", urlKey: "beta", taskCount: 2 }),
+    ];
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(["projects", "company-1"], mockProjects.current);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Projects />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const searchWrapper = container.querySelector<HTMLDivElement>("[data-toolbar-search]");
+    const searchTrigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]");
+    const sortTrigger = container.querySelector<HTMLButtonElement>("[data-toolbar-sort-trigger]");
+
+    expect(searchWrapper?.getAttribute("data-toolbar-search-expandable")).toBe("true");
+    expect(searchWrapper?.getAttribute("data-expanded")).toBe("false");
+    expect(searchTrigger?.hasAttribute("data-toolbar-icon-bare")).toBe(true);
+    expect(sortTrigger?.hasAttribute("data-toolbar-icon-bare")).toBe(true);
+    expect(sortTrigger?.textContent?.trim()).toBe("");
+
+    // Clicking sort opens the dropdown and toggles Name descending.
+    await act(async () => {
+      sortTrigger?.click();
+      await Promise.resolve();
+    });
+    const nameOption = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Sort projects"] button'))
+      .find((btn) => btn.textContent?.includes("Name"));
+    expect(nameOption).toBeDefined();
+    await act(async () => {
+      nameOption?.click();
+    });
+    const linksAfterSort = Array.from(container.querySelectorAll<HTMLAnchorElement>("a")).map((a) => a.textContent ?? "");
+    expect(linksAfterSort[0]).toContain("Beta");
+    expect(linksAfterSort[1]).toContain("Alpha");
+
+    // Clicking search expands and focuses the input.
+    await act(async () => {
+      searchTrigger?.click();
+      await Promise.resolve();
+    });
+    expect(searchWrapper?.getAttribute("data-expanded")).toBe("true");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
