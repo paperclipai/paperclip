@@ -28,7 +28,7 @@ const none = new Set<string>();
 const next = (queue: IssueQueuedCommentQueue, overrides: Partial<Parameters<typeof nextLiveSteeringEntry>[0]> = {}) =>
   nextLiveSteeringEntry({ queue, failedKeys: none, consumedIds: none, editingCommentId: null, ...overrides })?.comment.id ?? null;
 const placed = (overrides: Partial<Parameters<typeof liveSteeringPlacements>[0]>) => [...liveSteeringPlacements({
-  comments: [], queue: null, locallyQueuedRunIds: new Map(), liveRunIds: new Set([RUN]), expectsSteering: () => true,
+  comments: [], queue: null, locallyQueuedRunIds: new Map(), activeRun: null, currentUserId: "me", liveRunIds: new Set([RUN]), expectsSteering: () => true,
   failedKeys: none, endedKeys: none, editingCommentId: null, graceExpired: false, ...overrides,
 }).keys()];
 
@@ -90,6 +90,18 @@ describe("live steering", () => {
     expect(placed({ comments: [optimistic] })).toEqual(["local"]);
     expect(placed({ comments: [optimistic], expectsSteering: () => false })).toEqual([]);
     expect(placed({ comments: [optimistic], liveRunIds: new Set() })).toEqual([]);
+  });
+
+  it("keeps a message in place when the run it was sent into only shows up afterwards", () => {
+    const activeRun = { id: RUN, startedAt: comment("run", 2).createdAt, contextCommentId: "first" };
+    const first = comment("first", 2);
+    const pending = { ...comment("local", 3), clientStatus: "pending", queueTargetRunId: null };
+    const saved = comment("saved", 3);
+    expect(placed({ comments: [comment("before", 1), first, pending], activeRun })).toEqual(["local"]);
+    expect(placed({ comments: [first, saved], activeRun })).toEqual(["saved"]);
+    expect(placed({ comments: [first, saved], activeRun, expectsSteering: () => false })).toEqual([]);
+    expect(placed({ comments: [first, saved], activeRun, currentUserId: "someone-else" })).toEqual([]);
+    expect(placed({ comments: [{ ...saved, clientStatus: "queued", queueTargetRunId: "ended-run" }], activeRun })).toEqual([]);
   });
 
   it("trusts the server's disposition over the expectation", () => {

@@ -1,4 +1,5 @@
 import type { Agent, IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { isQueuedIssueComment } from "./optimistic-issue-comments";
 
 export const LIVE_STEERING_GRACE_MS = 5_000;
 export const CONVERSATION_LIVE_STEERING_GRACE_MS = 30_000;
@@ -27,9 +28,34 @@ export type LivePlacement = { targetRunId: string; anchorAt: string; sequence: n
 type LiveCandidate = Pick<IssueComment, "id" | "body" | "createdAt"> & {
   updatedAt?: IssueComment["updatedAt"];
   authorAgentId?: string | null;
+  authorUserId?: string | null;
+  runId?: string | null;
+  interruptedRunId?: string | null;
   clientStatus?: string;
   queueTargetRunId?: string | null;
 };
+
+type ActiveRun = {
+  id: string;
+  agentId?: string | null;
+  startedAt?: Date | string | null;
+  createdAt?: Date | string | null;
+  contextCommentId?: string | null;
+  contextWakeCommentId?: string | null;
+};
+
+function sentIntoActiveRun(comment: LiveCandidate, run: ActiveRun | null, currentUserId: string | null): string | null {
+  if (!run || !currentUserId || comment.authorUserId !== currentUserId || comment.queueTargetRunId) return null;
+  return isQueuedIssueComment({
+    comment: comment as Parameters<typeof isQueuedIssueComment>[0]["comment"],
+    activeRunStartedAt: run.startedAt ?? run.createdAt ?? null,
+    activeRunAgentId: run.agentId,
+    activeRunCommentId: run.contextCommentId,
+    activeRunWakeCommentId: run.contextWakeCommentId,
+    runId: comment.runId,
+    interruptedRunId: comment.interruptedRunId,
+  }) ? run.id : null;
+}
 
 function isOwnPlainEntry(entry: IssueQueuedCommentEntry) {
   return entry.canEdit && !entry.source && !entry.comment.authorAgentId;
@@ -54,6 +80,8 @@ export function liveSteeringPlacements(input: {
   comments: readonly LiveCandidate[];
   queue: IssueQueuedCommentQueue | null | undefined;
   locallyQueuedRunIds: ReadonlyMap<string, string>;
+  activeRun: ActiveRun | null;
+  currentUserId: string | null;
   liveRunIds: ReadonlySet<string>;
   expectsSteering: (runId: string) => boolean;
   failedKeys: ReadonlySet<string>;
@@ -92,7 +120,8 @@ export function liveSteeringPlacements(input: {
     .filter((comment) => !listedIds.has(comment.id) && !comment.authorAgentId)
     .flatMap((comment) => {
       const runId = input.locallyQueuedRunIds.get(comment.id) ??
-        (comment.clientStatus === "queued" ? comment.queueTargetRunId : null);
+        (comment.clientStatus === "queued" ? comment.queueTargetRunId : null) ??
+        sentIntoActiveRun(comment, input.activeRun, input.currentUserId);
       return runId ? [{ comment, runId }] : [];
     })
     .sort((left, right) => new Date(left.comment.createdAt).getTime() - new Date(right.comment.createdAt).getTime());

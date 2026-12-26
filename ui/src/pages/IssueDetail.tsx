@@ -2043,13 +2043,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       comments,
       queue: authoritativeQueuedCommentQueue,
       locallyQueuedRunIds: locallyQueuedCommentRunIds,
+      activeRun: interruptibleIssueRun,
+      currentUserId,
       liveRunIds,
       expectsSteering: (runId) => liveRunUsuallySteers && runId === liveRuntimeRunId,
       failedKeys: liveSteering.failedKeys,
       endedKeys: liveSteering.endedKeys,
       editingCommentId: editingQueuedCommentId,
       graceExpired: liveSteering.graceExpired,
-    }), [authoritativeQueuedCommentQueue, comments, editingQueuedCommentId, liveRunIds, liveRunUsuallySteers,
+    }), [authoritativeQueuedCommentQueue, comments, currentUserId, editingQueuedCommentId, interruptibleIssueRun, liveRunIds, liveRunUsuallySteers,
     liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
   const withdrawnCommentIds = useMemo(() => new Set(resolvedActivity.flatMap((event) =>
     (event.action === "issue.queued_comment_discarded" || event.action === "issue.comment_cancelled") &&

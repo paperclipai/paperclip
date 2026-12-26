@@ -2632,7 +2632,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           entries,
           startSlotMs,
           timelineAnchors,
-          isNativePaperclipRunnerRun(splitRun) ? steeredTimelineMs(entries, true) : undefined,
+          isNativePaperclipRunnerRun(splitRun) ? steeredTimelineMs(entries, Boolean(liveRun)) : undefined,
         );
         const runtimeRequests = runtimeRequestSegmentContext(entries, {
           runId: splitRun.id, agentName: splitRun.agentName, running: true,

@@ -3860,6 +3860,26 @@ describe("TaskChatThread runtime transcript selection", () => {
     expectStoryAbove();
   });
 
+  it("keeps an unfinished tool on screen when a steered run ends", () => {
+    const runId = "steered-unfinished-tool";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "tool_call", ts: "2026-08-25T18:00:01.000Z", name: "command_execution", toolUseId: "tool-1", input: { command: "light-the-lamp" } },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "progress"), itemId: "reply" },
+    ]);
+    const props = {
+      issueId: "steered-unfinished-tool", onAdd: async () => {}, issueStatus: "in_progress",
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    renderThread({ ...props, activeRun: { id: runId, runtimeMode: "native", status: "running", invocationSource: "issue", triggerDetail: null,
+      startedAt: "2026-08-25T18:00:00.000Z", finishedAt: null, createdAt: "2026-08-25T18:00:00.000Z",
+      agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" } });
+    expect(container.textContent?.split("Ran commands")).toHaveLength(2);
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expect(container.textContent).toContain("Marisol it is.");
+    expect(container.textContent?.split("Ran commands")).toHaveLength(2);
+  });
+
   it("never removes a chat answer between its last word and the saved reply", () => {
     const runId = "native-chat-answer";
     const reply = "Got it: the new animal is a parrot.";
