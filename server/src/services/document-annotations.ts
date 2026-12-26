@@ -693,6 +693,7 @@ export function documentAnnotationService(db: Db) {
       issueCommentIds: string | string[],
       actor: ActorInput,
       dbOrTx: any = db,
+      options: { onlyByCommentAuthor?: boolean } = {},
     ) => {
       const runCleanup = async (tx: any) => {
         const linkedComments: Array<Pick<DocumentAnnotationComment, "id" | "threadId">> = await tx
@@ -704,6 +705,12 @@ export function documentAnnotationService(db: Db) {
           .where(and(
             eq(documentAnnotationComments.issueId, issueId),
             inUuidArray(documentAnnotationComments.issueCommentId, [issueCommentIds].flat()),
+            options.onlyByCommentAuthor
+              ? sql`exists (select 1 from ${issueComments} linked_comment
+                  where linked_comment.id = ${documentAnnotationComments.issueCommentId}
+                    and linked_comment.author_agent_id is not distinct from ${documentAnnotationComments.authorAgentId}
+                    and linked_comment.author_user_id is not distinct from ${documentAnnotationComments.authorUserId})`
+              : undefined,
           ));
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };

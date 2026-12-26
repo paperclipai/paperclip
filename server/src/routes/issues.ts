@@ -21636,6 +21636,7 @@ export function issueRoutes(
           runId: actor.runId,
         },
         tx,
+        { onlyByCommentAuthor: true },
       );
     const deletedSourceIds = [...commentIds, ...annotationCleanup.deletedCommentIds];
     await issueReferencesSvc.deleteCommentSources(deletedSourceIds, tx);
