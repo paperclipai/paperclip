@@ -8,7 +8,7 @@ export type RunRef = { id: string; companyId: string; agentId: string;
   retryOfRunId?: string | null; scheduledRetryReason?: string | null;
   contextSnapshot?: Record<string, unknown> | null };
 export type CreationSlot<T = unknown> = { heldUntil: Date | null; release: () => Promise<void>;
-  bindRun?: (runId: string, tx?: T) => Promise<void> };
+  requiresBinding: boolean; bindRun?: (runId: string, tx?: T) => Promise<void> };
 export type StartSlot = { held: boolean; release: () => Promise<void> };
 const noop = async () => {};
 
@@ -39,7 +39,7 @@ export function createCallSiteReservations<T>(deps: {
       db: unknown, companyId: string, work: Work, agentId: string, reservationId: string,
     ): Promise<CreationSlot<T>> {
       const claim = await reserve(db, 'creation', companyId, agentId, reservationId, work, false);
-      if (!claim.admitted) return { heldUntil: new Date(claim.retryAt as number), release: noop };
+      if (!claim.admitted) return { heldUntil: new Date(claim.retryAt as number), release: noop, requiresBinding: false };
       const scope = { companyId, agentId };
       const release = async () => {
         // Keep company-before-agent lock order and compare the original owner token.
@@ -58,7 +58,7 @@ export function createCallSiteReservations<T>(deps: {
         if (!bound) throw new Error('Probe ownership expired or changed before binding');
       };
       // Caller binds before queue publication; failed creation invokes release.
-      return { heldUntil: null, release, bindRun };
+      return { heldUntil: null, release, bindRun, requiresBinding: claim.token !== null };
     },
     async reserveAutomaticRunStart(
       db: unknown, run: RunRef, options: { personOrigin?: boolean } = {},

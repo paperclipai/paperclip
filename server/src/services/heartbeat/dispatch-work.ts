@@ -6,6 +6,8 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
 
+import type { WakeRow } from "../recovery/agent-outage/serving-admission.js";
+
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
 type ScheduledRetryOwner = {
   promoteDueScheduledRetries(): Promise<unknown>;
@@ -17,9 +19,9 @@ type QueuedRunOwner = {
   listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
   schedulingSuppressed(): Promise<boolean>;
   automaticRetryWakes?: {
-    due(): Promise<Array<{ companyId: string; agentId: string; wakeAt: number }>>;
+    due(): Promise<WakeRow[]>;
     next(): Promise<number | null>;
-    acknowledge(rows: Array<{ companyId: string; agentId: string; wakeAt: number }>): Promise<void>;
+    acknowledge(rows: WakeRow[]): Promise<void>;
   };
 };
 

@@ -693,7 +693,7 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId }, action.returnOwnerAgentId, action.id);
         if (slot.heldUntil) { releasePace?.(); await deferContinuationDelivery(db, action, slot.heldUntil); continue; }
-        let bound = false;
+        let bound = !slot.requiresBinding;
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",

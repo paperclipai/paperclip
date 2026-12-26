@@ -15,7 +15,7 @@ export type StockCompanyGate = {
   reserveStart: (db: unknown, run: Omit<RunRef, 'agentId'>) => Promise<StockSlot>;
   peekWakeAt: (companyId: string) => number | null;
 };
-export type WakeRow = { companyId: string; agentId: string; wakeAt: number };
+export type WakeRow = { companyId: string; agentId: string; wakeAt: number; wakeVersion: string };
 export type ScopedStore<T> = {
   reserve: (tx: T, scope: Scope, runId: string, token: string, leaseMs: number, phase?: Phase) => Promise<Claim>;
   bindProbe?: (tx: T, scope: Scope, reservationId: string, token: string, runId: string) => Promise<boolean>;

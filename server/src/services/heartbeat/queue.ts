@@ -6513,7 +6513,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
-              : opts.failedRunId ?? automaticParentRunId,
+              : opts.failedRunId ?? reconciledSourceRunId ?? automaticParentRunId,
             contextSnapshot: enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,

@@ -31,6 +31,7 @@ describe("shared automatic retry admission", () => {
   it("binds recovery ownership in the caller's insertion transaction", async () => {
     const { api, store } = fixture();
     const slot = await api.reserveAutomaticRunCreation({}, "company", { issueId: "issue", sourceRunId: "old" }, "agent", "action");
+    expect(slot.requiresBinding).toBe(true);
     const insertion = { id: "insertion" };
     await slot.bindRun!("created", insertion);
     expect(store.bindProbe).toHaveBeenCalledWith(insertion, { companyId: "company", agentId: "agent" }, "action", "probe", "created");
@@ -55,6 +56,14 @@ describe("shared automatic retry admission", () => {
     gate.isPersonOrigin = async () => true;
     expect((await api.reserveAutomaticRunStart({}, run)).held).toBe(false);
     expect(store.reserve).not.toHaveBeenCalled();
+  });
+  it("requires no probe binding when admission did not claim a scoped probe", async () => {
+    const { api, store } = fixture();
+    vi.mocked(store.reserve).mockResolvedValue({ admitted: true, retryAt: null, token: null });
+    const slot = await api.reserveAutomaticRunCreation({}, "company", { issueId: "issue", sourceRunId: "old" }, "agent", "action");
+    expect(slot.requiresBinding).toBe(false);
+    await slot.bindRun!("created", { id: "insertion" });
+    expect(store.bindProbe).not.toHaveBeenCalled();
   });
   it("rejects a stale creation binding", async () => {
     const { api, store } = fixture();
