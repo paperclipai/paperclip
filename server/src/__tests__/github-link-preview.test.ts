@@ -18,7 +18,11 @@ describe("GitHub link preview boundary", () => {
   it("uses only the current viewer's managed identity with no standing delegation", async () => {
     vi.mocked(resolveManagedGitHubCredential).mockResolvedValue({ configured: true, credential: { token: "token", source: "managed_connection", secretName: null } });
     expect(await resolveLinkPreviewGitHubCredential(db, scope)).toEqual({ token: "token", source: "managed_connection", secretName: null });
-    expect(resolveManagedGitHubCredential).toHaveBeenCalledWith(db, {}, scope.companyId, { responsibleUserId: "alice", allowStandingDelegation: false });
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledWith(db, {}, scope.companyId, {
+      responsibleUserId: "alice",
+      allowStandingDelegation: false,
+      viewerPersonalLookup: true,
+    });
     expect(resolveGitHubApiCredential).not.toHaveBeenCalled();
   });
   it("does not bypass a configured connection that cannot supply credentials", async () => {

@@ -6,7 +6,6 @@ import { validate } from "../middleware/validate.js";
 import { issueThreadInteractionService, logActivity } from "../services/index.js";
 import { badRequest, notFound } from "../errors.js";
 import { getAccessibleResource, getActorInfo } from "./authz.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedRevisionForHigherTrust } from "../services/source-trust.js";
 import { summarizeIssueReferenceActivityDetails, summarizeIssueRelationForActivity } from "./issue-interaction-wakes.js";
 import type { documentAnnotationService } from "../services/index.js";
 import type { documentService } from "../services/index.js";
@@ -28,13 +27,11 @@ type Ctx = {
   queueExpiredInteractionReviewPathRecovery: (...args: any[]) => Promise<any>;
   revalidateActiveSourceRecoveryAfterCommittedWrite: (...args: any[]) => Promise<any>;
   router: Router;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => Promise<any>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
 } & Record<string, any>;
 
 export function registerIssueDocumentWriteRoutes(ctx: Ctx) {
-  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, assertIssueReadAllowed, db, documentAnnotationsSvc, documentsSvc, externalObjectsSvc, getIssueReadAccessContext, issueReferencesSvc, logExpiredRequestConfirmations, queueExpiredInteractionReviewPathRecovery, revalidateActiveSourceRecoveryAfterCommittedWrite, shouldRedactLowTrustForHeartbeatContext, sourceTrustForActorWrite, svc } = ctx;
+  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, assertIssueReadAllowed, db, documentAnnotationsSvc, documentsSvc, externalObjectsSvc, getIssueReadAccessContext, issueReferencesSvc, logExpiredRequestConfirmations, queueExpiredInteractionReviewPathRecovery, revalidateActiveSourceRecoveryAfterCommittedWrite, svc } = ctx;
   const router = ctx.router;
   router.put(
     "/issues/:id/documents/:key",

@@ -9,9 +9,20 @@ import {
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
-import { readJsonRecord, stripOpenRouterPrefix } from "./cloud-stack-auth.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 
-export { readJsonRecord, stripOpenRouterPrefix };
+export function readJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function stripOpenRouterPrefix(model: string): string {
+  const trimmed = model.trim();
+  return trimmed.startsWith("openrouter/")
+    ? trimmed.slice("openrouter/".length).trim()
+    : trimmed;
+}
 
 export class CloudTrialExhaustedError extends HttpError {
   constructor(
@@ -70,6 +81,8 @@ export function isCloudTrialGateError(
 export interface CloudTrialStateOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
+  lookup?: RemoteHttpEndpointLookup;
+  allowLoopback?: boolean;
   now?: () => number;
 }
 
@@ -84,6 +97,9 @@ export interface CloudTrialStateOptions {
 export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const customFetchImpl = opts.fetchImpl && opts.fetchImpl !== fetch ? opts.fetchImpl : undefined;
+  const lookup = opts.lookup;
+  const allowLoopback = opts.allowLoopback;
   const now = opts.now ?? Date.now;
 
   const heldIssuesByCompany = new Map<string, Map<string, CloudTrialHeldIssueSummary>>();
@@ -136,7 +152,7 @@ export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
     }
   }
 
-  function configuredDefaultModel(): string {
+  function configuredDefaultModel(): string | null {
     return resolveCloudTrialModel(env.PAPERCLIP_CLOUD_TRIAL_MODEL);
   }
 
@@ -152,6 +168,9 @@ export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
   return {
     env,
     fetchImpl,
+    customFetchImpl,
+    lookup,
+    allowLoopback,
     now,
     configuredDefaultModel,
     configuredFastResponseModel,

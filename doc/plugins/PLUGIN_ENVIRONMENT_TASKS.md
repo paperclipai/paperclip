@@ -753,3 +753,12 @@ Claude uses the existing setup-token output parser. Codex and Grok save an
 allocation's command key; the result is `{ kind: "auth-file", content }`. All
 three retain the existing owner-bound credential completion and durable cleanup. A restart
 interrupts an unfinished login; it does not resume the terminal.
+
+### Optional submission evidence
+
+A provider may add `worktreeState` to an accepted submit result. Use `created`
+for a verified new Git worktree in this run, `reused` for an existing ready
+worktree, `recovery` for reconciliation or restored files, and `none` for a
+confirmed layout without a managed worktree. Omit it when uncertain or when
+the host SDK rejects the field. Never replay a previous run's creation.
+This field is only for observability and confers no workspace authority.

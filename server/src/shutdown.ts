@@ -230,10 +230,10 @@ export async function finalizeServerShutdown(input: {
    */
   closeHttpListener?: (() => Promise<unknown>) | null;
   /**
-   * Waits for every run-failure Sentry report still in flight. Runs after the
+   * Waits for every run-failure error report still in flight. Runs after the
    * application services and before the database pool ends, so a report that
    * started just before shutdown still gets its database read and reaches
-   * Sentry before `shutdownSentry` flushes and closes the client.
+   * the registered error reporter before `shutdownErrorReporter` flushes it.
    */
   drainPendingRunFailureReports?: (() => Promise<void>) | null;
   /**
@@ -245,7 +245,7 @@ export async function finalizeServerShutdown(input: {
   closeDatabase?: (() => Promise<void>) | null;
   stopEmbeddedPostgres: (() => Promise<void>) | null;
   shutdownInstrumentation: () => Promise<void>;
-  shutdownSentry: () => Promise<void>;
+  shutdownErrorReporter: () => Promise<void>;
   log: ShutdownLogger;
   /**
    * The caller's post-drain deadline, already shared with the worker stops
@@ -276,10 +276,10 @@ export async function finalizeServerShutdown(input: {
   const shutdownAppServices = input.shutdownAppServices;
   if (shutdownAppServices) await postDrain.run("app_services_shutdown", () => shutdownAppServices());
 
-  // Wait for every in-flight run-failure Sentry report before the database
+  // Wait for every in-flight run-failure error report before the database
   // pool ends. `reportRunFailure` is fire-and-forget: without this wait, a
   // report that started just before shutdown can lose its database read to
-  // the pool end below, or lose its Sentry call to the flush further down.
+  // the pool end below, or lose its report call to the flush further down.
   const drainPendingRunFailureReports = input.drainPendingRunFailureReports;
   if (drainPendingRunFailureReports) {
     await runBoundedShutdownStep({ step: "run_failure_report_drain", signal, timeoutMs: boundedStepTimeoutMs,
@@ -309,13 +309,13 @@ export async function finalizeServerShutdown(input: {
 
   // Flush buffered OTel spans before the process goes away; without this await
   // the exporter's final batch is dropped on exit. An unreachable collector
-  // must not hold the exit, so the flush is bounded like the Sentry close.
+  // must not hold the exit, so the flush is bounded.
   await runBoundedShutdownStep({ step: "instrumentation_shutdown", signal, timeoutMs: boundedStepTimeoutMs,
     run: () => input.shutdownInstrumentation(), log: input.log });
 
-  // Flush buffered Sentry events before the process goes away; without this
+  // Flush buffered error events before the process goes away; without this
   // await the last events are dropped on exit.
-  await input.shutdownSentry();
+  await input.shutdownErrorReporter();
 }
 
 const COORDINATED_SHUTDOWN_SIGNALS = ["SIGINT", "SIGTERM"] as const;

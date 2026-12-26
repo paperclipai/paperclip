@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
 import { issueDisplayStatusSql } from "./issue-display-status.js";
-import { isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustStateForIssue } from "./source-trust.js";
+import { issueReadSqlCondition } from "./authorization.js";
 import { reconcileDependentsForEntityInTx } from "./coordination/evaluation.js";
 import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { issueRequirementLinks, issueRelations, issueComments, issues } from "@paperclipai/db";

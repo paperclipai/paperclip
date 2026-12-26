@@ -15,7 +15,6 @@ import { logger } from "../middleware/logger.js";
 import { forbidden } from "../errors.js";
 import { assertBoard, getAccessibleResource, getActorInfo } from "./authz.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
-import { redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { buildIssueBlockerDiagnosticsResponse, buildIssueSubtreeDiagnosticsResponse, buildIssueWakeDiagnosticsResponse } from "./issue-diagnostics.js";
 import { relationRecoveryActionMap, withRecoveryActionsOnRelationSummaries } from "./issue-workspace-activity.js";
 import type { contextCompactionService } from "../services/context-compaction.js";
@@ -48,14 +47,13 @@ type Ctx = {
   router: Router;
   runRedactions: ReturnType<typeof createRunSecretRedactionRegistry>;
   runnerGoals: ReturnType<typeof runnerGoalService>;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => any;
   svc: ReturnType<typeof issueService>;
   visibleIssueProject: (...args: any[]) => any;
   withContentPath: (...args: any[]) => any;
 } & Record<string, any>;
 
 export function registerIssueContextDiagnosticsRoutes(ctx: Ctx) {
-  const { actorCanReadCompanyScope, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, compactIssueExecutionWorkspace, contextCompaction, db, decideIssueAccess, documentsSvc, executionWorkspacesSvc, filterIssuesForActor, getIssueById, getIssueReadAccessContext, recoveryActionsSvc, redactIssueRelationEdges, resolveIssueProjectAndGoal, resolveVisibleChannelPathForIssue, revalidateActiveSourceRecoveryForRead, runRedactions, runnerGoals, shouldRedactLowTrustForHeartbeatContext, svc, visibleIssueProject, withContentPath } = ctx;
+  const { actorCanReadCompanyScope, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, compactIssueExecutionWorkspace, contextCompaction, db, decideIssueAccess, documentsSvc, executionWorkspacesSvc, filterIssuesForActor, getIssueById, getIssueReadAccessContext, recoveryActionsSvc, redactIssueRelationEdges, resolveIssueProjectAndGoal, resolveVisibleChannelPathForIssue, revalidateActiveSourceRecoveryForRead, runRedactions, runnerGoals, svc, visibleIssueProject, withContentPath } = ctx;
   const router = ctx.router;
   router.get("/issues/:id/runner-goal", async (req, res) => {
     const id = req.params.id as string;

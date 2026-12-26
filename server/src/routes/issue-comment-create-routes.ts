@@ -24,7 +24,6 @@ import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wak
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, buildIssueBlockersResolvedWakeStateKey, findExistingIssueBlockersResolvedWakeForReadyState } from "../services/issue-dependency-wakeups.js";
 import { type IssuePostCommitAction } from "../services/issues.js";
 import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.js";
-import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { readNonEmptyString } from "./issue-route-values.js";
 import { AutoApprovalIssueMissingError, actorMatchesExecutionParticipant, buildExecutionStageWakeup, isApprovalReviewComment, isAssigneeSelfCommentOnTerminalIssue, isClosedIssueStatus, shouldHumanCommentResumeInProgressScheduledRetry, shouldImplicitlyMoveCommentedIssueToTodo, summarizeIssueReferenceActivityDetails, summarizeIssueRelationForActivity } from "./issue-interaction-wakes.js";
 import type { externalObjectService } from "../services/external-objects.js";
@@ -68,13 +67,12 @@ type Ctx = {
   resolveActiveIssueRun: (...args: any[]) => Promise<any>;
   revalidateActiveSourceRecoveryAfterCommittedWrite: (...args: any[]) => Promise<any>;
   router: Router;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   steerAutomaticGoalComment: ReturnType<typeof createAutomaticGoalCommentSteering>;
   svc: ReturnType<typeof issueService>;
 } & Record<string, any>;
 
 export function registerIssueCommentCreateRoutes(ctx: Ctx) {
-  const { agentWakeHeldByWorkspace, assertAgentIssueCommentAllowed, assertAgentIssueMutationAllowed, assertAgentMayLeaveBlocked, assertBoardCommentNotPaused, assertCrossIssueInfluenceWithinRunCap, assertExplicitResumeIntentAllowed, assertStructuredCommentFieldsAllowed, auditAgentIssueCommentAttributionSpoof, authenticatedActorResponsibleUserId, cancelScheduledRetrySupersededByComment, commentWasCreatedByAssigneeRun, db, denyIssueWrite, deriveRecoveryCommentPresentation, destroyReusableSandboxLeasesForTerminalIssue, externalObjectsSvc, flushIssuePostCommitActions, getBaseIssueById, getClosedIssueExecutionWorkspace, guardReopenedWorkspaceConsumption, heartbeat, isDefaultOpenIssueWriteDecision, isDirectParentReportDecision, isIssueMentionGrantDecision, issueReferencesSvc, issueWriteAuthorizationReason, logExpiredRequestConfirmations, operatorInterruptCancelOptions, queueTaskWatchdogEvaluation, reopenClosedIssueExecutionWorkspaceOrRespond, resolveActiveIssueRun, revalidateActiveSourceRecoveryAfterCommittedWrite, sourceTrustForActorWrite, steerAutomaticGoalComment, svc } = ctx;
+  const { agentWakeHeldByWorkspace, assertAgentIssueCommentAllowed, assertAgentIssueMutationAllowed, assertAgentMayLeaveBlocked, assertBoardCommentNotPaused, assertCrossIssueInfluenceWithinRunCap, assertExplicitResumeIntentAllowed, assertStructuredCommentFieldsAllowed, auditAgentIssueCommentAttributionSpoof, authenticatedActorResponsibleUserId, cancelScheduledRetrySupersededByComment, commentWasCreatedByAssigneeRun, db, denyIssueWrite, deriveRecoveryCommentPresentation, destroyReusableSandboxLeasesForTerminalIssue, externalObjectsSvc, flushIssuePostCommitActions, getBaseIssueById, getClosedIssueExecutionWorkspace, guardReopenedWorkspaceConsumption, heartbeat, isDefaultOpenIssueWriteDecision, isDirectParentReportDecision, isIssueMentionGrantDecision, issueReferencesSvc, issueWriteAuthorizationReason, logExpiredRequestConfirmations, operatorInterruptCancelOptions, queueTaskWatchdogEvaluation, reopenClosedIssueExecutionWorkspaceOrRespond, resolveActiveIssueRun, revalidateActiveSourceRecoveryAfterCommittedWrite, steerAutomaticGoalComment, svc } = ctx;
   const router = ctx.router;
   router.post(
     "/issues/:id/comments",

@@ -20,13 +20,12 @@ type Ctx = {
   resolveWorkProductCreatedByRunId: (...args: any[]) => Promise<any>;
   revalidateActiveSourceRecoveryAfterCommittedWrite: (...args: any[]) => Promise<any>;
   router: Router;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
   workProductsSvc: ReturnType<typeof workProductService>;
 } & Record<string, any>;
 
 export function registerIssueWorkProductCreateRoutes(ctx: Ctx) {
-  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, canonicalizePaperclipArtifactMetadata, db, materializeArtifactReviewDocumentBestEffort, requiresPaperclipAttachmentMetadata, resolveWorkProductCreatedByRunId, revalidateActiveSourceRecoveryAfterCommittedWrite, sourceTrustForActorWrite, svc, workProductsSvc } = ctx;
+  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, canonicalizePaperclipArtifactMetadata, db, materializeArtifactReviewDocumentBestEffort, requiresPaperclipAttachmentMetadata, resolveWorkProductCreatedByRunId, revalidateActiveSourceRecoveryAfterCommittedWrite, svc, workProductsSvc } = ctx;
   const router = ctx.router;
   router.post(
     "/issues/:id/work-products",

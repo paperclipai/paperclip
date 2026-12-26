@@ -19,6 +19,7 @@ const DEFERRABLE_INTERACTION_KINDS = [
 // Optional follow-up offers and proposals never hold a task in a waiting posture.
 const OPTIONAL_INTERACTION_KINDS = [
   "suggest_routine",
+  "recommend_routine_template",
   "propose_responsibility_bar",
   "propose_automation",
   "propose_dashboard_changes",

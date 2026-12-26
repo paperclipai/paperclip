@@ -21,7 +21,6 @@ import { logger } from "../middleware/logger.js";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { assertBoard, getAccessibleResource, getActorInfo, issueNotFoundBody } from "./authz.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedDocumentForHigherTrust, sanitizeQuarantinedWorkProductForHigherTrust } from "../services/source-trust.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { listSuccessfulRunHandoffStates, relationRecoveryActionMap, withRecoveryActionsOnRelationSummaries } from "./issue-workspace-activity.js";
 import type { accessService } from "../services/index.js";
@@ -67,7 +66,6 @@ type Ctx = {
   resolveVisibleIssueCreationSource: (...args: any[]) => any;
   revalidateActiveSourceRecoveryForRead: (...args: any[]) => Promise<any>;
   router: Router;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => any;
   stripIssueClaimTokenHash: ReturnType<typeof createIssueCoreReadHelpers>["stripIssueClaimTokenHash"];
   svc: ReturnType<typeof issueService>;
   taskWatchdogsSvc: any;
@@ -75,7 +73,7 @@ type Ctx = {
 } & Record<string, any>;
 
 export function registerIssueReadRecoveryRoutes(ctx: Ctx) {
-  const { TASK_RETRY_ANSWER_ADMISSION_WAIT_MS, access, assertAgentIssueMutationAllowed, assertIssueReadAllowed, assertLowTrustControlPlaneDenied, canUseIssueBreakGlass, compactIssueExecutionWorkspace, compactIssueProject, db, decideIssueAccess, documentsSvc, executionWorkspacesSvc, getIssueById, getIssueReadAccessContext, heartbeat, issueReferencesSvc, lockedIssueStub, opts, projectsSvc, queueTaskWatchdogEvaluation, readIssueCore, recordAgentChildTaskRead, recordIssueBreakGlassRead, recoveryActionsSvc, rejectTaskWatchdogConfigMutation, requireAgentRunId, resolveIssueProjectAndGoal, resolveVisibleChannelPathForIssue, resolveVisibleIssueCreationSource, revalidateActiveSourceRecoveryForRead, shouldRedactLowTrustForHeartbeatContext, stripIssueClaimTokenHash, svc, taskWatchdogsSvc, workProductsSvc } = ctx;
+  const { TASK_RETRY_ANSWER_ADMISSION_WAIT_MS, access, assertAgentIssueMutationAllowed, assertIssueReadAllowed, assertLowTrustControlPlaneDenied, canUseIssueBreakGlass, compactIssueExecutionWorkspace, compactIssueProject, db, decideIssueAccess, documentsSvc, executionWorkspacesSvc, getIssueById, getIssueReadAccessContext, heartbeat, issueReferencesSvc, lockedIssueStub, opts, projectsSvc, queueTaskWatchdogEvaluation, readIssueCore, recordAgentChildTaskRead, recordIssueBreakGlassRead, recoveryActionsSvc, rejectTaskWatchdogConfigMutation, requireAgentRunId, resolveIssueProjectAndGoal, resolveVisibleChannelPathForIssue, resolveVisibleIssueCreationSource, revalidateActiveSourceRecoveryForRead, stripIssueClaimTokenHash, svc, taskWatchdogsSvc, workProductsSvc } = ctx;
   const router = ctx.router;
   router.get("/issues/:id", async (req, res) => {
     const timing = createIssueReadTiming();

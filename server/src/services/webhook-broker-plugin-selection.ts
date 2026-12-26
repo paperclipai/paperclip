@@ -36,7 +36,7 @@ export interface ResolveWebhookBrokerOptions {
   method?: WebhookBrokerMethodName;
   /** Explicit worker manager override; defaults to the process manager registered on `db`. */
   workerManager?: PluginWorkerManager | null;
-  /** Optional environment override (used for `PAPERCLIP_MANAGED_CONFIG` and fallback identity). */
+  /** Optional environment override (used for `PAPERCLIP_MANAGED_CONFIG`). */
   env?: NodeJS.ProcessEnv;
   /** Optional RPC timeout override (clamped to `[WEBHOOK_BROKER_MIN_TIMEOUT_MS, WEBHOOK_BROKER_MAX_TIMEOUT_MS]`). */
   timeoutMs?: number;

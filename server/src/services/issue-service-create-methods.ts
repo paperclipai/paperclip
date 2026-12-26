@@ -32,6 +32,8 @@ import { assertQualityReviewPolicyReuse, requiredQualityReview } from "./require
 import { resolveIssueGoalId } from "./issue-goal-fallback.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { isAgentPositivelyLowTrust, teamContainsStandardTrustAgents } from "./low-trust-privacy.js";
 import { upsertIssueWatchdogForIssue } from "./task-watchdogs.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";

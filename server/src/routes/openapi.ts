@@ -197,6 +197,7 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
@@ -1747,7 +1748,6 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/routines/{id}/description/annotations",
   "POST /api/routines/{id}/description/annotations/{threadId}/comments",
   "POST /api/issues/{id}/work-products",
-  "POST /api/issues/{id}/low-trust/promotions",
   "POST /api/issues/{id}/approvals",
   "POST /api/companies/{companyId}/issues",
   "POST /api/issues/{id}/children",
@@ -2193,7 +2193,19 @@ const cloudTrialInferenceStatusSchema = z.object({
   limitUsdCents: z.number().int(),
   spentUsdCents: z.number().int(),
   remainingUsdCents: z.number().int(),
-  defaultModel: z.string(),
+  defaultModel: z.string().nullable(),
+  migrationTargetModels: z
+    .array(
+      z.object({
+        provider: z.string(),
+        model: z.string(),
+        adapterType: z.string().optional(),
+        runnerProvider: z.string().optional(),
+        acpxAgent: z.string().optional(),
+        label: z.string().optional(),
+      }),
+    )
+    .optional(),
   canMigrate: z.boolean(),
   trialAgentIds: z.array(z.string().uuid()),
   trialAgents: z.array(
@@ -7754,6 +7766,27 @@ registry.registerPath({
 
 registry.registerPath({
   method: "get",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Get your ordered sidebar pins for a company (pins is null until first saved)",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
+  tags: ["sidebar"],
+  summary: "Replace your ordered sidebar pins for a company",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(upsertSidebarPinnedNavigationSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
   path: "/api/companies/{companyId}/recent-tasks/me",
   tags: ["sidebar"],
   summary: "List your sidebar Recents for a company, newest first",
@@ -12247,32 +12280,6 @@ registerCurrentRoute({
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
-  },
-});
-
-registerCurrentRoute({
-  method: "post",
-  path: "/api/issues/{id}/low-trust/promotions",
-  tags: ["issues"],
-  summary: "Promote quarantined low-trust output",
-  body: z.object({
-    sourceArtifactKind: z.enum([
-      "comment",
-      "document",
-      "work_product",
-      "issue",
-    ]),
-    sourceArtifactId: z.string().guid(),
-    title: z.string().trim().min(1).max(200),
-    summary: z.string().trim().min(1).max(8_000),
-  }),
-  responses: {
-    201: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    422: r.unprocessable,
   },
 });
 

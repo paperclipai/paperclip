@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, approvals, companyMemberships, issueApprovals, issueExecutionDecisions, issueThreadInteractions, issues as issueRows } from "@paperclipai/db";
-import { assertLowTrustTaskUpdateAllowed, assertLowTrustTaskWriteAllowed, autoUnassignLowTrustAssignees, findPrivateDescendantsInSubtree, isActorLowTrustReview, promoteQuarantinedSourceTrustForIssues } from "../services/low-trust-privacy.js";
+import { assertLowTrustTaskUpdateAllowed, assertLowTrustTaskWriteAllowed, autoUnassignLowTrustAssignees, findPrivateDescendantsInSubtree, isActorLowTrustReview } from "../services/low-trust-privacy.js";
 import { logActivitiesBatch } from "../services/activity-log.js";
 import { type IssueParentAdjustment, type ExecutionWorkspace, type SchemaBlock } from "@paperclipai/shared";
 import { trackAgentTaskCompleted } from "@paperclipai/shared/telemetry";
@@ -41,7 +41,6 @@ import { planParentChange, type IssueParentDepthPolicy } from "../services/issue
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { applyIssueExecutionPolicyTransition, assertExpectedExecutionStageMatch, normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.js";
 import { parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
-import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
 import { assertIssueReviewVerdictActorAllowed } from "../services/issue-review-policy.js";
 import { readNonEmptyString } from "./issue-route-values.js";
@@ -125,7 +124,6 @@ type Ctx = {
   revalidateActiveSourceRecoveryAfterCommittedWrite: (...args: any[]) => Promise<any>;
   router: Router;
   routinesSvc: ReturnType<typeof routineService>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   steerAutomaticGoalComment: ReturnType<typeof createAutomaticGoalCommentSteering>;
   stopRunnerGoalForOwnershipChange: (...args: any[]) => Promise<any>;
   stripIssueClaimTokenHash: ReturnType<typeof createIssueCoreReadHelpers>["stripIssueClaimTokenHash"];
@@ -134,7 +132,7 @@ type Ctx = {
 } & Record<string, any>;
 
 export function registerIssueUpdateRoutes(ctx: Ctx) {
-  const { access, activeExecutionParticipantAgentId, agentWakeHeldByWorkspace, agentsSvc, assertAgentIssueCommentAllowed, assertAgentIssueMutationAllowed, assertAgentMayLeaveBlocked, assertAgentStatusChangeKeepsLiveRunBound, assertBoardCommentNotPaused, assertCanAssignTasks, assertCrossIssueInfluenceWithinRunCap, assertExplicitResumeIntentAllowed, assertInReviewReviewPath, assertIssueEnvironmentSelection, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, assertLowTrustControlPlaneDenied, assertMcpTaskParticipation, assertNativeRunKeepsOwnExecutionLock, auditAgentIssueCommentAttributionSpoof, authenticatedActorResponsibleUserId, batchFilterReadableAndManageableIssues, cancelScheduledRetrySupersededByComment, commentWasCreatedByAssigneeRun, companySkillsSvc, computePublishableDescendants, db, denyIssueWrite, destroyReusableSandboxLeasesForTerminalIssue, directParentReportDisabledForIssue, externalObjectsSvc, flushIssuePostCommitActions, getBaseIssueById, getClosedIssueExecutionWorkspace, guardReopenedWorkspaceConsumption, heartbeat, instanceSettings, issueReferencesSvc, issueWriteAuthorizationReason, loadRouteParentChain, logExpiredRequestConfirmations, nativeRunStatusReportedByFinish, normalizeIssueAssigneeAgentReference, operatorInterruptCancelOptions, prefersMinimalIssueUpdateResponse, projectsSvc, queueTaskWatchdogEvaluation, recoveryActionsSvc, redactIssueReferenceEdges, redactIssueRelationEdges, reopenClosedIssueExecutionWorkspaceOrRespond, requireRecoveryActionAuthority, requireRecoverySourceMutationAuthority, resolveActiveIssueRun, resolveAssignmentProjectId, resolveManagedIssueForPrivacy, resolveQueuedOutgoingAssigneeRun, resolveVisibleChannelPathForIssue, revalidateActiveSourceRecoveryAfterCommittedWrite, routinesSvc, sourceTrustForActorWrite, steerAutomaticGoalComment, stopRunnerGoalForOwnershipChange, stripIssueClaimTokenHash, svc, updateIssueRouteSchema } = ctx;
+  const { access, activeExecutionParticipantAgentId, agentWakeHeldByWorkspace, agentsSvc, assertAgentIssueCommentAllowed, assertAgentIssueMutationAllowed, assertAgentMayLeaveBlocked, assertAgentStatusChangeKeepsLiveRunBound, assertBoardCommentNotPaused, assertCanAssignTasks, assertCrossIssueInfluenceWithinRunCap, assertExplicitResumeIntentAllowed, assertInReviewReviewPath, assertIssueEnvironmentSelection, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, assertLowTrustControlPlaneDenied, assertMcpTaskParticipation, assertNativeRunKeepsOwnExecutionLock, auditAgentIssueCommentAttributionSpoof, authenticatedActorResponsibleUserId, batchFilterReadableAndManageableIssues, cancelScheduledRetrySupersededByComment, commentWasCreatedByAssigneeRun, companySkillsSvc, computePublishableDescendants, db, denyIssueWrite, destroyReusableSandboxLeasesForTerminalIssue, directParentReportDisabledForIssue, externalObjectsSvc, flushIssuePostCommitActions, getBaseIssueById, getClosedIssueExecutionWorkspace, guardReopenedWorkspaceConsumption, heartbeat, instanceSettings, issueReferencesSvc, issueWriteAuthorizationReason, loadRouteParentChain, logExpiredRequestConfirmations, nativeRunStatusReportedByFinish, normalizeIssueAssigneeAgentReference, operatorInterruptCancelOptions, prefersMinimalIssueUpdateResponse, projectsSvc, queueTaskWatchdogEvaluation, recoveryActionsSvc, redactIssueReferenceEdges, redactIssueRelationEdges, reopenClosedIssueExecutionWorkspaceOrRespond, requireRecoveryActionAuthority, requireRecoverySourceMutationAuthority, resolveActiveIssueRun, resolveAssignmentProjectId, resolveManagedIssueForPrivacy, resolveQueuedOutgoingAssigneeRun, resolveVisibleChannelPathForIssue, revalidateActiveSourceRecoveryAfterCommittedWrite, routinesSvc, steerAutomaticGoalComment, stopRunnerGoalForOwnershipChange, stripIssueClaimTokenHash, svc, updateIssueRouteSchema } = ctx;
   const router = ctx.router;
   router.patch(
     "/issues/:id",

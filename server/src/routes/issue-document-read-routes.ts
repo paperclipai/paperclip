@@ -4,7 +4,6 @@ import { createDocumentAnnotationCommentSchema, createDocumentAnnotationThreadSc
 import { validate } from "../middleware/validate.js";
 import { logActivity } from "../services/index.js";
 import { getAccessibleResource, getActorInfo } from "./authz.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedDocumentForHigherTrust } from "../services/source-trust.js";
 import { summarizeIssueReferenceActivityDetails, summarizeIssueRelationForActivity } from "./issue-interaction-wakes.js";
 import type { documentAnnotationService } from "../services/index.js";
 import type { documentService } from "../services/index.js";
@@ -27,12 +26,11 @@ type Ctx = {
   router: Router;
   shouldIncludeDocumentAnnotationComments: (...args: any[]) => any;
   shouldIncludeDocumentAnnotations: (...args: any[]) => any;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
 } & Record<string, any>;
 
 export function registerIssueDocumentReadRoutes(ctx: Ctx) {
-  const { annotationActorInput, annotationReactionViewer, assertAgentIssueMutationAllowed, assertIssueReadAllowed, db, documentAnnotationsSvc, documentsSvc, getIssueById, getIssueReadAccessContext, issueReferencesSvc, parseBooleanQuery, recordAgentChildTaskRead, shouldIncludeDocumentAnnotationComments, shouldIncludeDocumentAnnotations, shouldRedactLowTrustForHeartbeatContext, svc } = ctx;
+  const { annotationActorInput, annotationReactionViewer, assertAgentIssueMutationAllowed, assertIssueReadAllowed, db, documentAnnotationsSvc, documentsSvc, getIssueById, getIssueReadAccessContext, issueReferencesSvc, parseBooleanQuery, recordAgentChildTaskRead, shouldIncludeDocumentAnnotationComments, shouldIncludeDocumentAnnotations, svc } = ctx;
   const router = ctx.router;
   router.get("/issues/:id/documents", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");

@@ -34,12 +34,11 @@ type Ctx = {
   resolveWatchdogFollowUpSerializationContext: (...args: any[]) => Promise<any>;
   router: Router;
   sanitizeIssueCreateAttribution: (...args: any[]) => Promise<any>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
 } & Record<string, any>;
 
 export function registerIssueAcceptedPlanRoutes(ctx: Ctx) {
-  const { access, assertAgentIssueMutationAllowed, assertCanAssignTasks, assertIssueEnvironmentSelection, assertIssueReadAllowed, authenticatedActorResponsibleUserId, blockWatchdogParentOnCurrentChild, buildCreateIssueActivityStatusDetails, db, findCurrentSerializedWatchdogChild, getIssueReadAccessContext, heartbeat, mergeIssueBlockerIds, normalizeIssueAssigneeAgentReference, queueTaskWatchdogEvaluation, resolveWatchdogFollowUpSerializationContext, sanitizeIssueCreateAttribution, sourceTrustForActorWrite, svc } = ctx;
+  const { access, assertAgentIssueMutationAllowed, assertCanAssignTasks, assertIssueEnvironmentSelection, assertIssueReadAllowed, authenticatedActorResponsibleUserId, blockWatchdogParentOnCurrentChild, buildCreateIssueActivityStatusDetails, db, findCurrentSerializedWatchdogChild, getIssueReadAccessContext, heartbeat, mergeIssueBlockerIds, normalizeIssueAssigneeAgentReference, queueTaskWatchdogEvaluation, resolveWatchdogFollowUpSerializationContext, sanitizeIssueCreateAttribution, svc } = ctx;
   const router = ctx.router;
   router.get("/issues/:id/accepted-plan-decompositions", async (req, res) => {
     const sourceIssue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");

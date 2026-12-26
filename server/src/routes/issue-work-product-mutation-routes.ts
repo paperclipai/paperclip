@@ -11,7 +11,6 @@ import { logActivity } from "../services/index.js";
 import { forbidden, notFound } from "../errors.js";
 import { getAccessibleResource, getActorInfo } from "./authz.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
-import { buildPromotedSourceTrust, isLowTrustQuarantined, stripLowTrustExecutionPolicyForPromotion } from "../services/source-trust.js";
 import type { createIssueArtifactReviewDocumentHelpers } from "./issue-artifact-review-document-helpers.js";
 import type { heartbeatService } from "../services/index.js";
 import type { issueService } from "../services/index.js";
@@ -26,21 +25,17 @@ type Ctx = {
   ensureArtifactReviewDocumentForWorkProduct: ReturnType<typeof createIssueArtifactReviewDocumentHelpers>["ensureArtifactReviewDocumentForWorkProduct"];
   getIssueReadAccessContext: (...args: any[]) => any;
   heartbeat: ReturnType<typeof heartbeatService>;
-  lookupLowTrustSourceArtifact: (...args: any[]) => Promise<any>;
   materializeArtifactReviewDocumentBestEffort: ReturnType<typeof createIssueArtifactReviewDocumentHelpers>["materializeArtifactReviewDocumentBestEffort"];
-  promoteLowTrustOutputSchema: any;
   requiresPaperclipAttachmentMetadata: (...args: any[]) => any;
   resolveWorkProductCreatedByRunId: (...args: any[]) => Promise<any>;
   revalidateActiveSourceRecoveryAfterCommittedWrite: (...args: any[]) => Promise<any>;
   router: Router;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => Promise<any>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
   workProductsSvc: ReturnType<typeof workProductService>;
 } & Record<string, any>;
 
 export function registerIssueWorkProductMutationRoutes(ctx: Ctx) {
-  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, assertIssueReadAllowed, canonicalizePaperclipArtifactMetadata, db, ensureArtifactReviewDocumentForWorkProduct, getIssueReadAccessContext, heartbeat, lookupLowTrustSourceArtifact, materializeArtifactReviewDocumentBestEffort, promoteLowTrustOutputSchema, requiresPaperclipAttachmentMetadata, resolveWorkProductCreatedByRunId, revalidateActiveSourceRecoveryAfterCommittedWrite, shouldRedactLowTrustForHeartbeatContext, sourceTrustForActorWrite, svc, workProductsSvc } = ctx;
+  const { assertAgentIssueMutationAllowed, assertDeliverableMutationAllowedByRunContext, assertIssueReadAllowed, canonicalizePaperclipArtifactMetadata, db, ensureArtifactReviewDocumentForWorkProduct, getIssueReadAccessContext, heartbeat, materializeArtifactReviewDocumentBestEffort, requiresPaperclipAttachmentMetadata, resolveWorkProductCreatedByRunId, revalidateActiveSourceRecoveryAfterCommittedWrite, svc, workProductsSvc } = ctx;
   const router = ctx.router;
   router.post(
     "/issues/:id/work-products/:workProductId/review-document",

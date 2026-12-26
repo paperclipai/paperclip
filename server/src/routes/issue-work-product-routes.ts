@@ -11,7 +11,6 @@ import { logActivity } from "../services/index.js";
 import { logger } from "../middleware/logger.js";
 import { forbidden } from "../errors.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedWorkProductForHigherTrust } from "../services/source-trust.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import type { externalObjectService } from "../services/external-objects.js";
 import type { issueService } from "../services/index.js";
@@ -29,13 +28,12 @@ type Ctx = {
   readableIssueIds: (...args: any[]) => Promise<any>;
   refreshExternalObjectsSchema: any;
   router: Router;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
   workProductsSvc: ReturnType<typeof workProductService>;
 } & Record<string, any>;
 
 export function registerIssueWorkProductRoutes(ctx: Ctx) {
-  const { assertAgentIssueMutationAllowed, assertIssueReadAllowed, db, externalObjectSummariesSchema, externalObjectsSvc, filterIssuesForActor, getIssueReadAccessContext, isTaskBridgeKeyActor, readableIssueIds, refreshExternalObjectsSchema, shouldRedactLowTrustForHeartbeatContext, svc, workProductsSvc } = ctx;
+  const { assertAgentIssueMutationAllowed, assertIssueReadAllowed, db, externalObjectSummariesSchema, externalObjectsSvc, filterIssuesForActor, getIssueReadAccessContext, isTaskBridgeKeyActor, readableIssueIds, refreshExternalObjectsSchema, svc, workProductsSvc } = ctx;
   const router = ctx.router;
   router.get("/issues/:id/work-products", async (req, res) => {
     const id = req.params.id as string;

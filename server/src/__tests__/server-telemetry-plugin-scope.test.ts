@@ -34,13 +34,14 @@ vi.mock("../middleware/logger.js", () => {
 
 import {
   createPluginWorkerTelemetrySink,
+  emitServerTelemetryPluginEvent,
   initTelemetry,
   resetTelemetryForTests,
   resolveTelemetryRequestContextMiddleware,
   setServerTelemetryPluginSink,
   shutdownTelemetry,
-  trackCloudPostHogEvent,
   trackCloudTrialExposure,
+  type ServerTelemetryPluginDispatchOutcome,
 } from "../telemetry.js";
 import { createPluginWorkerManager, type PluginWorkerHandle } from "../services/plugin-worker-manager.js";
 import { captureTelemetryEventContext } from "../telemetry-request-context.js";
@@ -214,8 +215,8 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       ),
     );
 
-    let companylessDelivered: boolean | null = null;
-    let implicitDelivered: boolean | null = null;
+    let companylessOutcome: ServerTelemetryPluginDispatchOutcome | null = null;
+    let implicitOutcome: ServerTelemetryPluginDispatchOutcome | null = null;
     const app = express();
     app.use(resolveTelemetryRequestContextMiddleware());
     app.use((req, _res, next) => {
@@ -229,7 +230,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       next();
     });
     app.post("/onboarding/telemetry", async (_req, res) => {
-      companylessDelivered = await trackCloudPostHogEvent(
+      companylessOutcome = await emitServerTelemetryPluginEvent(
         "onboarding_opened",
         { step: "name_org" },
         { userId: "user-1", companyId: null },
@@ -237,7 +238,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       res.status(204).end();
     });
     app.post("/company-implicit", async (_req, res) => {
-      implicitDelivered = await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
+      implicitOutcome = await emitServerTelemetryPluginEvent("cloud_trial.key_issued", { provider: "openrouter" });
       res.status(204).end();
     });
 
@@ -247,7 +248,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       .expect(204);
 
     // Third-party plugin configured for COMPANY_A must NOT receive the explicit companyId: null event.
-    expect(companylessDelivered).toBe(false);
+    expect(companylessOutcome).toBe("refused");
     expect(callMock).not.toHaveBeenCalled();
 
     // Omitted companyId (undefined) STILL inherits COMPANY_A and reaches the third-party plugin.
@@ -256,7 +257,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       .set("X-POSTHOG-SESSION-ID", "sess-implicit")
       .expect(204);
 
-    expect(implicitDelivered).toBe(true);
+    expect(implicitOutcome).toBe("accepted");
     expect(callMock).toHaveBeenCalledTimes(1);
     expect(callMock).toHaveBeenCalledWith(
       THIRD_PARTY_PLUGIN_ID,
@@ -330,23 +331,23 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
       setServerTelemetryPluginSink(sink);
 
       // 1. Authorized company-scoped event -> worker invokes config.get and companies.get for COMPANY_A.
-      const deliveredConfig = await trackCloudPostHogEvent(
+      const outcomeConfig = await emitServerTelemetryPluginEvent(
         "cloud_trial.started",
         { probe_host_method: "config.get", probe_target_company: COMPANY_A },
         { userId: "user-1", companyId: COMPANY_A },
       );
-      expect(deliveredConfig).toBe(true);
+      expect(outcomeConfig).toBe("accepted");
       expect(configGet).toHaveBeenCalledWith(
         { companyId: COMPANY_A },
         expect.objectContaining({ invocationScope: { companyId: COMPANY_A } }),
       );
 
-      const deliveredCompany = await trackCloudPostHogEvent(
+      const outcomeCompany = await emitServerTelemetryPluginEvent(
         "cloud_trial.migrated",
         { probe_host_method: "companies.get", probe_target_company: COMPANY_A },
         { userId: "user-1", companyId: COMPANY_A },
       );
-      expect(deliveredCompany).toBe(true);
+      expect(outcomeCompany).toBe("accepted");
       expect(companiesGet).toHaveBeenCalledWith({ companyId: COMPANY_A });
 
       // 2. Cross-company host call inside COMPANY_A telemetry callback -> INVOCATION_SCOPE_DENIED.
@@ -409,7 +410,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
     app.post("/companies/status", async (_req, res) => {
       observedWhenInactive = captureTelemetryEventContext();
       // Emitted without contextOverride (same as unattributed trial events).
-      await trackCloudPostHogEvent("cloud_trial.key_issued", { provider: "openrouter" });
+      await emitServerTelemetryPluginEvent("cloud_trial.key_issued", { provider: "openrouter" });
       res.status(204).end();
     });
 
@@ -494,7 +495,7 @@ describe("server telemetry plugin scope, request context, and shutdown regressio
 
     // Fire-and-forget callers (like emitChatStartedIfFirstOwnerTurn and trackCloudTrialExposure)
     // discard the returned promise.
-    void trackCloudPostHogEvent(
+    void emitServerTelemetryPluginEvent(
       "chat.started",
       { source: "onboarding" },
       { userId: "user-shutdown", companyId: COMPANY_A },

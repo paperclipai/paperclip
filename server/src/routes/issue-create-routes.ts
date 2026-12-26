@@ -74,14 +74,13 @@ type Ctx = {
   resolveVisibleChannelPathForIssue: ReturnType<typeof createIssueCoreReadHelpers>["resolveVisibleChannelPathForIssue"];
   router: Router;
   sanitizeIssueCreateAttribution: (...args: any[]) => Promise<any>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   stripIssueClaimTokenHash: ReturnType<typeof createIssueCoreReadHelpers>["stripIssueClaimTokenHash"];
   svc: ReturnType<typeof issueService>;
   taskBridgeOriginForActor: (...args: any[]) => any;
 } & Record<string, any>;
 
 export function registerIssueCreateRoutes(ctx: Ctx) {
-  const { access, agentsSvc, appendWatchdogDiscoveryContext, applyCreateIssueStatusDefault, assertCanAssignTasks, assertCanReuseCreatedIssue, assertIssueEnvironmentSelection, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, assertNoAgentDelegationCycle, assertTaskBridgeCreateAllowed, assertTaskWatchdogCreateIssueAllowed, authenticatedActorResponsibleUserId, buildCreateIssueActivityStatusDetails, companiesSvc, db, externalObjectsSvc, hasExplicitIssueWorkspaceCreateSelection, heartbeat, isOnboardingFirstTaskConflict, isSkillTestScopedActor, isTaskBridgeKeyActor, issueReferencesSvc, normalizeIssueAssigneeAgentReference, normalizeWatchdogDiscovery, projectsSvc, queueTaskWatchdogEvaluation, redactIssueReferenceEdges, resolveCreateAssignmentProjectId, resolveCreatedIssueExecutionPolicy, resolveRouteParentPlacement, resolveRunConversationAgentId, resolveRunDelegationParentDefault, resolveRunIssueWorkspaceInheritanceSource, resolveTaskWatchdogProductBugFollowUp, resolveVisibleChannelPathForIssue, sanitizeIssueCreateAttribution, sourceTrustForActorWrite, stripIssueClaimTokenHash, svc, taskBridgeOriginForActor } = ctx;
+  const { access, agentsSvc, appendWatchdogDiscoveryContext, applyCreateIssueStatusDefault, assertCanAssignTasks, assertCanReuseCreatedIssue, assertIssueEnvironmentSelection, assertIssueReadAllowed, assertIssueWriteInfluenceAllowed, assertNoAgentDelegationCycle, assertTaskBridgeCreateAllowed, assertTaskWatchdogCreateIssueAllowed, authenticatedActorResponsibleUserId, buildCreateIssueActivityStatusDetails, companiesSvc, db, externalObjectsSvc, hasExplicitIssueWorkspaceCreateSelection, heartbeat, isOnboardingFirstTaskConflict, isSkillTestScopedActor, isTaskBridgeKeyActor, issueReferencesSvc, normalizeIssueAssigneeAgentReference, normalizeWatchdogDiscovery, projectsSvc, queueTaskWatchdogEvaluation, redactIssueReferenceEdges, resolveCreateAssignmentProjectId, resolveCreatedIssueExecutionPolicy, resolveRouteParentPlacement, resolveRunConversationAgentId, resolveRunDelegationParentDefault, resolveRunIssueWorkspaceInheritanceSource, resolveTaskWatchdogProductBugFollowUp, resolveVisibleChannelPathForIssue, sanitizeIssueCreateAttribution, stripIssueClaimTokenHash, svc, taskBridgeOriginForActor } = ctx;
   const router = ctx.router;
   router.post(
     "/companies/:companyId/issues",

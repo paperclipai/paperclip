@@ -49,14 +49,13 @@ type Ctx = {
   resolveWatchdogFollowUpSerializationContext: (...args: any[]) => Promise<any>;
   router: Router;
   sanitizeIssueCreateAttribution: (...args: any[]) => Promise<any>;
-  sourceTrustForActorWrite: (...args: any[]) => Promise<any>;
   stripIssueClaimTokenHash: ReturnType<typeof createIssueCoreReadHelpers>["stripIssueClaimTokenHash"];
   svc: ReturnType<typeof issueService>;
   taskBridgeOriginForActor: (...args: any[]) => any;
 } & Record<string, any>;
 
 export function registerIssueChildCreateRoutes(ctx: Ctx) {
-  const { access, applyCreateIssueStatusDefault, assertCanAssignTasks, assertCanReuseCreatedIssue, assertIssueEnvironmentSelection, assertIssueWriteInfluenceAllowed, assertNoAgentDelegationCycle, assertTaskBridgeCreateAllowed, assertTaskWatchdogCreateIssueAllowed, authenticatedActorResponsibleUserId, blockWatchdogParentOnCurrentChild, buildCreateIssueActivityStatusDetails, db, externalObjectsSvc, findCurrentSerializedWatchdogChild, heartbeat, isTaskBridgeKeyActor, mergeIssueBlockerIds, normalizeIssueAssigneeAgentReference, queueTaskWatchdogEvaluation, resolveCreateAssignmentProjectId, resolveCreatedIssueExecutionPolicy, resolveRouteParentPlacement, resolveVisibleChannelPathForIssue, resolveWatchdogFollowUpSerializationContext, sanitizeIssueCreateAttribution, sourceTrustForActorWrite, stripIssueClaimTokenHash, svc, taskBridgeOriginForActor } = ctx;
+  const { access, applyCreateIssueStatusDefault, assertCanAssignTasks, assertCanReuseCreatedIssue, assertIssueEnvironmentSelection, assertIssueWriteInfluenceAllowed, assertNoAgentDelegationCycle, assertTaskBridgeCreateAllowed, assertTaskWatchdogCreateIssueAllowed, authenticatedActorResponsibleUserId, blockWatchdogParentOnCurrentChild, buildCreateIssueActivityStatusDetails, db, externalObjectsSvc, findCurrentSerializedWatchdogChild, heartbeat, isTaskBridgeKeyActor, mergeIssueBlockerIds, normalizeIssueAssigneeAgentReference, queueTaskWatchdogEvaluation, resolveCreateAssignmentProjectId, resolveCreatedIssueExecutionPolicy, resolveRouteParentPlacement, resolveVisibleChannelPathForIssue, resolveWatchdogFollowUpSerializationContext, sanitizeIssueCreateAttribution, stripIssueClaimTokenHash, svc, taskBridgeOriginForActor } = ctx;
   const router = ctx.router;
   router.post(
     "/issues/:id/children",

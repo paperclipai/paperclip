@@ -28,7 +28,7 @@ export function createIssueRecentCommentsHelper(ctx: Ctx) {
     const hasSwarmCandidate = window.comments.some((comment: any) => Boolean(comment.authorUserId && !comment.authorAgentId));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [swarmMarkers, redactForIssue, redactLowTrust] = await Promise.all([
+    const [swarmMarkers, redactForIssue] = await Promise.all([
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),

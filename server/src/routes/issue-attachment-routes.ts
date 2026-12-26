@@ -101,7 +101,7 @@ export function registerIssueAttachmentRoutes(ctx: Ctx) {
             res,
             tempDir,
             spoolLease,
-            (incomingFile) => {
+            (incomingFile: Express.Multer.File) => {
               const candidateContentType = normalizeUploadAttachmentContentType({
                 contentType: incomingFile.mimetype,
                 originalFilename: incomingFile.originalname,

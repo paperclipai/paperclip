@@ -18,7 +18,6 @@ import { installDatabaseWorkSignals } from "@paperclipai/db/work-signals";
 import { deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
 import { resolveDotPrincipalControlAuthority } from "../modules/external-agents/cloud-principal-authority.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
-import type { CloudStackAuthConfig } from "./cloud-stack-jws.js";
 import { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
@@ -52,28 +51,13 @@ import { startMcpRevocationIndexSync } from "./public-mcp/revocation-index-sync.
 
 const runtimeState = vi.hoisted(() => ({
   identity: null as { stackId: string; claimId: string; canonicalOrigin: string } | null,
-  envConfig: null as CloudStackAuthConfig | null,
   enableOpenAiDot: false,
-  legacySyncMirror: vi.fn(),
-  legacySyncRevocation: vi.fn(),
 }));
 
 vi.mock("./cloud-runtime-identity.js", () => ({
   getCloudRuntimeIdentity: () => runtimeState.identity,
   onCloudRuntimeIdentityChange: () => () => {},
 }));
-
-vi.mock("./cloud-stack-jws.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./cloud-stack-jws.js")>();
-  return {
-    ...actual,
-    cloudStackAuthConfigFromEnv: () => runtimeState.envConfig,
-    createCloudStackJwsClient: () => ({
-      syncMcpClientMirror: runtimeState.legacySyncMirror,
-      syncMcpRevocationIndex: runtimeState.legacySyncRevocation,
-    }),
-  };
-});
 
 vi.mock("./instance-settings.js", () => ({
   instanceSettingsService: () => ({
@@ -90,14 +74,6 @@ const CLAIM_ID = "claim-fallback-recovery-1";
 const COMPANY_ID = "11111111-1111-4111-8111-111111111111";
 const GRANT_ID_1 = "00000000-0000-4000-8000-000000000001";
 const GRANT_ID_2 = "00000000-0000-4000-8000-000000000002";
-
-const LEGACY_CONFIG: CloudStackAuthConfig = {
-  baseUrl: "https://legacy-broker.example.test",
-  instanceId: "inst-legacy-fallback",
-  environment: "test",
-  signPrivateKey: "legacy-sign-key",
-  sealPrivateKey: "legacy-seal-key",
-};
 
 type GrantRow = {
   id: string;
@@ -499,26 +475,18 @@ describe("MCP broker partial providers and fallback recovery", () => {
     await writeManagedDistributionPlugin(MANAGED_CATALOG_KEY, MANAGED_PLUGIN_KEY);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", Buffer.alloc(32, 7).toString("base64"));
     runtimeState.identity = { stackId: STACK_ID, claimId: CLAIM_ID, canonicalOrigin: ORIGIN };
-    runtimeState.envConfig = { ...LEGACY_CONFIG };
     runtimeState.enableOpenAiDot = false;
-    runtimeState.legacySyncMirror.mockReset();
-    runtimeState.legacySyncRevocation.mockReset();
-    runtimeState.legacySyncMirror.mockImplementation(async (serialized: string) => makeMirrorResponse(serialized));
-    runtimeState.legacySyncRevocation.mockImplementation(async ({ serialized }: { serialized: string }) =>
-      makeRevocationResponse(serialized),
-    );
   });
 
   afterEach(async () => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
     runtimeState.identity = null;
-    runtimeState.envConfig = null;
     runtimeState.enableOpenAiDot = false;
     await rm(root, { recursive: true, force: true });
   });
 
-  it("keeps front-door identity, cloudEventValidationOrigin, and installDotDeviceCutover aligned with legacy mirror fallback when a trusted plugin omits syncMcpClientMirror", async () => {
+  it("keeps front-door identity, cloudEventValidationOrigin, and Dot cutover checks fail-closed when a trusted plugin omits syncMcpClientMirror", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     stubManagedEnv();
@@ -559,41 +527,27 @@ describe("MCP broker partial providers and fallback recovery", () => {
         "inst-partial-plugin",
       );
 
-      // Front-door identity helpers must all select the legacy mirror fallback instanceId.
-      expect(await resolveMcpBrokerInstanceId(harness.db)).toBe(LEGACY_CONFIG.instanceId);
-      expect((await resolveDotPrincipalControlAuthority(harness.db))?.instanceId).toBe(LEGACY_CONFIG.instanceId);
+      // Front-door identity helpers fail closed (return null) when no plugin supports syncMcpClientMirror.
+      expect(await resolveMcpBrokerInstanceId(harness.db)).toBeNull();
+      expect(await resolveDotPrincipalControlAuthority(harness.db)).toBeNull();
 
-      // Mirror sync falls back to legacy, installs Dot device cutover latch, and settles quietly.
+      // Mirror sync defers cleanly without publishing and stays quiet.
       const mirror = startMcpClientMirrorSync(harness.db, coordinator, ORIGIN);
       await mirror.worker.ready;
-
-      const row = harness.getMirrorRow();
-      expect(row?.receipt?.instanceId).toBe(LEGACY_CONFIG.instanceId);
-      expect(row?.receipt?.dotProfile).toBe("hosted-dot-v1");
-      expect(row?.dotDeviceCutover).toEqual({
-        version: 1,
-        profile: "hosted-dot-v1",
-        stackId: STACK_ID,
-        instanceId: LEGACY_CONFIG.instanceId,
-        origin: ORIGIN,
-      });
-      expect(mirror.getInstanceId()).toBe(LEGACY_CONFIG.instanceId);
+      expect(harness.getMirrorRow()).toBeNull();
+      expect(mirror.getInstanceId()).toBeUndefined();
       expect(coordinator.nextWakeAt()).toBeNull();
 
-      // cloudEventValidationOrigin accepts the legacy-published receipt using the matching instanceId.
-      const validatedOrigin = await cloudEventValidationOrigin(
-        harness.db,
-        { origin: ORIGIN, resource: `${ORIGIN}/mcp/paperclip` },
-        CENTRAL_ORIGIN,
-        { token: "wrapper", expiresAt: Date.now() + 60_000, transport: "tenant-personal-v1" },
-      );
-      expect(validatedOrigin).toBe(ORIGIN);
-
-      // Dot cutover enforcement and acknowledgement checks match the legacy mirror instanceId.
-      expect(await requiresMcpDeviceBroker(harness.db, `${ORIGIN}/mcp/runner`)).toBe(true);
+      // cloudEventValidationOrigin and assertDotDeviceProfileAck fail closed when mirror broker is absent.
       await expect(
-        assertDotDeviceProfileAck(harness.db, `${ORIGIN}/mcp/runner`, LEGACY_CONFIG.instanceId),
-      ).resolves.toBeUndefined();
+        cloudEventValidationOrigin(
+          harness.db,
+          { origin: ORIGIN, resource: `${ORIGIN}/mcp/paperclip` },
+          CENTRAL_ORIGIN,
+          { token: "wrapper", expiresAt: Date.now() + 60_000, transport: "tenant-personal-v1" },
+        ),
+      ).rejects.toThrow();
+      expect(await requiresMcpDeviceBroker(harness.db, `${ORIGIN}/mcp/runner`)).toBe(false);
       await expect(
         assertDotDeviceProfileAck(harness.db, `${ORIGIN}/mcp/runner`, "inst-partial-plugin"),
       ).rejects.toThrow("reconciled");
@@ -603,7 +557,7 @@ describe("MCP broker partial providers and fallback recovery", () => {
     }
   });
 
-  it("retains a recovery retry after legacy fallback in revocation-index-sync, re-publishes via recovered plugin, and passes readIdleMcpWakeProof", async () => {
+  it("retries after transient plugin identity probe failure in revocation-index-sync, publishes once recovered, and passes readIdleMcpWakeProof", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     stubManagedEnv();
@@ -611,12 +565,6 @@ describe("MCP broker partial providers and fallback recovery", () => {
     const harness = createHarness([GRANT_ID_1, GRANT_ID_2]);
     let failIdentityProbe = true;
     const pluginRevocationCalls: McpRevocationIndexRequest[] = [];
-    const legacyRevocationCalls: McpRevocationIndexRequest[] = [];
-    runtimeState.legacySyncRevocation.mockImplementation(async ({ serialized }: { serialized: string }) => {
-      const req = JSON.parse(serialized) as McpRevocationIndexRequest;
-      legacyRevocationCalls.push(req);
-      return makeRevocationResponse(serialized);
-    });
 
     const { manager } = createWorkerManager({
       supportedMethods: ["getMcpBrokerIdentity", "syncMcpClientMirror", "syncMcpRevocationIndex"],
@@ -646,20 +594,17 @@ describe("MCP broker partial providers and fallback recovery", () => {
       const worker = startMcpRevocationIndexSync(harness.db, coordinator);
       await worker.ready;
 
-      // (a) Legacy fallback succeeds immediately for ALL grants in the company.
-      const legacyKeyId = deriveRevocationKeyId(LEGACY_CONFIG.instanceId);
+      // (a) No legacy fallback: receipts remain unpublished until plugin recovers.
       const pluginKeyId = deriveRevocationKeyId("inst-plugin-recovered");
-      expect(legacyKeyId).not.toBe(pluginKeyId);
-      expect(harness.grantRows.map((g) => g.revocationIndexReceipt?.keyId)).toEqual([legacyKeyId, legacyKeyId]);
-      expect(legacyRevocationCalls.length).toBeGreaterThan(0);
+      expect(harness.grantRows.map((g) => g.revocationIndexReceipt)).toEqual([null, null]);
       expect(pluginRevocationCalls).toEqual([]);
 
-      // (b) Recovery retry deadline is STILL retained even though legacy fallback succeeded.
+      // (b) Recovery retry deadline is scheduled after the transient probe failure.
       const retryDeadline = coordinator.nextWakeAt();
       expect(retryDeadline).not.toBeNull();
       expect(retryDeadline!).toBeGreaterThanOrEqual(Date.now() + 15_000);
 
-      // (c) Plugin recovers without worker restart or config apply; retry wakes sync and re-publishes under plugin instanceId.
+      // (c) Plugin recovers without worker restart or config apply; retry wakes sync and publishes under plugin instanceId.
       failIdentityProbe = false;
       await vi.advanceTimersByTimeAsync(retryDeadline! - Date.now());
 
@@ -695,7 +640,7 @@ describe("MCP broker partial providers and fallback recovery", () => {
     }
   });
 
-  it("retains a recovery retry after legacy fallback in client-mirror-sync, re-publishes via recovered plugin, and passes readIdleMcpClientMirror", async () => {
+  it("retries after transient plugin identity probe failure in client-mirror-sync, publishes once recovered, and passes readIdleMcpClientMirror", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     stubManagedEnv();
@@ -734,20 +679,18 @@ describe("MCP broker partial providers and fallback recovery", () => {
       const mirror = startMcpClientMirrorSync(harness.db, coordinator, ORIGIN);
       await mirror.worker.ready;
 
-      // (a) Legacy mirror publication succeeds immediately.
-      expect(harness.getMirrorRow()?.receipt?.instanceId).toBe(LEGACY_CONFIG.instanceId);
-      expect(harness.getMirrorRow()?.dotDeviceCutover?.instanceId).toBe(LEGACY_CONFIG.instanceId);
+      // (a) Transient probe error surfaces to coordinator retry without falling back to legacy env.
+      expect(harness.getMirrorRow()).toBeNull();
       expect(pluginMirrorCalls).toEqual([]);
+      expect(errors).toHaveLength(1);
 
-      // (b) Recovery retry deadline is STILL retained.
+      // (b) Recovery retry deadline is scheduled.
       const retryDeadline = coordinator.nextWakeAt();
       expect(retryDeadline).not.toBeNull();
-      expect(retryDeadline!).toBeGreaterThanOrEqual(Date.now() + 15_000);
 
-      // (c) Plugin recovers without restart/config-apply; retry wakes mirror sync and re-publishes cleanly under plugin instanceId.
+      // (c) Plugin recovers after failure cache expires; retry wakes mirror sync and publishes cleanly under plugin instanceId.
       failIdentityProbe = false;
-      await vi.advanceTimersByTimeAsync(retryDeadline! - Date.now());
-      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(20_000);
 
       const recoveredRow = harness.getMirrorRow();
       expect(recoveredRow?.receipt?.instanceId).toBe("inst-plugin-mirror-recovered");
@@ -756,7 +699,6 @@ describe("MCP broker partial providers and fallback recovery", () => {
       expect(mirror.getInstanceId()).toBe("inst-plugin-mirror-recovered");
       expect(pluginMirrorCalls.filter((req) => req.operation === "complete")).toHaveLength(1);
       expect(coordinator.nextWakeAt()).toBeNull();
-      expect(errors).toEqual([]);
 
       // (d) readIdleMcpClientMirror passes with the recovered plugin's instanceId.
       const idleMirror = await readIdleMcpClientMirror(harness.db, {
@@ -809,10 +751,8 @@ describe("MCP broker partial providers and fallback recovery", () => {
       const revocation = startMcpRevocationIndexSync(harness.db, coordinator);
       await Promise.all([mirror.worker.ready, revocation.ready]);
 
-      expect(harness.getMirrorRow()?.receipt?.instanceId).toBe(LEGACY_CONFIG.instanceId);
-      expect(harness.grantRows[0]!.revocationIndexReceipt?.keyId).toBe(
-        deriveRevocationKeyId(LEGACY_CONFIG.instanceId),
-      );
+      expect(harness.getMirrorRow()).toBeNull();
+      expect(harness.grantRows[0]!.revocationIndexReceipt).toBeNull();
       // Genuinely unconfigured preferred plugin must settle completely idle (no retry loop).
       expect(coordinator.nextWakeAt()).toBeNull();
 

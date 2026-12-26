@@ -181,6 +181,7 @@ export function InstanceExperimentalSettings() {
         queryClient.invalidateQueries({ queryKey: ["built-in-agents"] }),
         queryClient.invalidateQueries({ queryKey: queryKeys.health }),
         queryClient.invalidateQueries({ queryKey: ["apps"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.routineTemplates.all }),
       ]);
     },
     onError: (error, _patch, context) => {
@@ -271,7 +272,10 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableExperimentalFileViewer === true;
   const enableBuiltInAgents = experimentalQuery.data?.enableBuiltInAgents === true;
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
+  const enableInstallableRoutines =
+    experimentalQuery.data?.enableInstallableRoutines === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
+  const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -434,6 +438,30 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Installable routines"
+          description="Browse and install ready-made routine templates in the Routines Directory, and let agents search and recommend routine templates as inline cards in tasks and chats."
+          footnote="Turning this off hides the Routines Directory and agent template recommendations. Routines you already installed remain editable copies."
+          action={
+            enableInstallableRoutines ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/routines/directory">
+                  Open Routines Directory
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableInstallableRoutines}
+          onCheckedChange={(checked) =>
+            toggleMutation.mutate({ enableInstallableRoutines: checked })
+          }
+          disabled={toggleMutation.isPending}
+          settingKey="enableInstallableRoutines"
+          managed={managedKeys.enableInstallableRoutines}
+          ariaLabel="Toggle installable routines experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Enable Isolated Workspaces"
           description="Show execution workspace controls in project configuration and allow isolated workspace behavior for new and existing task runs."
           checked={enableIsolatedWorkspaces}
@@ -546,6 +574,28 @@ export function InstanceExperimentalSettings() {
           settingKey="enableRecords"
           managed={managedKeys.enableRecords}
           ariaLabel="Toggle Record Databases experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Teams"
+          description="Create teams of people and agents, manage team membership and privacy, and share private record databases, projects, and tasks with whole teams."
+          footnote="Turning this off hides the Teams UI; existing team memberships and security boundaries stay enforced."
+          action={
+            enableTeams ? (
+              <Button asChild variant="outline" size="sm">
+                <Link to="/company/settings/teams">
+                  Open Teams
+                  <ArrowUpRight className="size-3.5" />
+                </Link>
+              </Button>
+            ) : null
+          }
+          checked={enableTeams}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableTeams: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableTeams"
+          managed={managedKeys.enableTeams}
+          ariaLabel="Toggle Teams experimental setting"
         />
 
         <ExperimentalToggleCard

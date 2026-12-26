@@ -78,6 +78,7 @@ COPY packages/kv-demo-mcp-server/package.json packages/kv-demo-mcp-server/
 COPY packages/mcp-server/package.json packages/mcp-server/
 COPY packages/paperclip-eval-kernel/package.json packages/paperclip-eval-kernel/
 COPY packages/paperclip-runner/package.json packages/paperclip-runner/
+COPY packages/routines-catalog/package.json packages/routines-catalog/
 COPY packages/skills-catalog/package.json packages/skills-catalog/
 COPY packages/tailscale-https-broker/package.json packages/tailscale-https-broker/
 COPY packages/teams-catalog/package.json packages/teams-catalog/
@@ -591,23 +592,22 @@ RUN set -eu; \
   done; \
   find /app/packages/plugins/sandbox-providers -exec touch -h -d @0 {} +
 
-# The hosted image variant ships selected optional peer packages
+# The hosted image variant can ship selected optional peer packages
 # pre-installed. A managed tenant then needs no separate install step.
 # The self-hosted image stays on the opt-in contract: it never runs this
-# stage, so a package like `@sentry/node` stays a true optional peer
-# dependency. A self-hosted operator installs it by hand (see
-# doc/observability.md).
+# stage, so optional peer packages stay opt-in for self-hosted operators
+# (see doc/observability.md).
 #
 # CLOUD_BUNDLED_SERVER_DEPS names the optional peer packages to install.
 # The value is a space-separated list, the same shape as
-# CLOUD_BUNDLED_PLUGINS above. The stage reads each package's version
-# from the `peerDependencies` block of `server/package.json` at build
-# time, so the version has one committed home.
+# CLOUD_BUNDLED_PLUGINS above. When empty, the stage produces an empty
+# node_modules directory. Otherwise it reads each package's version from
+# the `peerDependencies` block of `server/package.json` at build time, so
+# the version has one committed home.
 #
-# The stage fails the build in three cases:
-# - the argument is empty
-# - server/package.json declares no version for a named package
-# - the named package is not an optional peer
+# The stage fails the build when a named package:
+# - has no version declared in server/package.json peerDependencies
+# - is not marked optional in peerDependenciesMeta
 #
 # This check keeps the argument limited to packages the server already
 # treats as optional.
@@ -637,18 +637,20 @@ WORKDIR /app
 COPY package.json .npmrc ./
 COPY server/package.json server/
 WORKDIR /app/.cloud-server-deps
-ARG CLOUD_BUNDLED_SERVER_DEPS="@sentry/node"
+ARG CLOUD_BUNDLED_SERVER_DEPS=""
 RUN set -eu; \
-  test -n "$CLOUD_BUNDLED_SERVER_DEPS" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS is empty; name at least one optional peer package to install" >&2; exit 1; }; \
-  echo '{"name":"paperclip-cloud-server-deps","private":true}' > package.json; \
-  specifiers=""; \
-  for name in $CLOUD_BUNDLED_SERVER_DEPS; do \
-    version="$(node -e "const pkg=require('/app/server/package.json'); const name=process.argv[1]; const version=(pkg.peerDependencies||{})[name]; if(!version){console.error('ERROR: server/package.json declares no peerDependencies version for '+JSON.stringify(name));process.exit(1);} const meta=(pkg.peerDependenciesMeta||{})[name]; if(!meta||meta.optional!==true){console.error('ERROR: '+JSON.stringify(name)+' is not declared as an optional peer dependency in server/package.json; CLOUD_BUNDLED_SERVER_DEPS may name only optional peer packages');process.exit(1);} process.stdout.write(version);" "$name")"; \
-    test -n "$version" || { echo "ERROR: could not resolve a version for '$name'" >&2; exit 1; }; \
-    specifiers="$specifiers ${name}@${version}"; \
-  done; \
-  test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
-  pnpm add --ignore-workspace --no-lockfile $specifiers; \
+  mkdir -p /app/.cloud-server-deps/node_modules; \
+  if [ -n "$CLOUD_BUNDLED_SERVER_DEPS" ]; then \
+    echo '{"name":"paperclip-cloud-server-deps","private":true}' > package.json; \
+    specifiers=""; \
+    for name in $CLOUD_BUNDLED_SERVER_DEPS; do \
+      version="$(node -e "const pkg=require('/app/server/package.json'); const name=process.argv[1]; const version=(pkg.peerDependencies||{})[name]; if(!version){console.error('ERROR: server/package.json declares no peerDependencies version for '+JSON.stringify(name));process.exit(1);} const meta=(pkg.peerDependenciesMeta||{})[name]; if(!meta||meta.optional!==true){console.error('ERROR: '+JSON.stringify(name)+' is not declared as an optional peer dependency in server/package.json; CLOUD_BUNDLED_SERVER_DEPS may name only optional peer packages');process.exit(1);} process.stdout.write(version);" "$name")"; \
+      test -n "$version" || { echo "ERROR: could not resolve a version for '$name'" >&2; exit 1; }; \
+      specifiers="$specifiers ${name}@${version}"; \
+    done; \
+    test -n "$specifiers" || { echo "ERROR: CLOUD_BUNDLED_SERVER_DEPS names no package" >&2; exit 1; }; \
+    pnpm add --ignore-workspace --no-lockfile $specifiers; \
+  fi; \
   find /app/.cloud-server-deps/node_modules -exec touch -h -d @0 {} +
 
 FROM production AS cloud

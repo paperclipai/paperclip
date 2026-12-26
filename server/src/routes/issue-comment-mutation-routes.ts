@@ -6,7 +6,6 @@ import { agentWakeupRequests } from "@paperclipai/db";
 import { type IssueComment } from "@paperclipai/shared";
 import { logActivity } from "../services/index.js";
 import { getAccessibleResource, getActorInfo } from "./authz.js";
-import { isLowTrustQuarantined, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { queuedCommentIdsFromWakePayload } from "../services/issue-queued-comment-queue.js";
 import { readObject } from "./issue-route-values.js";
 import type { createIssueQueuedCommentHelpers } from "./issue-queued-comment-helpers.js";
@@ -35,12 +34,11 @@ type Ctx = {
   router: Router;
   runQueuedCommentMutation: ReturnType<typeof createIssueQueuedCommentHelpers>["runQueuedCommentMutation"];
   runRedactions: ReturnType<typeof createRunSecretRedactionRegistry>;
-  shouldRedactLowTrustForHeartbeatContext: (...args: any[]) => Promise<any>;
   svc: ReturnType<typeof issueService>;
 } & Record<string, any>;
 
 export function registerIssueCommentMutationRoutes(ctx: Ctx) {
-  const { assertAgentIssueMutationAllowed, assertIssueReadAllowed, buildQueuedCommentIssueContext, db, decisionTrainingSvc, documentAnnotationsSvc, externalObjectsSvc, getIssueReadAccessContext, isQueuedIssueCommentForActiveRun, issueReferencesSvc, queuedCommentDiscardDenial, queuedCommentQueue, resolveActiveIssueRun, runQueuedCommentMutation, runRedactions, shouldRedactLowTrustForHeartbeatContext, svc } = ctx;
+  const { assertAgentIssueMutationAllowed, assertIssueReadAllowed, buildQueuedCommentIssueContext, db, decisionTrainingSvc, documentAnnotationsSvc, externalObjectsSvc, getIssueReadAccessContext, isQueuedIssueCommentForActiveRun, issueReferencesSvc, queuedCommentDiscardDenial, queuedCommentQueue, resolveActiveIssueRun, runQueuedCommentMutation, runRedactions, svc } = ctx;
   const router = ctx.router;
   router.get("/issues/:id/comments/:commentId", async (req, res) => {
     const commentId = req.params.commentId as string;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   ISSUE_THREAD_INTERACTION_CANONICAL_RESOLVER_POLICIES,
+  ISSUE_THREAD_INTERACTION_KINDS,
   ISSUE_THREAD_INTERACTION_LEGACY_RESOLVER_POLICY_ALIASES,
   REQUEST_DECISION_VIEW_MAX_DATA_BYTES,
   REQUEST_DECISION_VIEW_MAX_HTML_BYTES,
@@ -13,6 +14,7 @@ import {
   askUserQuestionsResultSchema,
   askUserQuestionsPayloadSchema,
   createIssueThreadInteractionSchema,
+  issueThreadInteractionKindSchema,
   paperclipQuestionSetPayloadSchema,
   requestConfirmationPayloadSchema,
   requestConfirmationResultSchema,
@@ -21,6 +23,10 @@ import {
   submitIssueThreadInteractionDecisionSchema,
   submitIssueThreadInteractionVerdictsSchema,
 } from "./validators/issue.js";
+import {
+  recommendRoutineTemplatePayloadSchema,
+  recommendRoutineTemplateResultSchema,
+} from "./validators/routine-templates.js";
 
 describe("issue thread interaction schemas", () => {
   it("derives every legacy question from a complete mixed canonical form", () => {
@@ -754,5 +760,52 @@ describe("issue thread interaction schemas", () => {
       value: submitted.value,
       summary: submitted.summary,
     })).toMatchObject({ outcome: "submitted" });
+  });
+
+  it("registers recommend_routine_template as a server-authored interaction kind rejected by generic create", () => {
+    expect(ISSUE_THREAD_INTERACTION_KINDS).toContain("recommend_routine_template");
+    expect(issueThreadInteractionKindSchema.parse("recommend_routine_template")).toBe(
+      "recommend_routine_template",
+    );
+
+    const payload = recommendRoutineTemplatePayloadSchema.parse({
+      version: 1,
+      templateKey: "paperclipai/routines/morning-open-loops",
+      templateSlug: "morning-open-loops",
+      templateName: "Morning Open Loops",
+      templateTagline: "Daily morning sweep of open loops and blocked tasks.",
+      category: "chief-of-staff",
+      icon: "sunrise",
+      reason: "Helps keep every morning prioritized.",
+      recommendedTitle: "Morning Open Loops",
+      instructions: "Review active tasks and summarize top priorities.",
+      schedule: { frequency: "weekdays", hour: 7, minute: 30 },
+      cadenceLabel: "Weekdays at 7:30 AM",
+      timezone: "UTC",
+      requiredConnections: [],
+      optionalConnections: [],
+      recommendedSkills: [],
+      setupFields: [],
+      setupValues: {},
+    });
+
+    expect(
+      createIssueThreadInteractionSchema.safeParse({
+        kind: "recommend_routine_template",
+        payload,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      recommendRoutineTemplateResultSchema.parse({
+        version: 1,
+        decision: "accepted",
+        routineId: "11111111-1111-4111-8111-111111111111",
+        routineTitle: "Morning Open Loops",
+        cadenceLabel: "Weekdays at 7:30 AM",
+        timezone: "UTC",
+        startPaused: false,
+      }),
+    ).toMatchObject({ decision: "accepted", startPaused: false });
   });
 });

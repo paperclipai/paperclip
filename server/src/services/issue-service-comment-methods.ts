@@ -15,7 +15,6 @@ import { mirrorSlackBoardComment } from "./slack-board-messages.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { resumeSlackConversation } from "./slack-conversation-state.js";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { chatEndpoints, chatPublications, chatVoiceSessions, authUsers, assets, companies, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueCommentAuthorType, IssueCommentMetadata, IssueCommentPresentation, SchemaBlock } from "@paperclipai/shared";
