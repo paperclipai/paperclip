@@ -6402,10 +6402,13 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
     const fallbackKeys = new Map(imported.map((skill) => [skill, claimsCompanyKeyByManagedRoot(companyId, skill)
       ? hashedLocalSkillKey(asString(skill.sourceLocator) ?? "", normalizeSkillSlug(skill.slug) ?? "skill")
       : null] as const));
-    // One read for every path-hashed key this import may fall back to.
-    const fallbackKeyRows = await getByKeys(
+    // One read for every key this import may land on: its own and the
+    // path-hashed fallback. A row written after this read surfaces as a 409
+    // on insert, which re-runs that skill once against fresh rows.
+    const keyRows = await getByKeys(
       companyId,
-      [...new Set([...fallbackKeys.values()].filter((key): key is string => Boolean(key)))],
+      [...new Set(imported.flatMap((skill) => [skill.key, fallbackKeys.get(skill) ?? null])
+        .filter((key): key is string => Boolean(key)))],
       database,
       options,
     );
@@ -6413,7 +6416,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
       assertImportedSkillKeyAllowed(importedSkill);
       assertImportedSkillSourceAllowed(importedSkill);
       let keyed = importedSkill;
-      let existingByKey = options.bases?.get(keyed.key) ?? await getByKey(companyId, keyed.key, database, options);
+      let existingByKey = options.bases?.get(keyed.key) ?? keyRows.get(keyed.key) ?? null;
       const fallbackKey = fallbackKeys.get(importedSkill) ?? null;
       // The company key is claimed by one directory only. When another
       // directory already holds it, this import keeps the path-hashed key
@@ -6425,7 +6428,7 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         && !sameSkillDirectory(existingByKey.sourceLocator, keyed.sourceLocator)
       ) {
         keyed = { ...keyed, key: fallbackKey };
-        existingByKey = options.bases?.get(keyed.key) ?? fallbackKeyRows.get(keyed.key) ?? null;
+        existingByKey = options.bases?.get(keyed.key) ?? keyRows.get(keyed.key) ?? null;
       }
       // Keep one catalog row per managed directory: a legacy row still keyed
       // `local/<hash>/<slug>` keeps its stored key, so agents that reference
@@ -6540,11 +6543,11 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
           return concurrent?.currentVersionId ? concurrent : toCompanySkill((await publish(tx, concurrent)).skill);
         })
         : await publish(database, existing).then(({ skill }) => toCompanySkill(skill), (error) => {
-          // A concurrent import can write the company key or the fallback key
-          // between the reads above and this insert. Re-read and yield to it.
+          // A concurrent import can write this key between the batched read
+          // above and this insert. Re-read and yield to it.
           // Retry once: a row this actor cannot see keeps the key taken, and
           // the lookup above would miss it on every attempt.
-          if (!existing && fallbackKey && !options.keyConflictRetried
+          if (!existing && !options.keyConflictRetried
             && error instanceof HttpError && error.status === 409) return null;
           throw error;
         });
@@ -6554,8 +6557,8 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         out.push(...await upsertImportedSkills(companyId, [importedSkill], database, { ...options, keyConflictRetried: true }));
         continue;
       }
-      // A later skill of this import may fall back to the key just written.
-      fallbackKeyRows.set(saved.key, saved);
+      // A later skill of this import may land on the key just written.
+      keyRows.set(saved.key, saved);
       out.push(saved);
     }
     invalidateSkillRequestCache(db, companyId);
