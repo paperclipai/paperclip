@@ -5,6 +5,7 @@ import { Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import type { BudgetOverview, Project } from "@paperclipai/shared";
 import { ProjectDetail } from "@/pages/ProjectDetail";
 import { ProjectSettingsMobileNav, ProjectSettingsSidebar } from "@/components/ProjectSettingsSidebar";
+import { repositoryOptionsKey } from "@/components/ProjectRepositoryInput";
 import { SecondarySidebar } from "@/components/SecondarySidebar";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 import { useCompany } from "@/context/CompanyContext";
@@ -31,7 +32,58 @@ import {
 
 const COMPANY_ID = storybookCompanies[0]!.id;
 const COMPANY_PREFIX = storybookCompanies[0]!.issuePrefix;
-const BASE_PROJECT: Project = storybookProjects.find((p) => p.id === "project-board-ui") ?? storybookProjects[0]!;
+const BASE_PROJECT_SOURCE: Project = storybookProjects.find((p) => p.id === "project-board-ui") ?? storybookProjects[0]!;
+const BASE_PROJECT: Project = {
+  ...BASE_PROJECT_SOURCE,
+  description: "Operator dashboard, task list, and contextual settings surfaces for the Paperclip control plane.",
+  env: {
+    NODE_ENV: { type: "plain", value: "development" },
+    PUBLIC_APP_URL: { type: "plain", value: "https://app.paperclip.local" },
+  },
+  workspaces: BASE_PROJECT_SOURCE.workspaces.slice(0, 1).map((ws) => ({
+    ...ws,
+    name: "paperclipai/paperclip",
+    repoUrl: "https://github.com/paperclipai/paperclip",
+    isPrimary: true,
+    metadata: {
+      ...ws.metadata,
+      githubRepositoryId: "repo-paperclip-main",
+      githubRepositoryPrivate: false,
+    },
+  })),
+  executionWorkspacePolicy: {
+    enabled: true,
+    defaultMode: "isolated_workspace",
+    sharedWorkspaceConcurrency: "auto",
+    storageProviderPluginId: "daytona-cloud",
+    workspaceStrategy: {
+      type: "git_worktree",
+      baseRef: "origin/master",
+      branchTemplate: "{{issue.identifier}}-{{slug}}",
+      worktreeParentDir: ".paperclip/worktrees",
+    },
+  },
+  workspaceProvider: {
+    source: "project",
+    pluginId: "daytona-cloud",
+    displayName: "Cloud sandbox",
+    requiresGitAuthorization: false,
+    providers: [{ id: "daytona-cloud", displayName: "Cloud sandbox", isDefault: true }],
+    effectivePolicy: {
+      enabled: true,
+      defaultMode: "isolated_workspace",
+      sharedWorkspaceConcurrency: "auto",
+      storageProviderPluginId: "daytona-cloud",
+      workspaceStrategy: {
+        type: "git_worktree",
+        baseRef: "origin/master",
+        branchTemplate: "{{issue.identifier}}-{{slug}}",
+        worktreeParentDir: ".paperclip/worktrees",
+      },
+    },
+    error: null,
+  },
+};
 const PROJECT_REF = BASE_PROJECT.urlKey;
 
 const PROJECT_ISSUES = storybookIssues.map((issue) => ({
@@ -39,20 +91,21 @@ const PROJECT_ISSUES = storybookIssues.map((issue) => ({
   projectId: BASE_PROJECT.id,
 }));
 
-const PROJECT_BUDGET_SUMMARY =
-  storybookBudgetSummaries.find((s) => s.scopeType === "project" && s.scopeId === BASE_PROJECT.id) ?? {
+const PROJECT_BUDGET_SUMMARY = {
+  ...(storybookBudgetSummaries.find((s) => s.scopeType === "project" && s.scopeId === BASE_PROJECT.id) ?? {
     ...storybookBudgetSummaries[0]!,
     policyId: "policy-project-board-ui",
     companyId: COMPANY_ID,
     scopeType: "project" as const,
     scopeId: BASE_PROJECT.id,
-    scopeName: BASE_PROJECT.name,
     windowKind: "lifetime" as const,
     amount: 25000,
     observedAmount: 11420,
     remainingAmount: 13580,
     utilizationPercent: 46,
-  };
+  }),
+  scopeName: BASE_PROJECT.name,
+};
 
 const PROJECT_BUDGET_OVERVIEW: BudgetOverview = {
   companyId: COMPANY_ID,
@@ -133,7 +186,52 @@ function ProjectPageShell({
     );
     queryClient.setQueryData(queryKeys.secrets.list(COMPANY_ID), storybookSecrets);
     queryClient.setQueryData(queryKeys.secrets.userDefinitions(COMPANY_ID), []);
-    queryClient.setQueryData(queryKeys.access.companyMembers(COMPANY_ID), { members: [] });
+    queryClient.setQueryData(repositoryOptionsKey(COMPANY_ID), {
+      connectionCount: 1,
+      failedConnectionCount: 0,
+      connections: [{ id: "gh-conn-1", name: "GitHub · paperclipai" }],
+      repositories: [
+        {
+          id: "repo-paperclip-main",
+          fullName: "paperclipai/paperclip",
+          url: "https://github.com/paperclipai/paperclip",
+          private: false,
+          connections: ["GitHub · paperclipai"],
+        },
+        {
+          id: "repo-paperclip-docs",
+          fullName: "paperclipai/docs",
+          url: "https://github.com/paperclipai/docs",
+          private: false,
+          connections: ["GitHub · paperclipai"],
+        },
+      ],
+    });
+    queryClient.setQueryData(queryKeys.projects.environments(COMPANY_ID), {
+      defaultEnvironmentId: "env-cloud-us",
+      groups: [
+        {
+          storageProviderPluginId: "daytona-cloud",
+          requiresGitAuthorization: false,
+          environments: [
+            { id: "env-cloud-us", name: "Cloud US" },
+            { id: "env-cloud-eu", name: "Cloud EU" },
+          ],
+        },
+      ],
+    });
+    queryClient.setQueryData(queryKeys.access.companyMembers(COMPANY_ID), {
+      members: [
+        {
+          id: "member-1",
+          user: { id: "user-dotta", name: "Dotta", email: "dotta@paperclip.ing" },
+        },
+        {
+          id: "member-2",
+          user: { id: "user-alex", name: "Alex Rivera", email: "alex@paperclip.ing" },
+        },
+      ],
+    });
     queryClient.setQueryData(queryKeys.access.currentBoardAccess, {
       isInstanceAdmin: true,
       companyRole: "owner",
@@ -176,6 +274,7 @@ function ProjectPageShell({
               <Route path="/:companyPrefix/projects/:projectId/issues" element={<ProjectDetail />} />
               <Route path="/:companyPrefix/projects/:projectId/settings" element={<ProjectDetail />} />
               <Route path="/:companyPrefix/projects/:projectId/configuration" element={<ProjectDetail />} />
+              <Route path="/:companyPrefix/projects/:projectId/context" element={<ProjectDetail />} />
               <Route path="/:companyPrefix/projects/:projectId/repositories" element={<ProjectDetail />} />
               <Route path="/:companyPrefix/projects/:projectId/workspaces" element={<ProjectDetail />} />
               <Route path="/:companyPrefix/projects/:projectId/budget" element={<ProjectDetail />} />
@@ -196,7 +295,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Production ProjectDetail and ProjectSettingsSidebar. Going to a project page opens directly to its task list with a gear icon on the top right. Clicking the gear opens the sidebar-driven Project Settings view modeled after Agent Configuration, with General and Codebase & env under Settings and Workspaces and Budgets at the bottom under Resources.",
+          "Production ProjectDetail and ProjectSettingsSidebar. Going to a project page opens directly to its task list with a gear icon on the top right. Clicking the gear opens the sidebar-driven Project Settings view modeled after Agent Configuration, with General and Context under Settings and Workspaces and Budgets at the bottom under Resources.",
       },
     },
     paperclip: {
@@ -230,8 +329,8 @@ export const SettingsGeneral: Story = {
   args: { initialView: "general" },
 };
 
-export const SettingsCodebaseAndEnv: Story = {
-  name: "03 · Settings · Codebase & env",
+export const SettingsContext: Story = {
+  name: "03 · Settings · Context",
   args: { initialView: "repositories" },
 };
 

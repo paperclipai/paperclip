@@ -39,7 +39,7 @@ test("project creation and repository configuration persist on a short mobile vi
   const created = page.getByText("Created", { exact: true });
   await created.scrollIntoViewIfNeeded();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-  await page.getByRole("link", { name: "Codebase & env", exact: true }).click();
+  await page.getByRole("link", { name: "Context", exact: true }).click();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/repositories`);
   const section = page.getByRole("region", { name: "Repositories", exact: true });
   await expect(section.getByText("org/repo-40", { exact: true })).toBeVisible();

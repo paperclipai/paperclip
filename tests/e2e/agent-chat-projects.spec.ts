@@ -116,7 +116,7 @@ for (const direct of [false, true])
         .getByRole("link", { name: "Project settings", exact: true })
         .click();
       await page
-        .getByRole("link", { name: "Codebase & env", exact: true })
+        .getByRole("link", { name: "Context", exact: true })
         .click();
       await expect(
         page.getByRole("region", { name: "Repositories" }),

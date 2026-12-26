@@ -53,6 +53,7 @@ import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 /** Tasks shown per History page; "Load more" fetches the next page. */
@@ -98,7 +99,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const [runOpen, setRunOpen] = useState(false);
   // A link to one instruction comment opens the whole text with its comments,
   // also when only the fragment changes on a routine already on screen.
-  const { hash: locationHash } = useLocation();
+  const location = useLocation();
+  const locationHash = location.hash;
   const [commentsOpen, setCommentsOpen] = useState(() => locationHash.startsWith("#document-description"));
   useEffect(() => {
     if (locationHash.startsWith("#document-description")) setCommentsOpen(true);
@@ -456,19 +458,39 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const runPending = runRoutine.isPending;
   const actions = useMemo(
     () =>
-      hasRoutine && view === "routine" ? (
-        <RoutinePageActions
-          archived={archived}
-          runPending={runPending}
-          onEdit={() => handlers.current.edit()}
-          onRunNow={() => handlers.current.run()}
-          onOpenVersionHistory={() => handlers.current.versions()}
-          onOpenAuditLog={() => handlers.current.audit()}
-          onArchive={() => handlers.current.archive()}
-          onRestore={() => handlers.current.restore()}
-        />
+      hasRoutine && routine && view === "routine" ? (
+        <div className="flex items-center gap-1">
+          <MinichatTrigger
+            context={{
+              kind: "routine",
+              kindLabel: "Routine",
+              entityTitle: routine.title,
+              entityId: routine.id,
+              pageUrl: `${location.pathname}${location.search}`,
+              defaultAgentId: routine.assigneeAgentId ?? undefined,
+              defaultAgentReason: routine.assigneeAgentId ? "Routine owner" : undefined,
+              params: [
+                { label: "Routine", value: routine.title },
+                { label: "Status", value: routineAutomationState(routine) },
+                ...(routine.assigneeAgentId
+                  ? [{ label: "Assignee ID", value: routine.assigneeAgentId, mono: true }]
+                  : []),
+              ],
+            }}
+          />
+          <RoutinePageActions
+            archived={archived}
+            runPending={runPending}
+            onEdit={() => handlers.current.edit()}
+            onRunNow={() => handlers.current.run()}
+            onOpenVersionHistory={() => handlers.current.versions()}
+            onOpenAuditLog={() => handlers.current.audit()}
+            onArchive={() => handlers.current.archive()}
+            onRestore={() => handlers.current.restore()}
+          />
+        </div>
       ) : null,
-    [archived, hasRoutine, runPending, view],
+    [archived, hasRoutine, location.pathname, location.search, routine, runPending, view],
   );
   // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
   // the responsibilities flag so the form never opens on partial data.
