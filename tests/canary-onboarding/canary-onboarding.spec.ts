@@ -65,12 +65,26 @@ test("the exact published canary installs and reaches Connect a model", async ({
   const company = companies.find((candidate) => candidate.name === companyName);
   expect(company, `organization ${companyName} should exist through the API`).toBeTruthy();
 
-  expect(
-    await getJson<Array<{ id: string }>>(
-      page.request,
-      `/api/companies/${company!.id}/agents`,
-    ),
-  ).toEqual([]);
+  // The wizard may prepare its setup draft while the name step is on screen,
+  // so whether that draft already exists here depends on timing. Anything
+  // beyond at most one inert, paused setup draft is a regression.
+  const agentsAtNameStep = await getJson<Array<{ id: string }>>(
+    page.request,
+    `/api/companies/${company!.id}/agents`,
+  );
+  expect(agentsAtNameStep.length).toBeLessThanOrEqual(1);
+  for (const draft of agentsAtNameStep) {
+    expect(draft).toEqual(
+      expect.objectContaining({
+        status: "paused",
+        pauseReason: "setup",
+        metadata: expect.objectContaining({ setupAdapterPending: true }),
+        runtimeConfig: expect.objectContaining({
+          heartbeat: expect.objectContaining({ enabled: false }),
+        }),
+      }),
+    );
+  }
   expect(
     await getJson<Array<{ id: string }>>(
       page.request,
@@ -99,6 +113,15 @@ test("the exact published canary installs and reaches Connect a model", async ({
       }),
     }),
   ]);
+  if (agentsAtNameStep.length === 1) {
+    // A draft prepared during the name step must become the named record,
+    // not be replaced by a second one.
+    const [setupRecord] = await getJson<Array<{ id: string }>>(
+      page.request,
+      `/api/companies/${company!.id}/agents`,
+    );
+    expect(setupRecord!.id).toBe(agentsAtNameStep[0]!.id);
+  }
   expect(
     await getJson<Array<{ id: string }>>(
       page.request,
