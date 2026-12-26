@@ -495,6 +495,7 @@ import {
   nativeSessionWorkspaceScope,
   reserveWarmNativeInstructionDirectory,
   closeIdleWarmNativeSessionsForRestart,
+  LOCAL_WARM_IDLE_SESSION_LIMIT,
   WARM_IDLE_CLOSE_MAX_RETRIES,
   WARM_IDLE_CLOSE_RETRY_MS,
   warmRetainedRunnerStopWait,
@@ -16351,6 +16352,32 @@ describe("native warm session supervision", () => {
       finishClose(); await closing;
       expect(readNativeSessionIdleWork()).toBe("none");
     } finally { finishClose(); await closeIdleWarmNativeSessionsForRestart(); }
+  });
+
+  it("keeps only the most recently used local warm sessions in memory", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const closed: number[] = [];
+    try {
+      for (let index = 0; index <= LOCAL_WARM_IDLE_SESSION_LIMIT; index += 1) {
+        const warmExecution = { ...execution, binding: { ...execution.binding,
+          runId: `run-warm-limit-${index}`, issueId: `issue-warm-limit-${index}`, executionWorkspaceId: `workspace-warm-limit-${index}` },
+          session: { ...execution.session, normalizedSessionId: `session-warm-limit-${index}`,
+            lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } } as NativeExecutionInputV1;
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          await options.onSession?.({ close: async () => { closed.push(index); } });
+          return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" },
+            turnId: `turn-warm-limit-${index}`, normalizedSessionId: warmExecution.session.normalizedSessionId,
+            providerSessionId: `provider-warm-limit-${index}`, driverKind: "test", driverVersion: "1",
+            nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+        });
+        expect(closed).toEqual([]);
+        await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner" });
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await vi.waitFor(() => expect(closed).toEqual([0]));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(closed).toEqual([0]);
+    } finally { await closeIdleWarmNativeSessionsForRestart(); }
   });
 
   it.each(["controller restart", "idle timeout", "failed turn"])("retains a warm owner without an instruction working copy after rejected retirement: %s", async retirement => {
