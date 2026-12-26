@@ -112,9 +112,16 @@ function stripGitHubCommentCodeSpans(body: string): string {
     const logical = stripQuoteMarkers(line);
     const leading = (logical.match(/^[ \t]*/) ?? [""])[0];
     const indent = leadingWhitespaceColumns(leading);
+    // A fence opened inside a quote keeps its quote markers on each line and
+    // ends with its blockquote: fences have no lazy continuation lines, so the
+    // first non-blank line without a `>` marker closes the fence implicitly
+    // and is re-examined as outside content below.
+    if (fenceChar !== null && fenceQuoted && logical === line && line.trim() !== "") {
+      fenceChar = null;
+      fenceListIndent = null;
+      fenceQuoted = false;
+    }
     if (fenceChar !== null) {
-      // A fence opened inside a quote keeps its quote markers on each line,
-      // while `>` inside an unquoted fence is literal fence content.
       const scanned = fenceQuoted ? logical : line;
       const scannedIndent = fenceQuoted
         ? indent
