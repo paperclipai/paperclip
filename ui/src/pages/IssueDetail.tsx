@@ -202,7 +202,7 @@ import {
   steeredMessageAnchorAt,
   type LivePlacement,
 } from "../lib/live-steering";
-import { useLiveSteeringDelivery, useLiveSteeringState } from "../hooks/useLiveSteering";
+import { useLiveSteeringDelivery, useLiveSteeringState, useTurnHandover } from "../hooks/useLiveSteering";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
   hasLegacyIssueDetailQuery,
@@ -2030,7 +2030,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const liveRunAgent = liveRuntimeRun?.adapterType === "paperclip_runner" ? agentMap.get(liveRuntimeRun.agentId) : null;
   const liveRunUsuallySteers = agentUsuallySteers(liveRunAgent);
   const liveRuntimeRunId = liveRuntimeRun?.id ?? null;
-  const livePlacements = useMemo(() => !queuedCommentQueueEnabled ? new Map<string, LivePlacement>() :
+  const joiningPlacements = useMemo(() => !queuedCommentQueueEnabled ? new Map<string, LivePlacement>() :
     liveSteeringPlacements({
       comments,
       queue: authoritativeQueuedCommentQueue,
@@ -2043,6 +2043,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       graceExpired: liveSteering.graceExpired,
     }), [authoritativeQueuedCommentQueue, comments, editingQueuedCommentId, liveRunIds, liveRunUsuallySteers,
     liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
+  const livePlacements = useTurnHandover({ issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue });
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??
@@ -2524,6 +2525,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             (entry) =>
               !consumedQueuedCommentIds.has(entry.comment.id) &&
               !discardedQueuedCommentIds.has(entry.comment.id) &&
+              !livePlacements.has(entry.comment.id) &&
               !deliveredCommentQueueIds.get(entry.comment.id)?.includes(
                 authoritativeQueuedCommentQueue.queueId ?? "",
               ) &&
@@ -2572,6 +2574,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     consumedQueuedCommentIds,
     discardedQueuedCommentIds,
     issueId,
+    livePlacements,
     liveRunIds,
     liveRuntimeRun,
     assigneeUsesPaperclipRunner,
@@ -2632,8 +2635,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [issueId, issueQueryRef],
   );
   const undoableId = useMemo(
-    () => visibleQueuedCommentQueue || livePlacements.size ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
-    [commentsForThread, currentUserId, interactions, livePlacements, visibleQueuedCommentQueue],
+    () => authoritativeQueuedCommentQueue?.entries.length ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
+    [commentsForThread, currentUserId, interactions, authoritativeQueuedCommentQueue],
   );
 
   const storeQueuedCommentQueue = useCallback(

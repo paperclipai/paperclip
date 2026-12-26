@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   LIVE_STEERING_MAX_ATTEMPTS,
@@ -7,6 +7,7 @@ import {
   steeringErrorIsRetryable,
   steeringErrorMeansTurnEnded,
   TURN_ENDED_GRACE_MS,
+  type LivePlacement,
 } from "../lib/live-steering";
 
 const RETRY_DELAY_MS = 1_000;
@@ -37,6 +38,35 @@ export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQ
     if (turnEnded) setEndedKeys((current) => new Set(current).add(key));
   }, []);
   return { failedKeys, endedKeys, graceExpired, fail };
+}
+
+export function useTurnHandover(input: {
+  issueId: string;
+  placements: ReadonlyMap<string, LivePlacement>;
+  liveRunIds: ReadonlySet<string>;
+  queue: IssueQueuedCommentQueue | null | undefined;
+}): ReadonlyMap<string, LivePlacement> {
+  const { issueId, placements, liveRunIds, queue } = input;
+  const [waiting, setWaiting] = useState<ReadonlyMap<string, LivePlacement>>(() => new Map());
+  const previous = useRef<{ issueId: string; placements: ReadonlyMap<string, LivePlacement> }>({ issueId, placements });
+  useLayoutEffect(() => {
+    const last = previous.current;
+    previous.current = { issueId, placements };
+    if (last.issueId !== issueId) {
+      setWaiting((current) => current.size ? new Map() : current);
+      return;
+    }
+    const queuedIds = new Set(queue?.entries.map((entry) => entry.comment.id));
+    const handedOver = [...last.placements].filter(([id, placement]) => !placements.has(id) &&
+      (!liveRunIds.has(placement.targetRunId) || !queuedIds.has(id)));
+    if (handedOver.length) setWaiting((current) => new Map([...current, ...handedOver]));
+  }, [issueId, liveRunIds, placements, queue]);
+  useEffect(() => {
+    if (!waiting.size) return;
+    const timer = setTimeout(() => setWaiting(new Map()), TURN_ENDED_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  return useMemo(() => waiting.size ? new Map([...waiting, ...placements]) : placements, [placements, waiting]);
 }
 
 export function useLiveSteeringDelivery(input: {

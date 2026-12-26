@@ -5,8 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IssueComment, IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
-import { liveSteeringKey, TURN_ENDED_GRACE_MS } from "../lib/live-steering";
-import { useLiveSteeringDelivery, useLiveSteeringState } from "./useLiveSteering";
+import { liveSteeringKey, TURN_ENDED_GRACE_MS, type LivePlacement } from "../lib/live-steering";
+import { useLiveSteeringDelivery, useLiveSteeringState, useTurnHandover } from "./useLiveSteering";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -65,6 +65,28 @@ describe("useLiveSteering", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(TURN_ENDED_GRACE_MS); });
     expect(state.endedKeys.size).toBe(0);
     expect(state.failedKeys).toEqual(key);
+  });
+
+  it("keeps a joining message in place while one turn hands over to the next", async () => {
+    let shown: ReadonlyMap<string, LivePlacement> = new Map();
+    const placement = (id: string): LivePlacement => ({ targetRunId: "run", anchorAt: at.toISOString(), sequence: 0, comment: entry(id, 0).comment });
+    const none = new Set<string>();
+    const live = new Set(["run"]);
+    function Handover(props: { placements: ReadonlyMap<string, LivePlacement>; liveRunIds: ReadonlySet<string>; queue: IssueQueuedCommentQueue | null }) {
+      shown = useTurnHandover({ issueId: "i", ...props });
+      return null;
+    }
+    const show = (ids: string[], liveRunIds: ReadonlySet<string>, queue: IssueQueuedCommentQueue | null) =>
+      act(async () => root.render(<Handover placements={new Map(ids.map((id) => [id, placement(id)]))} liveRunIds={liveRunIds} queue={queue} />));
+    await show(["a", "b"], live, queueOf(["a", "b"]));
+    await show(["a"], live, queueOf(["a", "b"]));
+    expect([...shown.keys()]).toEqual(["a"]);
+    await show([], none, queueOf(["a", "b"]));
+    expect([...shown.keys()]).toEqual(["a"]);
+    await show([], none, null);
+    expect([...shown.keys()]).toEqual(["a"]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(TURN_ENDED_GRACE_MS); });
+    expect(shown.size).toBe(0);
   });
 
   it("never repeats a delivery whose outcome is unknown", async () => {

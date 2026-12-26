@@ -635,7 +635,7 @@ export function TaskChatComposer({
           pendingMode: pendingModeOverride,
           pendingAssignee: pendingAssigneeRef.current,
         };
-        if (draftKey) saveDraft(draftKey, bodyRef.current);
+        if (draftKey) saveDraft(draftKey, unsentText());
       }
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
@@ -653,7 +653,7 @@ export function TaskChatComposer({
         setAttachments(backup.attachments);
         setPendingMode(backup.pendingMode);
         setPendingAssignee(backup.pendingAssignee);
-        if (draftKey) saveDraft(draftKey, backup.body);
+        if (draftKey) saveDraft(draftKey, unsentText());
       }
       queuedEditBackupRef.current = null;
       requestAnimationFrame(() => editorRef.current?.focus());
@@ -668,6 +668,7 @@ export function TaskChatComposer({
 
   useEffect(() => {
     if (!draftKey || queuedEdit) return;
+    updateHeldMessages([]);
     bodyRef.current = loadDraft(draftKey);
     setBody(bodyRef.current);
   }, [draftKey, queuedEdit]);
@@ -718,7 +719,7 @@ export function TaskChatComposer({
     const scheduleSave = () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       draftTimer.current = setTimeout(() => {
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
       }, DRAFT_DEBOUNCE_MS);
     };
     scheduleSave();
@@ -729,7 +730,7 @@ export function TaskChatComposer({
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       if (draftKey && !queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
     };
   }, [draftKey]);
 
@@ -737,7 +738,7 @@ export function TaskChatComposer({
     if (!draftKey) return;
     const flushDraft = () => {
       if (!queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
     };
     window.addEventListener("beforeunload", flushDraft);
     window.addEventListener("pagehide", flushDraft);

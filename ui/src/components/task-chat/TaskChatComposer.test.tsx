@@ -679,12 +679,18 @@ beforeEach(() => {
       pressKey("Enter", { metaKey: true });
       await flushAsync();
     }
+    typeText("Third");
     view(true);
     resolveSend();
     await flushAsync();
     await flushAsync();
     expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem("held-pause")).toBe("Second");
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, DRAFT_DEBOUNCE_MS + 50)); });
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
+    window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("beforeunload"));
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
     view(false);
     await flushAsync();
     expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
