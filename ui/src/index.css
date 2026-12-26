@@ -5946,7 +5946,6 @@ html[data-design-proposal] .design-navigation-group-label {
   color: color-mix(in oklab, var(--muted-foreground) 60%, transparent);
 }
 .design-sidebar .design-sidebar-item { min-height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); color: var(--design-sidebar-item-foreground); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); }
-.design-sidebar-project-toggle { width: calc(100% - var(--design-sidebar-item-inset) * 2); }
 .design-sidebar .design-sidebar-item:is(:hover, [aria-current="page"]) { background: var(--design-sidebar-item-highlight); color: var(--design-sidebar-item-active-foreground); }
 :where([data-ui-refresh]) .design-sidebar-recents .design-sidebar-item[aria-current="page"]:where(:not(:hover)) {
   background: transparent;
@@ -6230,6 +6229,83 @@ html[data-design-proposal] .design-navigation-group-label {
 :where(:root:not([data-ui-refresh])) [data-canonical-toolbar] .design-view-toggle button:last-child {
   border-start-end-radius: var(--collection-toolbar-radius);
   border-end-end-radius: var(--collection-toolbar-radius);
+}
+.issues-view-mode-toggle {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: repeat(2, 1fr);
+  align-items: center;
+  flex-shrink: 0;
+  height: calc(var(--spacing) * 8);
+  border: var(--task-row-rule-width) solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.issues-view-mode-toggle-indicator {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 50%;
+  border-radius: 0;
+  background-color: var(--accent);
+  pointer-events: none;
+  transform: translateX(0%);
+  transition: transform var(--motion-duration-fast) var(--motion-ease-out-expo);
+}
+.issues-view-mode-toggle[data-view-mode="board"] .issues-view-mode-toggle-indicator {
+  transform: translateX(100%);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button {
+  position: relative;
+  z-index: var(--z-1);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--spacing) * 8);
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+  transition: color var(--motion-duration-fast) var(--motion-ease-standard);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button:is(:hover, [aria-pressed="true"]) {
+  background-color: transparent;
+  color: var(--foreground);
+}
+.issues-view-mode-toggle .issues-view-mode-toggle-button:focus-visible {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+[data-canonical-toolbar] .issues-view-mode-toggle {
+  height: var(--collection-toolbar-height);
+  border-color: var(--collection-toolbar-border);
+  border-radius: var(--collection-toolbar-radius);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button {
+  width: calc(var(--collection-toolbar-height) - var(--task-row-rule-width) * 2);
+  height: 100%;
+  padding-inline: 0;
+  border: 0;
+  border-radius: 0;
+  background-color: transparent;
+  color: var(--muted-foreground);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button:is(:hover, [aria-pressed="true"]) {
+  background-color: transparent;
+  color: var(--foreground);
+}
+[data-canonical-toolbar] .issues-view-mode-toggle button.issues-view-mode-toggle-button:focus-visible {
+  outline: var(--focus-ring-stroke-width) solid var(--ring);
+  outline-offset: calc(-1 * var(--focus-ring-stroke-width));
+}
+@media (prefers-reduced-motion: reduce) {
+  .issues-view-mode-toggle-indicator,
+  .issues-view-mode-toggle .issues-view-mode-toggle-button {
+    transition: none;
+  }
 }
 :where([data-ui-refresh]) [data-canonical-toolbar] button:focus-visible,
 :where([data-ui-refresh]) [data-inbox-folders] button:focus-visible,
@@ -7080,6 +7156,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   background-color: var(--selected);
   color: var(--foreground);
 }
+[data-ui-refresh] .issues-view-mode-toggle-indicator {
+  background-color: var(--selected);
+}
 [data-ui-refresh] [data-toolbar-search] {
   max-width: 100%;
   min-width: 0;
@@ -7185,10 +7264,10 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   }
 }
 @container list-tools (max-width: 36rem) {
-  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child:not([data-toolbar-search]) {
     max-width: 46%;
   }
-  [data-ui-refresh] [data-canonical-toolbar="tasks"] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"]:has(> :first-child:not([data-toolbar-search])) [data-toolbar-search] {
     flex-basis: calc(54% - var(--collection-toolbar-gap));
   }
   [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search] {

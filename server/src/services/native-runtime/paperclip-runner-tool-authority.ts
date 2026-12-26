@@ -1346,7 +1346,8 @@ export class PaperclipRunnerToolAuthority {
       }
       case "search_routine_templates":
       case "get_routine_template":
-      case "recommend_routine_template": {
+      case "recommend_routine_template":
+      case "create_routine_template": {
         // Hidden tools stay refused when called by name; also re-check the live instance flag.
         if (this.binding.installableRoutinesEnabled !== true) throw routineTemplateToolsDisabledError();
         if ((await instanceSettingsService(this.db).getExperimental()).enableInstallableRoutines !== true) {

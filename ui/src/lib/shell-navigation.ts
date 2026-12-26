@@ -1,7 +1,13 @@
+import {
+  PROJECT_SETTINGS_ROUTE_SEGMENTS,
+  isProjectPluginTab,
+} from "@/pages/project-detail/project-settings-navigation";
+
 export type ContextualSidebarSurface =
   | "settings"
   | "apps"
   | "agent"
+  | "project-settings"
   | "skills"
   | `plugin:${string}`;
 
@@ -24,6 +30,7 @@ export function getCompanyPathSegments(pathname: string, companyPrefix: string |
 export function classifyShellRoute(
   pathname: string,
   companyPrefix: string | undefined,
+  search = "",
 ): ShellRouteClassification {
   const companySegments = getCompanyPathSegments(pathname, companyPrefix);
   const root = companySegments[0]?.toLowerCase();
@@ -35,6 +42,20 @@ export function classifyShellRoute(
     && Boolean(agentSegment)
     && agentSegment !== "new"
     && !["all", "active", "paused", "error", "builtin"].includes(agentSegment ?? "");
+  const projectRef = companySegments[1];
+  const projectSection = companySegments[2]?.toLowerCase();
+  const isProjectPluginTabRoute =
+    root === "projects" &&
+    Boolean(projectRef) &&
+    companySegments.length === 2 &&
+    isProjectPluginTab(new URLSearchParams(search).get("tab"));
+  const isProjectSettings =
+    isProjectPluginTabRoute ||
+    (root === "projects" &&
+      Boolean(projectRef) &&
+      companySegments.length === 3 &&
+      Boolean(projectSection) &&
+      PROJECT_SETTINGS_ROUTE_SEGMENTS.has(projectSection));
   const isSkillsSurface = root === "skills";
 
   return {
@@ -46,9 +67,11 @@ export function classifyShellRoute(
         ? "apps"
         : isAgentDetail
           ? "agent"
-          : isSkillsSurface
-            ? "skills"
-            : null,
+          : isProjectSettings
+            ? "project-settings"
+            : isSkillsSurface
+              ? "skills"
+              : null,
   };
 }
 
