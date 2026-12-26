@@ -3,7 +3,6 @@ import { type Db, mcpMutationReceipts as receipts } from "@paperclipai/db";
 import { McpApiError, McpCapabilityError, stable } from "./contracts.js";
 import { hashMcpSecret, type McpPrincipal } from "./oauth.js";
 
-/** Reserve before dispatch. A lost response or crashed process must never imply permission to repeat a write. */
 export async function executeMcpMutation(
   db: Db,
   principal: McpPrincipal,
@@ -14,7 +13,6 @@ export async function executeMcpMutation(
 ): Promise<Record<string, unknown>> {
   const { id: grantId, userId, companyId } = principal.grant;
   const agentId = principal.actor.type === "agent" ? principal.actor.agentId : undefined;
-  // The unique key already includes company and operator. Separate that operator's agents too.
   const operation = agentId ? `${name}:${agentId}` : name;
   const requestId = String(args.requestId);
   const argumentsHash = hashMcpSecret(stable(args));

@@ -74,8 +74,6 @@ async function readBlockers(p: McpPrincipal, base: string, api: ApiDispatch) {
     .filter((blocker) => typeof blocker.id === "string" && isUuidLike(blocker.id));
   if (blockers.length === 0) return [];
 
-  // Diagnostics applies ordinary issue authorization. The list projection
-  // also excludes conversation containers from the visible set in one batch.
   const params = new URLSearchParams({
     ids: blockers.map((blocker) => blocker.id).join(","),
     limit: String(blockers.length),

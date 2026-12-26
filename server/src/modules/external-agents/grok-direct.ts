@@ -23,7 +23,6 @@ async function authorizeIdle(db: Db, principal: McpPrincipal) {
     throw new McpCapabilityError("Use the paired Grok Bot agent connection.");
   }
 
-  // Do not let an active/recovering worker step outside its assignment catalog.
   const [state, recovery] = await Promise.all([
     db.execute(sql`select ${externalOverlapSubqueriesSql(companyId, agentId)}, exists (
       select 1 from ${grokBotRoutines}
@@ -49,9 +48,6 @@ async function authorizeIdle(db: Db, principal: McpPrincipal) {
   return binding;
 }
 
-// A direct request has no heartbeat run. Serialize its admission with stop and
-// assignment admission, and count new attempts across all direct task writes.
-// Release the guard before calling a route that may itself schedule an agent.
 async function admitWrite(
   db: Db, principal: McpPrincipal, binding: Awaited<ReturnType<typeof authorizeIdle>>,
   operation: string, requestId: unknown,
@@ -78,8 +74,6 @@ async function admitWrite(
   publications.forEach(publishActivity);
 }
 
-// Only these named tools are available outside a managed assignment. Never expose
-// the personal catalog, a generic API proxy, or a caller-selected actor or company.
 export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) {
   return [...grokDirectReads, ...grokDirectWrites].map(tool => ({
     name: tool.name,
@@ -92,13 +86,9 @@ export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) 
       const args: Record<string, unknown> = { ...tool.schema.parse(raw), companyId: principal.grant.companyId };
       const binding = await authorizeIdle(db, principal);
       const { agentId, companyId, operatorId } = binding;
-      // Check the bound agent only. A client-supplied task or project may be
-      // outside its visibility. Domain routes and scheduling own target checks.
       if (await budgetService(db).getInvocationBlock(companyId, agentId)) {
         throw new McpCapabilityError("Check the agent's budget in Paperclip before retrying.");
       }
-      // Intersect agent and authorizer rights. Do not inherit a board principal,
-      // delegated user attribution, or a run id from the connection.
       const bound: McpPrincipal = {
         ...principal, actor: { type: "agent", source: "mcp_oauth", agentId, companyId, authorizingUserId: operatorId },
       };
@@ -112,7 +102,6 @@ export function grokDirectTools(db: Db, api: ApiDispatch, origin: () => string) 
       };
       const result = tool.write
         ? await executeMcpMutation(db, bound, tool.name, args, run, async saved => {
-          // A previous success is not read authority after a visibility change.
           const id = z.uuid().parse(object(saved.task).id ?? object(saved.comment).issueId);
           await readTaskCore(bound, id, api);
         })

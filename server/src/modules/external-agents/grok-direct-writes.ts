@@ -59,8 +59,6 @@ export const grokDirectWrites: Capability[] = [
       const result = await api(principal, "POST", `/companies/${pathId(companyId)}/issues`, {
         ...body,
         status: "todo",
-        // A request ID identifies this creation. Matching a title could select
-        // an unrelated or private task instead.
         allowDuplicate: true,
         idempotencyKey: `grok-mcp:${principal.grant.id}:${requestId}`,
       });

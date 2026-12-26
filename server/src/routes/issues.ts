@@ -4303,9 +4303,6 @@ export function issueRoutes(
     kind: CrossIssueInfluenceKind,
   ) {
     if (req.actor.type !== "agent") return true;
-    // Direct MCP write admission applies its own bound before dispatching a
-    // pinned OAuth actor without execution context. Run tools and interaction
-    // resolution still require a persisted run for attribution and counting.
     if (
       kind !== "interaction_resolution" && isDirectMcpAgent(req) && req.actor.authorizingUserId &&
       !req.actor.runId && !req.actor.keyId && !req.actor.keyScope

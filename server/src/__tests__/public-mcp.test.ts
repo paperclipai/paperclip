@@ -832,7 +832,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
 
       const [chat] = await db.insert(issues).values({
         companyId: f.company.id, title: "Private agent chat", scope: "chat", status: "todo",
-        conversationAgentId: agent!.id, conversationUserId: f.actor.userId!, assigneeAgentId: agent!.id, responsibleUserId: f.actor.userId!,
+        conversationState: "active", conversationAgentId: agent!.id, conversationUserId: f.actor.userId!,
+        assigneeAgentId: agent!.id, responsibleUserId: f.actor.userId!,
       }).returning();
       await expect(f.dispatch(principal, "PATCH", `/issues/${chat!.id}`, { title: "Unexpected rename" })).rejects.toMatchObject({ status: 404 });
       await expect(f.dispatch(principal, "POST", `/issues/${chat!.id}/comments`, { body: "Unexpected message" })).rejects.toMatchObject({ status: 404 });
