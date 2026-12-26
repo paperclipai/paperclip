@@ -28,6 +28,38 @@ describe("parseDotenv", () => {
     ]);
   });
 
+  it("strips comments after quoted values without cutting off hashes inside them", () => {
+    const text = [
+      'A="hello world" # note',
+      "B='single' # note",
+      'C="a # b"  # "comment"',
+      "D=' #1 '\t# note",
+      'E="#fff"',
+      'F="" # empty',
+    ].join("\n");
+    expect(parseDotenv(text)).toEqual([
+      { key: "A", value: "hello world" },
+      { key: "B", value: "single" },
+      { key: "C", value: "a # b" },
+      { key: "D", value: " #1 " },
+      { key: "E", value: "#fff" },
+      { key: "F", value: "" },
+    ]);
+  });
+
+  it("preserves escaped quotes before hashes without decoding backslashes", () => {
+    const text = [
+      String.raw`A="a \" # b"`,
+      String.raw`B='it\'s \' #1' # note`,
+      String.raw`C="path\\" # note`,
+    ].join("\n");
+    expect(parseDotenv(text)).toEqual([
+      { key: "A", value: String.raw`a \" # b` },
+      { key: "B", value: String.raw`it\'s \' #1` },
+      { key: "C", value: String.raw`path\\` },
+    ]);
+  });
+
   it("keeps `=` characters inside the value", () => {
     expect(parseDotenv("DB_URL=postgres://u:p@host/db?x=1")).toEqual([
       { key: "DB_URL", value: "postgres://u:p@host/db?x=1" },
