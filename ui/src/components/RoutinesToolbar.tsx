@@ -1,5 +1,5 @@
 import { uiRefresh } from "@/lib/ui-refresh";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ArrowUpDown, Check, Columns3, Filter, Layers, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -13,7 +13,7 @@ import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMe
 export type { RoutineGroupBy, RoutineSortField, RoutineSortDir } from "@/lib/routine-list-view";
 export type RoutineFilterOptions = Partial<Record<RoutineFilterKey, { id: string; name: string }[]>>;
 
-export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true, folderRailCollapsed = false, onToggleFolderRail }: {
+export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true, folderRailCollapsed = false, onToggleFolderRail, trailingAction }: {
   showListControls?: boolean;
   query: string;
   onQueryChange: (value: string) => void;
@@ -32,6 +32,7 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
   onColumnsChange?: (columns: RoutineColumn[]) => void;
   folderRailCollapsed?: boolean;
   onToggleFolderRail?: () => void;
+  trailingAction?: ReactNode;
 }) {
   const [optionQueries, setOptionQueries] = useState<Record<string, string>>({});
   const activeFilters = routineFilterKeys.reduce((count, key) => count + filters[key].length, 0);
@@ -105,6 +106,7 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
       </> : null}
       {tasksHref ? <Button variant="outline" className="design-toolbar-button" asChild><Link to={tasksHref}>View all tasks</Link></Button> : null}
       {uiRefresh && createButton}
+      {trailingAction}
     </div>
   </div></FlyoutAppearanceProvider>;
 }

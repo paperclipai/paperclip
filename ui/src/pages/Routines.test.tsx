@@ -20,6 +20,7 @@ vi.mock("@/lib/router", async () => {
   return {
     Link: router.Link,
     Navigate: router.Navigate,
+    useLocation: router.useLocation,
     useNavigate: router.useNavigate,
     useSearchParams: router.useSearchParams,
   };
