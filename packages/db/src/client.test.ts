@@ -10,6 +10,7 @@ import {
   resetPostgresDatabase,
 } from "./client.js";
 import {
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./test-embedded-postgres.js";
@@ -241,6 +242,47 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     },
     20_000,
   );
+
+  it("finds finished retries by predecessor without scanning the company's runs", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const [company] = await sql`INSERT INTO companies (name, issue_prefix) VALUES ('Retries', 'RTR') RETURNING id`;
+      const companyId = company!.id;
+      const [agent] = await sql`INSERT INTO agents (company_id, name) VALUES (${companyId}, 'Worker') RETURNING id`;
+      const agentId = agent!.id;
+      await sql`
+        INSERT INTO heartbeat_runs (company_id, agent_id, status)
+        SELECT ${companyId}, ${agentId}, 'failed' FROM generate_series(1, 5000)
+      `;
+      const [child] = await sql`
+        WITH retries AS (
+          INSERT INTO heartbeat_runs (company_id, agent_id, status, retry_of_run_id)
+          SELECT company_id, agent_id, 'succeeded', id FROM heartbeat_runs
+          WHERE company_id = ${companyId} LIMIT 1000
+          RETURNING retry_of_run_id
+        )
+        SELECT retry_of_run_id FROM retries LIMIT 1
+      `;
+      await sql`ANALYZE heartbeat_runs`;
+      const runId = child!.retry_of_run_id;
+      const plan = await sql`
+        EXPLAIN (FORMAT JSON) SELECT * FROM heartbeat_runs
+        WHERE company_id = ${companyId} AND retry_of_run_id = ${runId}
+        ORDER BY created_at DESC, id DESC LIMIT 1
+      `;
+      const agentPlan = await sql`
+        EXPLAIN (FORMAT JSON) SELECT * FROM heartbeat_runs
+        WHERE company_id = ${companyId} AND agent_id = ${agentId} AND retry_of_run_id = ${runId}
+        ORDER BY created_at DESC, id DESC LIMIT 2
+      `;
+      for (const result of [plan, agentPlan]) {
+        expect(JSON.stringify(result)).toContain("heartbeat_runs_company_retry_of_idx");
+      }
+    } finally {
+      await sql.end();
+    }
+  }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   it("treats the originally published 0582 as applied after its in-place correction", async () => {
     const connectionString = await createTempDatabase();
