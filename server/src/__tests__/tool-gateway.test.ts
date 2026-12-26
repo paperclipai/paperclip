@@ -60,6 +60,7 @@ import { mcpGatewayProtocolRoutes, toolGatewayRoutes } from "../routes/tool-gate
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import {
   canonicalToolArguments,
   readSignedToolArgumentsPayload,
@@ -6884,6 +6885,175 @@ rl.on("line", (line) => {
     expect(byAgentName.body.events).toEqual([
       expect.objectContaining({ agentId: otherAgent.id }),
     ]);
+  });
+
+  it("persists gatewayId on policy_decision rows and filters audit outcomes accurately", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { run } = await createIssueAndRun(db, company.id, agent.id);
+    const [application] = await db.insert(toolApplications).values({
+      companyId: company.id,
+      name: "Plugin: acme.plugin-policy",
+      type: "mcp_stdio",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: company.id,
+      applicationId: application!.id,
+      name: "Plugin: acme.plugin-policy",
+      uid: `test/${randomUUID()}`,
+      transport: "local_stdio",
+      status: "active",
+      enabled: true,
+    }).returning();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: company.id,
+      profileKey: `policy-audit-${randomUUID()}`,
+      name: `Policy Audit ${randomUUID()}`,
+    }).returning();
+    const [gateway] = await db.insert(toolMcpGateways).values({
+      companyId: company.id,
+      name: `Policy gateway ${randomUUID()}`,
+      slug: `policy-${randomUUID()}`,
+      profileId: profile!.id,
+    }).returning();
+
+    const policy = toolAccessPolicyService(db);
+    const baseInput = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      runContext: { heartbeatRunId: run.id, gatewayId: gateway!.id },
+      request: {
+        applicationId: application!.id,
+        connectionId: connection!.id,
+        toolName: "policy:sensitive_action",
+        arguments: { target: "demo" },
+      },
+    };
+
+    const { toolCallEvent: denyEvent } = await policy.writeAudit(baseInput, {
+      decision: "deny",
+      allowed: false,
+      reasonCode: "deny_policy_block",
+      explanation: "Blocked by policy",
+      effectiveProfileIds: [profile!.id],
+      matchedPolicyIds: [],
+    });
+    const { toolCallEvent: approvalEvent } = await policy.writeAudit(baseInput, {
+      decision: "require_approval",
+      allowed: false,
+      reasonCode: "requires_approval_policy",
+      explanation: "Requires approval",
+      effectiveProfileIds: [profile!.id],
+      matchedPolicyIds: [],
+    });
+    const { toolCallEvent: allowEvent } = await policy.writeAudit(baseInput, {
+      decision: "allow",
+      allowed: true,
+      reasonCode: "allow_policy",
+      explanation: "Allowed by policy",
+      effectiveProfileIds: [profile!.id],
+      matchedPolicyIds: [],
+    });
+    const [legacyFailedEvent] = await db.insert(toolCallEvents).values({
+      companyId: company.id,
+      eventType: "call_failed",
+      actorType: "agent",
+      actorId: agent.id,
+      agentId: agent.id,
+      runId: run.id,
+      gatewayId: gateway!.id,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      toolName: "policy:sensitive_action",
+      decision: "deny",
+      reasonCode: "upstream_error",
+      outcome: "failure",
+    }).returning();
+
+    expect(denyEvent).toMatchObject({
+      eventType: "policy_decision",
+      decision: "deny",
+      outcome: "denied",
+      gatewayId: gateway!.id,
+    });
+    expect(approvalEvent).toMatchObject({
+      eventType: "policy_decision",
+      decision: "require_approval",
+      outcome: "pending",
+      gatewayId: gateway!.id,
+    });
+    expect(allowEvent).toMatchObject({
+      eventType: "policy_decision",
+      decision: "allow",
+      outcome: "success",
+      gatewayId: gateway!.id,
+    });
+
+    const app = createGatewayRouteApp(db, createTestToolGatewayService(db), {
+      type: "board",
+      userId: "instance-admin",
+      source: "session",
+      companyIds: [company.id],
+      memberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+      isInstanceAdmin: true,
+    });
+
+    const idsOf = (body: { events: Array<{ id: string }> }) => body.events.map((event) => event.id);
+
+    const unfiltered = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id });
+    expect(unfiltered.status).toBe(200);
+    expect(idsOf(unfiltered.body)).toContain(denyEvent.id);
+    expect(idsOf(unfiltered.body)).not.toContain(allowEvent.id);
+
+    const byGateway = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, gateway: gateway!.id });
+    expect(byGateway.status).toBe(200);
+    expect(idsOf(byGateway.body)).toContain(denyEvent.id);
+    expect(idsOf(byGateway.body)).toContain(approvalEvent.id);
+    expect(idsOf(byGateway.body)).not.toContain(allowEvent.id);
+
+    const blocked = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, gateway: gateway!.id, outcome: "blocked" });
+    expect(blocked.status).toBe(200);
+    expect(blocked.body.events).toContainEqual(
+      expect.objectContaining({ id: denyEvent.id, normalizedOutcome: "blocked" }),
+    );
+    expect(idsOf(blocked.body)).not.toContain(approvalEvent.id);
+    expect(idsOf(blocked.body)).not.toContain(legacyFailedEvent!.id);
+
+    const denied = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, gateway: gateway!.id, outcome: "denied" });
+    expect(denied.status).toBe(200);
+    expect(idsOf(denied.body)).not.toContain(legacyFailedEvent!.id);
+
+    const askedFirst = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, gateway: gateway!.id, outcome: "asked_first" });
+    expect(askedFirst.status).toBe(200);
+    expect(askedFirst.body.events).toContainEqual(
+      expect.objectContaining({ id: approvalEvent.id, normalizedOutcome: "asked_first" }),
+    );
+
+    const allowed = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, outcome: "allowed" });
+    expect(allowed.status).toBe(200);
+    expect(idsOf(allowed.body)).not.toContain(denyEvent.id);
+    expect(idsOf(allowed.body)).not.toContain(approvalEvent.id);
+    expect(idsOf(allowed.body)).not.toContain(allowEvent.id);
+
+    const failed = await request(app)
+      .get("/api/tool-gateway/audit")
+      .query({ companyId: company.id, gateway: gateway!.id, outcome: "failed" });
+    expect(failed.status).toBe(200);
+    expect(failed.body.events).toContainEqual(
+      expect.objectContaining({ id: legacyFailedEvent!.id, normalizedOutcome: "failed" }),
+    );
   });
 
   it("rejects durable sessions after the heartbeat run is no longer active", async () => {

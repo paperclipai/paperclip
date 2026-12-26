@@ -134,7 +134,9 @@ export function EnforcementBanner(props: EnforcementBannerProps) {
   const computedCount =
     recentDenialCount ??
     (audit.data ?? []).filter((row) => {
-      if (!DENY_ACTIONS.has(row.action)) return false;
+      const isPolicyDenial =
+        row.action === "tool_gateway.policy_decision" && row.normalizedOutcome === "blocked";
+      if (!DENY_ACTIONS.has(row.action) && !isPolicyDenial) return false;
       const ts = new Date(row.createdAt).getTime();
       return Number.isFinite(ts) && Date.now() - ts <= ONE_HOUR_MS;
     }).length;
