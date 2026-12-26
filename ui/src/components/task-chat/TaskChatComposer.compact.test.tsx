@@ -12,6 +12,19 @@ import { TaskChatComposer } from "./TaskChatComposer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+const cloudInstanceMock = vi.hoisted(() => ({ value: false }));
+const cloudHarnessAllowedMock = vi.hoisted(() => ({ value: true }));
+
+vi.mock("@/hooks/useCloudInstance", () => ({
+  useCloudInstance: () => cloudInstanceMock.value,
+}));
+
+vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
+  useCloudHarnessPolicy: () => ({
+    isCloudHarnessAllowed: () => cloudHarnessAllowedMock.value,
+  }),
+}));
+
 vi.mock("@/components/MarkdownEditor", () => ({
   MarkdownEditor: forwardRef<
     MarkdownEditorRef,
@@ -321,6 +334,43 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
     expect(container.querySelector('[data-assignee-identity="agent:http-1"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
+  });
+
+  it("shows a non-clickable agent avatar in compact chat when cloud harness policy blocks model overrides", () => {
+    cloudInstanceMock.value = true;
+    cloudHarnessAllowedMock.value = false;
+    try {
+      act(() => {
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <CoordinatorPresentation.Provider value={true}>
+              <TaskChatComposer
+                onAdd={vi.fn().mockResolvedValue(undefined)}
+                workMode="standard"
+                onAttachImage={vi.fn()}
+                conversationMode
+                enableReassign={false}
+                agentMap={agents}
+                modelAgents={agents}
+                companyId="co-1"
+                currentAssigneeValue="agent:agent-1"
+                compactWhenEmpty
+              />
+            </CoordinatorPresentation.Provider>
+          </QueryClientProvider>,
+        );
+      });
+
+      expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="task-chat-composer-model"]')).toBeNull();
+      const avatarContainer = container.querySelector('[data-testid="task-chat-composer-assignee"]');
+      expect(avatarContainer).not.toBeNull();
+      expect(avatarContainer?.tagName).toBe("SPAN");
+      expect(container.querySelector('[data-assignee-identity="agent:agent-1"]')).not.toBeNull();
+    } finally {
+      cloudInstanceMock.value = false;
+      cloudHarnessAllowedMock.value = true;
+    }
   });
 
   it("stays expanded in chat conversationMode when the conversation is paused", () => {
