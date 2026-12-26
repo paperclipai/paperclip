@@ -54,6 +54,7 @@ import type {
   UpsertIssueDocument,
 } from "@paperclipai/shared";
 import { api, ApiError, detachInflightGet, type RequestOptions } from "./client";
+import { issueListRequestQueue } from "./issue-list-queue";
 import { CommentSubmissionUnknownError } from "../lib/comment-submit-result";
 import { classifySendFailure } from "../lib/pending-send";
 import { interactionResolutionErrorCode } from "../lib/interaction-resolution-error";
@@ -360,7 +361,10 @@ export const issuesApi = {
     const params = issueListSearchParams(filters);
     const qs = params.toString();
     const path = `/companies/${companyId}/issues${qs ? `?${qs}` : ""}`;
-    return options ? api.get<Issue[]>(path, options) : api.get<Issue[]>(path);
+    return issueListRequestQueue.enqueue(
+      (signal) => api.get<Issue[]>(path, { ...options, signal }),
+      options,
+    );
   },
   listCompact: (
     companyId: string,
@@ -371,9 +375,10 @@ export const issuesApi = {
     params.set("view", filters?.projection ?? "compact");
     if (filters?.ids) params.set("ids", filters.ids.join(","));
     const path = `/companies/${companyId}/issues?${params.toString()}`;
-    return options
-      ? api.get<CompactIssue[]>(path, options)
-      : api.get<CompactIssue[]>(path);
+    return issueListRequestQueue.enqueue(
+      (signal) => api.get<CompactIssue[]>(path, { ...options, signal }),
+      options,
+    );
   },
   count: (
     companyId: string,
