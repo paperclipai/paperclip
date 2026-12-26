@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useMemo } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +11,7 @@ import {
 } from "@/context/MinichatContext";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { saveExperimentalMinichat } from "@/lib/experimental-minichat";
+import { orderMinichatAgents } from "./MinichatHost";
 import { SentFromContextBadge } from "./SentFromContextBadge";
 import { toMinichatPageContextPayload, type MinichatPageContext } from "./types";
 
@@ -193,5 +194,44 @@ describe("MinichatProvider and SentFromContextBadge", () => {
 
     const badge = container.querySelector('[data-testid="sent-from-context-badge"]');
     expect(badge?.textContent).toContain("Sent from record");
+  });
+
+  it("orders a 1,000-agent roster deterministically and avoids re-sorting across unrelated re-renders", () => {
+    const roster = Array.from({ length: 1_000 }, (_, idx) => ({
+      id: `agent-${String(idx).padStart(4, "0")}`,
+      name: `Agent ${String(999 - idx).padStart(4, "0")}`,
+      status: (idx % 20 === 0 ? "terminated" : "idle") as "terminated" | "idle",
+    }));
+    const recent = ["agent-0501", "agent-0003"];
+    const ordered = orderMinichatAgents(roster, recent);
+    expect(ordered).toHaveLength(950);
+    expect(ordered[0]?.id).toBe("agent-0501");
+    expect(ordered[1]?.id).toBe("agent-0003");
+    expect(ordered.some((a) => a.status === "terminated")).toBe(false);
+
+    let sortCalls = 0;
+    function MemoProbe({ dragTick }: { dragTick: number }) {
+      const recentKey = recent.join(",");
+      const stableRecent = useMemo(
+        () => (recentKey ? recentKey.split(",") : []),
+        [recentKey],
+      );
+      const list = useMemo(() => {
+        sortCalls += 1;
+        return orderMinichatAgents(roster, stableRecent);
+      }, [stableRecent]);
+      return <output data-drag={dragTick}>{list.length}</output>;
+    }
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(<MemoProbe dragTick={0} />);
+    });
+    for (let tick = 1; tick <= 20; tick += 1) {
+      act(() => {
+        root!.render(<MemoProbe dragTick={tick} />);
+      });
+    }
+    expect(sortCalls).toBe(1);
   });
 });

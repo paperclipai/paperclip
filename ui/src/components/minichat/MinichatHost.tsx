@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { IssueComment } from "@paperclipai/shared";
+import type { Agent, IssueComment } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
-import { authApi } from "@/api/auth";
+import { accountSessionQueryOptions } from "@/api/companies-query";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { useCompany } from "@/context/CompanyContext";
@@ -54,6 +54,22 @@ function createClientRequestId(): string {
   return `minichat-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export function orderMinichatAgents<T extends Pick<Agent, "id" | "name" | "status">>(
+  agents: readonly T[],
+  recentAgentIds: readonly string[],
+): T[] {
+  const active = agents.filter((a) => a.status !== "terminated");
+  const recentRank = new Map(recentAgentIds.map((id, index) => [id, index]));
+  return [...active].sort((a, b) => {
+    const rankA = recentRank.get(a.id);
+    const rankB = recentRank.get(b.id);
+    if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
+    if (rankA !== undefined) return -1;
+    if (rankB !== undefined) return 1;
+    return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+  });
+}
+
 /**
  * Lazy-loaded live Minichat host mounted inside `Layout.tsx` only when
  * Settings -> Experimental -> Minichat is enabled and Minichat is open.
@@ -79,11 +95,7 @@ export function MinichatHost() {
     }
   }, [minichat, selectedCompanyId]);
 
-  const sessionQuery = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
-    staleTime: 60_000,
-  });
+  const sessionQuery = useQuery(accountSessionQueryOptions);
   const userId = sessionQuery.data?.user?.id ?? null;
 
   const agentsQuery = useQuery({
@@ -104,18 +116,10 @@ export function MinichatHost() {
     [recentAgentIdsKey],
   );
 
-  const orderedAgents = useMemo(() => {
-    const active = (agentsQuery.data ?? []).filter((a) => a.status !== "terminated");
-    const recentRank = new Map(recentAgentIds.map((id, index) => [id, index]));
-    return [...active].sort((a, b) => {
-      const rankA = recentRank.get(a.id);
-      const rankB = recentRank.get(b.id);
-      if (rankA !== undefined && rankB !== undefined) return rankA - rankB;
-      if (rankA !== undefined) return -1;
-      if (rankB !== undefined) return 1;
-      return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
-    });
-  }, [agentsQuery.data, recentAgentIds]);
+  const orderedAgents = useMemo(
+    () => orderMinichatAgents(agentsQuery.data ?? [], recentAgentIds),
+    [agentsQuery.data, recentAgentIds],
+  );
 
   const activeAgentId = useMemo(
     () =>
