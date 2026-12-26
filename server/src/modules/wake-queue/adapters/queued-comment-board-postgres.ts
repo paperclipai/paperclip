@@ -9,6 +9,7 @@ import {
   steeringDeliveryIsUncertain,
 } from "../../../services/queued-comment-steering.js";
 import { acceptSteeredIdentity, rejectSteeredIdentity, reserveSteeredIdentity, type RunIdentityContext } from "../../../services/run-identity.js";
+import { retryDeadlockVictim } from "../../../services/transient-lock-contention.js";
 import {
   buildQueuedCommentQueueSnapshot,
   decideQueuedCommentQueueSteering,
@@ -330,7 +331,7 @@ async function lockBoardQueueRows(input: Pick<BoardQueueTarget, "tx" | "issue" |
         eq(issues.companyId, input.issue.companyId),
       ),
     )
-    .for("update");
+    .for("no key update");
   if (!currentIssue) throw new QueuedCommentMutationError("queued_comment_issue_not_found", "Issue not found");
   const wake = await input.tx
     .select()
@@ -344,7 +345,7 @@ async function lockBoardQueueRows(input: Pick<BoardQueueTarget, "tx" | "issue" |
           : undefined,
       ),
     )
-    .for("update")
+    .for("no key update")
     .limit(1)
     .then((rows) => rows[0] ?? null);
   return { issue: currentIssue, wake };
@@ -454,7 +455,8 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
     withLockedTarget(input, apply) {
-      return db.transaction(async (tx) => {
+      let delivered: Awaited<ReturnType<typeof deliverSteeredMessage>> | null = null;
+      return retryDeadlockVictim(() => db.transaction(async (tx) => {
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
         const { targetRunId, commentId, actor } = input;
@@ -480,16 +482,19 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
               companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
             });
           },
-          deliver: (message, identity) => deliverSteeredMessage(db, {
-            executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
-          }),
+          async deliver(message, identity) {
+            delivered ??= await deliverSteeredMessage(db, {
+              executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
+            });
+            return delivered;
+          },
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
             if (!runScope || !wake) return null;
             // PRP event ingestion needs this row to persist its ACK. Re-read and
             // lock it now so concurrent receipts survive the result merge.
             const [acknowledgedRun] = await tx.select().from(heartbeatRuns).where(and(
               runScope, eq(heartbeatRuns.status, "running"),
-            )).for("update");
+            )).for("no key update");
             if (!acknowledgedRun || !runTargetsIssue(acknowledgedRun, issue.id)) return null;
             const result = parseObject(acknowledgedRun.resultJson);
             if (identity) await acceptSteeredIdentity(tx, identity);
@@ -525,7 +530,7 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             });
           },
         });
-      });
+      }));
     },
   };
 }

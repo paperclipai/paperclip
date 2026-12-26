@@ -705,6 +705,43 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     expect(steered.body.entries.map((entry: any) => entry.comment.id)).toEqual([seeded.commentIds[1]]);
   });
 
+  it.each([
+    ["a writer that updates the run and then checks its task", "key share"],
+    ["a writer that updates the run and then its task", "update"],
+  ] as const)("delivers a message once and removes it from the queue despite %s", async (_name, taskLock) => {
+    const seeded = await seedQueue();
+    await seedDispatchIdentity(seeded);
+    let writer: Promise<unknown> = Promise.resolve();
+    const deliveries = steerNativeSessionMock.mock.calls.length;
+    steerNativeSessionMock.mockImplementationOnce(async () => {
+      let locked!: () => void;
+      const runLocked = new Promise<void>(resolve => { locked = resolve; });
+      writer = db.transaction(async tx => {
+        await tx.execute(sql`set local deadlock_timeout = '30s'`);
+        await tx.update(heartbeatRuns).set({ resultJson: { concurrentProviderReceipt: "preserve" } })
+          .where(eq(heartbeatRuns.id, seeded.runId));
+        locked();
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issueId)).for(taskLock);
+        return true;
+      });
+      await Promise.race([runLocked, writer]);
+      return { turnId: "turn-1" };
+    });
+    const client = app(seeded.companyId);
+    const initial = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`);
+    const steered = await request(client)
+      .post(`/api/issues/${seeded.issueId}/queued-comments/${seeded.commentIds[0]}/steer`)
+      .send({ queueId: seeded.wakeId, targetRunId: seeded.runId, revision: initial.body.revision });
+    await expect(writer).resolves.toBeDefined();
+    expect(steered.status, JSON.stringify(steered.body)).toBe(200);
+    expect(steerNativeSessionMock.mock.calls).toHaveLength(deliveries + 1);
+    expect(steered.body.entries.map((entry: any) => entry.comment.id)).toEqual([seeded.commentIds[1]]);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(run.resultJson).toMatchObject({ concurrentProviderReceipt: "preserve", queuedSteeringAcknowledgements: {
+      [seeded.commentIds[0]]: { status: "acknowledged", turnId: "turn-1" },
+    } });
+  });
+
   it.each(["cancelled", "failed", "succeeded", "different task"] as const)("preserves queued input when the run stops or changes scope during acknowledgement (%s)", async outcome => {
     const seeded = await seedQueue();
     await seedDispatchIdentity(seeded);
