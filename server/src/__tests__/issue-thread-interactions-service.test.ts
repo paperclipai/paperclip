@@ -3182,6 +3182,37 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect((await db.select().from(issueThreadInteractions))[0]?.status).toBe("pending");
   });
 
+  it.each(["todo", "backlog", "in_review"] as const)(
+    "keeps a user-owned %s issue unchanged when accepting a confirmation without continuation",
+    async (status) => {
+      const { companyId, goalId, issueId } = await seedConfirmationIssue("Shared confirmation queue");
+      const agentId = randomUUID();
+      await db.insert(agents).values(activeCodexAgentRow(agentId, companyId, "Card creator", "engineer"));
+      await db.update(issues)
+        .set({ status, assigneeUserId: "local-board", assigneeAgentId: null })
+        .where(eq(issues.id, issueId));
+      const created = await interactionsSvc.create({ id: issueId, companyId }, {
+        kind: "request_confirmation",
+        continuationPolicy: "none",
+        payload: { version: 1, prompt: "Ready to merge?" },
+      }, { agentId });
+
+      const accepted = await interactionsSvc.acceptInteraction(
+        acceptIssueScope(issueId, companyId, goalId), created.id, {}, { userId: "local-board" },
+      );
+
+      expect(accepted.interaction).toMatchObject({
+        status: "accepted",
+        continuationPolicy: "none",
+        result: { version: 1, outcome: "accepted" },
+        resolvedByUserId: "local-board",
+      });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue).toMatchObject({ status, assigneeUserId: "local-board", assigneeAgentId: null });
+      expect(accepted.continuationIssue).toBeNull();
+    },
+  );
+
   it("returns accepted agent confirmations from review without resetting active work", async () => {
     const companyId = randomUUID();
     const goalId = randomUUID();
