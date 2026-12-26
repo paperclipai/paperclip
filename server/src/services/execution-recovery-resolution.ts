@@ -186,11 +186,18 @@ async function validateExecutionReconciliationInScope(
   const repairOnly = input.workspaceRepairOnly === true && retainedWorkspace;
   const terminalRepairSource = ["failed", "interrupted", "timed_out", "cancelled"].includes(run?.status ?? "") ||
     (repairOnly && run?.runtimeMode === "legacy" && run.status === "succeeded");
+  const stoppedLegacyFromPreviousOwner =
+    !input.controllerContainment &&
+    run?.runtimeMode === "legacy" &&
+    ["failed", "interrupted", "timed_out", "cancelled"].includes(run.status) &&
+    task?.status !== "in_review" &&
+    task?.assigneeAgentId === agentId &&
+    run.agentId !== agentId;
   if (
     (input.workspaceRepairOnly && !retainedWorkspace) ||
     !run ||
     !task ||
-    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer))) ||
+    (!repairOnly && (task.assigneeAgentId !== agentId || (run.agentId !== agentId && !isCurrentReviewer && !stoppedLegacyFromPreviousOwner))) ||
     (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issueId ||
     !terminalRepairSource
   ) {
@@ -291,7 +298,7 @@ export async function markExecutionReconciliation(
   decision: ExecutionReconciliation,
   actorId: string,
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
-  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
+  options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean; returnOwnerAgentId?: string | null },
 ) {
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
@@ -338,6 +345,7 @@ export async function markExecutionReconciliation(
     const [source] = await tx
       .update(issueRecoveryActions)
       .set({
+        ...(options?.returnOwnerAgentId ? { returnOwnerAgentId: options.returnOwnerAgentId } : {}),
         evidence: {
           ...action.evidence,
           automaticRecovery: undefined,
