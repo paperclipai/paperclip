@@ -146,6 +146,8 @@ export function answeredResolutionMatches(current: IssueThreadInteraction, answe
   });
 }
 
+const INTERACTION_RESOLUTION_TIMEOUT_MS = 20_000;
+
 async function resolveInteractionOnce(
   issueId: string,
   interactionId: string,
@@ -169,7 +171,9 @@ async function resolveInteractionOnce(
       interactionResolutionErrorCode(error) === "interaction_already_resolved"
     ) {
       const current = await api
-        .get<IssueThreadInteraction[]>(`/issues/${issueId}/interactions`)
+        .get<IssueThreadInteraction[]>(`/issues/${issueId}/interactions`, {
+          timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS,
+        })
         .then((rows) => rows.find((row) => row.id === interactionId) ?? null)
         .catch((readError: unknown) => {
           // A temporary read failure is no verdict: let it escape so the
@@ -666,6 +670,7 @@ export const issuesApi = {
         api.post<IssueThreadInteraction>(
           `/issues/${id}/interactions/${interactionId}/accept`,
           data ?? {},
+          { timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS },
         ),
     ),
   rejectInteraction: (id: string, interactionId: string, reason?: string) =>
@@ -678,6 +683,7 @@ export const issuesApi = {
         api.post<IssueThreadInteraction>(
           `/issues/${id}/interactions/${interactionId}/reject`,
           reason ? { reason } : {},
+          { timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS },
         ),
     ),
   cancelInteraction: (id: string, interactionId: string, reason?: string) =>
@@ -709,6 +715,7 @@ export const issuesApi = {
         api.post<IssueThreadInteraction>(
           `/issues/${id}/interactions/${interactionId}/respond`,
           data,
+          { timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS },
         ),
     ),
   submitInteractionVerdicts: (
@@ -723,6 +730,7 @@ export const issuesApi = {
     api.post<IssueThreadInteraction>(
       `/issues/${id}/interactions/${interactionId}/verdicts`,
       { verdicts },
+      { timeoutMs: INTERACTION_RESOLUTION_TIMEOUT_MS },
     ),
   submitInteractionDecision: (
     id: string,
