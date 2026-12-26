@@ -18,8 +18,11 @@ import {
   issueDocuments,
   issues,
   issueWorkProducts,
+  nativeRunFinalizations,
   projectContextItems,
   projects,
+  projectWorkspaces,
+  workspaceOperations,
 } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { errorHandler } from "../middleware/index.js";
@@ -1335,5 +1338,167 @@ const support = await getEmbeddedPostgresTestSupport();
         ),
       );
     expect(movedActivities).toHaveLength(16);
+  });
+
+  it("preserves workspace binding when batched project attach includes tasks with pending workspace recovery holds", async () => {
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Recovery Hold Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    const [project] = await db
+      .insert(projects)
+      .values({
+        companyId,
+        name: "Workspace Recovery Hold Project",
+        status: "in_progress",
+        visibility: "open",
+      })
+      .returning();
+
+    const [defaultWorkspace] = await db
+      .insert(projectWorkspaces)
+      .values({
+        companyId,
+        projectId: project.id,
+        name: "Primary Repo",
+        repoUrl: "https://github.com/paperclipai/paperclip",
+        isPrimary: true,
+      })
+      .returning();
+
+    const [normalTask, failedFinalizeTask, unfinalizedResultTask] = await db
+      .insert(issues)
+      .values([
+        {
+          companyId,
+          title: "Normal Ready Task",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "open",
+          issueNumber: 1301,
+          identifier: "CTX-1301",
+        },
+        {
+          companyId,
+          title: "Pending Finalize Op Task",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "open",
+          issueNumber: 1302,
+          identifier: "CTX-1302",
+        },
+        {
+          companyId,
+          title: "Unfinalized Accepted Result Task",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "open",
+          issueNumber: 1303,
+          identifier: "CTX-1303",
+        },
+      ])
+      .returning();
+
+    const [failedFinalizeRun, unfinalizedResultRun] = await db
+      .insert(heartbeatRuns)
+      .values([
+        {
+          companyId,
+          agentId: agent.id,
+          invocationSource: "on_demand",
+          status: "succeeded",
+          runtimeMode: "native",
+          issueId: failedFinalizeTask.id,
+          finishedAt: new Date(),
+        },
+        {
+          companyId,
+          agentId: agent.id,
+          invocationSource: "on_demand",
+          status: "failed",
+          runtimeMode: "native",
+          issueId: unfinalizedResultTask.id,
+          finishedAt: new Date(),
+        },
+      ])
+      .returning();
+
+    await db.insert(nativeRunFinalizations).values([
+      {
+        companyId,
+        issueId: failedFinalizeTask.id,
+        runId: failedFinalizeRun.id,
+        phase: "committed",
+      },
+      {
+        companyId,
+        issueId: unfinalizedResultTask.id,
+        runId: unfinalizedResultRun.id,
+        phase: "terminal_failure",
+        resultId: "00000000-0000-4000-8000-000000000001",
+      },
+    ]);
+
+    await db.insert(workspaceOperations).values({
+      companyId,
+      heartbeatRunId: failedFinalizeRun.id,
+      phase: "workspace_finalize",
+      command: "workspace_finalize",
+      status: "failed",
+    });
+
+    const app = createApp();
+    const attachRes = await request(app)
+      .post(`/api/projects/${project.id}/context/links`)
+      .send({
+        chatIssueIds: [normalTask.id, failedFinalizeTask.id, unfinalizedResultTask.id],
+      });
+    expect(attachRes.status).toBe(200);
+
+    const afterRows = await db
+      .select({
+        id: issues.id,
+        projectId: issues.projectId,
+        projectWorkspaceId: issues.projectWorkspaceId,
+        workspaceBindingRevision: issues.workspaceBindingRevision,
+      })
+      .from(issues)
+      .where(
+        sql`${issues.id} = ANY(${sql.param([normalTask.id, failedFinalizeTask.id, unfinalizedResultTask.id])}::uuid[])`,
+      );
+    const byId = new Map(afterRows.map((row) => [row.id, row]));
+
+    // Normal task receives the project's default workspace binding.
+    expect(byId.get(normalTask.id)).toEqual({
+      id: normalTask.id,
+      projectId: project.id,
+      projectWorkspaceId: defaultWorkspace.id,
+      workspaceBindingRevision: 1,
+    });
+    // Both recovery-held tasks move to the project but preserve their workspace binding untouched.
+    expect(byId.get(failedFinalizeTask.id)).toEqual({
+      id: failedFinalizeTask.id,
+      projectId: project.id,
+      projectWorkspaceId: null,
+      workspaceBindingRevision: 0,
+    });
+    expect(byId.get(unfinalizedResultTask.id)).toEqual({
+      id: unfinalizedResultTask.id,
+      projectId: project.id,
+      projectWorkspaceId: null,
+      workspaceBindingRevision: 0,
+    });
   });
 });

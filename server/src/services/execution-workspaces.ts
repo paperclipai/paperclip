@@ -38,6 +38,7 @@ import { PendingTaskWorkspaceRecoveryHoldError } from "./execution-workspace-pol
 import {
   hasPendingTaskWorkspaceRecovery,
   inspectPendingTaskWorkspaceSelectionHold,
+  listIssuesWithPendingTaskWorkspaceRecovery,
 } from "./pending-task-workspace-recovery.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "./workspace-host-provision.js";
@@ -1970,7 +1971,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         .filter((id): id is string => Boolean(id)),
     )];
 
-    const [activeRunRows, finalizationRows, defaultSourceRow, assigneeAgentRows] = await Promise.all([
+    const [activeRunRows, recoveryHeldIssueIds, defaultSourceRow, assigneeAgentRows] = await Promise.all([
       tx
         .select({
           id: heartbeatRuns.id,
@@ -1991,28 +1992,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             ),
           ),
         ),
-      tx
-        .select({
-          issueId: nativeRunFinalizations.issueId,
-          runId: nativeRunFinalizations.runId,
-          leaseOwner: nativeRunFinalizations.leaseOwner,
-          phase: nativeRunFinalizations.phase,
-          runStatus: heartbeatRuns.status,
-        })
-        .from(nativeRunFinalizations)
-        .innerJoin(
-          heartbeatRuns,
-          and(
-            eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
-            eq(heartbeatRuns.id, nativeRunFinalizations.runId),
-          ),
-        )
-        .where(
-          and(
-            eq(nativeRunFinalizations.companyId, input.companyId),
-            inUuidArray(nativeRunFinalizations.issueId, staleIssueIds),
-          ),
-        ),
+      listIssuesWithPendingTaskWorkspaceRecovery(tx, {
+        companyId: input.companyId,
+        issueIds: staleIssueIds,
+      }),
       nextDefaultWorkspaceId && input.isolatedWorkspacesEnabled
         ? tx
             .select({ repoUrl: projectWorkspaces.repoUrl })
@@ -2043,7 +2026,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         : Promise.resolve([] as Array<{ id: string; adapterConfig: unknown; permissions: unknown }>),
     ]);
 
-    const heldIssueIds = new Set<string>();
+    const heldIssueIds = new Set<string>(recoveryHeldIssueIds);
     const activeRunIdSet = new Set(activeRunRows.map((row) => row.id));
     for (const row of activeRunRows) {
       if (row.issueId) heldIssueIds.add(row.issueId);
@@ -2053,66 +2036,6 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     for (const task of staleTasks) {
       if (task.executionRunId && activeRunIdSet.has(task.executionRunId)) {
         heldIssueIds.add(task.id);
-      }
-    }
-    const finalizationRunIdsToCheck: string[] = [];
-    const issueIdByFinalizationRunId = new Map<string, string>();
-    for (const row of finalizationRows) {
-      if (
-        row.leaseOwner ||
-        !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(row.runStatus) ||
-        !["committed", "terminal_failure"].includes(row.phase)
-      ) {
-        heldIssueIds.add(row.issueId);
-      } else {
-        finalizationRunIdsToCheck.push(row.runId);
-        issueIdByFinalizationRunId.set(row.runId, row.issueId);
-      }
-    }
-    if (finalizationRunIdsToCheck.length > 0) {
-      const [pendingLeases, activeOps] = await Promise.all([
-        tx
-          .select({ heartbeatRunId: environmentLeases.heartbeatRunId })
-          .from(environmentLeases)
-          .where(
-            and(
-              eq(environmentLeases.companyId, input.companyId),
-              inUuidArray(environmentLeases.heartbeatRunId, finalizationRunIdsToCheck),
-              or(
-                and(
-                  isNull(environmentLeases.releasedAt),
-                  sql`not coalesce(${environmentLeases.status} = 'retained'
-                    and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
-                    and ${environmentLeases.cleanupStatus} = 'success', false)`,
-                ),
-                eq(environmentLeases.status, "pending_cleanup"),
-                eq(environmentLeases.cleanupStatus, "failed"),
-                sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`,
-              ),
-            ),
-          ),
-        tx
-          .select({ heartbeatRunId: workspaceOperations.heartbeatRunId })
-          .from(workspaceOperations)
-          .where(
-            and(
-              eq(workspaceOperations.companyId, input.companyId),
-              inUuidArray(workspaceOperations.heartbeatRunId, finalizationRunIdsToCheck),
-              eq(workspaceOperations.status, "running"),
-            ),
-          ),
-      ]);
-      for (const lease of pendingLeases) {
-        if (lease.heartbeatRunId) {
-          const heldId = issueIdByFinalizationRunId.get(lease.heartbeatRunId);
-          if (heldId) heldIssueIds.add(heldId);
-        }
-      }
-      for (const op of activeOps) {
-        if (op.heartbeatRunId) {
-          const heldId = issueIdByFinalizationRunId.get(op.heartbeatRunId);
-          if (heldId) heldIssueIds.add(heldId);
-        }
       }
     }
 
