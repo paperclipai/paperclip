@@ -179,6 +179,70 @@ describe("resolveResponsibleUserIdForActivity", () => {
   });
 });
 
+describe("persistActivity lock-contention retry", () => {
+  it("waits only while holding no parent lock and waits next for a busy NOWAIT parent", async () => {
+    const calls: string[] = [];
+    const lockError = (code: string) => Object.assign(new Error("Failed query"), { cause: { code } });
+    const tableName = (table: unknown) =>
+      table === heartbeatRuns ? "run" : table === agents ? "agent" : table === companies ? "company" : "other";
+    let agentBusy = true;
+    const tx = {
+      select: () => ({ from: (table: unknown) => ({ where: () => ({
+        for: async (strength: string, options?: { noWait?: boolean }) => {
+          calls.push(`${tableName(table)}:${strength}${options?.noWait ? ":nowait" : ""}`);
+          if (tableName(table) === "agent" && options?.noWait && agentBusy) {
+            agentBusy = false;
+            throw lockError("55P03");
+          }
+          return [{ id: "parent" }];
+        },
+      }) }) }),
+      insert: () => ({ values: () => ({ returning: async () => {
+        calls.push("insert");
+        return [{ id: "activity-1" }];
+      } }) }),
+    };
+    const db = {
+      insert: () => ({ values: () => ({ returning: async () => {
+        calls.push("plain insert");
+        throw lockError("40P01");
+      } }) }),
+      transaction: async (work: (client: typeof tx) => Promise<unknown>) => work(tx),
+    } as unknown as Db;
+
+    const { activity } = await persistActivity(db, activityInput({
+      actorType: "user", actorId: "user-1", agentId, runId,
+      action: "agent.updated", entityType: "agent", entityId: agentId,
+    }));
+
+    expect(activity).toEqual({ id: "activity-1" });
+    expect(calls).toEqual([
+      "plain insert",
+      "run:key share",
+      "agent:key share:nowait",
+      "agent:key share",
+      "run:key share:nowait",
+      "company:key share:nowait",
+      "insert",
+    ]);
+  });
+
+  it("does not retry an error that is not lock contention", async () => {
+    const insert = vi.fn(async () => {
+      throw Object.assign(new Error("Failed query"), { cause: { code: "23503" } });
+    });
+    const transaction = vi.fn();
+    const db = { insert: () => ({ values: () => ({ returning: insert }) }), transaction } as unknown as Db;
+
+    await expect(persistActivity(db, activityInput({
+      actorType: "user", actorId: "user-1", agentId, runId,
+      action: "agent.updated", entityType: "agent", entityId: agentId,
+    }))).rejects.toThrow("Failed query");
+    expect(insert).toHaveBeenCalledTimes(1);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+});
+
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -614,6 +678,93 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
     expect(rows).toEqual([{ id: saved!.id, runId }]);
     expect(publications).toHaveLength(1);
   }, 30_000);
+
+  // PAPERCLIP-BACKEND-D1 (agent.updated) and -D4 (agent.hire_created): one
+  // agent run sent a burst of parallel runner API mutations. Each mutation's
+  // runner authorization locks the run row and then the actor agent row
+  // FOR UPDATE, so every retry of the route's activity insert met a new
+  // competitor in the same order and lost all of its attempts. The batch case
+  // checks that an owned multi-row write collects every row's parents.
+  it.each([
+    { label: "issue activity in its own transaction", shape: "issue" as const },
+    { label: "agent.updated activity as one autocommit insert", shape: "agent.updated" as const },
+    { label: "agent.hire_created activity as one autocommit insert", shape: "agent.hire_created" as const },
+    { label: "batch whose rows have different agent and run parents", shape: "batch" as const },
+  ])("keeps self-owned $label from losing every retry to repeated run-then-agent lockers", async ({ shape }) => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const targetAgentId = randomUUID(), targetRunId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Burst", issuePrefix: `R${companyId.slice(0, 6)}` });
+    await db.insert(agents).values([
+      { id: agentId, companyId, name: "Hirer", adapterType: "process", status: "running", permissions: {} },
+      { id: targetAgentId, companyId, name: "Report", adapterType: "process", status: "idle", permissions: {} },
+    ]);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Hiring", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, status: "running",
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} },
+      { id: targetRunId, companyId, agentId: targetAgentId, status: "running",
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} },
+    ]);
+
+    let writeSettled = false;
+    let firstRunLocked!: () => void;
+    const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
+    // Each competitor holds the run row, waits until the activity writer is
+    // blocked on a row lock, and then asks for the agent row. Its longer
+    // deadlock_timeout makes the activity write the loser of any cycle.
+    const competeOnce = (first: boolean) => db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      if (first) firstRunLocked();
+      await vi.waitFor(async () => {
+        if (writeSettled) return;
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and pid <> ${self!.pid}`);
+        expect(waiting?.count).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 10 });
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+    });
+    const competitors = (async () => {
+      for (let round = 0; round < 8 && !writeSettled; round += 1) await competeOnce(round === 0);
+    })();
+    await runLock;
+
+    const entityId = shape === "issue" ? issueId : targetAgentId;
+    const agentUpdated = activityInput({ companyId, actorId: agentId, agentId, runId, action: "agent.updated",
+      entityType: "agent", entityId, details: { changedTopLevelKeys: ["reportsTo"] } });
+    const hireCreated = activityInput({ companyId, actorId: agentId, agentId, runId, action: "agent.hire_created",
+      entityType: "agent", entityId, details: { name: "Report", requiresApproval: false, approvalId: null } });
+    const inputs = shape === "issue"
+      ? [activityInput({ companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId,
+        details: { commentId: "comment-1" } })]
+      : shape === "agent.updated"
+        ? [agentUpdated]
+        : shape === "agent.hire_created"
+          ? [hireCreated]
+          : [hireCreated, { ...agentUpdated, actorId: targetAgentId, agentId: targetAgentId, runId: targetRunId }];
+    const publications: ActivityPublication[] = [];
+    const write = inputs.length === 1
+      ? logActivity(db, inputs[0]!, publications).then(saved => (saved ? [saved] : []))
+      : logActivitiesBatch(db, inputs, publications);
+    const settled = write.then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
+    const [competition] = await Promise.allSettled([competitors, settled]);
+
+    expect(competition.status).toBe("fulfilled");
+    expect(await settled).toBeNull();
+    const saved = await write;
+    const rows = await db.select({ id: activityLog.id, action: activityLog.action, runId: activityLog.runId })
+      .from(activityLog).where(eq(activityLog.entityId, entityId));
+    type RunKeyed = { runId?: string | null };
+    const byRun = (a: RunKeyed, b: RunKeyed) => (a.runId ?? "").localeCompare(b.runId ?? "");
+    expect(rows.map(({ action, runId }) => ({ action, runId })).sort(byRun))
+      .toEqual(inputs.map(({ action, runId }) => ({ action, runId })).sort(byRun));
+    expect(rows.map(row => row.id).sort()).toEqual(saved.map(row => row!.id).sort());
+    // Publications are added once per row, and only after the write commits.
+    expect(publications.map(publication => publication.payload.action).sort())
+      .toEqual(inputs.map(input => input.action).sort());
+  }, 60_000);
 
   it("persists multi-row batches via logActivitiesBatch with redaction, attribution, and mcpEvents notifications", async () => {
     const companyId = randomUUID();

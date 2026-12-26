@@ -96,10 +96,10 @@ export function RecordRelationPicker({
   return (
     <div
       className={cn(
-        "flex min-h-6 items-center gap-1.5 px-1.5 py-0.5",
+        "flex min-h-7 items-center gap-1.5 rounded-md border border-transparent px-1.5 py-0.5",
         isTable
           ? cn(
-              "w-full rounded transition-colors",
+              "w-full transition-colors",
               wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
               !disabled && items.length === 0 && "hover:bg-muted/50",
             )
@@ -136,7 +136,7 @@ export function RecordRelationPicker({
                 e.stopPropagation();
                 onUnlink(column.key, item.id);
               }}
-              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/rel:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground"
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/rel:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 hover:bg-accent hover:text-foreground"
             >
               <X className="size-3" />
             </button>
@@ -159,7 +159,7 @@ export function RecordRelationPicker({
                   type="button"
                   aria-label={triggerAriaLabel}
                   className={cn(
-                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity group-hover:opacity-100 focus-visible:opacity-100",
+                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
                     open ? "opacity-100" : "opacity-0",
                   )}
                 >
@@ -183,7 +183,7 @@ export function RecordRelationPicker({
                   "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
                   isTable &&
                     cn(
-                      "transition-opacity group-hover:opacity-100 focus-visible:opacity-100",
+                      "transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
                       open ? "opacity-100" : "opacity-0",
                     ),
                 )}
@@ -192,7 +192,13 @@ export function RecordRelationPicker({
               </button>
             )}
           </PopoverTrigger>
-          <PopoverContent align="start" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
+          <PopoverContent
+            align="start"
+            className={cn(
+              "w-64 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-2 overflow-y-auto p-2",
+              ANALYTICS_WORK_CONTENT_CLASS,
+            )}
+          >
             <div className="relative">
               <Search
                 className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"
@@ -352,7 +358,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
   if (column.kind === "boolean") {
     const checked = rawValue === true;
     return (
-      <div className="flex min-h-6 items-center px-1">
+      <div className="flex min-h-7 items-center border border-transparent px-1.5">
         <Checkbox
           checked={checked}
           disabled={disabled}
@@ -375,14 +381,20 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             disabled={disabled}
             aria-label={`Edit ${column.name} for ${record.title}`}
             className={cn(
-              "inline-flex min-h-6 max-w-full items-center rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+              "inline-flex min-h-7 max-w-full items-center rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               showEmptyPlaceholder && "w-full",
             )}
           >
             {selectedOpt ? <RecordOptionBadge option={selectedOpt} /> : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className={cn("w-48 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
+        <PopoverContent
+          align="start"
+          className={cn(
+            "w-48 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-0.5 overflow-y-auto p-1",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           {!column.required && selectedOpt ? (
             <button
               type="button"
@@ -445,7 +457,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             disabled={disabled}
             aria-label={`Edit ${column.name} for ${record.title}`}
             className={cn(
-              "flex min-h-6 w-full items-center gap-1 rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+              "flex min-h-7 w-full items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
               wrapContent ? "flex-wrap" : "flex-nowrap overflow-hidden whitespace-nowrap",
             )}
           >
@@ -456,7 +468,13 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className={cn("w-52 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
+        <PopoverContent
+          align="start"
+          className={cn(
+            "w-52 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-0.5 overflow-y-auto p-1",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           {options.map((opt) => {
             const isSelected = selectedIds.has(opt.id);
             return (
@@ -616,6 +634,8 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     }
   };
 
+  const rightAlignNumber = column.kind === "number" && !alignNumbersStart;
+
   if (editing) {
     if (column.kind === "json" || column.config?.multiline) {
       return (
@@ -625,9 +645,9 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commitInlineText}
           onKeyDown={handleKeyDown}
-          rows={2}
+          rows={1}
           autoFocus
-          className={cn("min-h-14 py-1 text-base md:text-xs", column.kind === "json" && "font-mono")}
+          className={cn("min-h-7 px-1.5 py-0.5 text-base md:text-xs", column.kind === "json" && "font-mono")}
         />
       );
     }
@@ -651,8 +671,9 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
         onKeyDown={handleKeyDown}
         autoFocus
         className={cn(
-          "h-7 px-2 py-0.5 text-base md:text-xs",
+          "h-7 px-1.5 py-0.5 text-base md:text-xs",
           (column.kind === "number" || column.kind === "date") && "font-mono",
+          rightAlignNumber && "text-right",
         )}
       />
     );
@@ -662,7 +683,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     const href = typeof rawValue === "string" ? safeExternalHref(rawValue) : null;
     if (href) {
       return (
-        <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
+        <div className="group/cell flex h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
           <a
             href={href}
             target="_blank"
@@ -679,7 +700,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               size="icon-xs"
               aria-label={`Edit ${column.name} for ${record.title}`}
               onClick={() => setEditing(true)}
-              className="shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+              className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
             >
               <Pencil className="size-3" />
             </Button>
@@ -691,7 +712,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
 
   if (column.kind === "email" && typeof rawValue === "string" && rawValue.trim()) {
     return (
-      <div className="group/cell flex min-h-6 items-center gap-1 overflow-hidden px-1.5">
+      <div className="group/cell flex h-7 items-center gap-1 overflow-hidden rounded-md border border-transparent px-1.5 py-0.5">
         <a
           href={`mailto:${rawValue.trim()}`}
           className="inline-flex min-w-0 max-w-full items-center gap-1 truncate text-xs text-foreground underline decoration-border underline-offset-4"
@@ -706,7 +727,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             size="icon-xs"
             aria-label={`Edit ${column.name} for ${record.title}`}
             onClick={() => setEditing(true)}
-            className="shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+            className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
           >
             <Pencil className="size-3" />
           </Button>
@@ -765,8 +786,6 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
     );
   }
 
-  const rightAlignNumber = column.kind === "number" && !alignNumbersStart;
-
   return (
     <button
       type="button"
@@ -774,7 +793,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
       aria-label={`Edit ${column.name} for ${record.title}`}
       onClick={() => setEditing(true)}
       className={cn(
-        "flex min-h-6 w-full items-center overflow-hidden rounded px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
+        "flex min-h-7 w-full items-center overflow-hidden rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 disabled:opacity-50",
         rightAlignNumber && "justify-end text-right",
       )}
     >

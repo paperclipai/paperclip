@@ -27,7 +27,7 @@ importers:
     dependencies:
       '@boxd-sh/sdk':
         specifier: ^0.3.8
-        version: 0.3.9
+        version: 0.3.10
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -137,7 +137,7 @@ importers:
     dependencies:
       modal:
         specifier: ^0.12.0
-        version: 0.12.0
+        version: 0.12.1
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -153,7 +153,7 @@ importers:
     dependencies:
       novita-sandbox:
         specifier: ^2.1.5
-        version: 2.1.6
+        version: 2.1.7
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -167,8 +167,8 @@ importers:
 
 packages:
 
-  '@boxd-sh/sdk@0.3.9':
-    resolution: {integrity: sha512-8FkMQJ0fssG4kOqzWGB5Mr83UUFWOd/8Mn8aUrRk0/K79jg39xIk7vO0oWQtEs1fvcs1BRXLR0BTLVmRPJywPA==}
+  '@boxd-sh/sdk@0.3.10':
+    resolution: {integrity: sha512-MqezXaoyJ+tgapV36xWddUgqJDD+rMWH0kPuHx+fSucBbriHb6xzUz5krcaQ+kc/9GCktOKvCvW7U8qr/APqVw==}
     engines: {node: '>=20'}
 
   '@bufbuild/protobuf@2.17.0':
@@ -1089,8 +1089,8 @@ packages:
     resolution: {integrity: sha512-zTOCEYwiQDChj5DV/sUqccv3jhdZqbhymztwcrW2LncIG2fPPkb1ceK5rmr0bdtxzJCXoWzZ95shA+uaSH8cKw==}
     hasBin: true
 
-  cbor-x@1.6.9:
-    resolution: {integrity: sha512-TCT9XHLb4iPGQ99fpQjcTRncbus6cXHvSD/RY+bPrDACBCJKiQLmAM6r7/BgQcI5i+8h4gwp4vjfb6S6T8bPGw==}
+  cbor-x@1.6.12:
+    resolution: {integrity: sha512-Cxy3ZHf0gK3qbJE1Mc0PxRPACnzmMY4L11TNuytNV8BWvAYEZtJm+puQvgutIyTZ+Brh515yhdd96J+PFan2nQ==}
 
   chai@6.3.0:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
@@ -1346,8 +1346,8 @@ packages:
     resolution: {integrity: sha512-KZxYo1BUkWD2TVFLr0MQoM8vUUigWD3LlD83a/75BqC+4qE0Hb1Vo5v1FgcfaNXvfXzr+5EhQ6ing/CaBijTlw==}
     engines: {node: '>= 18'}
 
-  modal@0.12.0:
-    resolution: {integrity: sha512-J+7bhCqsBlLEpvTv6HRDTIqLjaRoErLIgjHLMpRyQeXSlqrSYBiCEoKk/KXzl2s7W9bxAI07QXQkYXL4PsQ6OQ==}
+  modal@0.12.1:
+    resolution: {integrity: sha512-8Ht2gmjhmehdT3kawFuLNze/58cgnhgtKXeInd2lsD94OWHcaZkYuj8ZEI1PnKosfyvxlBGBGYyRWPGRh5ZjAw==}
 
   ms@2.1.3:
     resolution: {integrity: sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==}
@@ -1367,8 +1367,8 @@ packages:
     resolution: {integrity: sha512-+P72GAjVAbTxjjwUmwjVrqrdZROD4nf8KgpBoDxqXXTiYZZt/ud60dE5yvCSr9lRO8e8yv6kgJIC0K0PfZFVQw==}
     hasBin: true
 
-  novita-sandbox@2.1.6:
-    resolution: {integrity: sha512-qQH2w7glCfUCZDNz3zccxEtgoY/tQfe7VvedBP+vimq8BwLJR8/scJZyPdZHkvhbyJSR2WgNurCRDFcQ2IHsvw==}
+  novita-sandbox@2.1.7:
+    resolution: {integrity: sha512-h2ChGR2d3oDO0dBYrDdViAD05NeHs10wi9ZfGw0x+3odcv+HUvvBgtf8V98od09XiHa861QUladzL2lTb9lu4w==}
     engines: {node: '>=20'}
 
   oauth4webapi@3.8.9:
@@ -1501,10 +1501,6 @@ packages:
 
   tar@8.1.10:
     resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
-    engines: {node: '>=22'}
-
-  tar@8.1.12:
-    resolution: {integrity: sha512-4XjYPYgLAbjmPxcXv/3CNUO3aNJ17yVhYGbGLlI7ZUnT9BU8Jy24Vs1+6IhLzx3DGPdTom1SNkuvvXblX4CH2w==}
     engines: {node: '>=22'}
 
   teex@1.0.1:
@@ -1725,7 +1721,7 @@ packages:
 
 snapshots:
 
-  '@boxd-sh/sdk@0.3.9':
+  '@boxd-sh/sdk@0.3.10':
     dependencies:
       '@bufbuild/protobuf': 2.17.0
       '@grpc/grpc-js': 1.14.7
@@ -2377,7 +2373,7 @@ snapshots:
       '@cbor-extract/cbor-extract-win32-x64': 2.2.3
     optional: true
 
-  cbor-x@1.6.9:
+  cbor-x@1.6.12:
     optionalDependencies:
       cbor-extract: 2.2.3
 
@@ -2441,7 +2437,7 @@ snapshots:
       chalk: 5.6.2
       glob: 14.0.9
       platform: 1.3.6
-      tar: 8.1.12
+      tar: 8.1.10
       undici: 8.14.1
 
   emoji-regex@8.0.0: {}
@@ -2634,10 +2630,10 @@ snapshots:
     dependencies:
       minipass: 7.1.3
 
-  modal@0.12.0:
+  modal@0.12.1:
     dependencies:
       '@grpc/grpc-js': 1.14.7
-      cbor-x: 1.6.9
+      cbor-x: 1.6.12
       long: 5.3.2
       nice-grpc: 2.2.0
       protobufjs: 7.6.6
@@ -2663,7 +2659,7 @@ snapshots:
       detect-libc: 2.1.2
     optional: true
 
-  novita-sandbox@2.1.6:
+  novita-sandbox@2.1.7:
     dependencies:
       '@bufbuild/protobuf': 2.17.0
       '@connectrpc/connect': 2.0.0-rc.3(@bufbuild/protobuf@2.17.0)
@@ -2882,8 +2878,6 @@ snapshots:
       yallist: 5.0.0
 
   tar@8.1.10: {}
-
-  tar@8.1.12: {}
 
   teex@1.0.1:
     dependencies:

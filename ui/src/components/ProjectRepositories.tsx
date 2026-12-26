@@ -57,7 +57,7 @@ export function ProjectRepositories({ project }: { project: Project }) {
       setGitGrantId("");
     },
   });
-  return <section aria-label="Repositories" className="flex min-w-0 flex-col gap-4 py-4">
+  return <section aria-label="Repositories" className="flex min-w-0 flex-col gap-3">
     <ProjectRepositoryInput companyId={project.companyId} selected={current} onChange={(repos) => { setDraft(repos); setGitGrantId(""); save.reset(); }}
       defaultId={shownDefaultId} onDefaultChange={(id) => { setDefaultDraft(id); save.reset(); }} onConnect={() => setConnecting(true)} disabled={save.isPending} />
     {dirty && needsBackgroundAccess && (authorizationView.kind === "loading" || authorizationView.kind === "reconnecting") && <QueryPlaceholder size="inline" label="Checking GitHub access" />}
@@ -65,11 +65,11 @@ export function ProjectRepositories({ project }: { project: Project }) {
     {dirty && needsGitConsent && <ProjectGitConnectionChoice companyId={project.companyId} value={gitGrantId} onChange={setGitGrantId} onConnect={() => setConnecting(true)}
       repositoryIds={current.filter(repo => repo.private).map(repo => repo.id)} disabled={save.isPending} />}
     {project.workspaces.filter((workspace) => workspace.repoUrl && !workspace.metadata?.githubRepositoryId).map((workspace) => <LegacyProjectRepository key={workspace.id} workspace={workspace} projectRef={project.urlKey} />)}
-    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
+    <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
       {save.status === "error" && <p role="alert" className="mr-auto text-sm text-destructive">{describeError(save.error).body}</p>}
       {save.isSuccess && <span role="status" className="mr-auto text-sm text-muted-foreground">Changes saved</span>}
-      {dirty && <Button type="button" variant="ghost" disabled={save.isPending} onClick={() => { setDraft(null); setDefaultDraft(null); save.reset(); }}>Discard changes</Button>}
-      <Button type="button" disabled={!dirty || save.isPending || (needsBackgroundAccess && !authorizationReady) || (needsGitConsent && !gitGrantId)} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save changes"}</Button>
+      {dirty && <Button type="button" variant="ghost" size="sm" disabled={save.isPending} onClick={() => { setDraft(null); setDefaultDraft(null); save.reset(); }}>Discard changes</Button>}
+      <Button type="button" size="sm" disabled={!dirty || save.isPending || (needsBackgroundAccess && !authorizationReady) || (needsGitConsent && !gitGrantId)} onClick={() => save.mutate()}>{save.isPending ? "Saving…" : "Save changes"}</Button>
     </div>
     <Dialog open={connecting} onOpenChange={setConnecting}><DialogContent showCloseButton={false} aria-describedby={undefined} className="max-h-(--sz-calc-18) overflow-y-auto sm:max-w-2xl">
       <DialogTitle className="sr-only">Connect GitHub</DialogTitle>

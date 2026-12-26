@@ -1,6 +1,7 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
+import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { budgetServiceInTransaction } from "../budgets.js";
 import { fitNativeTaskContext, nativeChildTaskContext, pageNativeTaskContextSnapshot, prepareNativeTaskContextSnapshot,
   NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES, type NativeTaskContextSnapshot } from "./native-task-context.js";
@@ -515,6 +516,7 @@ function hireAgentResult(value: unknown, provider: unknown) {
 type FullContextSnapshot = {
   snapshot: NativeTaskContextSnapshot;
   scopeIssueIds: string[];
+  scopeProjectId: string | null;
   children: Parameters<typeof recordChildTaskRead>[1]["children"];
   comments: Array<{ id: string; updatedAt: Date }>;
 };
@@ -1346,7 +1348,8 @@ export class PaperclipRunnerToolAuthority {
       }
       case "search_routine_templates":
       case "get_routine_template":
-      case "recommend_routine_template": {
+      case "recommend_routine_template":
+      case "create_routine_template": {
         // Hidden tools stay refused when called by name; also re-check the live instance flag.
         if (this.binding.installableRoutinesEnabled !== true) throw routineTemplateToolsDisabledError();
         if ((await instanceSettingsService(this.db).getExperimental()).enableInstallableRoutines !== true) {
@@ -1425,7 +1428,7 @@ export class PaperclipRunnerToolAuthority {
       case "get_task_context": {
         const cached = this.#fullContextSnapshot;
         if (cached && input.view === "full" && Number(input.offset) > 0 && input.contextDigest === cached.snapshot.contextDigest) {
-          await this.#authorizeContextSnapshot(context, cached.scopeIssueIds);
+          await this.#authorizeContextSnapshot(context, cached.scopeIssueIds, cached.scopeProjectId);
           return await this.#deliverFullContextPage(cached, input);
         }
         const channelActor = this.#channelActor(context);
@@ -1472,7 +1475,7 @@ export class PaperclipRunnerToolAuthority {
         const [
           { childTasks, visibleChildTasks, accessiblePaths, inaccessibleIds },
           taskQuestionContext, completionContinuation, acceptedPlan, sourcePlanApproval, childReviewOutcomesForContext,
-          assignedReview, fullContinuation,
+          assignedReview, fullContinuation, projectContext,
         ] = await Promise.all([
           childList,
           readTaskQuestionContext(this.db, { ...this.binding, conversationMode: isConversation(context.issue) }),
@@ -1496,6 +1499,13 @@ export class PaperclipRunnerToolAuthority {
           // view returns the envelope subject to current child-review access.
           input.view === "full" ? (async () => authorizedRunExecutionContinuation(this.db, this.#contextAccess(context),
             await this.#runExecutionContinuationSnapshot(), this.binding.issueId))() : Promise.resolve({}),
+          context.issue.projectId
+            ? loadAuthorizedTaskProjectContext(this.db, {
+                companyId: this.binding.companyId,
+                projectId: context.issue.projectId,
+                actor: this.#contextAccess(context).actor,
+              })
+            : Promise.resolve([]),
         ]);
         const channelVisibleChildren = visibleChildTasks.filter(
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
@@ -1509,6 +1519,7 @@ export class PaperclipRunnerToolAuthority {
           actor: redactedActor(context.actor),
           taskQuestionContext,
           activeTask,
+          projectContext,
           completionContinuation,
           childTasks: input.view === "full" ? redactedChildren : children.tasks,
           childTasksTruncated: (input.view !== "full" && children.truncated) || childTasks.length > 100,
@@ -2978,9 +2989,24 @@ export class PaperclipRunnerToolAuthority {
       channelActor: this.#channelActor(context), requireReadDecision: this.binding.museRuntime };
   }
 
-  async #authorizeContextSnapshot(context: ContextAccessSource, scopeIssueIds: string[]) {
-    const permitted = await readableNativeTaskContextIssueIds(this.db, this.#contextAccess(context), scopeIssueIds);
-    if (scopeIssueIds.some(id => !permitted.has(id))) {
+  async #authorizeContextSnapshot(
+    context: ContextAccessSource,
+    scopeIssueIds: string[],
+    scopeProjectId: string | null = null,
+  ) {
+    const contextAccess = this.#contextAccess(context);
+    const [permitted, projectDecisions] = await Promise.all([
+      readableNativeTaskContextIssueIds(this.db, contextAccess, scopeIssueIds),
+      scopeProjectId
+        ? authorizationService(this.db).decideReads(contextAccess.actor, [
+            { type: "project", companyId: this.binding.companyId, projectId: scopeProjectId },
+          ])
+        : Promise.resolve(null),
+    ]);
+    if (
+      scopeIssueIds.some((id) => !permitted.has(id)) ||
+      (projectDecisions && !projectDecisions[0]?.allowed)
+    ) {
       this.#fullContextSnapshot = null;
       throw forbidden("Task context snapshot is no longer accessible. Start a new full context read.");
     }
@@ -3009,10 +3035,23 @@ export class PaperclipRunnerToolAuthority {
     // task overview. Their details need the same per-page access checks.
     const reviewedChildIds = [...reviewOutcomeIssueIds(taskContext.childReviewOutcomes),
       ...continuationReviewIssueIds(taskContext.executionContinuation)];
-    const cached = { snapshot, comments,
+    const projectContextItems = Array.isArray(taskContext.projectContext)
+      ? (taskContext.projectContext as Array<{ issueId?: unknown }>)
+      : [];
+    const projectContextIssueIds = projectContextItems
+      .map((item) => item?.issueId)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+    const activeProjectId = (taskContext.activeTask as { projectId?: unknown } | undefined)?.projectId;
+    const scopeProjectId =
+      projectContextItems.length > 0 && typeof activeProjectId === "string" && activeProjectId.length > 0
+        ? activeProjectId
+        : null;
+    const cached: FullContextSnapshot = { snapshot, comments,
       children: children.map(({ id, parentId, status, updatedAt, lastStatusDecisionId }) =>
         ({ id, parentId, status, updatedAt, lastStatusDecisionId })),
+      scopeProjectId,
       scopeIssueIds: [...new Set([this.binding.issueId, ...children.map(child => child.id), ...reviewedChildIds,
+        ...projectContextIssueIds,
         ...(typeof sourceIssueId === "string" ? [sourceIssueId] : [])])] };
     this.#fullContextSnapshot = cached;
     return await this.#deliverFullContextPage(cached, input);

@@ -505,6 +505,9 @@ export function AgentSkillsTab({ agent, companyId }: { agent: Agent; companyId?:
             ? agent.adapterConfig.foundryPortalUrl
             : null
         }
+        foundryProtocol={
+          agent.adapterConfig?.foundryProtocol === "a2a" ? "a2a" : "responses"
+        }
       />
     );
   }

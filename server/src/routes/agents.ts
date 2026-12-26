@@ -3800,7 +3800,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         let environment = requestedEnvironment;
         const managedOnly = await managedSandboxFloorActive(instanceSettings);
         if (managedOnly && (!environment || environment.driver === "local")) {
-          environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
+          environment = typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+            ? await environmentsSvc.findManagedExecutionEnvironment(companyId)
+            : await environmentsSvc.findManagedSandboxEnvironment(companyId);
         }
         const managedController = environment?.driver === "sandbox" || (environment?.driver === "plugin"
           && (await pluginEnvironmentRunnerTaskDriver(db, environment, options.pluginWorkerManager))?.supportedAdapters?.includes("openai_dot"));

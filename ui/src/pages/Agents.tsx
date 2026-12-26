@@ -16,9 +16,8 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
-import { AgentStatusBadge, AgentStatusCapsule } from "../components/StatusBadge";
+import { AgentStatusBadge } from "../components/StatusBadge";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
-import { EntityRow } from "../components/EntityRow";
 import { BuiltInLifecycleChip } from "../components/BuiltInAgentBadges";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -31,7 +30,7 @@ import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Tooltip as TooltipPrimitive } from "radix-ui";
 import { AlertTriangle, Bot, MessagesSquare } from "lucide-react";
-import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, isProviderApiPlacementAgent, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
 import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { agentDisplayAdapterType, getAdapterLabel } from "../adapters/adapter-display-registry";
@@ -76,6 +75,18 @@ const unavailableEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "—",
   detail: "Environment unavailable",
   title: "Environment unavailable",
+};
+
+const microsoftFoundryEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Microsoft Foundry",
+  detail: "Provider-hosted",
+  title: "Microsoft Foundry - Provider-hosted",
+};
+
+const cursorCloudEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Cursor Cloud",
+  detail: "Provider-hosted",
+  title: "Cursor Cloud - Provider-hosted",
 };
 
 // Agents in these states never appear in the agents list — `terminated` is
@@ -136,7 +147,7 @@ function describeEnvironment(
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
   const detail = isPlatformManagedEnvironment(environment)
-    ? "Managed by Paperclip"
+    ? ""
     : environment.driver === "sandbox"
       ? `${getSandboxProviderLabel(environment, capabilities)} sandbox provider`
       : environment.driver === "local"
@@ -146,7 +157,7 @@ function describeEnvironment(
   return {
     label: environment.name,
     detail,
-    title: `${environment.name} - ${detail}`,
+    title: detail ? `${environment.name} - ${detail}` : environment.name,
   };
 }
 
@@ -158,13 +169,18 @@ function describeMissingEnvironment(environmentId: string): EnvironmentDescripto
   };
 }
 
-function resolveAgentEnvironment(
+export function resolveAgentEnvironment(
   agent: Agent,
   environmentsById: Map<string, Environment>,
   instanceDefaultEnvironmentId: string | null,
   instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus,
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
+  if (isProviderApiPlacementAgent(agent)) {
+    return agent.adapterConfig?.provider === "azure_foundry"
+      ? microsoftFoundryEnvironmentDescriptor
+      : cursorCloudEnvironmentDescriptor;
+  }
   if (agent.defaultEnvironmentId) {
     const environment = environmentsById.get(agent.defaultEnvironmentId);
     return environment
@@ -355,7 +371,6 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   }
 
   const environmentDataLoading = environments === undefined;
-  const showEnvironmentColumn = (environments?.length ?? 0) > 1;
   const resolveRenderedEnvironment = (agentId: string) => (
     environmentDataLoading
       ? loadingEnvironmentDescriptor
@@ -391,47 +406,67 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
     ) : null;
     return (
       <div key={agent.id} className="agent-pin-row agent-roster-pin-row group/agent-pin relative">
-      <EntityRow
-        title={agent.name}
-        titleAccessory={<PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} />}
-        titleClassName="agent-pin-text flex-1"
-        titleTextClassName="truncate"
-        subtitleClassName="truncate"
-        subtitle={`${roleLabels[agent.role] ?? agent.role}${agent.title ? ` - ${agent.title}` : ""}`}
-        to={agentUrl(agent)}
-        className="agent-roster-identity group py-3 group-hover/agent-pin:bg-accent/50 group-focus-within/agent-pin:bg-accent/50"
-        leading={hasInvalidOrgChain ? (
-          <AlertTriangle className={uiStyle("h-3.5 w-3.5 text-amber-500", "h-3.5 w-3.5 text-warning")} aria-label="Invalid reporting chain" />
-        ) : (
-          <AgentAvatar agent={agent} size={32} />
-        )}
-        secondaryRowClassName={cn("pl-11", !builtInCluster && !showEnvironmentColumn && !agent.lastHeartbeatAt && "sm:hidden")}
-        secondaryRow={(agent.status === "paused" || builtInCluster || showEnvironmentColumn || agent.lastHeartbeatAt) && (
-          <div className="flex flex-wrap items-center gap-2">
-            {builtInCluster}
-            {showEnvironmentColumn && <span className="text-xs text-muted-foreground" title={resolveRenderedEnvironment(agent.id).title}>
-              {resolveRenderedEnvironment(agent.id).label} · {resolveRenderedEnvironment(agent.id).detail}
-            </span>}
-            {agent.lastHeartbeatAt && <span className="text-xs text-muted-foreground" title="Last heartbeat">{relativeTime(agent.lastHeartbeatAt)}</span>}
-          </div>
-        )}
-      />
-      <AgentChatPin agent={agent} pins={agentChatPins} />
+        <Link
+          to={agentUrl(agent)}
+          className="agent-roster-identity group flex min-w-0 items-center gap-3 py-2.5 text-left no-underline text-inherit focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          {hasInvalidOrgChain ? (
+            <span className="flex size-10 shrink-0 items-center justify-center">
+              <AlertTriangle className={uiStyle("h-4 w-4 text-amber-500", "h-4 w-4 text-warning")} aria-label="Invalid reporting chain" />
+            </span>
+          ) : (
+            <AgentAvatar agent={agent} size={40} />
+          )}
+          <span className="agent-pin-text relative flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate text-sm font-medium text-foreground">{agent.name}</span>
+              <PrimaryAgentIndicator agentId={agent.id} companyId={agent.companyId} />
+            </span>
+            <span className="truncate text-xs text-muted-foreground">
+              {agent.title || (roleLabels[agent.role] ?? agent.role)}
+            </span>
+            {builtInCluster && (
+              <span className="mt-1 flex flex-wrap items-center gap-2">
+                {builtInCluster}
+              </span>
+            )}
+          </span>
+        </Link>
+        <AgentChatPin agent={agent} pins={agentChatPins} />
       </div>
     );
   };
 
-  const renderAgentStatus = (agent: Agent) => (
-    <div className="flex items-center gap-3">
-      {liveRunByAgent.has(agent.id) && (
-        <LiveRunIndicator
-          agentRef={agentRouteRef(agent)}
-          runId={liveRunByAgent.get(agent.id)!.runId}
-          liveCount={liveRunByAgent.get(agent.id)!.liveCount}
-        />
-      )}
-      <AgentStatusBadge status={agent.status} />
-    </div>
+  const renderAgentStatus = (agent: Agent) => {
+    const liveRun = liveRunByAgent.get(agent.id);
+    const showStatusBadge = !liveRun || agent.status !== "running";
+    return (
+      <div className="flex items-center gap-3">
+        {liveRun && (
+          <LiveRunIndicator
+            agentRef={agentRouteRef(agent)}
+            runId={liveRun.runId}
+            liveCount={liveRun.liveCount}
+          />
+        )}
+        {showStatusBadge && <AgentStatusBadge status={agent.status} />}
+      </div>
+    );
+  };
+
+  const renderAgentEnvironment = (agent: Agent) => {
+    const env = resolveRenderedEnvironment(agent.id);
+    return (
+      <span title={env.title}>
+        {env.label === "—" ? env.detail : env.label}
+      </span>
+    );
+  };
+
+  const renderAgentLastRun = (agent: Agent) => (
+    <span title={agent.lastHeartbeatAt ? new Date(agent.lastHeartbeatAt).toLocaleString() : undefined}>
+      {agent.lastHeartbeatAt ? relativeTime(agent.lastHeartbeatAt) : "—"}
+    </span>
   );
 
   return (
@@ -461,6 +496,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
         <AgentBulkRoster key={selectedCompanyId} companyId={selectedCompanyId}
           agents={eligibleAgents}
           visibleAgents={filtered} renderAgent={renderAgentRow} renderStatus={renderAgentStatus}
+          renderEnvironment={renderAgentEnvironment} renderLastRun={renderAgentLastRun}
           renderChat={agentChat.enabled ? agent => (
             // Use Radix's standard hover delay, isolated from the app's instant provider.
             <TooltipPrimitive.Provider skipDelayDuration={0}>
@@ -682,9 +718,11 @@ function AgentMetaColumns({
           <div className="truncate text-xs text-muted-foreground" title={environment.title}>
             {environment.label}
           </div>
-          <div className="truncate text-(length:--text-micro) text-muted-foreground/70">
-            {environment.detail}
-          </div>
+          {environment.detail && (
+            <div className="truncate text-(length:--text-micro) text-muted-foreground/70">
+              {environment.detail}
+            </div>
+          )}
         </div>
       )}
       <span className="w-24 whitespace-nowrap text-right text-xs text-muted-foreground">

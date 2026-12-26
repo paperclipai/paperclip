@@ -73,6 +73,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
+import { runBeforeUndo, transcriptBeforeUndo } from "@/lib/undo-message";
 import { commentsToTaskChatItems, groupFastReplies, replyCopyText } from "@/components/task-chat/task-chat-adapter";
 import {
   taskChatStatusRelevance,
@@ -500,6 +501,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   onRetryInitialHistory?: () => void;
   onOpenSkill?: (skillId: string, name: string) => void;
   onDismissInteraction?: (interaction: IssueThreadInteraction) => Promise<void>;
+  /** When false (e.g. rendered inside a right-panel task), skip global page-paint telemetry. */
+  reportPagePaint?: boolean;
 };
 
 type PendingComposerInput =
@@ -728,6 +731,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     preferImmediateReveal = false,
     initialHistoryError = false,
     onRetryInitialHistory,
+    reportPagePaint = true,
     comments,
     interactions: storedInteractions,
     documents = EMPTY_DOCUMENTS,
@@ -752,7 +756,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     composerDisabledReason,
     emptyMessage = "No messages yet.",
     companyId,
-    linkedRuns,
+    linkedRuns: savedLinkedRuns,
     liveRuns,
     activeRun,
     onAttachImage,
@@ -816,6 +820,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const interactions = useMemo(() => storedInteractions?.filter(
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
+  const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
@@ -1418,8 +1423,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         && entry.family === "verification" && entry.payload.status === "not_run"
         && isOverviewVerificationPlaceholder(entry.payload))));
     }
+    for (const run of linkedRuns ?? []) {
+      const entries = run.undoneFrom ? next.get(run.runId) : undefined;
+      if (entries) next.set(run.runId, transcriptBeforeUndo(entries, run.undoneFrom));
+    }
     return next;
   }, [
+    linkedRuns,
     overviewRunId,
     cachedSettledTranscripts,
     logTranscriptByRun,
@@ -3817,8 +3827,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const savedHistoryPending = initialHistoryPending || planLoading || deferredCardChunkPending;
   const historyPending = savedHistoryPending || transcriptHistoryPending;
   useEffect(() => {
+    if (!reportPagePaint) return;
     recordIssueDetailReadiness({ plan: !planLoading, transcripts: !transcriptHistoryPending, history: !historyPending });
-  }, [issueId, planLoading, transcriptHistoryPending, historyPending]);
+  }, [reportPagePaint, issueId, planLoading, transcriptHistoryPending, historyPending]);
   const historyError =
     initialHistoryError ||
     planError ||
@@ -3921,7 +3932,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     frame = requestAnimationFrame(revealWhenSettled);
     return () => cancelAnimationFrame(frame);
   }, [historyPending, historyRevealed, historyKey]);
-  useScheduleIssueDetailContentPaint(Boolean(historyRevealed && issueId));
+  useScheduleIssueDetailContentPaint(Boolean(reportPagePaint && historyRevealed && issueId));
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();
@@ -4351,7 +4362,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onPendingAssigneeChange={setPendingComposerAssignee}
                           issueStatus={issueStatus}
                           mobile={isMobile}
-                          compactWhenEmpty={!conversationMode && streamlinedUiEnabled}
+                          compactWhenEmpty={streamlinedUiEnabled}
                           draftKey={draftKey}
                           queuedEdit={queuedEdit}
                           onSaveQueuedEdit={saveQueuedEdit}

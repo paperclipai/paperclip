@@ -14,6 +14,8 @@ const OWNERS: Record<keyof typeof DEVICE_STORAGE_KEYS, string[]> = {
   chunkLoadReloadAttempts: ["lib/chunk-load-recovery.ts"],
   sharedPollPrefix: ["lib/cross-tab-poll.ts"],
   legacyUi: ["lib/ui-refresh.ts"],
+  experimentalDecChatLayout: ["lib/experimental-dec-chat-layout.ts"],
+  experimentalMinichat: ["lib/experimental-minichat.ts"],
   theme: ["context/ThemeContext.tsx"],
   analyticsConsent: ["lib/analytics/product-analytics.ts"],
   localOperatorToken: ["lib/local-operator.ts"],

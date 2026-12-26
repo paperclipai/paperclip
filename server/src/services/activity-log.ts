@@ -2,7 +2,7 @@ import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
-import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { isTransientLockContention } from "./transient-lock-contention.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
@@ -12,7 +12,7 @@ import type { Db } from "@paperclipai/db";
 
 /** Activity persistence needs query/transaction capability, not a pool client. */
 type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
-import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -340,22 +340,97 @@ function buildActivityLogRow(
 }
 
 // An activity insert takes foreign-key share locks on the referenced company,
-// agent and run rows. A concurrent writer that holds one of those rows and then
-// asks for another that this insert already share-locked makes Postgres abort
-// one side with a deadlock (40P01). When this module owns the write, the
-// rollback leaves nothing behind, so the write can safely run again. A
-// caller-owned transaction is aborted as a whole, so only its owner can retry.
+// agent and run rows, in that order. A concurrent writer that holds one of
+// those rows FOR UPDATE and then asks for another that this insert already
+// share-locked makes Postgres abort one side with a deadlock (40P01). Runner
+// authorization does exactly that: it locks the run row and then the actor
+// agent row FOR UPDATE before every runner API mutation, so a burst of
+// parallel mutations from one run can re-form the cycle on each plain retry.
+//
+// When this module owns the write, the rollback leaves nothing behind, so the
+// write can run again. The first attempt stays a single statement. A retry
+// first waits for one parent row while holding no lock, and then takes the
+// other parent locks with NOWAIT. A transaction that waits while holding no
+// row lock cannot be part of a lock cycle, and a NOWAIT lock never waits, so
+// the retried write never becomes a deadlock victim. When a NOWAIT lock is
+// busy, the next attempt waits for that row first. A caller-owned transaction
+// is aborted as a whole, so only its owner can retry.
+type ActivityParent = { kind: "run" | "agent" | "company"; id: string };
+
+const PARENT_LOCKED_ACTIVITY_ATTEMPTS = 8;
+
+function activityParents(rows: ReadonlyArray<Pick<LogActivityInput, "companyId" | "agentId" | "runId">>): ActivityParent[] {
+  const ids = (values: Array<string | null | undefined>) =>
+    [...new Set(values.filter((value): value is string => Boolean(value)))].sort();
+  return [
+    ...ids(rows.map(row => row.runId)).map(id => ({ kind: "run" as const, id })),
+    ...ids(rows.map(row => row.agentId)).map(id => ({ kind: "agent" as const, id })),
+    ...ids(rows.map(row => row.companyId)).map(id => ({ kind: "company" as const, id })),
+  ];
+}
+
+async function lockActivityParent(tx: Db, parent: ActivityParent, noWait: boolean) {
+  const options = noWait ? { noWait: true as const } : undefined;
+  if (parent.kind === "run") {
+    await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, parent.id)).for("key share", options);
+  } else if (parent.kind === "agent") {
+    await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, parent.id)).for("key share", options);
+  } else {
+    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, parent.id)).for("key share", options);
+  }
+}
+
+async function writeActivityWithParentLocks<T>(
+  db: ActivityDb,
+  parents: readonly ActivityParent[],
+  write: (runner: Db) => Promise<T>,
+  firstError: unknown,
+): Promise<T> {
+  let lastError = firstError;
+  let waitFirst = 0;
+  for (let attempt = 1; attempt <= PARENT_LOCKED_ACTIVITY_ATTEMPTS; attempt += 1) {
+    // The index of the parent being locked when the attempt failed, or -1.
+    const progress = { locking: -1 };
+    try {
+      return await db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        const order = [waitFirst, ...parents.keys()].filter((index, position, all) =>
+          index < parents.length && all.indexOf(index) === position);
+        for (const [position, index] of order.entries()) {
+          progress.locking = index;
+          await lockActivityParent(tx, parents[index]!, position > 0);
+        }
+        progress.locking = -1;
+        return write(tx);
+      });
+    } catch (error) {
+      if (!isTransientLockContention(error)) throw error;
+      lastError = error;
+      if (progress.locking >= 0) {
+        waitFirst = progress.locking;
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 25 * attempt + Math.floor(Math.random() * 25)));
+      }
+    }
+  }
+  throw lastError;
+}
+
 async function writeOwnedActivity<T>(
   db: ActivityDb,
   needsTransaction: boolean,
+  parents: readonly ActivityParent[],
   write: (runner: Db) => Promise<T>,
 ): Promise<T> {
   if (is(db, PgTransaction)) return write(db as unknown as Db);
-  return retryTransientLockContention(() =>
-    needsTransaction
-      ? db.transaction(async (tx) => write(tx as unknown as Db))
-      : write(db as unknown as Db),
-  );
+  try {
+    return needsTransaction
+      ? await db.transaction(async (tx) => write(tx as unknown as Db))
+      : await write(db as unknown as Db);
+  } catch (error) {
+    if (!isTransientLockContention(error)) throw error;
+    return writeActivityWithParentLocks(db, parents, write, error);
+  }
 }
 
 export async function persistActivity(
@@ -376,8 +451,8 @@ export async function persistActivity(
   };
   const [activity] =
     input.entityType === "issue"
-      ? await writeOwnedActivity(db, true, insertIssueActivity)
-      : await writeOwnedActivity(db, false, insert);
+      ? await writeOwnedActivity(db, true, activityParents([input]), insertIssueActivity)
+      : await writeOwnedActivity(db, false, activityParents([input]), insert);
 
   return {
     activity,
@@ -430,7 +505,12 @@ export async function logActivitiesBatch(
   };
 
   const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
-  const insertedActivities = await writeOwnedActivity(db, hasIssueEntity, insertBatch);
+  const insertedActivities = await writeOwnedActivity(
+    db,
+    hasIssueEntity,
+    activityParents(preparedRows.map(({ input }) => input)),
+    insertBatch,
+  );
 
   for (const { input, apiKeyId, redactedDetails, responsibleUserId } of preparedRows) {
     const publication = buildActivityPublication(

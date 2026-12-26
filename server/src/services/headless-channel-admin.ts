@@ -18,6 +18,12 @@ import {
   type ChannelView,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../errors.js";
+import {
+  autoUnassignLowTrustAssignees,
+  findPrivateSubtreeIssueIdsForChannels,
+  isAgentPositivelyLowTrust,
+  teamContainsStandardTrustAgents,
+} from "./low-trust-privacy.js";
 import { teamService } from "./teams.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -180,6 +186,16 @@ export async function updateChannel(
   const publications: ActivityPublication[] = [];
   const committed = await db.transaction(async (tx) => {
     const resolved = await resolveChannelByIdOrPath(tx, companyId, channelRef);
+    if (typeof input.ownerTeamId === "string" && input.ownerTeamId.length > 0) {
+      // Lock the team row FOR UPDATE before locking the channel row
+      // (lock order: agents -> teams -> channels -> issues) so concurrent
+      // addTeamMember / trust-preset changes serialize cleanly with ownerTeamId updates.
+      await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.companyId, companyId), eq(teams.id, input.ownerTeamId)))
+        .for("update");
+    }
     await tx.execute(
       sql`SELECT id FROM channels WHERE id = ${resolved.id} AND company_id = ${companyId} FOR UPDATE`,
     );
@@ -333,6 +349,22 @@ export async function updateChannel(
       .set(updates)
       .where(eq(channels.id, existing.id))
       .returning();
+
+    if (
+      updated &&
+      updated.visibility === "private" &&
+      input.ownerTeamId &&
+      input.ownerTeamId !== (existing.ownerTeamId ?? null) &&
+      (await teamContainsStandardTrustAgents(tx, companyId, [input.ownerTeamId]))
+    ) {
+      const affectedIssueIds = await findPrivateSubtreeIssueIdsForChannels(tx, companyId, [updated.id]);
+      if (affectedIssueIds.length > 0) {
+        await autoUnassignLowTrustAssignees(tx, companyId, affectedIssueIds, {
+          ...activityActorFields(actor),
+          reason: "channel_owner_team_standard_agents",
+        });
+      }
+    }
 
     await logActivity(
       tx as unknown as Db,
@@ -575,6 +607,14 @@ export async function addChannelMember(
         actor: authActor,
         target: { resourceType: "channel", resourceId: ch.id },
       });
+      // Lock team row FOR UPDATE before inserting membership or checking
+      // team agents (lock order: agents -> teams -> channels -> issues)
+      // so concurrent addTeamMember / trust-preset changes serialize cleanly.
+      await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.companyId, companyId), eq(teams.id, target.subjectId)))
+        .for("update");
     }
     const [inserted] = await tx
       .insert(channelAccessMembers)
@@ -608,6 +648,24 @@ export async function addChannelMember(
           )
           .limit(1)
       )[0]!;
+
+    if (ch.visibility === "private") {
+      const addingStandardTrustToPrivateChannel =
+        (target.subjectType === "agent" && !(await isAgentPositivelyLowTrust(tx, companyId, target.subjectId))) ||
+        (target.subjectType === "team" && (await teamContainsStandardTrustAgents(tx, companyId, [target.subjectId])));
+      if (addingStandardTrustToPrivateChannel) {
+        const affectedIssueIds = await findPrivateSubtreeIssueIdsForChannels(tx, companyId, [ch.id]);
+        if (affectedIssueIds.length > 0) {
+          await autoUnassignLowTrustAssignees(tx, companyId, affectedIssueIds, {
+            ...activityActorFields(actor),
+            reason:
+              target.subjectType === "team"
+                ? "channel_member_standard_team"
+                : "channel_member_standard_agent",
+          });
+        }
+      }
+    }
 
     await logActivity(
       tx as unknown as Db,
