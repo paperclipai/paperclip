@@ -240,7 +240,8 @@ export const MembershipUpdatesTaskAudience: Story = {
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
     await userEvent.click(await page.findByRole("button", { name: "View task audience" }));
-    await expect(await page.findByText("Morgan Reed")).toBeVisible();
+    const initialDialog = await page.findByRole("dialog", { name: "Who can access this task" });
+    await expect(await within(initialDialog).findByText("Morgan Reed")).toBeVisible();
     await userEvent.keyboard("{Escape}");
     await userEvent.click(await page.findByRole("button", { name: "Remove Morgan Reed" }));
     await page.findByText("Project access removed");

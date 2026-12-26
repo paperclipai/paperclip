@@ -11,9 +11,11 @@ const apiMocks = vi.hoisted(() => ({
   getCurrentBoardAccess: vi.fn(),
   listUserDirectory: vi.fn(),
   listAgents: vi.fn(),
+  listTeams: vi.fn(),
   listAccessMembers: vi.fn(),
   addAccessMember: vi.fn(),
   removeAccessMember: vi.fn(),
+  teamsEnabled: false,
 }));
 
 vi.mock("@/api/auth", () => ({
@@ -48,8 +50,12 @@ vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
+vi.mock("@/api/teams", () => ({
+  teamsApi: { list: apiMocks.listTeams },
+}));
+
 vi.mock("@/hooks/useTeamsEnabled", () => ({
-  useTeamsEnabled: () => ({ enabled: false }),
+  useTeamsEnabled: () => ({ enabled: apiMocks.teamsEnabled }),
 }));
 
 vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
@@ -116,10 +122,12 @@ describe("ProjectProperties general configuration", () => {
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    apiMocks.teamsEnabled = false;
     apiMocks.getSession.mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
     apiMocks.getCurrentBoardAccess.mockResolvedValue({ source: "local_implicit", isInstanceAdmin: true, memberships: [] });
     apiMocks.listUserDirectory.mockResolvedValue({ users: [{ user: { id: "user-2", name: "Sam Rivera", email: "sam@example.com", image: null } }] });
     apiMocks.listAgents.mockResolvedValue([]);
+    apiMocks.listTeams.mockResolvedValue({ teams: [] });
     apiMocks.listAccessMembers.mockResolvedValue([
       {
         id: "m-1",
@@ -176,7 +184,6 @@ describe("ProjectProperties general configuration", () => {
     expect(container.textContent).not.toContain("Hide this project from the sidebar");
     expect(container.textContent).not.toContain("Everyone in the company can discover this project");
 
-    // Inline access picker and current access summary are rendered directly
     expect(container.querySelector('[data-testid="project-access-members"]')).not.toBeNull();
     expect(container.textContent).toContain("Everyone in the company");
     expect(container.textContent).toContain("Avery Chen");
@@ -227,5 +234,80 @@ describe("ProjectProperties general configuration", () => {
     });
 
     expect(onFieldUpdate).toHaveBeenCalledWith("visibility", { visibility: "open" });
+  });
+
+  it("handles large people, agent, team, and member rosters without rebuilding directory indexes on unchanged rerenders", async () => {
+    apiMocks.teamsEnabled = true;
+    let userIdReads = 0;
+    let nonMemberAgentIdReads = 0;
+
+    const users = Array.from({ length: 250 }, (_, index) => {
+      const id = `user-${index}`;
+      const userObj = {
+        get id() {
+          userIdReads += 1;
+          return id;
+        },
+        name: `Person ${index}`,
+        email: `person${index}@example.com`,
+        image: null,
+      };
+      return { user: userObj };
+    });
+
+    const agents = Array.from({ length: 250 }, (_, index) => {
+      const id = `agent-${index}`;
+      return {
+        get id() {
+          if (index >= 150) {
+            nonMemberAgentIdReads += 1;
+          }
+          return id;
+        },
+        name: `Agent ${index}`,
+        permissions: {},
+        appearance: null,
+      };
+    });
+
+    const teams = Array.from({ length: 100 }, (_, index) => ({
+      id: `team-${index}`,
+      name: `Team ${index}`,
+      visibility: "open",
+      standardTrustAgentCount: 0,
+    }));
+
+    const members = Array.from({ length: 150 }, (_, index) => ({
+      id: `member-${index}`,
+      companyId: "company-1",
+      projectId: "project-1",
+      subjectType: index % 3 === 0 ? "user" : index % 3 === 1 ? "agent" : "team",
+      subjectId: index % 3 === 0 ? `user-${index}` : index % 3 === 1 ? `agent-${index}` : `team-${index % 100}`,
+      subjectDisplayName: index % 3 === 0 ? `Person ${index}` : index % 3 === 1 ? `Agent ${index}` : `Team ${index % 100}`,
+      subjectAvatarUrl: null,
+      createdAt: new Date("2025-01-01T00:00:00.000Z"),
+    }));
+
+    apiMocks.listUserDirectory.mockResolvedValue({ users });
+    apiMocks.listAgents.mockResolvedValue(agents);
+    apiMocks.listTeams.mockResolvedValue({ teams });
+    apiMocks.listAccessMembers.mockResolvedValue(members);
+
+    const project = makeProject({ visibility: "private" });
+    await renderGeneral(project);
+
+    expect(container.textContent).toContain("Person 0");
+    expect(container.textContent).toContain("Agent 1");
+    expect(container.textContent).toContain("Team 2");
+
+    const userReadsAfterMount = userIdReads;
+    const nonMemberAgentReadsAfterMount = nonMemberAgentIdReads;
+    expect(userReadsAfterMount).toBeGreaterThan(0);
+    expect(nonMemberAgentReadsAfterMount).toBeGreaterThan(0);
+
+    await renderGeneral(project);
+
+    expect(userIdReads).toBe(userReadsAfterMount);
+    expect(nonMemberAgentIdReads).toBe(nonMemberAgentReadsAfterMount);
   });
 });

@@ -10,14 +10,14 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Bot, Globe, Trash2, UserPlus } from "lucide-react";
 import type { Project } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { projectsApi } from "@/api/projects";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { TeamBadge } from "@/components/teams/TeamBadge";
 import { useToastActions } from "@/context/ToastContext";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   canShareWithTeam,
@@ -40,23 +40,11 @@ export function ProjectAccessMembers({ project, canManage }: { project: Project;
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
-  const directoryQuery = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(project.companyId),
-    queryFn: () => accessApi.listUserDirectory(project.companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-  const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(project.companyId),
-    queryFn: () => agentsApi.list(project.companyId),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(project.companyId));
+  const agentsQuery = useQuery(companyAgentsQuery(project.companyId));
   const teamsQuery = useQuery({
     ...teamsListQueryOptions(project.companyId),
     enabled: teamsEnabled,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
   const boardAccessQuery = useQuery(
     currentBoardAccessQueryOptions({ enabled: teamsEnabled }),
