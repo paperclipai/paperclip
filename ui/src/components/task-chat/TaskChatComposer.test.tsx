@@ -781,6 +781,43 @@ beforeEach(() => {
     expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
   });
 
+  it("does not send to the previous agent when another agent is selected while messages are waiting", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-reassign" enableReassign
+      currentAssigneeValue="agent:a1" reassignOptions={[{ id: "agent:a1", label: "Alpha" }, { id: "agent:a2", label: "Beta" }]}
+      agentMap={new Map([["a1", { icon: "bot" }], ["a2", { icon: "bot" }]])} />);
+    const send = async (text: string) => {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    };
+    await send("First");
+    await send("Second");
+    flushSync(() => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+    await flushAsync();
+    flushSync(() => document.querySelector('[data-assignee-identity="agent:a2"]')!.closest("button")!.click());
+    await flushAsync();
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    await send("Third");
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Third");
+    settle[1]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => [call[0], call[2]])).toEqual([
+      ["First", undefined], ["Second", undefined], ["Third", { assigneeAgentId: "a2", assigneeUserId: null }],
+    ]);
+    settle[2]!();
+    await flushAsync();
+  });
+
   it("does not copy another task's draft into a late acknowledged submission", async () => {
     let resolveSend!: () => void;
     const onAdd = vi.fn().mockReturnValue(new Promise<void>(resolve => { resolveSend = resolve; }));

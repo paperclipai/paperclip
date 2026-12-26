@@ -1348,8 +1348,10 @@ export function TaskChatComposer({
         saveDraft(draftKey, submittedBody);
       else clearDraft(draftKey);
     }
-    sentAssignee.current = submittedAssignee;
-    sentRunSettings.current = runSettings;
+    if (held === undefined) {
+      sentAssignee.current = submittedAssignee;
+      sentRunSettings.current = runSettings;
+    }
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setSubmitting(true);
     // A new send replaces the previous refusal.
@@ -1438,6 +1440,8 @@ export function TaskChatComposer({
       if (held === undefined) {
         if (pendingAssigneeRef.current === submittedAssignee) updatePendingAssignee(null);
         setRunSettings(null);
+        sentAssignee.current = null;
+        sentRunSettings.current = null;
       }
       if (
         !bodyRef.current.trim() &&
