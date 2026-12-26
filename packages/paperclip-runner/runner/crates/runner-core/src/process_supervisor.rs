@@ -993,6 +993,7 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[],
             None,
             None,
         )
@@ -1006,12 +1007,33 @@ impl SupervisedProcess {
         additional_environment_keys: &[&str],
         cwd: &Path,
     ) -> Result<Self, LocalRunnerError> {
+        Self::spawn_in_directory_with_environment_overrides(
+            program,
+            args,
+            shutdown_grace,
+            max_line_bytes,
+            additional_environment_keys,
+            &[],
+            cwd,
+        )
+    }
+
+    pub fn spawn_in_directory_with_environment_overrides(
+        program: &Path,
+        args: &[String],
+        shutdown_grace: Duration,
+        max_line_bytes: usize,
+        additional_environment_keys: &[&str],
+        extra_environment: &[(&str, &str)],
+        cwd: &Path,
+    ) -> Result<Self, LocalRunnerError> {
         Self::spawn_command(
             program,
             args,
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            extra_environment,
             None,
             Some(cwd),
         )
@@ -1032,6 +1054,7 @@ impl SupervisedProcess {
                 shutdown_grace,
                 max_line_bytes,
                 additional_environment_keys,
+                &[],
                 launch
                     .inherit_runtime_executable
                     .then_some(inherited.program.as_path()),
@@ -1060,12 +1083,14 @@ impl SupervisedProcess {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command(
         program: &Path,
         args: &[String],
         shutdown_grace: Duration,
         max_line_bytes: usize,
         additional_environment_keys: &[&str],
+        extra_environment: &[(&str, &str)],
         verified_runtime_executable: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<Self, LocalRunnerError> {
@@ -1114,6 +1139,9 @@ impl SupervisedProcess {
         crate::configured_environment::apply_configured_environment(&mut command, |key| {
             std::env::var(key).ok()
         })?;
+        for &(key, value) in extra_environment {
+            command.env(key, value);
+        }
         command.env_remove(TRUSTED_LAUNCH_ROOT_ENV);
         if let Some(executable) = verified_runtime_executable {
             // Node reports a sealed memfd launch as `/memfd:... (deleted)` via

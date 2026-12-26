@@ -416,6 +416,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Dotta's Right Task"
+          description="Open tasks in the right side panel using the full task view — the same header, conversation thread, and bottom-aligned composer as the center pane — with an Open task button up top and breadcrumbs when drilling into documents, properties, files, or nested tasks."
+          footnote="Turning this off restores the read-only task preview in the right side panel."
+          checked={experimentalQuery.data?.enableDottasRightTask === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableDottasRightTask: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableDottasRightTask"
+          managed={managedKeys.enableDottasRightTask}
+          ariaLabel="Toggle Dotta's Right Task experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Durable app actions (MCP Tasks)"
           description="Let connected apps run long actions, such as CI runs or deploys, as tasks Paperclip keeps track of. If an action outlasts a call, a restart, or a deploy, the agent collects the result later and the work is never started twice."
           footnote="Applies to apps that support MCP Tasks. Turning this off stops new tasks; apps then answer as before."
