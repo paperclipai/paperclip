@@ -19,7 +19,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
+import { isRuntimeQuestionCard, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -8178,7 +8178,9 @@ export function issueThreadInteractionService(
       }
       if (payload.questionSet) {
         try {
-          await parseQuestionInteractionAnswers(payload.questionSet, normalizedAnswers, payload.questions);
+          await parseQuestionInteractionAnswers(payload.questionSet, normalizedAnswers, payload.questions, {
+            noteWithChoice: !isRuntimeQuestionCard(payload, interaction.idempotencyKey),
+          });
         } catch (error) {
           throw unprocessable(
             error instanceof Error ? error.message : "Invalid question response",
