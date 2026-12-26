@@ -90,8 +90,9 @@ import {
   readAndRedactHeartbeatRunEvents,
   readAndRedactHeartbeatRunLog,
 } from "./heartbeat-run-read-helpers.js";
+import { ensureGatewayDeviceKey } from "../services/openclaw-gateway-device-key.js";
 import { Router, type NextFunction, type Request, type Response } from "express";
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
@@ -2527,22 +2528,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
       input.adapterType ?? "",
       normalizedAdapterConfig,
     );
-  }
-
-  function generateEd25519PrivateKeyPem(): string {
-    const { privateKey } = generateKeyPairSync("ed25519");
-    return privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  }
-
-  function ensureGatewayDeviceKey(
-    adapterType: string | null | undefined,
-    adapterConfig: Record<string, unknown>,
-  ): Record<string, unknown> {
-    if (adapterType !== "openclaw_gateway") return adapterConfig;
-    const disableDeviceAuth = parseBooleanLike(adapterConfig.disableDeviceAuth) === true;
-    if (disableDeviceAuth) return adapterConfig;
-    if (asNonEmptyString(adapterConfig.devicePrivateKeyPem)) return adapterConfig;
-    return { ...adapterConfig, devicePrivateKeyPem: generateEd25519PrivateKeyPem() };
   }
 
   function codexLocalAgentHome(companyId: string, agentId: string): string {
