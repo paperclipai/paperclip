@@ -1632,7 +1632,11 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
     // Only the raw provider date supplies retained Telegram chronology.
     const later = makeMessage({
       id: "telegram:77117711:102",
-      raw: { message_id: 102, date: providerSecond.getTime() / 1_000 },
+      raw: {
+        message_id: 102,
+        date: providerSecond.getTime() / 1_000,
+        reply_to_message: { message_id: 90, from: { id: 1, is_bot: true }, text: "Here is the draft headline." },
+      },
       text: "second Telegram turn",
       userId: "77117711",
     });
@@ -1706,13 +1710,20 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
     const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
     if (!conversation) throw new Error("Expected Telegram conversation");
     const comments = await db
-      .select({ id: issueComments.id, body: issueComments.body })
+      .select({ id: issueComments.id, body: issueComments.body, metadata: issueComments.metadata })
       .from(issueComments)
       .where(eq(issueComments.issueId, conversation.issueId))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
     expect(comments.map((comment) => comment.body)).toEqual([
       "first Telegram turn",
       "second Telegram turn",
+    ]);
+    const replying = comments.map((comment) => comment.metadata?.sections
+      .flatMap((section) => section.rows)
+      .find((row) => row.label?.startsWith("Replying to")) ?? null);
+    expect(replying).toEqual([
+      null,
+      { type: "key_value", label: "Replying to your message", value: "Here is the draft headline." },
     ]);
     expect(
       wakeup.mock.calls.map((call) => call[1]?.payload?.wakeCommentId),

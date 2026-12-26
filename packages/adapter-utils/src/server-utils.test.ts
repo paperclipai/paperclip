@@ -3120,6 +3120,26 @@ describe("renderPaperclipWakePrompt", () => {
     expect(render(false)).not.toContain(note);
   });
 
+  it("shows which chat message a comment replies to, also when the continuation context carries the comment", () => {
+    const comment = (label: string) => ({ id: "comment-1", body: "That works fine", author: { type: "user", id: "board-user-1" },
+      createdAt: "2026-06-01T12:05:00.000Z", metadata: { version: 1, sourceChannel: "telegram", sections: [{ title: "Telegram sender",
+        rows: [{ type: "key_value", label, value: "Here is the \"draft\"\nfor the launch." }] }] } });
+    const render = (label: string, continued = false) => renderPaperclipWakePrompt({
+      reason: "External chat message received",
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Chat", status: "in_progress" },
+      commentIds: ["comment-1"], latestCommentId: "comment-1",
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+      comments: [comment(label)],
+      ...(continued ? { executionContinuation: { version: 1, issueId: "issue-1", objective: "That works fine",
+        messages: [{ id: "comment-1", body: "That works fine", authorType: "user", authorId: "board-user-1", sourceTrust: "user", createdByRunId: null }] } } : {}),
+      fallbackFetchNeeded: false,
+    });
+    const line = `[Replying to your message: "Here is the \\"draft\\"\\nfor the launch."]\nThat works fine`;
+    expect(render("Replying to your message")).toContain(line);
+    expect(render("Replying to your message", true)).toContain(line);
+    expect(render("Reply to message")).not.toContain("Here is the");
+  });
+
   it("keeps the earlier-read warning when the continuation context carries the comment", () => {
     const body = "Change the headline to Launch sooner.";
     const prompt = renderPaperclipWakePrompt({
