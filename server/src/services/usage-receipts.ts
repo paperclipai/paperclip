@@ -1,6 +1,7 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
+import { priceVertexGeminiReceipt } from "./vertex-gemini-pricing.js";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -251,7 +252,7 @@ function lateUsageGrowth(previous: Record<string, unknown>, late: UsageReceiptEn
   event: typeof costEvents.$inferSelect, newer: boolean, reconciled?: UsageReceiptEnvelope["receipt"]) {
   // A non-terminal report is never rate-card priced when it arrives, but its run
   // totals are all this growth posts. Price them now, or the tokens stay free.
-  const receipt = priceAnthropicReceipt(priceCodexReceipt({ ...late.receipt, complete: true } as AdapterUsageCheckpoint)) as UsageReceiptEnvelope["receipt"];
+  const receipt = priceVertexGeminiReceipt(priceAnthropicReceipt(priceCodexReceipt({ ...late.receipt, complete: true } as AdapterUsageCheckpoint))) as UsageReceiptEnvelope["receipt"];
   const accepted = (key: string) => typeof previous[key] === "number" ? previous[key] as number : 0;
   const billingType = receipt.billingType === "api" ? "metered_api"
     : receipt.billingType === "subscription" ? "subscription_included" : receipt.billingType ?? "unknown";
@@ -655,8 +656,8 @@ export async function createRunUsageRecorder(db: Db, input: { companyId: string;
     const attempt = parsed.attemptId ?? currentAttempt;
     if (!attempts.has(attempt)) currentAttempt = attempt;
     const previous = attempts.get(attempt);
-    const priced = priceAnthropicReceipt(priceCodexReceipt({ ...parsed, usage: parsed.usage ?? previous?.usage,
-      complete: parsed.complete && !(previous?.usage && !parsed.usage) }));
+    const priced = priceVertexGeminiReceipt(priceAnthropicReceipt(priceCodexReceipt({ ...parsed, usage: parsed.usage ?? previous?.usage,
+      complete: parsed.complete && !(previous?.usage && !parsed.usage) })));
     priced.pricingProvenance ??= {
       source: priced.costUsd != null || priced.costUsdExact != null || priced.cacheAdjustedCostUsd != null ? "provider_reported" : "unknown",
       version: "accounting-receipt/v1",

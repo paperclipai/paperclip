@@ -18,6 +18,7 @@ import { logger } from "../middleware/logger.js";
 import { promises as fs } from "node:fs";
 import { priceAnthropicReceipt } from "./anthropic-pricing.js";
 import { priceCodexReceipt } from "./codex-pricing.js";
+import { priceVertexGeminiReceipt } from "./vertex-gemini-pricing.js";
 import type { AdapterUsageCheckpoint } from "@paperclipai/adapter-utils";
 import { replayUsageReceipts, indexPendingUsageReceipts, readPendingRunUsageReceipts, persistUsageReceiptInTransaction, reconcileLateRunUsageReceiptInTransaction, type UsageReceiptIndex } from "./usage-receipts.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -236,14 +237,14 @@ function estimateLostReceipt(usage: Record<string, unknown>) {
   // Aggregate totals across several models cannot take one model's rate.
   if (Array.isArray(usage.usageByModel) && usage.usageByModel.length > 0) return null;
   const billingType = text(usage.billingType);
-  const priced = priceAnthropicReceipt(priceCodexReceipt({
+  const priced = priceVertexGeminiReceipt(priceAnthropicReceipt(priceCodexReceipt({
     complete: true, usageBasis: "per_run", provider: text(usage.provider) ?? undefined,
     biller: text(usage.biller) ?? undefined, model: text(usage.model) ?? undefined,
     billingType: billingType === "metered_api" ? "api" : billingType ?? undefined,
     usage: { inputTokens, outputTokens,
       ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
       ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}) },
-  } as AdapterUsageCheckpoint));
+  } as AdapterUsageCheckpoint)));
   const exact = text(priced.costUsdExact);
   if (exact === null || !priced.pricingProvenance) return null;
   const evidence = text(priced.pricingProvenance.evidence);

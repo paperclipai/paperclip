@@ -74,6 +74,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await db.select().from(agents).where(eq(agents.id, f.agentId)))[0].lifecycleHolds).not.toContain("budget");
   });
 
+  it("prices and settles a complete local OpenCode Vertex Gemini receipt", async () => {
+    const f = await fixture(false);
+    await f.recorder.capture({ usageBasis: "per_run", provider: "google-vertex", biller: "google-vertex",
+      billingType: "metered_api", model: "google-vertex/gemini-4-hydrogen", attemptId: randomUUID(), complete: true,
+      usage: { inputTokens: 11664, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 223 }, costStatus: "unpriced" });
+    expect((await f.readRun()).usageJson).toMatchObject({ costUsdExact: "0.021085350", accountingReceiptReady: true });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    expect(await accountRunCost(db, f.runId)).toBe(true);
+    const [event] = await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, f.runId));
+    expect(event).toMatchObject({ provider: "google-vertex", model: "google-vertex/gemini-4-hydrogen", costCents: 2.108535 });
+    expect(event.costStatus).not.toBe("unpriced");
+  });
+
   it("replays the fsynced per-attempt exposure after a failed database write", async () => {
     const f = await fixture();
     f.offline(true);
