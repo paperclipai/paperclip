@@ -11,6 +11,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { isReturnedConfirmationContinuation } from "./returned-confirmation-continuation.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -581,6 +582,7 @@ import {
   extractWakeCommentIds,
   deriveCommentId,
   isResolvedInteractionContinuationWakeContext,
+  isReturnedConfirmationContinuationWakeContext,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -2609,8 +2611,15 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            const startsUnstartedTask = issueStatus === "todo" &&
-              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
+            // A confirmation accepted or rejected on a reviewed task returns
+            // the task to its creator as todo; it starts here too. The rows
+            // confirm a run asked for it on a task assigned to that agent.
+            const returnsConfirmationToTodo = issueStatus === "todo" &&
+              isReturnedConfirmationContinuationWakeContext(context) &&
+              await isReturnedConfirmationContinuation(db, { companyId: agent.companyId, issueId,
+                interactionId: context.interactionId });
+            const startsUnstartedTask = returnsConfirmationToTodo || (issueStatus === "todo" &&
+              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId }));
             const blockedState = issueStatus === "blocked"
               ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
               : null;

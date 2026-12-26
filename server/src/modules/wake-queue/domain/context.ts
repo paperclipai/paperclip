@@ -13,6 +13,7 @@ const PAPERCLIP_TASK_MARKDOWN_KEY = "paperclipTaskMarkdown";
 const PAPERCLIP_TASK_MARKDOWN_COMPACT_KEY = "paperclipTaskMarkdownCompact";
 
 const INTERACTION_CONTINUATION_CONTEXT_KEYS = [
+  "mutation",
   "interactionId",
   "interactionKind",
   "interactionStatus",
@@ -122,7 +123,10 @@ function normalizeInteractionContinuationWakeContext(
   contextSnapshot: Record<string, unknown>,
   payload: Record<string, unknown> | null | undefined,
 ): void {
-  if (isInteractionResolutionWakePayload(payload)) return;
+  if (isInteractionResolutionWakePayload(payload)) {
+    contextSnapshot.mutation = "interaction";
+    return;
+  }
   for (const key of INTERACTION_CONTINUATION_CONTEXT_KEYS) {
     delete contextSnapshot[key];
   }
