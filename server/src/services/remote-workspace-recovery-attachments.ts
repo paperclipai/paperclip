@@ -15,6 +15,7 @@ import { assertExecutionWorkspaceRecordAccess } from "./task-workspace-access.js
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 /** A source whose recovery receipt cannot be verified is skipped, never fatal.
@@ -125,14 +126,26 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         throw new Error("remote_workspace_recovery_attachment_invalid");
     } else {
       const staging = await mkdtemp(path.join(parent, ".preparing-"));
+      let objectMissing = false;
       try {
         const archivePath = path.join(staging, "archive.pcws");
-        await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
-        await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(staging, "files"), expectedManifestDigest: saved.manifestDigest });
-        await rm(archivePath);
-        await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
-        await rename(staging, destination);
+        // Storage reports a saved object it no longer holds as 404. No Retry
+        // can bring it back, so failing here failed every later run the same
+        // way. Skip the source like any other unverifiable one; its saved
+        // records stay as they are.
+        objectMissing = await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath })
+          .then(() => false, (error: unknown) => { if (error instanceof HttpError && error.status === 404) return true; throw error; });
+        if (!objectMissing) {
+          await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(staging, "files"), expectedManifestDigest: saved.manifestDigest });
+          await rm(archivePath);
+          await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
+          await rename(staging, destination);
+        }
       } finally { await removeTaskDirectoryTree(staging); }
+      if (objectMissing) {
+        skipUnverifiedRecoverySource(input, source.id, "receipt_snapshot_object_missing");
+        continue;
+      }
     }
     attachedVersions.add(version);
     result.push({ operationId, path: destination, sourceRunId: source.id });
