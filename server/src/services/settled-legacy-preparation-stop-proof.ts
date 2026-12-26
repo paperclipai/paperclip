@@ -1,6 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readRunCancellation } from "./run-cancellation.js";
@@ -11,12 +12,13 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
   "processPid" | "processGroupId" | "processStartedAt" | "sessionIdAfter" | "nativeIssueId" | "nativeSessionId" |
   "controllerLeaseExpiresAt">;
 type Coordinator = typeof nativeRunFinalizations.$inferSelect;
+type Lease = typeof environmentLeases.$inferSelect;
 
 const NATIVE_PROFILE_KEYS = ["nativeExecutionInput", "nativeWorkspaceSync", "remoteWorkspace",
   "nativeWorkspaceFinalizationOwner", "sessionCheckpoint"] as const;
 
-export async function isSettledCancelledLegacyPreparation(db: Db, run: Run, coordinator: Coordinator | undefined): Promise<boolean> {
-  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt || coordinator) return false;
+function hasSettledPreparationReceipt(run: Run): boolean {
+  if (run.runtimeMode !== "legacy" || run.status !== "cancelled" || !run.finishedAt) return false;
   if (run.processPid || run.processGroupId || run.processStartedAt || run.sessionIdAfter ||
       run.nativeIssueId || run.nativeSessionId) return false;
   if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return false;
@@ -25,17 +27,28 @@ export async function isSettledCancelledLegacyPreparation(db: Db, run: Run, coor
       typeof receipt.preparationSettledAt !== "string") return false;
   if (readRunCancellation(run.resultJson)?.expected !== true) return false;
   if (hasWorkspaceRestoreFailure(run.resultJson) || hasRequiredWorkspaceRecovery(run.resultJson)) return false;
-  if (NATIVE_PROFILE_KEYS.some(key => run.runnerProfileJson?.[key] != null)) return false;
-  const [execution] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
-    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id), executionStartedEventPredicate(),
-  )).limit(1);
-  if (execution) return false;
-  const [finalization] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
-    .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
-  if (finalization) return false;
-  const leases = await db.select().from(environmentLeases)
-    .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
-  return leases.every(lease => lease.metadata?.pendingCleanupInFlight !== true && (lease.provider === "local"
+  return !NATIVE_PROFILE_KEYS.some(key => run.runnerProfileJson?.[key] != null);
+}
+
+function leaseStopped(lease: Lease): boolean {
+  return lease.metadata?.pendingCleanupInFlight !== true && (lease.provider === "local"
     ? Boolean(lease.releasedAt) && lease.status !== "pending_cleanup" && lease.cleanupStatus !== "failed"
-    : hasRemoteTerminationReceipt(lease)));
+    : hasRemoteTerminationReceipt(lease));
+}
+
+export async function settledCancelledLegacyPreparationRunIds(
+  db: Db, runs: Run[], coordinators: Pick<Coordinator, "runId">[], leases: Lease[],
+): Promise<Set<string>> {
+  const blocked = new Set<string | null>(coordinators.map(row => row.runId));
+  for (const lease of leases) if (!leaseStopped(lease)) blocked.add(lease.heartbeatRunId);
+  const candidates = runs.filter(run => !blocked.has(run.id) && hasSettledPreparationReceipt(run));
+  const settled = new Set(candidates.map(run => run.id));
+  if (!settled.size) return settled;
+  const executed = await db.selectDistinct({ runId: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+    inUuidArray(heartbeatRunEvents.companyId, [...new Set(candidates.map(run => run.companyId))]),
+    inUuidArray(heartbeatRunEvents.runId, [...settled]),
+    executionStartedEventPredicate(),
+  ));
+  for (const { runId } of executed) settled.delete(runId);
+  return settled;
 }
