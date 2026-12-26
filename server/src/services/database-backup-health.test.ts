@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspectDatabaseBackupHealth } from "./database-backup-health.js";
 
@@ -13,9 +14,9 @@ const NOW = new Date("2026-09-30T12:00:00Z");
 let directory: string;
 const inspect = () => inspectDatabaseBackupHealth({ enabled: true, backupDir: directory, maxAgeHours: 24, now: NOW });
 
-async function backup(name: string, ageHours: number) {
+async function backup(name: string, ageHours: number, contents: string | Buffer = "backup") {
   const file = path.join(directory, name);
-  await fs.writeFile(file, "backup");
+  await fs.writeFile(file, contents);
   const date = new Date(NOW.getTime() - ageHours * 3_600_000);
   await fs.utimes(file, date, date);
   return file;
@@ -98,5 +99,38 @@ describe("database backup health", () => {
       release();
     }
     expect((await pending).warnings[0].code).toBe("database_backup_missing");
+  });
+
+  // Regression for REVIP-8079: an aborted backup run left a valid but
+  // empty .sql.gz (gzip of zero bytes) that passed every existing check.
+  it("warns and reports non-ok status for an empty .sql.gz", async () => {
+    await backup("paperclip-20260911-135047.sql.gz", 1, gzipSync(Buffer.from("")));
+    const result = await inspect();
+    expect(result.status).toBe("warning");
+    expect(result.warnings.map((w) => w.code)).toContain("database_backup_empty");
+    expect(result.latestBackup?.empty).toBe(true);
+  });
+
+  it("reports ok for a complete, non-empty archive", async () => {
+    await backup("paperclip-20260911-125024.sql.gz", 1, gzipSync(Buffer.from("CREATE TABLE example (id integer);")));
+    const result = await inspect();
+    expect(result.status).toBe("ok");
+    expect(result.warnings).toEqual([]);
+    expect(result.latestBackup?.empty).toBe(false);
+  });
+
+  it("does not trust a zero ISIZE trailer when the archive contains data", async () => {
+    await backup(
+      "paperclip-20260911-125024.sql.gz",
+      1,
+      Buffer.concat([
+        gzipSync(Buffer.from("CREATE TABLE example (id integer);")),
+        gzipSync(Buffer.from("")),
+      ]),
+    );
+    const result = await inspect();
+    expect(result.status).toBe("ok");
+    expect(result.warnings).toEqual([]);
+    expect(result.latestBackup?.empty).toBe(false);
   });
 });
