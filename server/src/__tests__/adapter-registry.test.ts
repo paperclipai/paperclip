@@ -148,6 +148,16 @@ describe("server adapter registry", () => {
     expect(builtInGateway?.requiresMaterializedRuntimeSkills).toBe(false);
     expect(builtInGateway?.getConfigSchema).toBeTypeOf("function");
 
+    const openclawGateway = findServerAdapter("openclaw_gateway");
+    expect(openclawGateway).not.toBeNull();
+    expect(openclawGateway?.getConfigSchema).toBeTypeOf("function");
+    expect(openclawGateway?.getConfigSchema?.()).toMatchObject({
+      fields: expect.arrayContaining([
+        expect.objectContaining({ key: "url", required: true }),
+        expect.objectContaining({ key: "authToken", meta: { secret: true } }),
+      ]),
+    });
+
     const hermesLocalExternalAdapter: ServerAdapterModule = {
       type: "hermes_local",
       execute: async () => ({ exitCode: 0, signal: null, timedOut: false }),
