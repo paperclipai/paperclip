@@ -71,50 +71,140 @@ fn validate_routed_provider_url(raw_url: &str) -> Result<(), LocalRunnerError> {
     Ok(())
 }
 
-fn apply_routed_provider_config<F>(
-    document: &mut DocumentMut,
-    mut env_lookup: F,
-) -> Result<(), LocalRunnerError>
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthoritativeCodexRouting {
+    base_url: String,
+    auth_none: bool,
+    openrouter: bool,
+}
+
+fn read_auth_file_routing(
+    home: &Path,
+) -> Result<Option<(AuthoritativeCodexRouting, Option<String>)>, LocalRunnerError> {
+    let auth_path = home.join("auth.json");
+    let raw_auth = match fs::read_to_string(&auth_path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Ok(None),
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw_auth) else {
+        return Ok(None);
+    };
+    let Some(routing_value) = parsed.get("paperclip_routing").filter(|val| !val.is_null()) else {
+        return Ok(None);
+    };
+    let routing = routing_value
+        .as_object()
+        .ok_or_else(|| LocalRunnerError::invalid("codex_startup_trust_auth_routing_invalid"))?;
+    let base_url = routing
+        .get("base_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| LocalRunnerError::invalid("codex_startup_trust_provider_url_invalid"))?
+        .to_owned();
+    validate_routed_provider_url(&base_url)?;
+    let auth_none = match routing.get("auth").filter(|val| !val.is_null()) {
+        None => false,
+        Some(Value::String(mode)) if mode.trim() == "bearer" || mode.trim().is_empty() => false,
+        Some(Value::String(mode)) if mode.trim() == "none" => true,
+        Some(_) => {
+            return Err(LocalRunnerError::invalid(
+                "codex_startup_trust_provider_auth_invalid",
+            ));
+        }
+    };
+    let openrouter = match routing.get("openrouter").filter(|val| !val.is_null()) {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(LocalRunnerError::invalid(
+                "codex_startup_trust_provider_openrouter_invalid",
+            ));
+        }
+    };
+    let api_key = parsed
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .filter(|key| !key.trim().is_empty() && !key.contains('\0'))
+        .map(str::to_owned);
+    Ok(Some((
+        AuthoritativeCodexRouting {
+            base_url,
+            auth_none,
+            openrouter,
+        },
+        api_key,
+    )))
+}
+
+fn resolve_authoritative_codex_routing<F>(
+    home: &Path,
+    preconfigured_home: bool,
+    env_lookup: &mut F,
+) -> Result<Option<(AuthoritativeCodexRouting, Option<String>)>, LocalRunnerError>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let provider_url = env_lookup("PAPERCLIP_AI_PROVIDER_URL")
+    if let Some(from_auth_file) = read_auth_file_routing(home)? {
+        return Ok(Some(from_auth_file));
+    }
+    if preconfigured_home {
+        return Ok(None);
+    }
+    let Some(base_url) = env_lookup("PAPERCLIP_AI_PROVIDER_URL")
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+    else {
+        return Ok(None);
+    };
+    validate_routed_provider_url(&base_url)?;
+    let auth_raw = env_lookup("PAPERCLIP_AI_PROVIDER_AUTH")
         .map(|raw| raw.trim().to_owned())
         .filter(|raw| !raw.is_empty());
+    let auth_none = match auth_raw.as_deref() {
+        None | Some("bearer") => false,
+        Some("none") => true,
+        Some(_) => {
+            return Err(LocalRunnerError::invalid(
+                "codex_startup_trust_provider_auth_invalid",
+            ));
+        }
+    };
+    let openrouter_raw = env_lookup("PAPERCLIP_AI_PROVIDER_OPENROUTER")
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty());
+    let openrouter = match openrouter_raw.as_deref() {
+        None | Some("0") => false,
+        Some("1") => true,
+        Some(_) => {
+            return Err(LocalRunnerError::invalid(
+                "codex_startup_trust_provider_openrouter_invalid",
+            ));
+        }
+    };
+    Ok(Some((
+        AuthoritativeCodexRouting {
+            base_url,
+            auth_none,
+            openrouter,
+        },
+        None,
+    )))
+}
 
-    if let Some(base_url) = provider_url {
-        validate_routed_provider_url(&base_url)?;
-        let auth_raw = env_lookup("PAPERCLIP_AI_PROVIDER_AUTH")
-            .map(|raw| raw.trim().to_owned())
-            .filter(|raw| !raw.is_empty());
-        let auth_none = match auth_raw.as_deref() {
-            None | Some("bearer") => false,
-            Some("none") => true,
-            Some(_) => {
-                return Err(LocalRunnerError::invalid(
-                    "codex_startup_trust_provider_auth_invalid",
-                ));
-            }
-        };
-        let openrouter_raw = env_lookup("PAPERCLIP_AI_PROVIDER_OPENROUTER")
-            .map(|raw| raw.trim().to_owned())
-            .filter(|raw| !raw.is_empty());
-        let openrouter = match openrouter_raw.as_deref() {
-            None | Some("0") => false,
-            Some("1") => true,
-            Some(_) => {
-                return Err(LocalRunnerError::invalid(
-                    "codex_startup_trust_provider_openrouter_invalid",
-                ));
-            }
-        };
-
+fn apply_routed_provider_config(
+    document: &mut DocumentMut,
+    routing: Option<&AuthoritativeCodexRouting>,
+    preserve_for_explicit_provider_key: bool,
+) -> Result<bool, LocalRunnerError> {
+    if let Some(routing) = routing {
         let can_manage_provider = match document.get("model_provider") {
             None => true,
             Some(existing) => existing.as_str() == Some("paperclip"),
         };
         if !can_manage_provider {
-            return Ok(());
+            return Ok(false);
         }
 
         if document.get("cli_auth_credentials_store").is_none() {
@@ -149,15 +239,15 @@ where
                 LocalRunnerError::invalid("codex_startup_trust_invalid_model_provider")
             })?;
         paperclip.insert("name", value("Paperclip connection"));
-        paperclip.insert("base_url", value(base_url));
+        paperclip.insert("base_url", value(routing.base_url.as_str()));
         paperclip.insert("wire_api", value("responses"));
         paperclip.insert("requires_openai_auth", value(false));
-        if auth_none {
+        if routing.auth_none {
             paperclip.remove("env_key");
         } else {
             paperclip.insert("env_key", value("PAPERCLIP_AI_PROVIDER_KEY"));
         }
-        if openrouter {
+        if routing.openrouter {
             let mut headers = InlineTable::new();
             for &(header_key, header_val) in OPENROUTER_ATTRIBUTION_HEADERS {
                 headers.insert(header_key, header_val.into());
@@ -166,31 +256,35 @@ where
         } else {
             paperclip.remove("http_headers");
         }
-        return Ok(());
+        return Ok(true);
     }
 
     // If a persistent home switches from a Paperclip-routed connection (bearer or auth=none)
     // back to a direct OpenAI credential, remove the stale routed `paperclip` provider entry.
-    let has_provider_key =
-        env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.trim().is_empty());
     let paperclip_entry = document
         .get("model_providers")
         .and_then(|mp| mp.get("paperclip"));
-    let has_managed_routed_entry = document
-        .get("model_provider")
-        .and_then(|item| item.as_str())
-        == Some("paperclip")
-        && paperclip_entry.is_some_and(|entry| {
-            entry.get("env_key").and_then(|item| item.as_str()) == Some("PAPERCLIP_AI_PROVIDER_KEY")
-                || entry.get("name").and_then(|item| item.as_str()) == Some("Paperclip connection")
-        });
-    if !has_provider_key && has_managed_routed_entry {
-        document.remove("model_provider");
+    let has_managed_paperclip_table = paperclip_entry.is_some_and(|entry| {
+        entry.get("env_key").and_then(|item| item.as_str()) == Some("PAPERCLIP_AI_PROVIDER_KEY")
+            || entry.get("name").and_then(|item| item.as_str()) == Some("Paperclip connection")
+    });
+    if !preserve_for_explicit_provider_key && has_managed_paperclip_table {
+        let mut changed = false;
+        if document
+            .get("model_provider")
+            .and_then(|item| item.as_str())
+            == Some("paperclip")
+        {
+            document.remove("model_provider");
+            changed = true;
+        }
         let remove_parent = if let Some(providers) = document
             .get_mut("model_providers")
             .and_then(|item| item.as_table_like_mut())
         {
-            providers.remove("paperclip");
+            if providers.remove("paperclip").is_some() {
+                changed = true;
+            }
             providers.is_empty()
         } else {
             false
@@ -198,30 +292,109 @@ where
         if remove_parent {
             document.remove("model_providers");
         }
+        return Ok(changed);
     }
-    Ok(())
+    Ok(false)
+}
+
+fn atomic_write_codex_config(
+    home: &Path,
+    path: &Path,
+    document: &DocumentMut,
+) -> Result<(), LocalRunnerError> {
+    let temporary = home.join(format!("config.toml.{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options
+            .open(&temporary)
+            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_write_failed"))?;
+        file.write_all(document.to_string().as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_write_failed"))?;
+        fs::rename(&temporary, path)
+            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_commit_failed"))
+    })();
+    let _ = fs::remove_file(temporary);
+    result
+}
+
+pub(crate) fn reconcile_codex_routed_provider_home<F>(
+    home: &Path,
+    preconfigured_home: bool,
+    mut env_lookup: F,
+) -> Result<(), LocalRunnerError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if !home.is_absolute() {
+        return Err(LocalRunnerError::invalid(
+            "codex_startup_trust_requires_absolute_paths",
+        ));
+    }
+    let routing = resolve_authoritative_codex_routing(home, preconfigured_home, &mut env_lookup)?
+        .map(|(resolved, _)| resolved);
+    let preserve_for_explicit_provider_key = !preconfigured_home
+        && env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.trim().is_empty());
+    let path = home.join("config.toml");
+    let existing = match fs::read_to_string(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if routing.is_none() {
+                return Ok(());
+            }
+            fs::create_dir_all(home)
+                .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_home_unavailable"))?;
+            String::new()
+        }
+        Err(_) => {
+            return Err(LocalRunnerError::invalid(
+                "codex_startup_trust_config_unreadable",
+            ))
+        }
+    };
+    let mut document = existing
+        .parse::<DocumentMut>()
+        .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_config_invalid"))?;
+    let changed = apply_routed_provider_config(
+        &mut document,
+        routing.as_ref(),
+        preserve_for_explicit_provider_key,
+    )?;
+    if !changed {
+        return Ok(());
+    }
+    atomic_write_codex_config(home, &path, &document)
 }
 
 pub(crate) fn resolve_codex_routed_provider_key_override<F>(
     home: &Path,
+    preconfigured_home: bool,
     mut env_lookup: F,
 ) -> Result<Option<String>, LocalRunnerError>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    let has_provider_url =
-        env_lookup("PAPERCLIP_AI_PROVIDER_URL").is_some_and(|raw| !raw.trim().is_empty());
-    if !has_provider_url {
+    let Some((routing, auth_file_key)) =
+        resolve_authoritative_codex_routing(home, preconfigured_home, &mut env_lookup)?
+    else {
+        return Ok(None);
+    };
+    if routing.auth_none {
         return Ok(None);
     }
-    let auth_mode = env_lookup("PAPERCLIP_AI_PROVIDER_AUTH")
-        .map(|raw| raw.trim().to_owned())
-        .filter(|raw| !raw.is_empty());
-    if auth_mode.as_deref() == Some("none") {
+    if !preconfigured_home
+        && env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.is_empty())
+    {
         return Ok(None);
     }
-    if env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.is_empty()) {
-        return Ok(None);
+    if let Some(key) = auth_file_key {
+        return Ok(Some(key));
     }
     let auth_path = home.join("auth.json");
     let raw_auth = fs::read_to_string(&auth_path)
@@ -239,7 +412,7 @@ where
 pub(crate) fn prepare_codex_startup_home<F>(
     home: &Path,
     cwd: &Path,
-    env_lookup: F,
+    mut env_lookup: F,
 ) -> Result<(), LocalRunnerError>
 where
     F: FnMut(&str) -> Option<String>,
@@ -250,6 +423,10 @@ where
         ));
     }
     let root = execution_root(cwd)?;
+    let routing = resolve_authoritative_codex_routing(home, false, &mut env_lookup)?
+        .map(|(resolved, _)| resolved);
+    let preserve_for_explicit_provider_key =
+        env_lookup("PAPERCLIP_AI_PROVIDER_KEY").is_some_and(|raw| !raw.trim().is_empty());
     fs::create_dir_all(home)
         .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_home_unavailable"))?;
     let path = home.join("config.toml");
@@ -282,27 +459,12 @@ where
         }
     }
     document["projects"][root_key]["trust_level"] = value("trusted");
-    apply_routed_provider_config(&mut document, env_lookup)?;
-    let temporary = home.join(format!("config.toml.{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_write_failed"))?;
-        file.write_all(document.to_string().as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_write_failed"))?;
-        fs::rename(&temporary, path)
-            .map_err(|_| LocalRunnerError::invalid("codex_startup_trust_commit_failed"))
-    })();
-    let _ = fs::remove_file(temporary);
-    result
+    apply_routed_provider_config(
+        &mut document,
+        routing.as_ref(),
+        preserve_for_explicit_provider_key,
+    )?;
+    atomic_write_codex_config(home, &path, &document)
 }
 
 #[cfg(test)]
@@ -501,6 +663,164 @@ mod tests {
         assert_eq!(
             parsed_direct["mcp_servers"]["test"]["url"].as_str(),
             Some("http://localhost/example")
+        );
+
+        fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn reconciles_preconfigured_home_strictly_from_auth_file_routing() {
+        let temp =
+            std::env::temp_dir().join(format!("codex-preconfigured-{}", uuid::Uuid::new_v4()));
+        let home = temp.join("codex-home");
+        fs::create_dir_all(&home).unwrap();
+
+        let seeded = "cli_auth_credentials_store = \"file\"\n[features]\nshell_snapshot = false\n";
+        fs::write(home.join("config.toml"), seeded).unwrap();
+        fs::write(home.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-direct"}"#).unwrap();
+
+        // In preconfigured mode, ambient PAPERCLIP_AI_PROVIDER_URL must be ignored and
+        // config.toml must remain byte-for-byte untouched when no managed entry exists.
+        let ambient_env = std::collections::BTreeMap::from([(
+            "PAPERCLIP_AI_PROVIDER_URL",
+            "https://ambient-hijack.example/v1",
+        )]);
+        reconcile_codex_routed_provider_home(&home, true, |key| {
+            ambient_env.get(key).map(|v| (*v).to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            seeded
+        );
+        assert_eq!(
+            resolve_codex_routed_provider_key_override(&home, true, |key| {
+                ambient_env.get(key).map(|v| (*v).to_owned())
+            })
+            .unwrap(),
+            None
+        );
+
+        // Run 1: controller-staged auth.json carries paperclip_routing (p1 + proxy-jwt-1).
+        fs::write(
+            home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"proxy-jwt-1","paperclip_routing":{"base_url":"https://tenant.example/api/mcp/foundry-inference/p1/openai/v1","auth":"bearer","openrouter":false}}"#,
+        )
+        .unwrap();
+        reconcile_codex_routed_provider_home(&home, true, |_| None).unwrap();
+        let parsed_p1 = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(parsed_p1["model_provider"].as_str(), Some("paperclip"));
+        assert_eq!(
+            parsed_p1["model_providers"]["paperclip"]["base_url"].as_str(),
+            Some("https://tenant.example/api/mcp/foundry-inference/p1/openai/v1")
+        );
+        assert_eq!(
+            parsed_p1["model_providers"]["paperclip"]["env_key"].as_str(),
+            Some("PAPERCLIP_AI_PROVIDER_KEY")
+        );
+        assert_eq!(
+            parsed_p1["features"]["shell_snapshot"].as_bool(),
+            Some(false)
+        );
+        assert!(parsed_p1.get("projects").is_none());
+        assert_eq!(
+            resolve_codex_routed_provider_key_override(&home, true, |_| None).unwrap(),
+            Some("proxy-jwt-1".to_owned())
+        );
+
+        // Run 2: OpenRouter + rotating URL/key updates base_url and adds OpenRouter headers;
+        // auth=none removes env_key and suppresses key hydration.
+        fs::write(
+            home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"or-key-2","paperclip_routing":{"base_url":"https://openrouter.ai/api/v1","auth":"bearer","openrouter":true}}"#,
+        )
+        .unwrap();
+        reconcile_codex_routed_provider_home(&home, true, |_| None).unwrap();
+        let parsed_or = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            parsed_or["model_providers"]["paperclip"]["base_url"].as_str(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            parsed_or["model_providers"]["paperclip"]["http_headers"]["HTTP-Referer"].as_str(),
+            Some("https://paperclip.ing")
+        );
+        assert_eq!(
+            resolve_codex_routed_provider_key_override(&home, true, |_| None).unwrap(),
+            Some("or-key-2".to_owned())
+        );
+
+        fs::write(
+            home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"paperclip-no-auth","paperclip_routing":{"base_url":"http://127.0.0.1:11434/v1","auth":"none","openrouter":false}}"#,
+        )
+        .unwrap();
+        reconcile_codex_routed_provider_home(&home, true, |_| None).unwrap();
+        let parsed_none = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(parsed_none["model_providers"]["paperclip"]
+            .get("env_key")
+            .is_none());
+        assert!(parsed_none["model_providers"]["paperclip"]
+            .get("http_headers")
+            .is_none());
+        assert_eq!(
+            resolve_codex_routed_provider_key_override(&home, true, |_| None).unwrap(),
+            None
+        );
+
+        // Invalid base_url in auth.json fails closed without corrupting config.toml.
+        let before_invalid = fs::read_to_string(home.join("config.toml")).unwrap();
+        fs::write(
+            home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"bad","paperclip_routing":{"base_url":"file:///etc/passwd","auth":"bearer","openrouter":false}}"#,
+        )
+        .unwrap();
+        assert!(reconcile_codex_routed_provider_home(&home, true, |_| None).is_err());
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            before_invalid
+        );
+
+        // Switching back to ChatGPT subscription or plain OpenAI key removes managed paperclip provider.
+        fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok"}}"#,
+        )
+        .unwrap();
+        reconcile_codex_routed_provider_home(&home, true, |_| None).unwrap();
+        let parsed_cleaned = fs::read_to_string(home.join("config.toml"))
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(parsed_cleaned.get("model_provider").is_none());
+        assert!(parsed_cleaned.get("model_providers").is_none());
+        assert_eq!(
+            parsed_cleaned["features"]["shell_snapshot"].as_bool(),
+            Some(false)
+        );
+
+        // User-authored custom model_provider is never overwritten or deleted.
+        let custom_cfg =
+            "model_provider = \"custom\"\n[model_providers.custom]\nname = \"Custom\"\nbase_url = \"https://custom.example/v1\"\n";
+        fs::write(home.join("config.toml"), custom_cfg).unwrap();
+        fs::write(
+            home.join("auth.json"),
+            r#"{"OPENAI_API_KEY":"proxy-jwt-1","paperclip_routing":{"base_url":"https://tenant.example/api/mcp/foundry-inference/p1/openai/v1","auth":"bearer","openrouter":false}}"#,
+        )
+        .unwrap();
+        reconcile_codex_routed_provider_home(&home, true, |_| None).unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join("config.toml")).unwrap(),
+            custom_cfg
         );
 
         fs::remove_dir_all(temp).unwrap();

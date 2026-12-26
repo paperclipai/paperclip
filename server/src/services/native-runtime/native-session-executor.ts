@@ -11327,13 +11327,22 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
   const environment = input.runnerEnvironment;
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
-  const providerCredentials = PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS.flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
-  const routingEnvironment = input.execution.provider.kind === "codex" && environment?.PAPERCLIP_AI_PROVIDER_URL?.trim()
-    ? Object.fromEntries(
-        (["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_AUTH", "PAPERCLIP_AI_PROVIDER_OPENROUTER"] as const)
-          .flatMap(key => environment[key]?.trim() ? [[key, environment[key]!.trim()]] : []),
-      )
-    : undefined;
+  const providerCredentials = [
+    ...PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS,
+    "PAPERCLIP_AI_PROVIDER_KEY",
+    "PAPERCLIP_AI_PROXY_TOKEN",
+    "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  ].flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
+  const routingCandidates = (
+    [
+      "PAPERCLIP_AI_PROVIDER_URL",
+      "PAPERCLIP_AI_PROVIDER_AUTH",
+      "PAPERCLIP_AI_PROVIDER_OPENROUTER",
+      "PAPERCLIP_AI_PROXY_BASE_URL",
+      "PAPERCLIP_OPENROUTER_PROXY_URL",
+    ] as const
+  ).flatMap(key => environment?.[key]?.trim() ? [[key, environment[key]!.trim()]] : []);
+  const routingEnvironment = routingCandidates.length > 0 ? Object.fromEntries(routingCandidates) : undefined;
   return nativeSha256({
     schema,
     environment: configuredEnvironment(environment),
@@ -22691,13 +22700,6 @@ async function createRunnerdBackendWithinSessionClaim(
           credentials.credential?.type === "auth-file" ? credentials.credential.provider : undefined));
     }
     const taskConfiguredEnvironment = pluginTaskConfiguredEnvironment(input.runnerEnvironment, harness);
-    if (
-      harness === "codex"
-      && Boolean(input.runnerEnvironment?.PAPERCLIP_AI_PROVIDER_URL?.trim())
-      && description.configuredEnvironmentVersion !== 1
-    ) {
-      throw new Error("Update the environment plugin to support configured environment v1 for routed Codex connections.");
-    }
     if (description.configuredEnvironmentVersion !== 1 && Object.keys(taskConfiguredEnvironment).length > 0) {
       await input.onLog?.("stderr", `[paperclip] The environment plugin does not support configured environment variables. These variables were not set: ${
         Object.keys(taskConfiguredEnvironment).sort().join(", ")}. Update the plugin to deliver them.\n`);
