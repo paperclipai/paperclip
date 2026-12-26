@@ -12218,6 +12218,42 @@ describe("native session cancellation", () => {
     }
   });
 
+  it("marks the exit of a startup a Stop aborted before any provider handle as before the provider turn", async () => {
+    const root = await mkdtemp(join(tmpdir(), "native-stopped-startup-exit-"));
+    const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = root;
+    let open!: () => void, started!: () => void;
+    const opening = new Promise<void>(resolve => { open = resolve; });
+    const admitted = new Promise<void>(resolve => { started = resolve; });
+    state.cancel.mockClear();
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      // Staging: the Stop aborted provider pack selection with its startup
+      // abort reason, before startup published any provider session handle.
+      started(); await opening;
+      throw new NativeCancellationPendingRecoveryError();
+    });
+    const outcome = executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner" }).catch(error => error);
+    const persistence = cancellationDb();
+    try {
+      await admitted;
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const stopping = cancelNativeSession(execution.binding.runId, "operator Stop", { db: persistence.db, scope: "run" }).catch(error => error);
+      await new Promise(resolve => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(await stopping).toMatchObject({ name: "NativeCancellationPendingRecoveryError", beforeProviderTurn: false });
+      expect(persistence.getResultJson().nativeCancellation).toMatchObject({ dispatchState: "pending" });
+      vi.useRealTimers();
+      open();
+      expect(await outcome).toMatchObject({ name: "NativeCancellationPendingRecoveryError", beforeProviderTurn: true });
+      expect(state.cancel).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers(); open(); await outcome;
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previous;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("acknowledges a timed-out Stop's durable intent when the late startup handle opens", async () => {
     const root = await mkdtemp(join(tmpdir(), "native-late-startup-ack-"));
     const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;
