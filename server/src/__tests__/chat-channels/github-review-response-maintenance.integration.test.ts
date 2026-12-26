@@ -127,6 +127,52 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       await responses.processPending();
       expect(f.responseWrites).toHaveLength(writes);
     });
+    it.each([["took the follow-up as its objective", true], ["took another request as its objective", false]] as const)(
+      "settles a GitHub follow-up from the failed run that %s", async (_label, objectiveIsFollowUp) => {
+      // Production (PAP-11447): a follow-up arrived after another request's run
+      // was queued, so that run received it only as its continuation objective.
+      // The run then failed without replaying, and a newer request's run was
+      // cancelled. The follow-up's author saw neither a reply nor a status.
+      const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
+      const thread = makeThread({ channelId: "paperclipai/paperclip", id: f.conversation.externalThreadId }).thread;
+      for (const [id, text] of [["41802", "Can you also check the cap?"], ["41803", "Review again"]] as const)
+        await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread,
+          trigger: "mention", message: makeMessage({ id, text, userId: "42", userName: "octocat", mentioned: true }) });
+      const linked = async (providerMessageId: string) => (await db.select().from(chatMessageLinks).where(and(
+        eq(chatMessageLinks.endpointId, f.endpoint.id), eq(chatMessageLinks.providerMessageId, providerMessageId),
+        eq(chatMessageLinks.direction, "inbound"))))[0]!;
+      const followUp = await linked("41802");
+      const later = await linked("41803");
+      const objective = objectiveIsFollowUp ? followUp.commentId! : later.commentId!;
+      const [failedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native",
+        errorCode: "native_restart_recovery_blocked", updatedAt: new Date(Date.now() - 40 * 60_000),
+        contextSnapshot: { ...failedRun!.contextSnapshot, executionContinuation: {
+          objectiveSource: { kind: "comment", id: objective, revision: new Date().toISOString() } } },
+      }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "cancelled",
+        runtimeMode: "legacy", errorCode: "execution_reconciliation_required", updatedAt: new Date(Date.now() - 35 * 60_000),
+        contextSnapshot: await chatWakeContext({ endpointId: f.endpoint.id, issueId: f.conversation.issueId!,
+          provider: "github", providerMessageId: "41803" }) });
+      const responses = githubResponseCommentService(db, f.providerFetch);
+      await responses.processPending();
+      await responses.processPending();
+      const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, followUp.deliveryId!),
+        eq(chatActions.kind, "github_response_comment")));
+      const posted = response?.result?.id ? f.responseComments.get(response.result.id as never)
+        ?? [...f.responseComments.entries()].find(([key]) => String(key) === String(response.result?.id))?.[1] : undefined;
+      if (objectiveIsFollowUp) {
+        expect(response?.result).toMatchObject({ final: true });
+        expect(posted?.body).toContain("stopped before completing");
+        const writes = f.responseWrites.length;
+        await responses.processPending();
+        expect(f.responseWrites).toHaveLength(writes);
+      } else {
+        // A run that never received this follow-up cannot settle it.
+        expect(response?.result?.final).not.toBe(true);
+        expect(posted).toBeUndefined();
+      }
+    });
     it.each([["recent", 0, "See the [latest response]"], ["too old", 31 * 60_000, "stopped before completing"]] as const)(
       "waits for the automatic continuation of a failed GitHub request run: %s", async (_label, failedAgoMs, settled) => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");
