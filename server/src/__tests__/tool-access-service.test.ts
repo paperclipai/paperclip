@@ -21778,7 +21778,6 @@ describeEmbeddedPostgres("tool access service", () => {
     });
     try {
       await boardIsStaged;
-      const sentAt = Date.now();
       const putPromise = request(app)
         .put(`/api/tool-connections/${connection.id}/installs`)
         .send({
@@ -21788,24 +21787,23 @@ describeEmbeddedPostgres("tool access service", () => {
       await vi.waitFor(
         async () => {
           const sessions = await probeDb.execute<{
-            state: string | null;
             blockers: number[];
-            query: string;
-            queryStart: string;
           }>(sql`
-            select state, pg_blocking_pids(pid) as blockers, query,
-              query_start as "queryStart"
+            select pg_blocking_pids(pid) as blockers
             from pg_stat_activity
             where application_name = ${requesterAppName}
           `);
-          const readBaselineOrBlocked = sessions.some(
-            (session) =>
-              session.blockers.includes(boardPid) ||
-              (session.state === "idle" &&
-                session.query.includes("tool_connection_installs") &&
-                new Date(session.queryStart).getTime() > sentAt),
+          // The board transaction holds the tool_connections row lock, and the
+          // route acquires that lock inside putConnectionInstalls only after
+          // the installs baseline it authorizes has been read — so a requester
+          // blocked by boardPid proves the baseline read completed. Releasing
+          // on an earlier installs read (the management guard or getConnection
+          // also query that table) can free the board before the baseline and
+          // let the committed change turn the 409 into a flaky 200.
+          const baselineReadThenBlocked = sessions.some((session) =>
+            session.blockers.includes(boardPid),
           );
-          expect(readBaselineOrBlocked).toBe(true);
+          expect(baselineReadThenBlocked).toBe(true);
         },
         { timeout: 20000 },
       );
@@ -21911,7 +21909,6 @@ describeEmbeddedPostgres("tool access service", () => {
     });
     try {
       await boardIsStaged;
-      const sentAt = Date.now();
       const putPromise = request(app)
         .put(`/api/tool-connections/${connection.id}/installs`)
         .send({
@@ -21925,24 +21922,23 @@ describeEmbeddedPostgres("tool access service", () => {
       await vi.waitFor(
         async () => {
           const sessions = await probeDb.execute<{
-            state: string | null;
             blockers: number[];
-            query: string;
-            queryStart: string;
           }>(sql`
-            select state, pg_blocking_pids(pid) as blockers, query,
-              query_start as "queryStart"
+            select pg_blocking_pids(pid) as blockers
             from pg_stat_activity
             where application_name = ${requesterAppName}
           `);
-          const readBaselineOrBlocked = sessions.some(
-            (session) =>
-              session.blockers.includes(boardPid) ||
-              (session.state === "idle" &&
-                session.query.includes("tool_connection_installs") &&
-                new Date(session.queryStart).getTime() > sentAt),
+          // The board transaction holds the tool_connections row lock, and the
+          // route acquires that lock inside putConnectionInstalls only after
+          // the installs baseline it authorizes has been read — so a requester
+          // blocked by boardPid proves the baseline read completed. Releasing
+          // on an earlier installs read (the management guard or getConnection
+          // also query that table) can free the board before the baseline and
+          // let the committed change turn the 409 into a flaky 200.
+          const baselineReadThenBlocked = sessions.some((session) =>
+            session.blockers.includes(boardPid),
           );
-          expect(readBaselineOrBlocked).toBe(true);
+          expect(baselineReadThenBlocked).toBe(true);
         },
         { timeout: 20000 },
       );
