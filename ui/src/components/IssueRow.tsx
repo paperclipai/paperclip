@@ -385,7 +385,7 @@ export function IssueRow({
             {refreshed ? (
               <span data-slot="task-row-leading-control">{leadingControl}</span>
             ) : leadingControl}
-            {refreshed && columnValues && !visibleColumns.includes("task") ? null : status}
+            <span data-slot="task-row-status-slot" className="contents">{status}</span>
             {parkedBlockerIndicator}
           </span>
 

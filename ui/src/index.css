@@ -5600,6 +5600,7 @@ html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); 
   grid-row: 1;
   padding-inline-start: calc(var(--task-row-depth) * var(--task-row-indent-step));
 }
+.task-row-refreshed[data-status-hidden="true"] [data-slot="task-row-status-slot"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-content"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-leading"] { flex: 1; }
 .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"]:empty { display: none; }
@@ -7617,12 +7618,16 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     display: flex;
     align-items: center;
     padding-inline: calc(var(--spacing) * 2);
-    border-radius: var(--radius-lg);
+    border-radius: var(--task-row-radius);
   }
   .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading"] {
+    flex: 0 0 auto;
     align-items: center;
     padding-top: 0;
     gap: var(--spacing);
+  }
+  .task-row-refreshed[data-columns="all"][data-status-hidden="true"] [data-slot="task-row-status-slot"] {
+    display: contents;
   }
   .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading-control"]:empty {
     display: none;
@@ -7651,9 +7656,19 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
     font-size: var(--text-xs);
     line-height: var(--text-xs--line-height);
   }
-  .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"],
-  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"] {
     display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
+    position: static;
+    transform: none;
+    flex-shrink: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] [data-task-archive] {
+    max-width: none;
+    padding-inline: 0;
+    margin-inline-start: 0;
+    opacity: 1;
   }
 }
 

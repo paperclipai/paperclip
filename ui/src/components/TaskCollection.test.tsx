@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   listUserDirectory: vi.fn(),
   listLabels: vi.fn(),
   listCompact: vi.fn(),
+  getArchiveAction: vi.fn(() => undefined as { archived: boolean; onClick: () => void } | undefined),
   lastKanbanProps: null as null | { issues: Issue[]; liveIssueIds?: ReadonlySet<string> },
 }));
 
@@ -55,7 +56,7 @@ vi.mock("@/hooks/useIssueRowDetails", () => ({
   useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue, error: null, retry: vi.fn() }),
 }));
 vi.mock("@/hooks/useTaskArchiveAction", () => ({
-  useTaskArchiveAction: () => () => undefined,
+  useTaskArchiveAction: () => mocks.getArchiveAction,
 }));
 vi.mock("@/components/KanbanBoard", () => ({
   KanbanBoard: ({
@@ -506,5 +507,34 @@ describe("TaskCollection", () => {
       expect(mobileMeta?.textContent?.trim().length).toBeGreaterThan(0);
       expect(mobileMeta?.className).toContain("sm:hidden");
     }
+  });
+
+  it("keeps the status glyph and archive action in the DOM when desktop saved columns hide the task column", () => {
+    mocks.getArchiveAction.mockReturnValueOnce({ archived: false, onClick: vi.fn() });
+    saveTaskCollectionPreferences(
+      { companyId: COMPANY_ID, collectionKey: "project-issues:user-1" },
+      { viewState: {}, columns: ["assignee", "lastUpdated"] },
+    );
+
+    render(
+      <TaskCollection
+        companyId={COMPANY_ID}
+        projectId={PROJECT_ID}
+        collectionKey="project-issues"
+        viewStateKey="paperclip:project-issues-view"
+        issues={[makeIssue({ id: "issue-1", identifier: "PAP-1", title: "Hidden task column row" })]}
+        agents={[{ id: "agent-1", name: "Engineer" }]}
+        projects={[{ id: PROJECT_ID, name: "Paperclip" }]}
+        onUpdateIssue={vi.fn()}
+      />,
+    );
+
+    const row = container.querySelector('[data-slot="task-row"]');
+    expect(row).not.toBeNull();
+    expect(row?.getAttribute("data-status-hidden")).toBe("true");
+    expect(row?.getAttribute("data-title-hidden")).toBe("true");
+    expect(row?.querySelector('[data-slot="task-row-status-slot"] [data-slot="task-row-status"]')).not.toBeNull();
+    expect(row?.querySelector('[data-slot="task-row-mobile-meta"]')).not.toBeNull();
+    expect(row?.querySelector('[data-slot="task-row-archive"] [data-task-archive]')).not.toBeNull();
   });
 });
