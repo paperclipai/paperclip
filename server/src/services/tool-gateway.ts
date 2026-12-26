@@ -293,7 +293,7 @@ import {
 import { agentLowTrustPermissionsSql } from "./tool-access/connection-access-boundary.js";
 import { assertGoogleChatToolArgumentsSupported, googleChatToolDescription } from "./google-chat-tool-policy.js";
 import { assertGmailArchiveToolArgumentsSupported, gmailArchiveToolDescription } from "./gmail-archive-tool-policy.js";
-import { parseRemoteHttpEndpoint } from "./remote-http-endpoint-guard.js";
+import { parseRemoteHttpEndpoint, privateNetworkAllowlistFromEnv } from "./remote-http-endpoint-guard.js";
 import {
   guardedRemoteHttpFetch,
   DEFAULT_REMOTE_HTTP_RESPONSE_TIMEOUT_MS,
@@ -5607,6 +5607,7 @@ export function createToolGatewayService(
   function remoteHttpFetchOptions(): GuardedRemoteHttpFetchOptions {
     return {
       allowPrivateNetwork: allowPrivateRemoteEndpoints(),
+      privateNetworkAllowlist: privateNetworkAllowlistFromEnv(),
       error: (message, code) => new ToolGatewayHttpError(422, message, code),
     };
   }
