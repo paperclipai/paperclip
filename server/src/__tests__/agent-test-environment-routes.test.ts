@@ -232,10 +232,11 @@ async function unregisterTestAdapter(type: string) {
 }
 
 describe("agent test-environment route", () => {
+  // A cold agents-route graph takes about 60s; keep this import budget local.
   beforeAll(async () => {
     vi.resetModules();
     await loadAppModules();
-  });
+  }, 90_000);
 
   beforeEach(async () => {
     vi.clearAllMocks();
