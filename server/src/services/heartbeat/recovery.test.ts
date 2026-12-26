@@ -171,6 +171,16 @@ describe("heartbeat recovery module callbacks", () => {
     expect(deps.terminateHeartbeatRunProcess).not.toHaveBeenCalled();
   });
 
+  it("does not let accounting-only shutdown drain an unowned saved run", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks(database.db);
+    expect(await createHeartbeatRecovery(database.db, deps)
+      .drainLocallyOwnedRunsForShutdown("SIGTERM", new Date(), ["unstamped-legacy-run"])).toEqual({
+        interrupted: 0, interruptedRunIds: [], retryRunIds: [], restartSuspendedRunIds: [],
+      });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it.each(["running", "failed"] as const)("keeps a %s ownership hold when a status race wins", async (status) => {
     const database = guardedDatabase();
     const deps = callbacks(database.db);
@@ -222,7 +232,13 @@ describePostgres("heartbeat recovery module ownership", () => {
     return (await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, invocationSource: "automation", status: "running", runtimeMode: "legacy" }).returning())[0];
   }
 
-  it.each(["unlaunched", "dispatched", "reassigned", "ambiguous"] as const)("claims the same expired portable preparation only with its original task lock (%s)", async state => {
+  it.each([
+    ["unlaunched", false],
+    ["unlaunched", true],
+    ["dispatched", false],
+    ["reassigned", false],
+    ["ambiguous", false],
+  ] as const)("claims the same expired portable preparation only with its original task lock (%s, fencing-only=%s)", async (state, suppressQueueDispatch) => {
     const run = await seedRun(), deps = callbacks(db);
     const environmentId = randomUUID(), leaseId = randomUUID();
     const oldBootId = randomUUID();
@@ -239,8 +255,19 @@ describePostgres("heartbeat recovery module ownership", () => {
       heartbeatRunId: run.id, issueId: run.issueId, provider: "plugin:fixture:tasks", providerLeaseId: "competing-task", status: "active" });
     const scope = { companyId: run.companyId, runId: run.id };
     const recovery = createHeartbeatRecovery(db, deps);
-    await Promise.all([recovery.recoverActiveExecutions(scope), recovery.recoverActiveExecutions(scope)]);
+    await Promise.all([
+      recovery.recoverActiveExecutions(scope, { suppressQueueDispatch }),
+      recovery.recoverActiveExecutions(scope, { suppressQueueDispatch }),
+    ]);
     if (state === "unlaunched") {
+      if (suppressQueueDispatch) {
+        expect(deps.executeRun).not.toHaveBeenCalled();
+        const [fenced] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+        // Fencing leaves the expired prior boot intact so the residual owner
+        // can claim and resume the task after readiness.
+        expect(fenced).toMatchObject({ controllerBootId: oldBootId, controllerLeaseExpiresAt: new Date(0) });
+        await recovery.recoverActiveExecutions(scope);
+      }
       expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id, { portablePreparationLeaseId: leaseId });
       expect(deps.setRunStatusFromLive).not.toHaveBeenCalled();
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
@@ -390,9 +417,10 @@ describePostgres("heartbeat recovery module ownership", () => {
   });
 
   it.each([
-    { serverRestarts: 1, retries: true },
-    { serverRestarts: 6, retries: false },
-  ])("settles a lost run from its full context, runner profile and adapter config (server restarts $serverRestarts)", async ({ serverRestarts, retries }) => {
+    { serverRestarts: 1, retries: true, suppressQueueDispatch: false },
+    { serverRestarts: 6, retries: false, suppressQueueDispatch: false },
+    { serverRestarts: 6, retries: false, suppressQueueDispatch: true },
+  ])("settles a lost run from its full context, runner profile and adapter config (server restarts $serverRestarts, fencing-only=$suppressQueueDispatch)", async ({ serverRestarts, retries, suppressQueueDispatch }) => {
     const adapterConfig = { model: "fixture", instructions: "config ".repeat(2_000) };
     const run = await seedLostLegacyRun({
       contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned", timerClaimWasFirstHeartbeat: true,
@@ -412,12 +440,21 @@ describePostgres("heartbeat recovery module ownership", () => {
       ({ updated: true, run: { ...run, ...patch, status } as Run }));
     try {
       expect(await createHeartbeatRecovery(db, deps).recoverActiveExecutions({ companyId: run.companyId, runId: run.id },
-        { staleThresholdMs: 0 })).toEqual([run.id]);
+        { staleThresholdMs: 0, suppressQueueDispatch })).toEqual([run.id]);
       expect(deps.mergeRunStopMetadataForAgent).toHaveBeenCalledWith({ adapterType: "process", adapterConfig }, "failed",
         expect.objectContaining({ conversationContinuationEligible: true }));
       const [, , , patch] = deps.setRunStatusFromLive.mock.calls[0]!;
       expect(patch?.error?.endsWith("; retrying once")).toBe(retries);
       expect(deps.finalizeAgentStatus).toHaveBeenCalledWith(run.agentId, "failed", expect.any(String), { wasFirstHeartbeat: true });
+      if (!retries) {
+        if (suppressQueueDispatch) {
+          expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }), {
+            suppressImmediateRecovery: true,
+          });
+        } else {
+          expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(expect.objectContaining({ id: run.id }));
+        }
+      }
     } finally {
       await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
