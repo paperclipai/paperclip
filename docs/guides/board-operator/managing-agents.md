@@ -101,3 +101,48 @@ POST /api/agents/{agentId}/terminate
 ```
 
 Only terminate agents you're certain you no longer need. Consider pausing first.
+
+## Stopping All Agents and Runs
+
+To stop all work in one company at once, open **Company settings** and use the
+**Emergency STOP** card. You can also call:
+
+```
+POST /api/companies/{companyId}/emergency-stop
+```
+
+Only board users can trigger Emergency STOP; viewers receive `403`. It sets the
+company to `paused` with `pauseReason: emergency_stop` and:
+
+- cancels the company's queued, running, and scheduled-retry runs
+- cancels pending unstarted wakeup requests
+- applies a `company_paused` lifecycle hold to agents with queued, running, or
+  scheduled-retry runs
+- requests shutdown for active browser sessions and cancels active browser runs
+- releases local environment leases and starts cleanup of provider sandboxes
+
+Use `GET /api/companies/{companyId}/stop-status` or the Company settings card to
+check live stop verification. A company is reported as verified stopped when
+admission is blocked and it has no queued, scheduled-retry, or active runs, no
+active browser sessions or controller leases, no live provider sandboxes, and no
+unconfirmed leases. To undo Emergency STOP, use **Resume company** or call:
+
+```
+POST /api/companies/{companyId}/emergency-resume
+```
+
+Emergency resume accepts only a company paused by Emergency STOP. It restores
+the company to `active`, clears the stop state, and promotes deferred work.
+Emergency STOP applies to one company at a time; repeat it for each company on
+the instance.
+
+For narrower stops:
+
+- `POST /api/agents/{agentId}/pause` pauses one agent and cancels its queued,
+  running, and scheduled-retry runs. Resume it with
+  `POST /api/agents/{agentId}/resume`.
+- `POST /api/heartbeat-runs/{runId}/cancel` cancels one run without changing the
+  agent's status.
+- `POST /api/agents/{agentId}/terminate` permanently terminates one agent and
+  cancels its runs and pending wakeups, plus those of descendants whose reporting
+  chain became invalid.
