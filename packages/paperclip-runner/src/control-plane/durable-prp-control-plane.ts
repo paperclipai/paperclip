@@ -2914,6 +2914,16 @@ class DurableCoreStore {
         this.onChange?.();
         return true;
       }
+      if (!checkpointRequired) {
+        if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision) return false;
+        this.#state = built.state;
+        this.#syncCommittedEventIndex(built.state.committedEvents, built.delta);
+        ++this.#writeRevision;
+        pending.committed = true;
+        this.#recordEventDelta(built.delta);
+        this.onChange?.();
+        return true;
+      }
       await withStagedPrivateWrite(this.path, `${JSON.stringify(built.state)}\n`, (temporary) => {
         this.assertWritable();
         if (pending.committed || !isCurrentOwner() || this.#writeRevision !== revision || this.#externallyPersisted) return;
@@ -2945,6 +2955,10 @@ class DurableCoreStore {
         (releaseRenamedSync as () => void)();
       }
     }
+  }
+
+  get writeIndeterminate(): boolean {
+    return this.#writeIndeterminate;
   }
 
   assertWritable(): void {
@@ -3264,6 +3278,7 @@ export class DurablePrpControlPlane {
    * in-flight and failed dispatches remain. */
   #liveDispatchedSemanticCalls = new Set<string>();
   #semanticCallbacksRetired = false;
+  #finalDrainWriteDone = false;
   #queuedCommandResults = new Map<string, { count: number; queuedAt: number }>();
   #inboundFrameSettledAt = 0;
   #eventCommittedAt: number | null = null;
@@ -4079,6 +4094,16 @@ export class DurablePrpControlPlane {
     while (this.#connectionProcessing.size > 0) {
       await Promise.allSettled([...this.#connectionProcessing.values()]);
       assertIngressStopped();
+    }
+    // Events committed without their own durable write (non-checkpoint
+    // streaming) owe the state file one final write before a retiring
+    // controller hands the directory to a successor. An indeterminate writer
+    // has nothing new it can durably assert. The write is once-only and stops
+    // at retirement: a repeated drain after a successor took the directory
+    // must not roll its newer state back.
+    if (!this.#finalDrainWriteDone && !this.#semanticCallbacksRetired && !this.#store.writeIndeterminate) {
+      this.#store.save();
+      this.#finalDrainWriteDone = true;
     }
   }
 
@@ -5869,10 +5894,10 @@ export class DurablePrpControlPlane {
       }
     }
     // The authenticated peer's durable ACK covers only events this authority
-    // previously released. Every control event was checkpointed before that ACK;
-    // only display/usage streaming may be absent from the restored event window.
+    // previously released. Every checkpoint-required event was durable before
+    // that ACK; only display/usage streaming may be absent from the restored
+    // event window, which the runner's dedupe contract already tolerates.
     if (pending.acknowledgedSourceSeq !== undefined
-      && (this.#persistCheckpoint !== null || this.#store.state.checkpointEventPolicy === "control-v1")
       && canonicalJson(requestedIdentity) === canonicalJson(this.#store.state.identity)) {
       const cursor = Math.max(this.#store.state.ackedSourceSeq, pending.acknowledgedSourceSeq);
       this.#store.state.ackedSourceSeq = cursor;
