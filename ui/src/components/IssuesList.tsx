@@ -1503,12 +1503,14 @@ function StreamlinedIssuesList({
     companyUserLabelMap,
     projectById,
   ]);
+  const issuesWithHierarchy = useMemo(
+    () => hierarchy.issues.length > 0 ? [...issues, ...hierarchy.issues] : issues,
+    [issues, hierarchy.issues],
+  );
   const groupedContent = useMemo(() => baseGroupedContent.map((group) => ({
     ...group,
-    items: enableAgentCreatedVisibilityFilter && !viewState.showAgentCreatedTasks && !viewState.routineTasksOnly && viewState.nestingEnabled && viewState.viewMode === "list"
-      ? includeIssueHierarchyContext(group.items, [...issues, ...hierarchy.issues])
-      : group.items,
-  })), [baseGroupedContent, hierarchy.issues, issues, enableAgentCreatedVisibilityFilter, viewState.showAgentCreatedTasks, viewState.routineTasksOnly, viewState.nestingEnabled, viewState.viewMode]);
+    items: hierarchyEnabled ? includeIssueHierarchyContext(group.items, issuesWithHierarchy) : group.items,
+  })), [baseGroupedContent, hierarchyEnabled, issuesWithHierarchy]);
   const visibleListRowCount = groupedContent.reduce((total, group) => total + group.items.length, 0);
 
 
@@ -1564,7 +1566,7 @@ function StreamlinedIssuesList({
     selectedCompanyId, rootRef,
     flatNavEntries.filter((entry) => entry.type === "issue").map((entry) => entry.type === "issue" ? entry.issue.id : "").join(",") + ":" + renderedIssueRowLimit,
     enableAgentCreatedVisibilityFilter && viewState.viewMode === "list" && !collectionLoading,
-    [...issues, ...hierarchy.issues],
+    issuesWithHierarchy,
   );
 
   const listNavStateRef = useRef({
