@@ -61,7 +61,7 @@ import {
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
-import { canonicalToolArguments, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
+import { canonicalToolArguments, cutWholeCharacters, readSignedToolArgumentsPayload, toolRequestIdentityHash } from "./tool-content-guards.js";
 import {
   compilePolicySelector,
   indexPoliciesBySelector,
@@ -684,7 +684,7 @@ function auditOutcome(accessDecision: ToolAccessDecision): "pending" | "success"
   return "denied";
 }
 
-function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): RedactionResult {
+function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, legacyPreviewCut = false): RedactionResult {
   if (value === undefined || value === null || (isRecord(value) && !hasOwnKeys(value))) {
     return {
       summary: {
@@ -706,7 +706,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
         redactedFields.push(path || "$");
         return "[REDACTED]";
       }
-      return current.length > 500 ? `${current.slice(0, 500)}...[truncated]` : current;
+      return current.length > 500 ? `${legacyPreviewCut ? current.slice(0, 500) : cutWholeCharacters(current, 500)}...[truncated]` : current;
     }
     if (Array.isArray(current)) return current.slice(0, 50).map((entry, index) => visit(entry, `${path}[${index}]`));
     if (!isRecord(current)) return current;
@@ -726,7 +726,7 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true): Reda
   const text = stableStringify(redacted);
   return {
     summary: {
-      summary: text.length > 4000 ? `${text.slice(0, 4000)}...[truncated]` : text,
+      summary: text.length > 4000 ? `${cutWholeCharacters(text, 4000)}...[truncated]` : text,
       sizeBytes: Buffer.byteLength(text),
       sha256: sha256(redacted),
       redactedFields,
@@ -3448,6 +3448,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         requestIdentityHash!,
         redaction.summary.sha256!,
         summarizeAndRedact(input.request.arguments, false).summary.sha256!,
+        // Preview hashes from before whole-character cuts kept half of a
+        // split emoji; keep finding rows keyed by that older hash.
+        summarizeAndRedact(input.request.arguments, true, true).summary.sha256!,
+        summarizeAndRedact(input.request.arguments, false, true).summary.sha256!,
       ].map(hash => sideEffectIdempotencyKey(ctx, hash, 1)))];
       const legacyInvocations = legacyKeys.length ? await db.select().from(toolInvocations).where(and(
         eq(toolInvocations.companyId, input.companyId),
