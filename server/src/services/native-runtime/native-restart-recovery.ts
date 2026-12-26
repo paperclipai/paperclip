@@ -17,6 +17,7 @@ import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-pre
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow, UNCLAIMED_PRE_DISPATCH_FAILURE_CODE } from "./unclaimed-coordinator.js";
+import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "../environment-lease-release-deferral.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { hasNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader,
   nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
@@ -1215,11 +1216,30 @@ async function retireRetryableNativeRun(
     );
 
   if (updatedRun) {
-    await preserveNativeFailedWorkspace(
-      tx,
-      updatedRun,
-      outcome.kind === "cancelled" ? { allowPreterminal: true, requireCancelledStop: true } : {},
-    );
+    // Task cancellation settles the parked retry without a per-run Stop
+    // acknowledgement (`nativeCancellation`). An unlaunched sync-only run leaves
+    // no files to preserve; any launched run or remote workspace must settle its
+    // prepared workspace so the sandbox lease is not held indefinitely.
+    const taskCancelledWithoutStop =
+      outcome.kind === "cancelled" && !hasAcknowledgedNativeRunStopRequest(updatedRun);
+    if (
+      taskCancelledWithoutStop &&
+      updatedRun.runnerProfileJson?.remoteWorkspace == null &&
+      (await nativeRunNeverLaunchedRunner(tx, updatedRun.id, updatedRun.companyId))
+    ) {
+      await settleUnchangedNativeWorkspace(tx, updatedRun.id, updatedRun.companyId);
+    } else {
+      await preserveNativeFailedWorkspace(
+        tx,
+        updatedRun,
+        outcome.kind === "cancelled"
+          ? {
+              allowPreterminal: true,
+              ...(taskCancelledWithoutStop ? {} : { requireCancelledStop: true }),
+            }
+          : {},
+      );
+    }
   }
   return { kind: "blocked", runId: run.id, reason: dispositionReason } as const;
 }
@@ -1614,6 +1634,26 @@ export async function claimNativeRestartRecoveries(input: {
       if (needsResumptionAdmission && !resumptionAgent && !admission.exhausted) {
         const deferred = await deferRemoteRetry("native_retry_admission_ineligible", ["done", "cancelled"].includes(issue.status));
         if (deferred) return deferred;
+      }
+      // A person cancelled the task while this run waited for its same-run
+      // bootstrap retry. The cancel released the task's lock, and no provider
+      // session exists to keep, so nothing remains to resume. Settle it as an
+      // acknowledged Stop does, instead of exhausting its admission and
+      // reporting a run failure for work the person chose to stop.
+      if (lockLostBootstrapRetry && issue.status === "cancelled" && !admission.exhausted
+        && row.coordinator.failureDetail?.providerSessionEstablished !== true) {
+        if (input.liveRunExecutions?.has(row.run.id)) {
+          return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
+        }
+        return await retireRetryableNativeRun(tx as unknown as Db, {
+          run: row.run,
+          coordinator: row.coordinator,
+          controller,
+          restartKind: input.restartKind,
+          recoveryRequestId: input.recoveryRequestId ?? null,
+          now,
+          outcome: { kind: "cancelled" },
+        });
       }
       if (lockLostBootstrapRetry && !admission.exhausted) {
         const deferred = await deferRemoteRetry("issue_execution_lock_changed");
