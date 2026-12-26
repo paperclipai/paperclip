@@ -418,6 +418,31 @@ The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
 
+### Undo Your Last Message
+
+```
+POST /api/issues/{issueId}/comments/{commentId}/undo
+```
+
+Board users can undo the last message they sent on a task or in an agent chat.
+Paperclip removes the message and the agent's replies to it from the
+conversation, withdraws questions the agent asked in that turn, and returns the
+message `body` and `attachments` so they can be sent again. The agent's next run
+starts from the conversation without that turn.
+
+Undo does not revert anything else. Files, tasks, documents and other changes
+the agent made stay as they are, and its runs stay in the run history.
+
+Stop the agent first. While a run on the task is queued, running or waiting to
+retry, the request returns `409` with `code: "undo_run_active"` and the `runIds`
+to cancel. Other `409` codes are `not_last_message`, `answered_since` (you have
+answered a question since the message), `message_deleted` and
+`message_not_undoable` (a `/new` command, or a message that also went to a chat
+channel). Undoing a message twice returns `200` with a null `body`.
+
+Each undo is recorded in the task's activity as `issue.message_undone`, with the
+message, reply, run and attachment IDs.
+
 ## Issue-Thread Interactions
 
 Interactions are structured cards in the issue thread. Agents create them when a teammate needs to choose tasks, answer questions, or confirm a proposal through the UI instead of hidden markdown conventions.
