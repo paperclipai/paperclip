@@ -3441,7 +3441,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       const catalog = new Map<string, { id: string; label: string }>();
       for (const member of pool.members) {
         const memberAdapter = member.binding.provider === "openai" ? "codex_local" : member.binding.provider === "anthropic" ? "claude_local" : member.binding.provider === "xai" ? "grok_local" : "opencode_local";
-        const models = [{ id: member.profile.model, label: member.profile.model }, ...await listAdapterModels(memberAdapter)];
+        const models = [{ id: member.profile.model, label: member.profile.model }, ...await listAdapterModels(memberAdapter, { companyId })];
         for (const model of models) {
           try { poolMemberRuntimeConfig({ ...member, profile: { ...member.profile, model: model.id } }, type); catalog.set(model.id, model); } catch { /* Only qualified profiles belong in the pool catalog. */ }
         }
@@ -3540,8 +3540,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return;
     }
     const models = refresh
-      ? await refreshAdapterModels(modelAdapterType)
-      : await listAdapterModels(modelAdapterType);
+      ? await refreshAdapterModels(modelAdapterType, { companyId })
+      : await listAdapterModels(modelAdapterType, { companyId });
     // The Legacy default marker is not an explicit native ACP model ID.
     res.json(type === "paperclip_runner" && modelAdapterType === "grok_local"
       ? models.filter(model => model.id !== "grok-build")

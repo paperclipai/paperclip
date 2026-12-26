@@ -5,13 +5,27 @@ import path from "node:path";
 import type { AdapterModel } from "./types.js";
 import { models as codexFallbackModels } from "@paperclipai/adapter-codex-local";
 import { readConfigFile } from "../config-file.js";
+import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
 const OPENAI_MODELS_TIMEOUT_MS = 5000;
 const OPENAI_MODELS_CACHE_TTL_MS = 60_000;
+const CODEX_MODELS_CACHE_FILE = "models_cache.json";
+const CODEX_MODELS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const CODEX_MODELS_CACHE_MAX_ENTRIES = 500;
+const CODEX_MODELS_CACHE_MAX_CANDIDATES = 256;
+const CODEX_MODELS_CACHE_MAX_READS = 8;
+const CODEX_MODELS_CACHE_READ_BUDGET_BYTES = 16 * 1024 * 1024;
+const CODEX_MODEL_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const CODEX_MODEL_LABEL_MAX_LENGTH = 120;
+const COMPANY_ID_RE = /^[A-Za-z0-9_-]+$/;
+const CODEX_RUNTIME_HOME_DIR_NAMES = ["skill-runtimes", "connector-runtimes"];
+
+type CodexModelsCatalog = { fetchedAt: number; models: AdapterModel[] };
 
 let cached: { keyFingerprint: string; expiresAt: number; models: AdapterModel[] } | null = null;
-let codexCache: { cachePath: string; expiresAt: number; models: AdapterModel[] } | null = null;
+const codexCatalogCache = new Map<string, { expiresAt: number; models: AdapterModel[] }>();
+const pendingCodexCatalogLookups = new Map<string, Promise<AdapterModel[]>>();
 
 function fingerprint(apiKey: string): string {
   return `${apiKey.length}:${apiKey.slice(-6)}`;
@@ -36,38 +50,93 @@ function mergedWithFallback(models: AdapterModel[]): AdapterModel[] {
   ]).sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true, sensitivity: "base" }));
 }
 
-/**
- * Read the Codex CLI's own model catalog, `$CODEX_HOME/models_cache.json`
- * (default `~/.codex/models_cache.json`). The CLI refreshes this file from
- * the ChatGPT backend during normal use, so it is authoritative for exactly
- * the ChatGPT-authenticated installs that the OpenAI API-key path cannot
- * serve. Entries the CLI does not list in its picker (`visibility` other
- * than "list", e.g. internal slugs) stay out of the catalog.
- *
- * Returns an empty list when the file is missing, unreadable, malformed, or
- * lists nothing usable — the caller merges the static fallback either way.
- */
-function readCodexModelsCache(options?: { forceRefresh?: boolean }): AdapterModel[] {
+async function childDirs(dir: string): Promise<string[]> {
   try {
-    const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
-    const cachePath = path.join(codexHome, "models_cache.json");
-    const now = Date.now();
-    if (
-      !options?.forceRefresh
-      && codexCache
-      && codexCache.cachePath === cachePath
-      && codexCache.expiresAt > now
-    ) {
-      return codexCache.models;
+    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .slice(0, CODEX_MODELS_CACHE_MAX_CANDIDATES)
+      .map((entry) => path.join(dir, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+async function companyCodexHomeDirs(companyDir: string): Promise<string[]> {
+  const companyHome = path.join(companyDir, "codex-home");
+  const homes = [companyHome];
+  for (const agentDir of await childDirs(path.join(companyDir, "agents"))) {
+    homes.push(path.join(agentDir, "codex-home"));
+  }
+  for (const name of CODEX_RUNTIME_HOME_DIR_NAMES) {
+    for (const agentDir of await childDirs(path.join(companyHome, name))) {
+      for (const runtimeHome of await childDirs(agentDir)) {
+        if (homes.length >= CODEX_MODELS_CACHE_MAX_CANDIDATES) return homes;
+        homes.push(runtimeHome);
+      }
     }
-    const raw = fs.readFileSync(cachePath, "utf8");
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null) return [];
-    const entries = (parsed as { models?: unknown }).models;
-    if (!Array.isArray(entries)) return [];
+  }
+  return homes.slice(0, CODEX_MODELS_CACHE_MAX_CANDIDATES);
+}
+
+async function regularFileMtime(filePath: string): Promise<number | null> {
+  try {
+    const stat = await fs.promises.lstat(filePath);
+    return stat.isFile() && stat.size <= CODEX_MODELS_CACHE_MAX_BYTES ? stat.mtimeMs : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedRegularFile(
+  filePath: string,
+  maxBytes: number,
+): Promise<{ text: string; mtimeMs: number; bytes: number } | null> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(
+      filePath,
+      fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+    );
+  } catch {
+    return null;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > Math.min(CODEX_MODELS_CACHE_MAX_BYTES, maxBytes)) return null;
+    const buffer = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return { text: buffer.subarray(0, offset).toString("utf8"), mtimeMs: stat.mtimeMs, bytes: offset };
+  } catch {
+    return null;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+async function isInside(child: string, parent: string): Promise<boolean> {
+  try {
+    const [realChild, realParent] = await Promise.all([fs.promises.realpath(child), fs.promises.realpath(parent)]);
+    return realChild.startsWith(realParent + path.sep);
+  } catch {
+    return false;
+  }
+}
+
+function parseCodexModelsCache(file: { text: string; mtimeMs: number }): CodexModelsCatalog | null {
+  try {
+    const parsed: unknown = JSON.parse(file.text);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { models: entries, fetched_at: fetchedAtRaw } = parsed as { models?: unknown; fetched_at?: unknown };
+    if (!Array.isArray(entries)) return null;
 
     const models: AdapterModel[] = [];
-    for (const entry of entries) {
+    for (const entry of entries.slice(0, CODEX_MODELS_CACHE_MAX_ENTRIES)) {
       if (typeof entry !== "object" || entry === null) continue;
       const { slug, display_name: displayName, visibility } = entry as {
         slug?: unknown;
@@ -75,23 +144,106 @@ function readCodexModelsCache(options?: { forceRefresh?: boolean }): AdapterMode
         visibility?: unknown;
       };
       if (visibility !== "list") continue;
-      if (typeof slug !== "string" || slug.trim().length === 0) continue;
+      if (typeof slug !== "string" || !CODEX_MODEL_SLUG_RE.test(slug.trim())) continue;
       const label =
         typeof displayName === "string" && displayName.trim().length > 0
-          ? displayName.trim()
+          ? displayName.trim().slice(0, CODEX_MODEL_LABEL_MAX_LENGTH)
           : slug.trim();
       models.push({ id: slug.trim(), label });
     }
     const catalog = dedupeModels(models);
-    codexCache = {
-      cachePath,
-      expiresAt: now + OPENAI_MODELS_CACHE_TTL_MS,
+    if (catalog.length === 0) return null;
+    const fetchedAt = typeof fetchedAtRaw === "string" ? Date.parse(fetchedAtRaw) : Number.NaN;
+    return {
+      fetchedAt: Math.min(Number.isFinite(fetchedAt) ? fetchedAt : file.mtimeMs, Date.now()),
       models: catalog,
     };
-    return catalog;
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * Read the Codex CLI's own model catalog, `models_cache.json`, from
+ * `$CODEX_HOME` (default `~/.codex`) and, when a company is given, from the
+ * Codex homes Paperclip manages for that company. The most recently fetched
+ * catalog wins. The CLI refreshes this file from the ChatGPT backend during
+ * normal use, so it is authoritative for exactly the ChatGPT-authenticated
+ * installs that the OpenAI API-key path cannot serve. Entries the CLI does not
+ * list in its picker (`visibility` other than "list", e.g. internal slugs)
+ * stay out of the catalog.
+ *
+ * Returns an empty list when no file is found or none lists anything usable
+ * — the caller merges the static fallback either way.
+ */
+async function scanCodexModelsCaches(codexHome: string, companyId: string | null): Promise<AdapterModel[]> {
+  const candidates: { cachePath: string; confineTo?: string }[] = [
+    { cachePath: path.join(codexHome, CODEX_MODELS_CACHE_FILE) },
+  ];
+  if (companyId) {
+    let companyDir: string | null = null;
+    try {
+      companyDir = path.join(resolvePaperclipInstanceRoot(), "companies", companyId);
+    } catch {
+      companyDir = null;
+    }
+    if (companyDir) {
+      for (const home of await companyCodexHomeDirs(companyDir)) {
+        candidates.push({ cachePath: path.join(home, CODEX_MODELS_CACHE_FILE), confineTo: companyDir });
+      }
+    }
+  }
+  const files: { cachePath: string; confineTo?: string; mtimeMs: number }[] = [];
+  for (const candidate of candidates) {
+    const mtimeMs = await regularFileMtime(candidate.cachePath);
+    if (mtimeMs !== null) files.push({ ...candidate, mtimeMs });
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  let newest: CodexModelsCatalog | null = null;
+  let budget = CODEX_MODELS_CACHE_READ_BUDGET_BYTES;
+  for (const candidate of files.slice(0, CODEX_MODELS_CACHE_MAX_READS)) {
+    if (candidate.confineTo && !(await isInside(candidate.cachePath, candidate.confineTo))) continue;
+    const file = await readBoundedRegularFile(candidate.cachePath, budget);
+    if (!file) continue;
+    budget -= file.bytes;
+    const catalog = parseCodexModelsCache(file);
+    if (catalog && (!newest || catalog.fetchedAt > newest.fetchedAt)) newest = catalog;
+    if (budget <= 0) break;
+  }
+  return newest?.models ?? [];
+}
+
+/**
+ * Read the Codex CLI's own model catalog, `models_cache.json`, from
+ * `$CODEX_HOME` (default `~/.codex`) and, when a company is given, from the
+ * Codex homes Paperclip manages for that company. The most recently fetched
+ * catalog wins. The CLI refreshes this file from the ChatGPT backend during
+ * normal use, so it is authoritative for exactly the ChatGPT-authenticated
+ * installs that the OpenAI API-key path cannot serve. Entries the CLI does not
+ * list in its picker (`visibility` other than "list", e.g. internal slugs)
+ * stay out of the catalog.
+ *
+ * Returns an empty list when no file is found or none lists anything usable
+ * — the caller merges the static fallback either way.
+ */
+async function readCodexModelsCache(options?: { forceRefresh?: boolean; companyId?: string | null }): Promise<AdapterModel[]> {
+  const codexHome = process.env.CODEX_HOME?.trim() || path.join(os.homedir(), ".codex");
+  const companyId = options?.companyId && COMPANY_ID_RE.test(options.companyId) ? options.companyId : null;
+  const cacheKey = `${codexHome}\0${companyId ?? ""}`;
+  const hit = codexCatalogCache.get(cacheKey);
+  if (!options?.forceRefresh && hit && hit.expiresAt > Date.now()) return hit.models;
+
+  const pending = pendingCodexCatalogLookups.get(cacheKey);
+  if (pending) return pending;
+  const lookup = scanCodexModelsCaches(codexHome, companyId)
+    .then((models) => {
+      codexCatalogCache.set(cacheKey, { expiresAt: Date.now() + OPENAI_MODELS_CACHE_TTL_MS, models });
+      return models;
+    })
+    .finally(() => pendingCodexCatalogLookups.delete(cacheKey));
+  pendingCodexCatalogLookups.set(cacheKey, lookup);
+  return lookup;
 }
 
 function resolveOpenAiApiKey(): string | null {
@@ -133,6 +285,15 @@ async function fetchOpenAiModels(apiKey: string): Promise<AdapterModel[]> {
   }
 }
 
+export async function listCodexCliModels(
+  options?: { forceRefresh?: boolean; companyId?: string | null },
+): Promise<AdapterModel[]> {
+  return dedupeModels([
+    ...(await readCodexModelsCache(options)),
+    ...codexFallbackModels,
+  ]);
+}
+
 async function loadCodexModels(options?: { forceRefresh?: boolean }): Promise<AdapterModel[]> {
   const forceRefresh = options?.forceRefresh === true;
   const apiKey = resolveOpenAiApiKey();
@@ -142,10 +303,7 @@ async function loadCodexModels(options?: { forceRefresh?: boolean }): Promise<Ad
     // so no id that shipped in a release disappears. Keep the fallback's
     // original order (no sort) so a missing cache degrades to exactly the
     // pre-change result.
-    return dedupeModels([
-      ...readCodexModelsCache({ forceRefresh }),
-      ...codexFallbackModels,
-    ]);
+    return await listCodexCliModels({ forceRefresh });
   }
   const fallback = dedupeModels(codexFallbackModels);
 
@@ -183,5 +341,6 @@ export async function refreshCodexModels(): Promise<AdapterModel[]> {
 
 export function resetCodexModelsCacheForTests() {
   cached = null;
-  codexCache = null;
+  codexCatalogCache.clear();
+  pendingCodexCatalogLookups.clear();
 }
