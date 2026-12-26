@@ -924,7 +924,8 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
       });
     }
 
-    // 2. Short-circuit: plain blocked batch (no unresolved relations or open children) resolves in 1 blocker probe query without BFS/evidence fanout.
+    // 2. Short-circuit: plain blocked roots with live work resolve in 1 blocker probe query without BFS/evidence fanout.
+    // Plain roots without live work are judged by their own waiting path after the probe.
     const queries: string[] = [];
     const observedDb = drizzle(ctx.db.$client, { schema, logger: { logQuery(query) { queries.push(query); } } }) as typeof ctx.db;
     const observedApp = express();
@@ -937,6 +938,12 @@ describeEmbeddedPostgres("bounded issue summaries", () => {
     const plainRes = await request(observedApp)
       .get(url(f.companyId))
       .query({ ids: plainIds.join(",") })
+      .expect(200);
+    expect(queries.filter((q) => !q.includes("chat_conversations") && q.includes("blocked_roots"))).toHaveLength(1);
+    queries.length = 0;
+    await request(observedApp)
+      .get(url(f.companyId))
+      .query({ ids: [activeRunBlocked!.id, activeWakeBlocked!.id].join(",") })
       .expect(200);
     const blockerQueries = queries.filter((q) => !q.includes("chat_conversations"));
     expect(blockerQueries.filter((q) => q.includes("blocked_roots"))).toHaveLength(1);
