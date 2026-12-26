@@ -35,6 +35,22 @@ describe("assigned MCP search reauthorization", () => {
     expect(lastListing().candidateConnectionIds).toBeUndefined();
   });
 
+  it("finds an assigned tool by its exact gateway name and separator variants", async () => {
+    const metaAds = "mcp.meta-ads-mcp-12345678:ads-get-ad-entities";
+    const tools = [
+      { ...descriptor(metaAds), displayName: "Get Ad Entities", description: "Return ad entities." },
+      { ...descriptor("mcp.meta-ads-mcp-12345678:ads-get-ad-accounts"), displayName: "Get Ad Accounts", description: "Return ad accounts." },
+    ];
+    const assigned = await createAssignedMcpTools({ ...fixture(tools), delivery: "on_demand" });
+    const namesFor = async (query: string) => ((await assigned.execute({ tool: searchName, arguments: { query } })) as {
+      tools: Array<{ name: string }>;
+    }).tools.map(entry => entry.name);
+    for (const query of [metaAds, metaAds.toUpperCase(), "ads-get-ad-entities", "ads_get_ad_entities"]) {
+      await expect(namesFor(query)).resolves.toEqual([expect.stringContaining("ads_get_ad_entities_")]);
+    }
+    await expect(namesFor("ads-get-ad-accounts")).resolves.toHaveLength(1);
+  });
+
   it("reauthorizes a broad search in bounded windows instead of every match after the offset", async () => {
     const descriptors = Array.from({ length: 300 }, (_, i) => descriptor(`app.action_${String(i).padStart(3, "0")}`));
     const f = fixture(descriptors);
