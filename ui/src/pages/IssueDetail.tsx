@@ -237,6 +237,7 @@ import {
 import {
   hasBlockingShortcutDialog,
   resolveIssueDetailGoKeyAction,
+  resolveIssueDetailStatusKeyAction,
   resolveInboxQuickArchiveKeyAction,
 } from "../lib/keyboardShortcuts";
 import {
@@ -7287,6 +7288,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   const goToInboxShortcutArmedRef = useRef(false);
+  const statusShortcutArmedRef = useRef(false);
   const goToInboxShortcutTimeoutRef = useRef<number | null>(null);
   const canQuickArchiveFromInbox = !issue?.hiddenAt;
 
@@ -7328,14 +7330,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
     const disarm = () => {
       goToInboxShortcutArmedRef.current = false;
+      statusShortcutArmedRef.current = false;
       clearArmTimeout();
     };
 
-    const arm = () => {
-      goToInboxShortcutArmedRef.current = true;
-      clearArmTimeout();
+    const arm = (chord: "go" | "status" = "go") => {
+      disarm();
+      (chord === "go" ? goToInboxShortcutArmedRef : statusShortcutArmedRef).current = true;
       goToInboxShortcutTimeoutRef.current = window.setTimeout(() => {
         goToInboxShortcutArmedRef.current = false;
+        statusShortcutArmedRef.current = false;
         goToInboxShortcutTimeoutRef.current = null;
       }, 1200);
     };
@@ -7354,6 +7358,30 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      const statusAction = resolveIssueDetailStatusKeyAction({
+        armed: statusShortcutArmedRef.current,
+        defaultPrevented: event.defaultPrevented,
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        target: event.target,
+        hasOpenDialog: hasBlockingShortcutDialog(document),
+      });
+      if (statusAction === "arm") {
+        arm("status");
+        return;
+      }
+      if (typeof statusAction === "object") {
+        disarm();
+        event.preventDefault();
+        event.stopPropagation();
+        breadcrumbStatusChangeRef.current(statusAction.status);
+        return;
+      }
+      // an unknown key after `s` keeps its normal meaning
+      if (statusAction === "disarm") disarm();
+
       const action = resolveIssueDetailGoKeyAction({
         armed: goToInboxShortcutArmedRef.current,
         defaultPrevented: event.defaultPrevented,

@@ -517,6 +517,53 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(JSON.parse(String(patchCall![1]!.body))).toMatchObject({ status: "done" });
   });
 
+  it("sets status from the s chord on task detail, lets it expire after 1.2s, and leaves other keys alone", async () => {
+    await act(async () => {
+      root.render(
+        <Harness initialEntry="/PAP/issues/PAP-6794">
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Harness>,
+      );
+    });
+    await flush();
+
+    const press = (key: string) => {
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(event);
+      return event;
+    };
+    const patchBodies = () => vi.mocked(globalThis.fetch).mock.calls
+      .filter(([input, init]) => {
+        const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        return (init?.method ?? "GET").toUpperCase() === "PATCH"
+          && new URL(rawUrl, "http://localhost").pathname.startsWith("/api/issues/");
+      })
+      .map(([, init]) => JSON.parse(String(init!.body)));
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      press("s");
+      vi.advanceTimersByTime(1300);
+      expect(press("d").defaultPrevented).toBe(false);
+
+      press("s");
+      expect(press("c").defaultPrevented).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+    await flush();
+    expect(patchBodies()).toEqual([]);
+
+    await act(async () => {
+      press("s");
+      expect(press("t").defaultPrevented).toBe(true);
+    });
+    await flush();
+    expect(patchBodies()).toEqual([expect.objectContaining({ status: "todo" })]);
+  });
+
   it("returns to the inbox without a toast after archiving from task detail", async () => {
     function InboxAfterArchive() {
       const toasts = useToastState();
