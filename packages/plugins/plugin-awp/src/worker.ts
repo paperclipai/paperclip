@@ -1,4 +1,4 @@
-import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
+import { definePlugin, runWorker, type PluginPerformActionContext } from "@paperclipai/plugin-sdk";
 import { exportWorkflow, type ExportResult } from "./awp/export.js";
 import { orderSteps, planWorkflow, type AwpPlanResult } from "./awp/plan.js";
 
@@ -53,12 +53,12 @@ const plugin = definePlugin({
       });
     }
 
-    async function importWorkflow(params: Record<string, unknown>): Promise<ImportResult> {
+    async function importWorkflow(params: Record<string, unknown>, context: PluginPerformActionContext): Promise<ImportResult> {
       const companyId = companyField(params);
       const result = await plan(params);
       if (!result.plan) return { ...result, rootIssueId: null, steps: [] };
       const workflow = result.plan;
-      const actor = { actorUserId: stringField(params.actorUserId), actorAgentId: null, actorRunId: null };
+      const actor = { actorUserId: context.actor.userId, actorAgentId: context.actor.agentId, actorRunId: context.actor.runId };
       const projectId = stringField(params.projectId) ?? undefined;
       const root = await ctx.issues.create({
         companyId,

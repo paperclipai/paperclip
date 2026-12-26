@@ -87,7 +87,7 @@ export function AwpPage({ context }: PluginPageProps) {
     setBusy(true);
     setError(null);
     try {
-      setResult(await action({ companyId: context.companyId, projectId: context.projectId, actorUserId: context.userId, manifest }) as PlanResult);
+      setResult(await action({ companyId: context.companyId, projectId: context.projectId, manifest }) as PlanResult);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {

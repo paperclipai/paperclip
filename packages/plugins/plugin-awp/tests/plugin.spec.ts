@@ -4,6 +4,7 @@ import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.js";
 import plugin from "../src/worker.js";
 import { TICKET_OPTIMIZER, agent } from "./fixtures.js";
+import { STARTER_MANIFEST } from "../src/ui/starter.js";
 
 type ImportResult = {
   valid: boolean;
@@ -36,9 +37,22 @@ describe("AWP plugin", () => {
     expect(await harness.ctx.issues.list({ companyId })).toEqual([]);
   });
 
+  it("assigns human steps to the host actor and ignores a user id in the action parameters", async () => {
+    const { companyId, harness } = await setup();
+    const result = await harness.performAction<ImportResult>(
+      "import",
+      { companyId, manifest: STARTER_MANIFEST, actorUserId: "spoofed-user" },
+      { actor: { type: "user", userId: "user-1" } },
+    );
+    expect(result.valid).toBe(true);
+    const review = result.steps.find((step) => step.stepId === "review");
+    const issue = await harness.ctx.issues.get(review?.issueId as string, companyId);
+    expect(issue).toMatchObject({ assigneeUserId: "user-1" });
+  });
+
   it("imports a workflow as an issue tree with blockers, assignees and the manifest document", async () => {
     const { companyId, agentId, harness } = await setup();
-    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER, actorUserId: "user-1" });
+    const result = await harness.performAction<ImportResult>("import", { companyId, manifest: TICKET_OPTIMIZER });
     expect(result.valid).toBe(true);
     expect(result.steps.map((step) => [step.stepId, step.executor, step.assigneeAgentId])).toEqual([
       ["read", "operator", null],
