@@ -50,7 +50,7 @@ import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravi
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { secretService } from "./secrets.js";
-import { probeAiConnectionUsage } from "./ai-connection-usage.js";
+import { aiConnectionUsageCache, aiConnectionUsageCacheKey, probeAiConnectionUsage, probeAiConnectionUsageDetailed } from "./ai-connection-usage.js";
 import { probeAiAccountIdentity } from "./ai-account-identity.js";
 import { emitModelConnectedAfterCommit } from "./product-telemetry.js";
 import { defaultEntraTokenCache } from "./microsoft-foundry/entra-token-cache.js";
@@ -281,7 +281,22 @@ export function aiConnectionService(db: Db) {
     if (!metadata.success) throw notFound("AI connection not found");
     return { row, metadata: metadata.data };
   }
-  /** On-demand account observation for either runner; never probes ambient CLI auth. */
+  /** The shared usage cache key: one grant at its current credential version. */
+  async function usageCacheKey(companyId: string, grant: { id: string; updatedAt: Date; credentialSecretRefs: Array<{ secretId: string; configPath: string }> }) {
+    const ref = grant.credentialSecretRefs.find((r) => r.configPath === "ai.credential");
+    const [secret] = ref ? await db.select({ version: companySecrets.latestVersion }).from(companySecrets)
+      .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, ref.secretId))) : [];
+    return aiConnectionUsageCacheKey({ companyId, grantId: grant.id, secretId: ref?.secretId ?? null, secretVersion: secret?.version ?? null, grantUpdatedAt: grant.updatedAt });
+  }
+  /** The cached usage result for a grant, if one is current; never calls the provider. */
+  async function cachedUsage(companyId: string, grantId: string): Promise<AiConnectionUsage | undefined> {
+    const [grant] = await db.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, grantId)));
+    return grant ? aiConnectionUsageCache.peek(await usageCacheKey(companyId, grant)) : undefined;
+  }
+  /**
+   * On-demand account observation for either runner; never probes ambient CLI auth.
+   * Reads through the shared usage cache, so callers share provider calls and backoff.
+   */
   async function probeUsage(companyId: string, userId: string, connectionId: string, grantId?: string): Promise<AiConnectionUsage> {
     const { row, metadata } = await readableAccount(companyId, userId, connectionId, grantId);
     const identity = { connectionId: row.connection.id, grantId: row.grant.id, ...metadata };
@@ -293,8 +308,20 @@ export function aiConnectionService(db: Db) {
     if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "") };
     }
-    const value = await credential(row);
-    return { ...identity, ...await probeAiConnectionUsage(metadata, value) };
+    // Authorization above runs on every call; only the provider check is shared.
+    return aiConnectionUsageCache.observe(await usageCacheKey(companyId, row.grant), async (signal, key) => {
+      const { value, secret } = await versionedCredential(row);
+      // The credential wait may outlast the check's deadline; never probe after it.
+      signal.throwIfAborted();
+      // If the credential rotated after the key was read, check it under its own
+      // key, so its result and backoff are shared with callers already using it.
+      const resolvedKey = secret ? aiConnectionUsageCacheKey({
+        companyId, grantId: row.grant.id, secretId: secret.id, secretVersion: secret.version, grantUpdatedAt: row.grant.updatedAt,
+      }) : key;
+      if (resolvedKey !== key) return { restartUnder: resolvedKey };
+      const { usage, retryAfterMs } = await probeAiConnectionUsageDetailed(metadata, value, { signal });
+      return { usage: { ...identity, ...usage }, retryAfterMs };
+    });
   }
   async function accountIdentity(companyId: string, userId: string, connectionId: string, grantId?: string,
     audit?: { actorType: "user" | "agent" | "system"; actorId: string; heartbeatRunId?: string | null }): Promise<AiConnectionAccountIdentity> {
@@ -733,13 +760,17 @@ export function aiConnectionService(db: Db) {
     return { ...row, provider };
   }
   async function credential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<string> {
+    return (await versionedCredential(row, retry, audit)).value;
+  }
+  /** The credential plus the secret version it was read at, when it came from a secret. */
+  async function versionedCredential(row: Pick<Awaited<ReturnType<typeof select>>, "connection" | "grant">, retry = 0, audit?: { responsibleUserId: string | null; actorType: "user" | "agent" | "system"; actorId: string; issueId?: string | null; heartbeatRunId?: string | null }): Promise<{ value: string; secret: { id: string; version: number } | null }> {
     const metadata = aiConnectionMetadataSchema.parse(row.connection.config.ai);
     if (metadata.routing?.kind === "plugin") {
       throw unprocessable("Plugin-managed AI connections obtain runtime credentials through their plugin.", {
         code: "incompatible_connection",
       });
     }
-    if (metadata.routing?.auth === "none") return "";
+    if (metadata.routing?.auth === "none") return { value: "", secret: null };
     const ref = row.grant.credentialSecretRefs.find(
       (r) => r.configPath === "ai.credential",
     );
@@ -802,9 +833,9 @@ export function aiConnectionService(db: Db) {
     if (!latest || latest.status !== "active") throw unprocessable("Reconnect this AI account");
     if (latest.latestVersion !== secret.latestVersion) {
       if (retry >= 2) throw unprocessable("AI credentials are changing. Retry this execution.", { code: "ai_connection_busy" });
-      return credential(row, retry + 1, audit);
+      return versionedCredential(row, retry + 1, audit);
     }
-    return value;
+    return { value, secret: { id: secret.id, version: secret.latestVersion } };
   }
   async function save(
     companyId: string,
@@ -1610,5 +1641,5 @@ export function aiConnectionService(db: Db) {
       grantIds: grants.filter((grant) => grant.status !== "revoked").map((grant) => grant.id),
     };
   }
-  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
+  return { list, selectDecision, selectFastResponse, selectImageGeneration, selectPromptInjectionPrevention, quotaAccounts, subscriptionAccounts: (companyId: string, userId: string) => quotaAccounts(companyId, userId, true), refreshQuotaCredential, select, credential, runtimeCredential, probeUsage, cachedUsage, accountIdentity, save, setDefault, updateSettings, membership, markAuthenticationFailed };
 }
