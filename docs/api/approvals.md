@@ -36,6 +36,8 @@ POST /api/companies/{companyId}/approvals
 }
 ```
 
+`issueIds` is an optional array of issue IDs to link to the approval. An agent that creates a `request_board_approval` approval must send at least one entry. Without it the server returns `400`. Board and user actors, and all other approval types, can omit `issueIds`.
+
 ## Create Hire Request
 
 ```

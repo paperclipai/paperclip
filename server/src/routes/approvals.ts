@@ -411,6 +411,16 @@ export function approvalRoutes(
     return false;
   }
 
+  function assertBoardApprovalIsIssueLinked(req: Request, res: any, type: unknown, issueIds: string[]) {
+    if (type !== "request_board_approval") return true;
+    if (req.actor.type !== "agent") return true;
+    if (issueIds.length > 0) return true;
+    res.status(400).json({
+      error: "request_board_approval requires at least one issueIds entry when requested by an agent",
+    });
+    return false;
+  }
+
   router.get("/companies/:companyId/approvals", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -450,6 +460,7 @@ export function approvalRoutes(
       ? rawIssueIds.filter((value: unknown): value is string => typeof value === "string")
       : [];
     const uniqueIssueIds = Array.from(new Set(issueIds));
+    if (!assertBoardApprovalIsIssueLinked(req, res, req.body.type, uniqueIssueIds)) return;
     const { issueIds: _issueIds, ...approvalInput } = req.body;
     const normalizedPayload =
       approvalInput.type === "hire_agent"
