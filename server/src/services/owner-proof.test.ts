@@ -26,7 +26,7 @@ function probe(overrides: Partial<ProcessProbe> & {
 } = {}): ProcessProbe {
   const { alive = [], groups = [], starts = {}, ...rest } = overrides;
   return {
-    bootId: "current-boot", host: "host-a", processSpace: "space-a",
+    bootId: "current-boot", host: "host-a", processSpace: "space-a", platform: "linux",
     pidExists: pid => alive.includes(pid),
     processGroupExists: group => groups.includes(group),
     readStartedAt: async pid => starts[pid] ?? null,
@@ -100,6 +100,36 @@ describe("proveOwnerGone: local owners", () => {
       .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
     expect(await proveOwnerGone(stamp(), probe({ processSpace: "unknown" })))
       .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+  });
+
+  it("proves legacy unknown-space stamps on non-ephemeral win32 via local PID and start-time checks", async () => {
+    const winProbe = (overrides: Parameters<typeof probe>[0] = {}) =>
+      probe({ platform: "win32", processSpace: "win32-space-a", ...overrides });
+    const legacyWinStamp = (overrides: Partial<LocalOwnerStamp> = {}) =>
+      stamp({ host: null, processSpace: "unknown", ...overrides });
+
+    expect(await proveOwnerGone(legacyWinStamp(), winProbe()))
+      .toEqual({ verdict: "gone", reason: "pid_dead" });
+    expect(await proveOwnerGone(legacyWinStamp(), winProbe({ alive: [4242], starts: { 4242: at(0) } })))
+      .toEqual({ verdict: "alive", reason: "pid_alive" });
+    expect(await proveOwnerGone(legacyWinStamp(), winProbe({ alive: [4242], starts: { 4242: at(2_000) } })))
+      .toEqual({ verdict: "gone", reason: "pid_reused" });
+    expect(await proveOwnerGone(legacyWinStamp(), winProbe({ alive: [4242] })))
+      .toEqual({ verdict: "unprovable", reason: "pid_start_unreadable" });
+    expect(await proveOwnerGone(legacyWinStamp({ host: "host-b" }), winProbe()))
+      .toEqual({ verdict: "unprovable", reason: "different_host" });
+    expect(await proveOwnerGone(legacyWinStamp({ requireRecordedProcessSpace: true }), winProbe()))
+      .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+    expect(await proveOwnerGone(legacyWinStamp(), winProbe({ processSpace: "unknown" })))
+      .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+    try {
+      expect(await proveOwnerGone(legacyWinStamp(), winProbe()))
+        .toEqual({ verdict: "unprovable", reason: "unknown_process_space" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("treats a stamp without a PID or process space as unprovable", async () => {
