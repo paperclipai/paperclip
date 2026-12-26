@@ -9,6 +9,7 @@ import {
   assets,
   companies,
   companyMemberships,
+  completionContracts,
   createDb,
   documents,
   goals,
@@ -19,6 +20,7 @@ import {
   issues,
   issueWorkProducts,
   nativeRunFinalizations,
+  nativeRunResults,
   projectContextItems,
   projects,
   projectWorkspaces,
@@ -1411,6 +1413,24 @@ const support = await getEmbeddedPostgresTestSupport();
       ])
       .returning();
 
+    const [contract] = await db
+      .insert(completionContracts)
+      .values({
+        companyId,
+        issueId: unfinalizedResultTask.id,
+        revision: 1,
+        schemaVersion: "v1",
+        policyVersion: "v1",
+        risk: "low",
+        completionAuthority: "agent",
+        incompleteCriteriaPolicy: "continue",
+        contractJson: {},
+        canonicalSha256: "a".repeat(64),
+        createdByActorType: "system",
+        createdByActorId: "test",
+      })
+      .returning();
+
     const [failedFinalizeRun, unfinalizedResultRun] = await db
       .insert(heartbeatRuns)
       .values([
@@ -1421,6 +1441,7 @@ const support = await getEmbeddedPostgresTestSupport();
           status: "succeeded",
           runtimeMode: "native",
           issueId: failedFinalizeTask.id,
+          nativeIssueId: failedFinalizeTask.id,
           finishedAt: new Date(),
         },
         {
@@ -1430,9 +1451,25 @@ const support = await getEmbeddedPostgresTestSupport();
           status: "failed",
           runtimeMode: "native",
           issueId: unfinalizedResultTask.id,
+          nativeIssueId: unfinalizedResultTask.id,
+          completionContractId: contract.id,
           finishedAt: new Date(),
         },
       ])
+      .returning();
+
+    const [acceptedResult] = await db
+      .insert(nativeRunResults)
+      .values({
+        companyId,
+        issueId: unfinalizedResultTask.id,
+        runId: unfinalizedResultRun.id,
+        completionContractId: contract.id,
+        serverFingerprint: "fp-test-unfinalized",
+        schemaStatus: "valid",
+        resultJson: { reportedWorkDisposition: "done" },
+        canonicalSha256: "b".repeat(64),
+      })
       .returning();
 
     await db.insert(nativeRunFinalizations).values([
@@ -1447,7 +1484,7 @@ const support = await getEmbeddedPostgresTestSupport();
         issueId: unfinalizedResultTask.id,
         runId: unfinalizedResultRun.id,
         phase: "terminal_failure",
-        resultId: "00000000-0000-4000-8000-000000000001",
+        resultId: acceptedResult.id,
       },
     ]);
 

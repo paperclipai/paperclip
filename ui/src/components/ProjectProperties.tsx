@@ -32,8 +32,11 @@ import { ProjectAccessMembers } from "./ProjectAccessMembers";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "./ui/alert-dialog";
 
+export type ProjectPropertiesSection = "all" | "general" | "repositories";
+
 interface ProjectPropertiesProps {
   project: Project;
+  section?: ProjectPropertiesSection;
   repositories?: ReactNode;
   onUpdate?: (data: Record<string, unknown>) => void;
   onFieldUpdate?: (field: ProjectConfigFieldKey, data: Record<string, unknown>) => void;
@@ -215,11 +218,30 @@ function ArchiveDangerZone({
   );
 }
 
-export function ProjectProperties({ project, repositories, onUpdate, onFieldUpdate, getFieldSaveState, onArchive, archivePending }: ProjectPropertiesProps) {
+export function ProjectProperties({
+  project,
+  section = "all",
+  repositories,
+  onUpdate,
+  onFieldUpdate,
+  getFieldSaveState,
+  onArchive,
+  archivePending,
+}: ProjectPropertiesProps) {
+  const showGeneral = section === "all" || section === "general";
+  const showRepositories = section === "all" || section === "repositories";
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
   const { selectedCompanyId } = useCompany();
-  const { data: privacySession } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
-  const { data: privacyAccess } = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
+  const { data: privacySession } = useQuery({
+    queryKey: queryKeys.auth.session,
+    queryFn: () => authApi.getSession(),
+    enabled: showGeneral,
+  });
+  const { data: privacyAccess } = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled: showGeneral,
+  });
   const canManagePrivacy = canManageProjectPrivacy(project, privacySession?.user?.id ?? privacySession?.session?.userId ?? null, privacyAccess);
   const queryClient = useQueryClient();
   const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
@@ -240,11 +262,12 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const { data: experimentalSettings } = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: () => instanceSettingsApi.getExperimental(),
+    enabled: showRepositories,
   });
   const { data: availableSecrets = [] } = useQuery({
     queryKey: selectedCompanyId ? queryKeys.secrets.list(selectedCompanyId) : ["secrets", "none"],
     queryFn: ({ signal }) => secretsApi.list(selectedCompanyId!, { signal }),
-    enabled: Boolean(selectedCompanyId),
+    enabled: showRepositories && Boolean(selectedCompanyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -253,7 +276,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
       ? queryKeys.secrets.userDefinitions(selectedCompanyId)
       : ["user-secret-definitions", "none"],
     queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
+    enabled: showRepositories && Boolean(selectedCompanyId),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -279,7 +302,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
     queryFn: () => accessApi.listMembers(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
+    enabled: showGeneral && Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -291,7 +314,7 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
   const projectEnvironments = useQuery({
     queryKey: queryKeys.projects.environments(project.companyId),
     queryFn: ({ signal }) => projectsApi.environmentOptions(project.companyId, { signal }),
-    enabled: Boolean(project.companyId) && showStorageAvailability && !storagePluginUnavailable,
+    enabled: showRepositories && Boolean(project.companyId) && showStorageAvailability && !storagePluginUnavailable,
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
@@ -449,146 +472,162 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
 
   return (
     <div>
-      <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Everyone in the company will be able to discover this project. Its private tasks stay private.
-              Members who only have access through this project will lose access to those tasks.
-              Share tasks directly first if you want them to keep access.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Keep private</AlertDialogCancel>
-            <AlertDialogAction onClick={() => commitField("visibility", { visibility: "open" })}>
-              Open to company
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      {showGeneral && (
+        <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
+              <AlertDialogDescription>
+                Everyone in the company will be able to discover this project. Its private tasks stay private.
+                Members who only have access through this project will lose access to those tasks.
+                Share tasks directly first if you want them to keep access.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Keep private</AlertDialogCancel>
+              <AlertDialogAction onClick={() => commitField("visibility", { visibility: "open" })}>
+                Open to company
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
       <div className="space-y-1 pb-4">
-        <PropertyRow label={<FieldLabel label="Name" state={fieldState("name")} />}>
-          {onUpdate || onFieldUpdate ? (
-            <DraftInput
-              value={project.name}
-              onCommit={(name) => commitField("name", { name })}
-              immediate
-              className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-sm outline-none", "field-outline bg-transparent px-2 py-1 text-sm")}`}
-              placeholder="Project name"
-            />
-          ) : (
-            <span className="text-sm">{project.name}</span>
-          )}
-        </PropertyRow>
-        <PropertyRow
-          label={<FieldLabel label="Description" state={fieldState("description")} />}
-          alignStart
-          valueClassName="space-y-0.5"
-        >
-          {onUpdate || onFieldUpdate ? (
-            <InlineEditor
-              value={project.description ?? ""}
-              onSave={(description) => commitField("description", { description })}
-              nullable
-              as="p"
-              className="text-sm text-muted-foreground"
-              placeholder="Add a description..."
-              multiline
-            />
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              {project.description?.trim() || "No description"}
-            </p>
-          )}
-        </PropertyRow>
-        <PropertyRow label={<FieldLabel label="Visibility" state={fieldState("visibility")} />} alignStart>
-          <div className="space-y-2">
-            <label className="flex items-center gap-2 text-sm">
-              <ToggleSwitch
-                aria-label="Private project"
-                checked={project.visibility === "private"}
-                onCheckedChange={(checked) => {
-                  if (!checked) {
-                    setOpenProjectConfirmation(true);
-                    return;
-                  }
-                  commitField("visibility", { visibility: "private" });
-                }}
-                disabled={!canManagePrivacy || (!onUpdate && !onFieldUpdate)}
-              />
-              <span>{project.visibility === "private" ? "Private" : "Open to company"}</span>
-            </label>
-            <p className="text-(length:--text-micro) text-muted-foreground">
-              {project.visibility === "private"
-                ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
-                : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
-            </p>
-            {project.visibility === "private" ? <ProjectAccessMembers project={project} canManage={canManagePrivacy} /> : null}
-          </div>
-        </PropertyRow>
-        <PropertyRow label={<FieldLabel label="Decision owner" state={fieldState("decision_owner")} />} alignStart>
-          <div className="space-y-1">
-            <NativeSelect
-              aria-label="Decision owner"
-              data-testid="project-decision-owner"
-              value={project.decisionOwnerUserId ?? ""}
-              disabled={!onUpdate && !onFieldUpdate}
-              onChange={(event) =>
-                commitField("decision_owner", { decisionOwnerUserId: event.target.value === "" ? null : event.target.value })
-              }
+        {showGeneral && (
+          <>
+            <PropertyRow label={<FieldLabel label="Name" state={fieldState("name")} />}>
+              {onUpdate || onFieldUpdate ? (
+                <DraftInput
+                  value={project.name}
+                  onCommit={(name) => commitField("name", { name })}
+                  immediate
+                  className={`w-full rounded border ${uiStyle("border-border bg-transparent px-2 py-1 text-sm outline-none", "field-outline bg-transparent px-2 py-1 text-sm")}`}
+                  placeholder="Project name"
+                />
+              ) : (
+                <span className="text-sm">{project.name}</span>
+              )}
+            </PropertyRow>
+            <PropertyRow
+              label={<FieldLabel label="Description" state={fieldState("description")} />}
+              alignStart
+              valueClassName="space-y-0.5"
             >
-              <option value="">Company default</option>
-              {(companyMembers?.members ?? [])
-                .filter((member) => member.user?.id)
-                .map((member) => (
-                  <option key={member.user!.id} value={member.user!.id}>
-                    {member.user!.name || member.user!.email || member.user!.id}
-                  </option>
-                ))}
-            </NativeSelect>
-            <p className="text-(length:--text-micro) text-muted-foreground">
-              A Needs You card on this project's work that names no person goes to this user's For you list.
-            </p>
-          </div>
-        </PropertyRow>
-        {repositories ?? <ProjectRepositories key={project.id} project={project} />}
-        <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
-        <ProjectContextSection key={`context-${project.id}`} project={project} canEdit={Boolean(onUpdate || onFieldUpdate)} />
-        <PropertyRow
-          label={<FieldLabel label="Env" state={fieldState("env")} />}
-          alignStart
-          valueClassName="space-y-2"
-        >
-          <div className="space-y-2">
-            <EnvironmentVariablesEditor
-              footerHint={null}
-              value={project.env ?? {}}
-              secrets={availableSecrets}
-              userSecretDefinitions={userSecretDefinitions}
-              onCreateSecret={async (name, value) => {
-                const created = await createSecret.mutateAsync({ name, value });
-                return created;
-              }}
-              onRotateSecret={(secretId, value) => rotateSecret.mutateAsync({ secretId, value })}
-              onChange={(env) => commitField("env", { env: env ?? null })}
-            />
+              {onUpdate || onFieldUpdate ? (
+                <InlineEditor
+                  value={project.description ?? ""}
+                  onSave={(description) => commitField("description", { description })}
+                  nullable
+                  as="p"
+                  className="text-sm text-muted-foreground"
+                  placeholder="Add a description..."
+                  multiline
+                />
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  {project.description?.trim() || "No description"}
+                </p>
+              )}
+            </PropertyRow>
+            <PropertyRow label={<FieldLabel label="Visibility" state={fieldState("visibility")} />} alignStart>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-sm">
+                  <ToggleSwitch
+                    aria-label="Private project"
+                    checked={project.visibility === "private"}
+                    onCheckedChange={(checked) => {
+                      if (!checked) {
+                        setOpenProjectConfirmation(true);
+                        return;
+                      }
+                      commitField("visibility", { visibility: "private" });
+                    }}
+                    disabled={!canManagePrivacy || (!onUpdate && !onFieldUpdate)}
+                  />
+                  <span>{project.visibility === "private" ? "Private" : "Open to company"}</span>
+                </label>
+                <p className="text-(length:--text-micro) text-muted-foreground">
+                  {project.visibility === "private"
+                    ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
+                    : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
+                </p>
+                {project.visibility === "private" ? <ProjectAccessMembers project={project} canManage={canManagePrivacy} /> : null}
+              </div>
+            </PropertyRow>
+            <PropertyRow label={<FieldLabel label="Decision owner" state={fieldState("decision_owner")} />} alignStart>
+              <div className="space-y-1">
+                <NativeSelect
+                  aria-label="Decision owner"
+                  data-testid="project-decision-owner"
+                  value={project.decisionOwnerUserId ?? ""}
+                  disabled={!onUpdate && !onFieldUpdate}
+                  onChange={(event) =>
+                    commitField("decision_owner", { decisionOwnerUserId: event.target.value === "" ? null : event.target.value })
+                  }
+                >
+                  <option value="">Company default</option>
+                  {(companyMembers?.members ?? [])
+                    .filter((member) => member.user?.id)
+                    .map((member) => (
+                      <option key={member.user!.id} value={member.user!.id}>
+                        {member.user!.name || member.user!.email || member.user!.id}
+                      </option>
+                    ))}
+                </NativeSelect>
+                <p className="text-(length:--text-micro) text-muted-foreground">
+                  A Needs You card on this project's work that names no person goes to this user's For you list.
+                </p>
+              </div>
+            </PropertyRow>
+          </>
+        )}
+        {showRepositories && (
+          <>
+            {repositories ?? <ProjectRepositories key={project.id} project={project} />}
+            <ProjectGitAuthorization key={`git-${project.id}`} project={project} />
+            <ProjectContextSection key={`context-${project.id}`} project={project} canEdit={Boolean(onUpdate || onFieldUpdate)} />
+            <PropertyRow
+              label={<FieldLabel label="Env" state={fieldState("env")} />}
+              alignStart
+              valueClassName="space-y-2"
+            >
+              <div className="space-y-2">
+                <EnvironmentVariablesEditor
+                  footerHint={null}
+                  value={project.env ?? {}}
+                  secrets={availableSecrets}
+                  userSecretDefinitions={userSecretDefinitions}
+                  onCreateSecret={async (name, value) => {
+                    const created = await createSecret.mutateAsync({ name, value });
+                    return created;
+                  }}
+                  onRotateSecret={(secretId, value) => rotateSecret.mutateAsync({ secretId, value })}
+                  onChange={(env) => commitField("env", { env: env ?? null })}
+                />
 
-          </div>
-        </PropertyRow>
-        <PropertyRow label={<FieldLabel label="Updated" state="idle" />}>
-          <span className="text-sm">{formatDate(project.updatedAt)}</span>
-        </PropertyRow>
-        {project.targetDate && (
-          <PropertyRow label={<FieldLabel label="Target Date" state="idle" />}>
-            <span className="text-sm">{formatDate(project.targetDate)}</span>
-          </PropertyRow>
+              </div>
+            </PropertyRow>
+          </>
+        )}
+        {showGeneral && (
+          <>
+            <PropertyRow label={<FieldLabel label="Updated" state="idle" />}>
+              <span className="text-sm">{formatDate(project.updatedAt)}</span>
+            </PropertyRow>
+            {project.targetDate && (
+              <PropertyRow label={<FieldLabel label="Target Date" state="idle" />}>
+                <span className="text-sm">{formatDate(project.targetDate)}</span>
+              </PropertyRow>
+            )}
+          </>
         )}
       </div>
 
-      <Separator className="my-4" />
+      {showRepositories && (
+        <>
+          {showGeneral && <Separator className="my-4" />}
 
-      <div className="space-y-1 py-4">
+          <div className="space-y-1 py-4">
         {(!hideHostPaths || (primaryCodebaseWorkspace?.runtimeServices?.length ?? 0) > 0) && <div className="space-y-2">
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <span>Codebase</span>
@@ -1095,8 +1134,10 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
         ) : null}
 
       </div>
+        </>
+      )}
 
-      {onArchive && (
+      {showGeneral && onArchive && (
         <>
           <Separator className="my-4" />
           <div className="space-y-4 py-4">
@@ -1111,9 +1152,11 @@ export function ProjectProperties({ project, repositories, onUpdate, onFieldUpda
           </div>
         </>
       )}
+      {showGeneral && (
         <PropertyRow label={<FieldLabel label="Created" state="idle" />}>
           <span className="text-sm">{formatDate(project.createdAt)}</span>
         </PropertyRow>
+      )}
     </div>
   );
 }

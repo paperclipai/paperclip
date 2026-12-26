@@ -1004,7 +1004,7 @@ export function RecordDetailDrawer({
           <SheetTitle>{recordQuery.data?.title ?? "Record"}</SheetTitle>
         </SheetHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 pt-3 sm:p-5 sm:pt-3.5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3.5 pt-3 pb-(--sz-calc-19) sm:p-5 sm:pt-3.5">
           {recordQuery.isLoading || queryView.kind === "reconnecting" ? (
             <div className="space-y-4">
               <Skeleton className="h-8 w-2/3" />

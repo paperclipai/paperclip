@@ -85,6 +85,9 @@ const KeyboardShortcutsCheatsheet = lazy(() =>
 const AppDetailSidebar = lazy(() =>
   import("./AppConnectionSidebar.production").then((module) => ({ default: module.AppDetailSidebar })),
 );
+const ProjectSettingsSidebar = lazy(() =>
+  import("./ProjectSettingsSidebar").then((module) => ({ default: module.ProjectSettingsSidebar })),
+);
 
 function getCompanyRouteSegment(
   pathname: string,
@@ -147,16 +150,18 @@ export function Layout() {
   const navigate = useNavigate();
   const location = useLocation();
   const navigationType = useNavigationType();
-  const isTaskDetailRoute = classifyShellRoute(location.pathname, companyPrefix).isTaskDetail;
+  const shellRoute = classifyShellRoute(location.pathname, companyPrefix, location.search);
+  const isTaskDetailRoute = shellRoute.isTaskDetail;
   const isCompanySettingsRoute = [
     "/company/settings",
     "/company/export",
     "/company/import",
   ].some((settingsPath) => location.pathname.includes(settingsPath));
-  const companyPathSegments = getCompanyPathSegments(
-    location.pathname,
-    companyPrefix,
-  );
+  const companyPathSegments = shellRoute.companySegments;
+  const projectSettingsRef =
+    shellRoute.builtInContextualSurface === "project-settings"
+      ? (companyPathSegments[1] ?? null)
+      : null;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
   const appDetailApplicationId =
@@ -222,6 +227,10 @@ export function Layout() {
   );
   const secondarySidebar = isCompanySettingsRoute ? (
     <CompanySettingsSidebar />
+  ) : projectSettingsRef ? (
+    <Suspense fallback={null}>
+      <ProjectSettingsSidebar projectRef={projectSettingsRef} />
+    </Suspense>
   ) : appDetailApplicationId ? (
     <Suspense fallback={null}>
       <AppDetailSidebar
