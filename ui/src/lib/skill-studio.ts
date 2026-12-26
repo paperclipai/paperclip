@@ -11,12 +11,8 @@ import type {
   IssueAttachment,
   IssueDocument,
 } from "@paperclipai/shared";
-import {
-  getIssueOutputs,
-  getPromotedOutputAttachmentIds,
-  isImageContentType,
-  isVideoLikeOutput,
-} from "./issue-output";
+import { buildIssueMediaGalleryItems } from "./issue-attachments";
+import { getPromotedOutputAttachmentIds } from "./issue-output";
 
 /**
  * Pure logic for the Skill Studio UI (PAP-12962). Kept free of React so the
@@ -391,47 +387,10 @@ export function getRunRawAttachments(detail: RunRichOutputDetail): IssueAttachme
 }
 
 export function getRunMediaGalleryItems(detail: RunRichOutputDetail): RunMediaGalleryItem[] {
-  const items: RunMediaGalleryItem[] = [];
-  const seen = new Set<string>();
-
-  const mark = (attachmentId: string | null | undefined, contentPath: string) => {
-    if (attachmentId) seen.add(`attachment:${attachmentId}`);
-    seen.add(`content:${contentPath}`);
-  };
-  const hasSeen = (attachmentId: string | null | undefined, contentPath: string) => (
-    Boolean(attachmentId && seen.has(`attachment:${attachmentId}`)) ||
-    seen.has(`content:${contentPath}`)
+  return buildIssueMediaGalleryItems(
+    detail.harnessContent.attachments,
+    detail.harnessContent.workProducts,
   );
-
-  for (const attachment of detail.harnessContent.attachments) {
-    if (
-      !isImageContentType(attachment.contentType) &&
-      !isVideoLikeOutput(attachment.contentType, attachment.originalFilename)
-    ) {
-      continue;
-    }
-    items.push(attachment);
-    mark(attachment.id, attachment.contentPath);
-  }
-
-  for (const output of getIssueOutputs(detail.harnessContent.workProducts).items) {
-    const meta = output.metadata;
-    if (!meta) continue;
-    const isMedia = isImageContentType(meta.contentType) ||
-      isVideoLikeOutput(meta.contentType, meta.originalFilename);
-    if (!isMedia || hasSeen(meta.attachmentId, meta.contentPath)) continue;
-    items.push({
-      id: `work-product-${output.id}`,
-      contentPath: meta.contentPath,
-      openPath: meta.openPath,
-      downloadPath: meta.downloadPath,
-      contentType: meta.contentType,
-      originalFilename: meta.originalFilename ?? output.title,
-    });
-    mark(meta.attachmentId, meta.contentPath);
-  }
-
-  return items;
 }
 
 /**

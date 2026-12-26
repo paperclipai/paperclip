@@ -307,6 +307,43 @@ describe("rich run output helpers", () => {
     ]);
   });
 
+  it("orders gallery media chronologically (oldest first) when attachments arrive newest-first", () => {
+    const newest = makeRunAttachment({
+      id: "att-3",
+      contentType: "image/png",
+      originalFilename: "03-third.png",
+      createdAt: new Date("2026-12-26T20:22:18.000Z"),
+    });
+    const middle = makeRunAttachment({
+      id: "att-2",
+      contentType: "image/png",
+      originalFilename: "02-second.png",
+      createdAt: new Date("2026-12-26T20:22:16.000Z"),
+    });
+    const oldest = makeRunAttachment({
+      id: "att-1",
+      contentType: "image/png",
+      originalFilename: "01-first.png",
+      createdAt: new Date("2026-12-26T20:22:15.000Z"),
+    });
+    const detail = {
+      outputDocumentKey: "output",
+      harnessContent: {
+        available: true,
+        unavailableReason: null,
+        documents: [],
+        attachments: [newest, middle, oldest],
+        workProducts: [],
+      },
+    };
+
+    expect(getRunMediaGalleryItems(detail).map((item) => item.originalFilename)).toEqual([
+      "01-first.png",
+      "02-second.png",
+      "03-third.png",
+    ]);
+  });
+
   it("reports an unavailable deleted harness while leaving rich collections quiet", () => {
     const detail = {
       outputDocumentKey: "output",
