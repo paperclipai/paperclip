@@ -176,18 +176,29 @@ export function RecordViewSettingsPopover({
   const [nameDraft, setNameDraft] = useState(viewName);
   const [propQuery, setPropQuery] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
+  const skipCloseAutoFocusRef = useRef(false);
 
   useEffect(() => {
     setNameDraft(viewName);
   }, [viewName]);
 
   useEffect(() => {
-    if (!open) {
+    if (open) {
+      skipCloseAutoFocusRef.current = false;
+    } else {
       setPanel("root");
       setPropQuery("");
       setCopiedLink(false);
     }
   }, [open]);
+
+  const handoffOverlay = (openNext: () => void) => {
+    // Prevent Radix FocusScope's async onCloseAutoFocus from returning focus to
+    // the settings trigger and immediately dismissing a newly opened popover.
+    skipCloseAutoFocusRef.current = true;
+    setOpen(false);
+    openNext();
+  };
 
   const visibleIdSet = useMemo(
     () => new Set(visibleColumns.map((col) => col.id)),
@@ -278,6 +289,12 @@ export function RecordViewSettingsPopover({
 
       <PopoverContent
         align="end"
+        onCloseAutoFocus={(e) => {
+          if (skipCloseAutoFocusRef.current) {
+            skipCloseAutoFocusRef.current = false;
+            e.preventDefault();
+          }
+        }}
         className={cn(
           "w-80 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) overflow-y-auto p-0 text-xs",
           ANALYTICS_WORK_CONTENT_CLASS,
@@ -368,10 +385,7 @@ export function RecordViewSettingsPopover({
 
             <button
               type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenFilters();
-              }}
+              onClick={() => handoffOverlay(onOpenFilters)}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
             >
               <span className="inline-flex items-center gap-2">
@@ -386,10 +400,7 @@ export function RecordViewSettingsPopover({
 
             <button
               type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenSorts();
-              }}
+              onClick={() => handoffOverlay(onOpenSorts)}
               className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
             >
               <span className="inline-flex items-center gap-2">
@@ -442,10 +453,7 @@ export function RecordViewSettingsPopover({
                 {onOpenExport ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenExport();
-                    }}
+                    onClick={() => handoffOverlay(onOpenExport)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -458,10 +466,7 @@ export function RecordViewSettingsPopover({
                 {onOpenShare ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenShare();
-                    }}
+                    onClick={() => handoffOverlay(onOpenShare)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
@@ -474,10 +479,7 @@ export function RecordViewSettingsPopover({
                 {onToggleDetailsPanel ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onToggleDetailsPanel();
-                    }}
+                    onClick={() => handoffOverlay(onToggleDetailsPanel)}
                     className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-foreground transition-colors hover:bg-accent"
                   >
                     <span className="inline-flex items-center gap-2">
