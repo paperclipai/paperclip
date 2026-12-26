@@ -37,6 +37,7 @@ export const ISSUE_USER_PARTICIPATION_ACTIVITY_ACTIONS = [
   "issue.feedback_vote_saved",
   "issue.inbox_touched",
   "issue.low_trust_output_promoted",
+  "issue.message_undone",
   "issue.monitor_cleared",
   "issue.monitor_scheduled",
   "issue.recovery_action_resolved",

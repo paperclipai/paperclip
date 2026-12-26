@@ -20,6 +20,7 @@ import {
   paperclipRunnerHistoryItems,
   paperclipRunnerTimelineItems,
   prependIssueBrief,
+  settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeredTimelineMs,
@@ -3336,5 +3337,101 @@ describe("edit diff review fixes", () => {
     if (card?.kind !== "protocol" || card.surface !== "workspace_change") throw new Error("expected changes");
     expect(card.files.map((file) => file.path)).toEqual(["big.js"]);
     expect(card.files[0]).toMatchObject({ additions: 900, deletions: 40, diffTruncated: true });
+  });
+});
+
+describe("consecutive context compaction dividers", () => {
+  const compactionEntry = (
+    id: string,
+    ts: string,
+    tokens: { preTokens?: number | null; postTokens?: number | null } = {},
+  ): TranscriptEntry => ({
+    kind: "provider_activity",
+    ts,
+    family: "context",
+    eventType: "context.compacted",
+    status: "completed",
+    title: "Context compacted",
+    summary: "Context compacted",
+    payload: {
+      schema: "paperclip.context.compacted.v1",
+      compactionId: id,
+      reason: "provider",
+      preTokens: tokens.preTokens ?? null,
+      postTokens: tokens.postTokens ?? null,
+      sameSession: true,
+    },
+  });
+
+  it("collapses consecutive compaction dividers in a live turn into one counted divider", () => {
+    const parsed = transcriptToTaskChatItems(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_500, postTokens: 59_600 }),
+        compactionEntry("c3", "2026-04-12T14:33:00.000Z", { preTokens: 99_000, postTokens: 60_600 }),
+        { kind: "tool_call", ts: "2026-04-12T14:34:00.000Z", name: "Bash", toolUseId: "t1", input: { command: "ls" } },
+        { kind: "tool_result", ts: "2026-04-12T14:34:01.000Z", toolUseId: "t1", content: "ok", isError: false },
+        compactionEntry("c4", "2026-04-12T14:36:00.000Z", { preTokens: 100_000, postTokens: 61_000 }),
+      ],
+      { runId: "run-compact", running: true },
+    );
+    const rows = buildTurnTimelineRows(parsed, true);
+    const markers = rows.filter((row) => row.kind === "marker" && row.variant === "context_compacted");
+    expect(markers).toHaveLength(2);
+    expect(markers[0]).toMatchObject({
+      label: "Context compacted (3×)",
+      detail: "99k → 61k tokens",
+      createdAtIso: "2026-04-12T14:33:00.000Z",
+    });
+    expect(markers[1]).toMatchObject({
+      label: "Context compacted",
+      detail: "100k → 61k tokens",
+      createdAtIso: "2026-04-12T14:36:00.000Z",
+    });
+  });
+
+  it("collapses adjacent settled compaction dividers in assembleThreadItems while preserving boundaries across steering messages", () => {
+    const markers = settledCompactionMarkers(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_000, postTokens: 58_000 }),
+        compactionEntry("c3", "2026-04-12T14:35:00.000Z", { preTokens: 99_000, postTokens: 60_000 }),
+      ],
+      "run-settled",
+    );
+    expect(markers).toHaveLength(3);
+    const backbone: ThreadBackboneEntry[] = [
+      { id: markers[0]!.id, ms: Date.parse(markers[0]!.createdAtIso!), item: markers[0]! },
+      { id: markers[1]!.id, ms: Date.parse(markers[1]!.createdAtIso!), item: markers[1]! },
+      {
+        id: "steer-1",
+        ms: Date.parse("2026-04-12T14:32:00.000Z"),
+        item: {
+          id: "steer-1",
+          kind: "message",
+          author: "human",
+          text: "Try another angle",
+          createdAtIso: "2026-04-12T14:32:00.000Z",
+        },
+      },
+      { id: markers[2]!.id, ms: Date.parse(markers[2]!.createdAtIso!), item: markers[2]! },
+    ];
+    const assembled = assembleThreadItems(backbone, new Map(), []);
+    expect(assembled).toHaveLength(3);
+    expect(assembled[0]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted (2×)",
+      detail: "98k → 58k tokens",
+      createdAtIso: "2026-04-12T14:30:00.000Z",
+    });
+    expect(assembled[1]).toMatchObject({ kind: "message", id: "steer-1" });
+    expect(assembled[2]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted",
+      detail: "99k → 60k tokens",
+      createdAtIso: "2026-04-12T14:35:00.000Z",
+    });
   });
 });

@@ -607,8 +607,17 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     throw new Error("Failed to initialize instance settings row");
   }
 
+  // The singleton load is replay-safe: the read is pure, and the create path is
+  // an upsert on the fixed singleton key whose conflict branch only touches
+  // updatedAt, so a replay after a write that may have committed resolves to the
+  // same row. A transaction's lost connection cannot recover, so it is not replayed.
+  function loadRowForRead(runner: InstanceSettingsWriteDb) {
+    const load = () => getOrCreateRow(runner);
+    return isDatabaseTransaction(runner) ? load() : retryIdempotentDatabaseOperation(load);
+  }
+
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
+    return readThroughInstanceSettings(runner, () => loadRowForRead(runner), { clone: false });
   }
 
   return {

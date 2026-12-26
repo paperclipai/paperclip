@@ -2332,6 +2332,26 @@ describe("TaskChatThread runtime transcript selection", () => {
     },
   );
 
+  it.each([true, false])("shows a joined run's closing summary only while its message stands (undone: %s)", (undone) => {
+    const run = nativeRunningRun();
+    const summary = "Here is the poem you asked for.";
+    nativeTranscriptState.transcriptByRun.set(run.id, [
+      { kind: "tool_call", ts: "2026-08-25T18:00:02.000Z", name: "Read", input: { path: "README.md" }, toolUseId: "read" },
+      assistantEntry("2026-08-25T18:00:08.000Z", summary, "final"),
+    ]);
+    nativeTranscriptState.terminalHydratedRunIds = new Set([run.id]);
+    renderThread({
+      comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+      linkedRuns: [{
+        ...run, runId: run.id, status: "succeeded", finishedAt: "2026-08-25T18:00:10.000Z",
+        undoneFrom: undone ? "2026-08-25T18:00:05.000Z" : null,
+        resultJson: { nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary } },
+      }],
+    });
+    expect(container.textContent?.includes(summary)).toBe(!undone);
+    expect(container.textContent).not.toContain("The runner returned no user-facing response.");
+  });
+
   it.each(["summary", "provider", "empty"])("keeps empty terminal history pending before resolving its %s response", (response) => {
     const run = nativeRunningRun();
     const summary = "The accepted report is ready.";

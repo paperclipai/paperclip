@@ -27,6 +27,7 @@ import { StandaloneBrowserControls } from "./StandaloneBrowserControls";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 import { AgentConversationsSidebar } from "./AgentConversationsSidebar";
 import { useAgentChatEnabled } from "../hooks/useAgentChatEnabled";
+import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import { SidebarShell } from "./SidebarShell";
 import { SecondarySidebar } from "./SecondarySidebar";
 import { OverlayVisibilityProvider } from "./ui/overlay-visibility";
@@ -194,9 +195,12 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     if (coordinatorWorkspaceEnabled) setPanelVisible(false);
   }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
+  const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
   const desktopAgentChat = !isMobile && isAgentChatRoute;
-  const measureChatSpace = desktopAgentChat && panelVisible && panelContent != null && panelShowsArtifact;
+  const useDecChatTopNav = desktopAgentChat && experimentalDecChatLayout;
+  const showDesktopAgentChatSidebar = desktopAgentChat && !experimentalDecChatLayout;
+  const measureChatSpace = showDesktopAgentChatSidebar && panelVisible && panelContent != null && panelShowsArtifact;
   const chatAreaRef = useRef<HTMLDivElement>(null);
   const [chatListTooWide, setChatListTooWide] = useState(false);
   const chatListCollapsed = measureChatSpace && chatListTooWide;
@@ -312,7 +316,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
       />
     )
   ) : null;
-  const secondarySidebar = isAgentChatRoute ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
+  const secondarySidebar = isAgentChatRoute && !useDecChatTopNav ? <AgentConversationsSidebar /> : shellRoute.builtInContextualSurface === "agent" && agentId ? (
     <Suspense fallback={null}>
       <AgentContextualSidebar agentRef={agentId} />
     </Suspense>
@@ -702,7 +706,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
             )}
           >
             <StandaloneBrowserControls mobile={isMobile} />
-            <BreadcrumbBar showPropertiesToggle={isAgentChatRoute} toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined} />
+            <BreadcrumbBar
+              showPropertiesToggle={isAgentChatRoute}
+              titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+              toolbarAction={chatListCollapsed ? <AgentConversationsSidebar compact /> : undefined}
+            />
             {mobileContextualNav}
           </div>
           <div className={cn(
@@ -719,7 +727,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               ref={desktopAgentChat ? chatAreaRef : undefined}
               className={cn(desktopAgentChat ? "flex min-w-0 flex-1" : !isMobile && useStreamlinedTaskDetailShell ? "flex min-w-0 flex-1 flex-col" : "contents")}
             >
-              {desktopAgentChat ? (
+              {showDesktopAgentChatSidebar ? (
                 <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
                   {secondarySidebar}
                 </SecondarySidebar>
