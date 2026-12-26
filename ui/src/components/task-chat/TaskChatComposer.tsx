@@ -1068,7 +1068,7 @@ export function TaskChatComposer({
   const canBeCompact = Boolean(
     compactWhenEmpty &&
     !creation &&
-    !conversationMode &&
+    !pause &&
     !queuedEdit &&
     !hasDraftContent &&
     pendingMode === "standard" &&
@@ -2125,6 +2125,21 @@ export function TaskChatComposer({
                   );
                 }}
               />
+            ) : isCompact && conversationMode && !queuedEdit && assigneeValue ? (
+              <span
+                data-testid="task-chat-composer-assignee"
+                title={assigneeLabel}
+                className="flex size-8 shrink-0 items-center justify-center rounded-full"
+              >
+                <AssigneeIdentityAvatar
+                  assigneeValue={assigneeValue}
+                  label={assigneeLabel}
+                  agentMap={agentMap}
+                  userProfileMap={userProfileMap}
+                  placement="trigger"
+                  size={24}
+                />
+              </span>
             ) : null}
 
             {queuedEdit ? (

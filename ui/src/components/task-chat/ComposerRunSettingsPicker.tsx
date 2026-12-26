@@ -315,16 +315,23 @@ export function ComposerRunSettingsPicker({
   const assigneeDisplayLabel = assigneeValue
     ? options.find((item) => item.id === assigneeValue)?.label ?? agent?.name ?? "Unassigned"
     : NO_ASSIGNEE_OPTION.label;
-  const compactAvatarTrigger = allowAssigneeChange ? (
+  const compactAvatarTrigger = (allowAssigneeChange || modelSupported) ? (
     <Trigger asChild>
       <button
         ref={triggerRef}
         type="button"
         disabled={disabled}
-        aria-label={`Select assignee (${assigneeDisplayLabel})`}
+        aria-label={allowAssigneeChange ? `Select assignee (${assigneeDisplayLabel})` : `Select model and effort (${assigneeDisplayLabel})`}
         title={assigneeDisplayLabel}
-        data-testid="task-chat-composer-assignee"
-        onClick={() => { setView("agents"); setHighlightedAssignee(0); }}
+        data-testid={allowAssigneeChange ? "task-chat-composer-assignee" : "task-chat-composer-model"}
+        onClick={() => {
+          if (allowAssigneeChange) {
+            setView("agents");
+            setHighlightedAssignee(0);
+          } else {
+            setView("settings");
+          }
+        }}
         className="flex size-8 shrink-0 items-center justify-center rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
       >
         {renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger") ?? (

@@ -7,6 +7,7 @@ import type { Agent } from "@paperclipai/shared";
 import type { MarkdownEditorRef } from "@/components/MarkdownEditor";
 import { loadMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { saveDraft, clearDraft } from "@/lib/composer-draft";
+import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskChatComposer } from "./TaskChatComposer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -217,5 +218,119 @@ describe("TaskChatComposer compact single-line empty mode", () => {
 
     expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-composer-mode"]')).not.toBeNull();
+  });
+
+  it("renders a single-line compact bar in chat conversationMode and expands/collapses cleanly", () => {
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CoordinatorPresentation.Provider value={true}>
+            <TaskChatComposer
+              onAdd={vi.fn().mockResolvedValue(undefined)}
+              workMode="standard"
+              onAttachImage={vi.fn()}
+              conversationMode
+              enableReassign={false}
+              agentMap={agents}
+              modelAgents={agents}
+              companyId="co-1"
+              currentAssigneeValue="agent:agent-1"
+              compactWhenEmpty
+              mobile
+            />
+          </CoordinatorPresentation.Provider>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-add"]')).not.toBeNull();
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-compact-editor"]')!;
+    expect(editor.placeholder).toBe("Send a message");
+    expect(container.querySelector('[data-assignee-identity="agent:agent-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
+
+    const modelAvatarTrigger = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-model"]')!;
+    expect(modelAvatarTrigger).not.toBeNull();
+    act(() => {
+      modelAvatarTrigger.click();
+    });
+
+    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
+    expect(document.body.querySelector('[role="listbox"][aria-label="Assignees"]')).toBeNull();
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+    const closePicker = document.body.querySelector<HTMLButtonElement>('[aria-label="Close picker"]')!;
+    act(() => {
+      closePicker.click();
+    });
+
+    const inputWrap = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"]')!;
+    act(() => {
+      inputWrap.click();
+      editor.focus();
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-model-label"]')).not.toBeNull();
+
+    act(() => {
+      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
+  });
+
+  it("shows the agent avatar in compact chat conversationMode even when model selection is unsupported", () => {
+    const httpAgents = new Map<string, Agent>([
+      ["http-1", {
+        id: "http-1",
+        companyId: "co-1",
+        name: "Webhook Bot",
+        role: "general",
+        adapterType: "http",
+        adapterConfig: {},
+        defaultEnvironmentId: null,
+      } as unknown as Agent],
+    ]);
+
+    act(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CoordinatorPresentation.Provider value={true}>
+            <TaskChatComposer
+              onAdd={vi.fn().mockResolvedValue(undefined)}
+              workMode="standard"
+              onAttachImage={vi.fn()}
+              conversationMode
+              enableReassign={false}
+              agentMap={httpAgents}
+              modelAgents={httpAgents}
+              companyId="co-1"
+              currentAssigneeValue="agent:http-1"
+              compactWhenEmpty
+            />
+          </CoordinatorPresentation.Provider>
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    expect(container.querySelector('[data-assignee-identity="agent:http-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-send"]')).toBeNull();
+  });
+
+  it("stays expanded in chat conversationMode when the conversation is paused", () => {
+    renderCompact({
+      conversationMode: true,
+      enableReassign: false,
+      pause: { scope: "leaf" },
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+    expect(container.textContent).toContain("Send /new to start a fresh session");
   });
 });
