@@ -714,6 +714,28 @@ beforeEach(() => {
     expect(selectedMode()).toBe(chosen);
   });
 
+  it("leaves the next message in the editor until the one before it is stored", async () => {
+    let saveMode!: () => void;
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(() => {}));
+    const onWorkModeChange = vi.fn(() => new Promise<void>(resolve => { saveMode = resolve; }));
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-early" />);
+    pressKey("Tab", { shiftKey: true });
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    typeText("Second");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onWorkModeChange).toHaveBeenCalledTimes(1);
+    expect(editable().textContent).toBe("Second");
+    saveMode();
+    await flushAsync();
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(editable().textContent).toBe("");
+    expect(localStorage.getItem("held-early")).toBe("First\n\nSecond");
+  });
+
   it("returns waiting messages to the draft when the one before them is refused", async () => {
     let reject!: (error: Error) => void;
     const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));

@@ -1123,6 +1123,7 @@ export function TaskChatComposer({
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
       Boolean(bodyRef.current.trim()) &&
+      (!draftKey || pendingDraftRef.current?.draftKey === draftKey) &&
       !bodyRef.current.trimStart().startsWith("/") &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
       sentModeGeneration.current === modeChoiceGeneration.current &&
