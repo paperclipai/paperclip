@@ -35,8 +35,12 @@ export interface MinichatMessage {
   optimistic?: boolean;
   /** True when sending failed; allows one-click retry without losing text. */
   failed?: boolean;
-  /** Original payload preserved for retry when a send fails. */
-  retryPayload?: { body: string; attachContext: boolean };
+  /** Original snapshot preserved for idempotent retry when a send fails. */
+  retryPayload?: {
+    body: string;
+    clientRequestId: string;
+    pageContext: MinichatPageContextPayload | null;
+  };
 }
 
 function clampSingleLine(value: string, maxLength: number): string {

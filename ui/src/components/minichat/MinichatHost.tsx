@@ -199,10 +199,12 @@ export function MinichatHost() {
   const sendMutation = useMutation({
     mutationFn: async ({
       body,
-      attachContext,
+      clientRequestId,
+      pageContext,
     }: {
       body: string;
-      attachContext: boolean;
+      clientRequestId: string;
+      pageContext: MinichatMessage["pageContext"];
       retryMessageId?: string;
     }) => {
       if (!selectedCompanyId || !activeAgent) {
@@ -214,11 +216,6 @@ export function MinichatHost() {
       const ensured =
         chatIssue ??
         (await agentChatsApi.ensure(selectedCompanyId, agentRouteRef(activeAgent)));
-      const pageContextPayload =
-        attachContext && minichat?.context
-          ? toMinichatPageContextPayload(minichat.context)
-          : null;
-      const clientRequestId = createClientRequestId();
       const created = await issuesApi.addComment(
         ensured.id,
         body,
@@ -227,27 +224,28 @@ export function MinichatHost() {
         undefined,
         clientRequestId,
         undefined,
-        pageContextPayload,
+        pageContext ?? null,
       );
       recordAgentChatVisit(selectedCompanyId, userId, activeAgent.id, ensured.id);
       return { issueId: ensured.id, created };
     },
-    onMutate: ({ body, attachContext, retryMessageId }) => {
+    onMutate: ({ body, clientRequestId, pageContext, retryMessageId }) => {
       setSendError(null);
-      const tempId = retryMessageId ?? `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const pageContextPayload =
-        attachContext && minichat?.context
-          ? toMinichatPageContextPayload(minichat.context)
-          : null;
+      const tempId = retryMessageId ?? `optimistic-${clientRequestId}`;
+      const pageContextSnapshot = pageContext ?? null;
       const nextMessage: MinichatMessage = {
         id: tempId,
         author: "user",
         body,
         timestamp: "Sending…",
-        pageContext: pageContextPayload,
+        pageContext: pageContextSnapshot,
         optimistic: true,
         failed: false,
-        retryPayload: { body, attachContext },
+        retryPayload: {
+          body,
+          clientRequestId,
+          pageContext: pageContextSnapshot,
+        },
       };
       setOptimisticMessages((prev) =>
         retryMessageId
@@ -322,10 +320,23 @@ export function MinichatHost() {
       context={minichat.context}
       messages={messages}
       onSendMessage={(body, attachContext) => {
-        sendMutation.mutate({ body, attachContext });
+        const pageContext =
+          attachContext && minichat.context
+            ? toMinichatPageContextPayload(minichat.context)
+            : null;
+        sendMutation.mutate({
+          body,
+          clientRequestId: createClientRequestId(),
+          pageContext,
+        });
       }}
-      onRetryMessage={(messageId, body, attachContext) => {
-        sendMutation.mutate({ body, attachContext, retryMessageId: messageId });
+      onRetryMessage={(messageId, payload) => {
+        sendMutation.mutate({
+          body: payload.body,
+          clientRequestId: payload.clientRequestId,
+          pageContext: payload.pageContext,
+          retryMessageId: messageId,
+        });
       }}
       onRetryLoad={loadError ? handleRetryLoad : undefined}
       onMinimizeChange={minichat.setMinimized}

@@ -58,7 +58,10 @@ export interface MinichatWindowProps {
   context: MinichatPageContext;
   messages: MinichatMessage[];
   onSendMessage: (body: string, attachContext: boolean) => void;
-  onRetryMessage?: (messageId: string, body: string, attachContext: boolean) => void;
+  onRetryMessage?: (
+    messageId: string,
+    payload: NonNullable<MinichatMessage["retryPayload"]>,
+  ) => void;
   onRetryLoad?: () => void;
   onMinimizeChange: (minimized: boolean) => void;
   onClose: () => void;
@@ -705,13 +708,7 @@ export function MinichatWindow({
                                 {msg.retryPayload && onRetryMessage && (
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      onRetryMessage(
-                                        msg.id,
-                                        msg.retryPayload!.body,
-                                        msg.retryPayload!.attachContext,
-                                      )
-                                    }
+                                    onClick={() => onRetryMessage(msg.id, msg.retryPayload!)}
                                     className="font-medium underline hover:opacity-80"
                                   >
                                     Retry
