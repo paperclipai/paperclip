@@ -1,3 +1,7 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { canRefreshAdapterModels } from "../adapters/registry.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { models as claudeFallbackModels } from "@paperclipai/adapter-claude-local";
 import { resetClaudeModelsCacheForTests } from "@paperclipai/adapter-claude-local/server";
@@ -17,7 +21,16 @@ vi.mock("acpx/runtime", () => ({
 }));
 
 describe("adapter model listing", () => {
+  let codexHome: string;
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  });
+
   beforeEach(() => {
+    codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "adapter-models-"));
+    vi.stubEnv("CODEX_HOME", codexHome);
     delete process.env.OPENAI_API_KEY;
     delete process.env.ANTHROPIC_API_KEY;
     delete process.env.ANTHROPIC_BASE_URL;
@@ -41,6 +54,36 @@ describe("adapter model listing", () => {
     const adapter = listServerAdapters().find((candidate) => candidate.type === "acpx_local");
 
     expect(adapter?.models).toEqual([]);
+  });
+
+  it("lists visible CLI models and reloads the catalog on Codex refresh", async () => {
+    const writeCatalog = (slug: string) => fs.writeFileSync(
+      path.join(codexHome, "models_cache.json"),
+      JSON.stringify({ models: [{ slug, visibility: "list" }, { slug: "hidden", visibility: "hide" }] }),
+    );
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    writeCatalog("cli-first");
+    expect(canRefreshAdapterModels("codex_local")).toBe(true);
+    expect(await listAdapterModels("codex_local")).toEqual([
+      { id: "cli-first", label: "cli-first" },
+      ...codexFallbackModels,
+    ]);
+    writeCatalog("cli-next");
+    expect(await refreshAdapterModels("codex_local")).toEqual([
+      { id: "cli-next", label: "cli-next" },
+      ...codexFallbackModels,
+    ]);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps the server CLI catalog private on managed instances", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "test-cloud-token");
+    fs.writeFileSync(path.join(codexHome, "models_cache.json"), JSON.stringify({
+      models: [{ slug: "host-only", visibility: "list" }],
+    }));
+    expect(canRefreshAdapterModels("codex_local")).toBe(false);
+    expect(await listAdapterModels("codex_local")).toEqual(codexFallbackModels);
+    expect(await refreshAdapterModels("codex_local")).toEqual(codexFallbackModels);
   });
 
   it("returns codex fallback models when no OpenAI key is available", async () => {
@@ -250,6 +293,7 @@ describe("adapter model listing", () => {
     process.env.OPENAI_API_KEY = "sk-test";
     const fetchSpy = vi.spyOn(globalThis, "fetch");
 
+    expect(canRefreshAdapterModels("codex_local")).toBe(false);
     const initial = await listAdapterModels("codex_local");
     const refreshed = await refreshAdapterModels("codex_local");
 
