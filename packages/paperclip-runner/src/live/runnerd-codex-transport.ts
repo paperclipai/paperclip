@@ -9553,7 +9553,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#adoptedRunnerMonitor !== null && this.options.runnerReconnectGraceMs && !this.#closed
+        && (!this.#releaseEpisode || this.#releaseEpisode.claimed)
+        ? Promise.resolve(this.#evidence.runnerExited)
+        : this.#runnerHasExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;
@@ -10350,8 +10353,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch((error) => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          const graceMs = this.options.runnerReconnectGraceMs ?? 0;
+          const connected = (this.#core?.activeRunnerConnectionCount() ?? 0) > 0;
+          if (now - unverifiedSince < (connected ? graceMs : Math.min(graceMs, 30_000))) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             const errRecord = error && typeof error === "object"
               ? (error as { code?: unknown; remoteRunnerRecovery?: unknown })
