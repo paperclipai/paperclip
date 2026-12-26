@@ -26,9 +26,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { envBindingPlainSchema } from "@paperclipai/shared";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { createDb } from "../src/client.js";
-import { agentTaskSessions } from "../src/schema/index.js";
+import { agentTaskSessions, agents } from "../src/schema/index.js";
 
 const CLAUDE_ADAPTER_TYPE = "claude_local";
 
@@ -98,6 +99,14 @@ export function resolveClaudeConfigDir(env: NodeJS.ProcessEnv = process.env, ove
   return path.join(os.homedir(), ".claude");
 }
 
+export function agentClaudeConfigDir(adapterConfig: unknown): string | undefined {
+  const config = adapterConfig as { filesystemScope?: unknown; env?: Record<string, unknown> } | null;
+  if (config?.filesystemScope === "workspace") return undefined;
+  const binding = config?.env?.CLAUDE_CONFIG_DIR;
+  const value = typeof binding === "string" ? binding : (envBindingPlainSchema.safeParse(binding).data?.value ?? "");
+  return value.trim() || undefined;
+}
+
 export function jsonlPathFor(input: { claudeConfigDir: string; cwd: string; sessionId: string }): string {
   return path.join(
     input.claudeConfigDir,
@@ -109,31 +118,30 @@ export function jsonlPathFor(input: { claudeConfigDir: string; cwd: string; sess
 
 export function classifyRow(
   row: ClaudeSessionRowInput,
-  opts: { claudeConfigDir: string; readJsonl: (filePath: string) => string | null },
+  opts: { claudeConfigDir: string; agentClaudeConfigDir?: string; readJsonl: (filePath: string) => string | null },
 ): SessionClassification & { jsonlPath?: string } {
   if (!row.sessionId) return { kind: "skipped_no_session_id" };
   if (row.isRemote) return { kind: "skipped_remote" };
   if (!row.cwd) return { kind: "skipped_no_session_id" };
-  const jsonlPath = jsonlPathFor({
-    claudeConfigDir: opts.claudeConfigDir,
-    cwd: row.cwd,
-    sessionId: row.sessionId,
-  });
-  let text: string | null;
-  try {
-    text = opts.readJsonl(jsonlPath);
-  } catch (error) {
-    return {
-      kind: "unreadable_jsonl",
-      error: error instanceof Error ? error.message : String(error),
-      jsonlPath,
-    };
+  const dirs = opts.agentClaudeConfigDir
+    ? [path.resolve(row.cwd, opts.agentClaudeConfigDir), opts.claudeConfigDir]
+    : [opts.claudeConfigDir];
+  let jsonlPath = "";
+  for (const claudeConfigDir of dirs) {
+    jsonlPath = jsonlPathFor({ claudeConfigDir, cwd: row.cwd, sessionId: row.sessionId });
+    let text: string | null;
+    try {
+      text = opts.readJsonl(jsonlPath);
+    } catch (error) {
+      return {
+        kind: "unreadable_jsonl",
+        error: error instanceof Error ? error.message : String(error),
+        jsonlPath,
+      };
+    }
+    if (text !== null) return { ...classifyJsonlText(text), jsonlPath };
   }
-  if (text === null) {
-    return { kind: "missing_jsonl", jsonlPath };
-  }
-  const classification = classifyJsonlText(text);
-  return { ...classification, jsonlPath };
+  return { kind: "missing_jsonl", jsonlPath };
 }
 
 interface CliArgs {
@@ -236,14 +244,34 @@ function defaultConfigPath(): string | null {
   return null;
 }
 
-function readJsonlSafe(filePath: string): string | null {
+const MAX_JSONL_BYTES = 256 * 1024 * 1024;
+
+export function readJsonlSafe(filePath: string): string | null {
+  let fd: number;
   try {
-    return fs.readFileSync(filePath, "utf8");
+    // O_NOFOLLOW and O_NONBLOCK are undefined on Windows; the isFile() check below still applies there.
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && (error as { code: string }).code === "ENOENT") {
       return null;
     }
     throw error;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(`not a regular file: ${filePath}`);
+    if (stat.size > MAX_JSONL_BYTES) throw new Error(`larger than ${MAX_JSONL_BYTES} bytes: ${filePath}`);
+    const buffer = Buffer.alloc(stat.size + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const bytesRead = fs.readSync(fd, buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total !== stat.size) throw new Error(`changed while reading: ${filePath}`);
+    return buffer.toString("utf8", 0, total);
+  } finally {
+    fs.closeSync(fd);
   }
 }
 
@@ -253,6 +281,7 @@ interface Row {
   taskKey: string;
   sessionDisplayId: string | null;
   sessionParamsJson: Record<string, unknown> | null;
+  adapterConfig: unknown;
 }
 
 function extractSessionParams(row: Row): ClaudeSessionRowInput {
@@ -325,8 +354,10 @@ async function main(argv: string[]): Promise<void> {
         taskKey: agentTaskSessions.taskKey,
         sessionDisplayId: agentTaskSessions.sessionDisplayId,
         sessionParamsJson: agentTaskSessions.sessionParamsJson,
+        adapterConfig: agents.adapterConfig,
       })
       .from(agentTaskSessions)
+      .leftJoin(agents, eq(agents.id, agentTaskSessions.agentId))
       .where(
         and(
           eq(agentTaskSessions.adapterType, CLAUDE_ADAPTER_TYPE),
@@ -344,6 +375,7 @@ async function main(argv: string[]): Promise<void> {
       const input = extractSessionParams(row);
       const classification = classifyRow(input, {
         claudeConfigDir,
+        agentClaudeConfigDir: agentClaudeConfigDir(row.adapterConfig),
         readJsonl: readJsonlSafe,
       });
       switch (classification.kind) {
