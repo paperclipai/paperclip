@@ -1,3 +1,5 @@
+import { readFile, rm } from "node:fs/promises";
+import path from "node:path";
 import { test, expect, request as pwRequest, type APIRequestContext } from "@playwright/test";
 
 /**
@@ -601,6 +603,9 @@ test.describe("Signoff execution policy", () => {
   test.afterEach(async () => {
     if (!ctx) return;
     const board = ctx.boardRequest;
+    for (const agent of [ctx.executor, ctx.reviewer, ctx.approver]) {
+      await rm(test.info().outputPath(agent.agentId), { force: true });
+    }
 
     // Dispose agent request contexts
     for (const agent of [ctx.executor, ctx.reviewer, ctx.approver]) {
@@ -622,8 +627,49 @@ test.describe("Signoff execution policy", () => {
   });
 
   test("happy path: executor → review → approval → done", async ({ page }) => {
+    const marker = (agent: AgentAuth) => test.info().outputPath(agent.agentId);
+    for (const agent of [ctx.executor, ctx.reviewer, ctx.approver]) {
+      const configured = await ctx.boardRequest.patch(`${BASE_URL}/api/agents/${agent.agentId}`, {
+        data: {
+          adapterConfig: {
+            command: process.execPath,
+            args: [path.resolve("tests/e2e/fixtures/signoff-turn.mjs"), marker(agent)],
+          },
+        },
+      });
+      expect(configured.ok()).toBe(true);
+    }
     const issue = await createIssueWithPolicy(ctx, "Signoff happy path");
     const issueId = issue.id;
+
+    async function completeTurn(agent: AgentAuth, comment: string) {
+      const ready = marker(agent);
+      let runId = "";
+      await expect.poll(async () => {
+        runId = await readFile(ready, "utf8").catch((error) => {
+          if (error.code === "ENOENT") return "";
+          throw error;
+        });
+        return runId;
+      }, { timeout: wakeupWaitBudgetMs(), message: "Wait for the signoff agent to start" }).not.toBe("");
+      let response;
+      try {
+        const run = await fetchVerifiedRun(ctx.boardRequest, runId, agent.agentId, issueId);
+        expect(run?.status).toBe("running");
+        response = await agent.request.patch(`${BASE_URL}/api/issues/${issueId}`, {
+          headers: { "X-Paperclip-Run-Id": runId },
+          data: { status: "done", comment },
+        });
+      } finally {
+        await rm(ready, { force: true });
+      }
+      await expect.poll(async () => {
+        const run = await fetchVerifiedRun(ctx.boardRequest, runId, agent.agentId, issueId);
+        if (run?.status === "cancelled" && run.errorCode === "issue_reassigned") return "settled";
+        return run?.status === "succeeded" ? "settled" : run;
+      }).toBe("settled");
+      return response;
+    }
 
     // Verify policy was saved
     expect(issue.executionPolicy).toBeTruthy();
@@ -638,10 +684,7 @@ test.describe("Signoff execution policy", () => {
     await expect(page.getByRole("heading", { name: issue.title, exact: true })).toBeVisible();
 
     // Step 1: Executor marks done → should route to reviewer
-    const step1Res = await agentCheckoutAndPatch(
-      ctx.boardRequest, ctx.executor, issueId, ["in_progress"],
-      { status: "done", comment: "Implemented the feature, ready for review." },
-    );
+    const step1Res = await completeTurn(ctx.executor, "Implemented the feature, ready for review.");
     expect(step1Res.ok()).toBe(true);
     const step1Issue = await step1Res.json();
 
@@ -658,10 +701,7 @@ test.describe("Signoff execution policy", () => {
     await expect(page.locator("text=Review pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 3: Reviewer approves → should route to approver
-    const step3Res = await agentPatch(
-      ctx.boardRequest, ctx.reviewer, issueId,
-      { status: "done", comment: "QA signoff complete. Looks good." },
-    );
+    const step3Res = await completeTurn(ctx.reviewer, "QA signoff complete. Looks good.");
     expect(step3Res.ok()).toBe(true);
     const step3Issue = await step3Res.json();
 
@@ -675,10 +715,7 @@ test.describe("Signoff execution policy", () => {
     await expect(page.locator("text=Approval pending")).toBeVisible({ timeout: 10_000 });
 
     // Step 5: Approver approves → should complete
-    const step5Res = await agentPatch(
-      ctx.boardRequest, ctx.approver, issueId,
-      { status: "done", comment: "Approved. Ship it." },
-    );
+    const step5Res = await completeTurn(ctx.approver, "Approved. Ship it.");
     expect(step5Res.ok()).toBe(true);
     const step5Issue = await step5Res.json();
 
@@ -686,6 +723,14 @@ test.describe("Signoff execution policy", () => {
     expect(step5Issue.executionState.status).toBe("completed");
     expect(step5Issue.executionState.completedStageIds).toHaveLength(2);
     expect(step5Issue.executionState.lastDecisionOutcome).toBe("approved");
+    const runs = await ctx.boardRequest.get(`${BASE_URL}/api/companies/${ctx.companyId}/heartbeat-runs`);
+    expect(runs.ok()).toBe(true);
+    const turns = (await runs.json()).filter((run: { contextSnapshot?: { issueId?: string } }) =>
+      run.contextSnapshot?.issueId === issueId,
+    );
+    expect(turns.map((run: { agentId: string }) => run.agentId).sort()).toEqual(
+      [ctx.executor.agentId, ctx.reviewer.agentId, ctx.approver.agentId].sort(),
+    );
   });
 
   test("changes requested: reviewer bounces back to executor", async () => {
