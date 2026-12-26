@@ -11328,12 +11328,18 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
   const providerCredentials = PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS.flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
+  const opencodeLimitEntries = input.execution.provider.kind === "opencode"
+    ? (["PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT"] as const)
+        .flatMap(key => environment?.[key]?.trim() ? [[key, environment[key]!.trim()]] : [])
+    : [];
   const routingEnvironment = input.execution.provider.kind === "codex" && environment?.PAPERCLIP_AI_PROVIDER_URL?.trim()
     ? Object.fromEntries(
         (["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_AUTH", "PAPERCLIP_AI_PROVIDER_OPENROUTER"] as const)
           .flatMap(key => environment[key]?.trim() ? [[key, environment[key]!.trim()]] : []),
       )
-    : undefined;
+    : opencodeLimitEntries.length > 0
+      ? Object.fromEntries(opencodeLimitEntries)
+      : undefined;
   return nativeSha256({
     schema,
     environment: configuredEnvironment(environment),
