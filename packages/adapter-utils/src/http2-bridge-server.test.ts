@@ -227,6 +227,28 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
     }
   });
 
+  it("test_an_encoded_folder_qualified_database_path_reaches_the_forwarder_over_real_http2", async () => {
+    const { handle, gateway } = createTestPair();
+    try {
+      const response = await gateway.forwardRequest({
+        method: "GET",
+        path: "/api/companies/co-1/record-databases/aeo%2Fcompetitors",
+        query: "",
+        headers: {},
+        body: Buffer.alloc(0),
+        receivedToken: BRIDGE_TOKEN,
+      });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body.toString("utf8"))).toEqual({
+        echoedMethod: "GET",
+        echoedPath: "/api/companies/co-1/record-databases/aeo%2Fcompetitors",
+      });
+    } finally {
+      await gateway.close();
+      await handle.close();
+    }
+  });
+
   it("test_sixty_four_concurrent_streams_all_complete", async () => {
     const seenPaths = new Set<string>();
     const { handle, gateway } = createTestPair({
@@ -1770,7 +1792,15 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
     });
 
     it("test_an_encoded_separator_or_a_dot_segment_is_rejected", () => {
-      expect(parseCanonicalBridgeRequestPath({ ":path": "/api%2fissues/abc" })).toEqual({
+      expect(parseCanonicalBridgeRequestPath({ ":path": "/api/%2f/issues/abc" })).toEqual({
+        ok: false,
+        reason: "encoded_slash",
+      });
+      expect(parseCanonicalBridgeRequestPath({ ":path": "/api/issues%2f/abc" })).toEqual({
+        ok: false,
+        reason: "encoded_slash",
+      });
+      expect(parseCanonicalBridgeRequestPath({ ":path": "/api/abc?next=%2fissues" })).toEqual({
         ok: false,
         reason: "encoded_slash",
       });
@@ -1797,6 +1827,21 @@ describe("createHttp2BridgeServer + createSandboxHttp2BridgeGateway", () => {
       expect(parseCanonicalBridgeRequestPath({ ":path": "/api/./issues" })).toEqual({
         ok: false,
         reason: "dot_segment",
+      });
+    });
+
+    it("keeps an interior encoded slash inside a segment percent-encoded", () => {
+      expect(parseCanonicalBridgeRequestPath({
+        ":path": "/api/companies/co-1/record-databases/aeo%2Fcompetitors",
+      })).toEqual({
+        ok: true,
+        value: { pathname: "/api/companies/co-1/record-databases/aeo%2Fcompetitors", query: "" },
+      });
+      expect(parseCanonicalBridgeRequestPath({
+        ":path": "/api/companies/co-1/record-databases/a%2Fb%2Fc/records",
+      })).toEqual({
+        ok: true,
+        value: { pathname: "/api/companies/co-1/record-databases/a%2Fb%2Fc/records", query: "" },
       });
     });
 
