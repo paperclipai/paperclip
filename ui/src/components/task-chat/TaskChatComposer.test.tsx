@@ -666,6 +666,54 @@ beforeEach(() => {
     expect(localStorage.getItem("rapid")).toBe("Still writing");
   });
 
+  it("keeps a waiting message while the task is paused, and sends it once work resumes", async () => {
+    let resolveSend!: () => void;
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { resolveSend = resolve; }));
+    const pause = { label: "Task paused", canResume: true, onResume: vi.fn() } as unknown as ComponentProps<typeof TaskChatComposer>["pause"];
+    const view = (paused: boolean) =>
+      render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-pause" {...(paused ? { pause } : {})} />);
+    view(false);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    view(true);
+    resolveSend();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("held-pause")).toBe("Second");
+    view(false);
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+  });
+
+  it("keeps a mode chosen after a message started waiting", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onWorkModeChange = vi.fn();
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-mode" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    pressKey("Tab", { shiftKey: true });
+    const selectedMode = () => container.querySelector('[data-testid="task-chat-composer-mode"]')?.getAttribute("data-pending-work-mode");
+    const chosen = selectedMode();
+    expect(chosen).toBeTruthy();
+    expect(chosen).not.toBe("standard");
+    for (const index of [0, 1]) {
+      settle[index]!();
+      await flushAsync();
+      await flushAsync();
+    }
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(onWorkModeChange).not.toHaveBeenCalled();
+    expect(selectedMode()).toBe(chosen);
+  });
+
   it("returns waiting messages to the draft when the one before them is refused", async () => {
     let reject!: (error: Error) => void;
     const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));

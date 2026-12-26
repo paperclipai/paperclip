@@ -495,6 +495,7 @@ export function TaskChatComposer({
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
   /** Choices the message now saving was sent with. */
+  const sentModeGeneration = useRef(0);
   const sentAssignee = useRef<string | null>(null);
   const sentRunSettings = useRef<ComposerRunSettings | null>(null);
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
@@ -1130,7 +1131,7 @@ export function TaskChatComposer({
       // Commands, files and new run choices need the full send path.
       !bodyRef.current.trimStart().startsWith("/") &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
-      sentModeChoice.current?.generation === modeChoiceGeneration.current &&
+      sentModeGeneration.current === modeChoiceGeneration.current &&
       pendingAssigneeRef.current === sentAssignee.current &&
       runSettings === sentRunSettings.current;
   }
@@ -1187,7 +1188,9 @@ export function TaskChatComposer({
     const submittedRefs = held === undefined ? attachedRefs : [];
     const submittedRunSettings = held === undefined ? runSettings : null;
     const submittedAssignee = pendingAssigneeRef.current;
-    const submittedModeGeneration = modeChoiceGeneration.current;
+    // A mode chosen after a message was held belongs to the draft.
+    if (held === undefined) sentModeGeneration.current = modeChoiceGeneration.current;
+    const submittedModeGeneration = sentModeGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
     const planCommand = queuedEdit || conversationMode || !onWorkModeChange
       ? ({ kind: "none" } as const)
@@ -1472,7 +1475,7 @@ export function TaskChatComposer({
 
   // Sends the next held message once the one before it is saved.
   useEffect(() => {
-    if (!heldMessages.length || submitting || disabled || queuedEdit || uncertainSubmission) return;
+    if (!heldMessages.length || submitting || disabled || pause || queuedEdit || uncertainSubmission) return;
     const [next, ...rest] = heldMessages;
     updateHeldMessages(rest);
     void submit(next);
