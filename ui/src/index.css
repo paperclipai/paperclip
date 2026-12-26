@@ -1796,6 +1796,13 @@ html[data-fixed-task-viewport] #root {
   background: var(--scrollbar-thumb-hover);
 }
 
+@layer base {
+  :is(.scrollbar-auto-hide, .scrollbar-while-scrolling)
+    > :where(:not(.scrollbar-auto-hide, .scrollbar-while-scrolling)) {
+    scrollbar-color: auto;
+  }
+}
+
 #main-content {
   --main-content-gutter: calc(var(--spacing) * 4);
   @variant md {
