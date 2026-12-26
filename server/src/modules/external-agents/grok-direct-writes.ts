@@ -42,11 +42,12 @@ function assertAgentWritePrincipal(principal: McpPrincipal, companyId: unknown) 
 export const grokDirectWrites: Capability[] = [
   {
     name: "paperclip_grok_create_task",
-    description: "Create a regular Paperclip task as the connected Grok Bot agent. An optional assignee may start real work through Paperclip scheduling. Keep the same requestId on retries.",
+    description: "Create a regular Paperclip task as the connected Grok Bot agent. Use status backlog to save the task for later, including with an assignee. The default status todo may schedule an assigned agent. Keep the same requestId on retries.",
     write: true,
     schema: z.strictObject({
       requestId, title,
       description: description.optional(),
+      status: z.enum(["backlog", "todo"]).optional().describe("Use backlog to save without scheduling work. Omit for todo."),
       assigneeAgentId: agentId.optional(),
       assigneeUserId: userId.optional(),
       projectId: z.uuid().optional(),
@@ -54,11 +55,11 @@ export const grokDirectWrites: Capability[] = [
       priority,
     }).refine(singleAssignee, assigneeError),
     run: async (principal, args, api, origin) => {
-      const { companyId, requestId, ...body } = args;
+      const { companyId, requestId, status = "todo", ...body } = args;
       assertAgentWritePrincipal(principal, companyId);
       const result = await api(principal, "POST", `/companies/${pathId(companyId)}/issues`, {
         ...body,
-        status: "todo",
+        status,
         allowDuplicate: true,
         idempotencyKey: `grok-mcp:${principal.grant.id}:${requestId}`,
       });
