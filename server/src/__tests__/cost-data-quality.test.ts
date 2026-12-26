@@ -229,7 +229,9 @@ describe("actionable cost data quality", () => {
 
   it("retry cannot invent a missing receipt; a late receipt is recorded exactly once", async () => {
     const owner = await company();
-    const pending = await run(owner);
+    // Still inside the closure bound: the receipt may yet arrive, so a retry
+    // must not settle the run as if its final receipt were lost.
+    const pending = await run(owner, { finishedAt: new Date() });
     const integrity = accountingIntegrityService(db);
     expect(await integrity.retry(owner.companyId, pending.id, "board")).toEqual({ accounted: false });
     expect((await db.select().from(costEvents).where(eq(costEvents.companyId, owner.companyId)))).toEqual([]);
