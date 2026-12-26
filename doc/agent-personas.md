@@ -60,8 +60,7 @@ front-facing identity portraits minimize the difference from WebGL.
   Custom uploads load lazily. No per-agent queries, live-renderer imports, or circle cropping.
 - `AgentColorPicker`: popover with the character in each palette. The agent
   header opens it from the character and saves the choice through
-  `PUT /api/companies/:companyId/agents/:agentId/palette`, which changes only the
-  palette and keeps an uploaded image. An agent with an uploaded image has no picker.
+  `PATCH /api/agents/:id`. An agent with an uploaded image has no picker.
 - `AgentIdentity`: agent avatar and name. Human identities keep `Identity`.
 - `AgentCharacter`: lazy live hero with state and optional tracking-region
   props, plus an explicit `trackingScope="page"` for onboarding and agent headers. One live renderer per view; other instances keep their still image.

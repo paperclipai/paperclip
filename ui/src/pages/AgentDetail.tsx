@@ -24,7 +24,7 @@ import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
 import { AgentColorPicker } from "../components/AgentColorPicker";
-import { characterStateForAgent, resolveAgentAppearance, type AgentPaletteId } from "@paperclipai/shared";
+import { characterStateForAgent, resolveAgentAppearance } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
@@ -672,24 +672,15 @@ export function AgentDetail() {
       }
     },
   });
-  const colorUpdate = useMutation({
-    mutationFn: ({ target, paletteId }: { target: AgentDetailRecord; paletteId: AgentPaletteId }) =>
-      agentsApi.setPalette(target.companyId, target.id, paletteId),
-    onSuccess: (_updated, { target }) => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(target.companyId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(target.id) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(target.id) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentRouteRef(target)) });
-    },
-  });
-  const saveHeaderField = async (field: "name" | "title" | "color", save: () => Promise<unknown>) => {
+  const saveHeaderField = async (field: "name" | "title" | "color", patch: Partial<Pick<AgentDetailRecord, "name" | "title" | "appearance">>) => {
+    if (!agent) return;
     if (configDirty || configSaving) {
       setActionError(`Save or discard your unsaved changes before you change the ${field}.`);
       return;
     }
     setActionError(null);
     try {
-      await save();
+      await headerUpdate.mutateAsync({ target: agent, patch });
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Could not save that change");
     }
@@ -1076,7 +1067,7 @@ export function AgentDetail() {
         {appearance.customAvatarAssetId ? headerCharacter : (
           <AgentColorPicker
             value={appearance.paletteId}
-            onChange={(paletteId) => void saveHeaderField("color", () => colorUpdate.mutateAsync({ target: agent, paletteId }))}
+            onChange={(paletteId) => void saveHeaderField("color", { appearance: { ...appearance, paletteId } })}
           >
             <button
               type="button"
@@ -1096,7 +1087,7 @@ export function AgentDetail() {
               fitContent
               placeholder="Agent name"
               className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground"
-              onSave={(name) => saveHeaderField("name", () => headerUpdate.mutateAsync({ target: agent, patch: { name } }))}
+              onSave={(name) => saveHeaderField("name", { name })}
             />
             <PrimaryAgentCrownButton agent={agent} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
@@ -1128,7 +1119,7 @@ export function AgentDetail() {
               nullable
               placeholder={roleLabels[agent.role] ?? agent.role}
               className="agent-header-custom-title min-w-0 truncate text-sm leading-5 text-muted-foreground"
-              onSave={(title) => saveHeaderField("title", () => headerUpdate.mutateAsync({ target: agent, patch: { title: title || null } }))}
+              onSave={(title) => saveHeaderField("title", { title: title || null })}
             />
           </div>
           <AgentLifecycleStatus

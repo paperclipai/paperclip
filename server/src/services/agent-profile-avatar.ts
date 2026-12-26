@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import sharp from "sharp";
 import { agents, assets, companies, type Db } from "@paperclipai/db";
-import { MAX_AGENT_AVATAR_BYTES, agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl, setAgentAvatarSchema, type AgentPaletteId, type SetAgentAvatarInput } from "@paperclipai/shared";
+import { MAX_AGENT_AVATAR_BYTES, resolveAgentAppearance, agentAvatarUrl, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 import { logActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
@@ -28,38 +28,7 @@ export async function normalizeAgentAvatar(input: string) {
   }
 }
 
-export const setAgentPaletteSchema = agentAppearanceSchema.pick({ paletteId: true });
-
 type AvatarActor = Pick<LogActivityInput, "actorType" | "actorId" | "agentId" | "runId" | "agentApiKeyId">;
-
-async function lockEditableAgent(tx: Db, companyId: string, agentId: string) {
-  const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
-  if (!agent) throw notFound("Agent not found");
-  const [company] = await tx.select().from(companies).where(eq(companies.id, companyId));
-  if (company?.status !== "active" || ["terminated", "pending_approval"].includes(agent.status)) throw conflict("Agent avatar cannot be updated in its current state");
-  return agent;
-}
-
-export async function setAgentPalette(db: Db, companyId: string, agentId: string, paletteId: AgentPaletteId, actor: AvatarActor) {
-  const publications: ActivityPublication[] = [];
-  const result = await db.transaction(async tx => {
-    const txDb = tx as unknown as Db;
-    const agent = await lockEditableAgent(txDb, companyId, agentId);
-    const current = resolveAgentAppearance(agent.appearance, agent.id);
-    const appearance = { ...current, paletteId };
-    if (paletteId !== current.paletteId) {
-      await updateAgentConfigurationInTransaction(txDb, agentId, { appearance }, { recordRevision: {
-        createdByAgentId: actor.agentId, createdByUserId: actor.actorType === "user" ? actor.actorId : null, source: "palette-change",
-      } });
-      await logActivity(txDb, { ...actor, companyId, action: "agent.palette_updated", entityType: "agent", entityId: agentId,
-        details: { paletteId, _previous: { paletteId: current.paletteId } } }, publications);
-    }
-    return { agentId, appearance, avatarUrl: agentAvatarUrl(appearance) };
-  });
-  publications.forEach(publishActivity);
-  return result;
-}
-
 export async function setAgentProfileAvatar(db: Db, storage: StorageService, companyId: string, agentId: string, input: SetAgentAvatarInput, actor: AvatarActor) {
   const parsed = setAgentAvatarSchema.parse(input);
   // Authorization belongs to the REST/MCP boundary. Validate scope and eligibility before decoding.
@@ -73,7 +42,9 @@ export async function setAgentProfileAvatar(db: Db, storage: StorageService, com
   try {
     const result = await db.transaction(async tx => {
       const txDb = tx as unknown as Db;
-      const agent = await lockEditableAgent(txDb, companyId, agentId);
+      const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
+      const [company] = await tx.select().from(companies).where(eq(companies.id, companyId));
+      if (!agent || company?.status !== "active" || ["terminated", "pending_approval"].includes(agent.status)) throw conflict("Agent avatar cannot be updated in its current state");
       const appearance = resolveAgentAppearance(agent.appearance, agent.id);
       const current = appearance.customAvatarAssetId
         ? (await tx.select().from(assets).where(and(eq(assets.id, appearance.customAvatarAssetId), eq(assets.companyId, companyId))))[0]

@@ -36,7 +36,6 @@ import { unauthorized } from "../errors.js";
 import { subscriptionPriceSchema, mergeSubscriptionsSchema, CLOUD_TRIAL_INFERENCE_STATUSES, cloudTrialTelemetryEventSchema, migrateCloudTrialAgentsSchema, onboardingTelemetryEventSchema } from "@paperclipai/shared";
 import { z } from "zod";
 import { getHiddenSettings } from "../services/settings-visibility.js";
-import { setAgentPaletteSchema } from "../services/agent-profile-avatar.js";
 import {
   gitHubRepositoryPageQuerySchema,
   toggleAllGitHubRepositoriesSchema,
@@ -3577,26 +3576,6 @@ registry.registerPath({
   request: {
     params: z.object({ companyId: z.string().uuid(), agentId: z.string().uuid() }),
     body: jsonBody(setAgentAvatarSchema),
-  },
-  responses: {
-    200: r.ok(z.object({ agentId: z.string().uuid(), appearance: agentAppearanceSchema, avatarUrl: z.string() })),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-    404: r.notFound,
-    409: r.conflict,
-  },
-});
-
-registry.registerPath({
-  method: "put",
-  path: "/api/companies/{companyId}/agents/{agentId}/palette",
-  tags: ["agents"],
-  summary: "Change an agent's palette",
-  description: "Changes the color of the preset character and keeps an uploaded avatar. Users require agent_config:update permission. Agents can update only their own palette. Task bridge and skill test credentials cannot change profiles.",
-  request: {
-    params: z.object({ companyId: z.string().uuid(), agentId: z.string().uuid() }),
-    body: jsonBody(setAgentPaletteSchema),
   },
   responses: {
     200: r.ok(z.object({ agentId: z.string().uuid(), appearance: agentAppearanceSchema, avatarUrl: z.string() })),

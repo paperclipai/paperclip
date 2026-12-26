@@ -15,6 +15,7 @@ import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
 import { normalizeAgentAvatar, setAgentProfileAvatar } from "../services/agent-profile-avatar.js";
 import { agentProfileAvatarRoutes } from "../routes/agent-profile-avatar.js";
+import { agentRoutes } from "../routes/agents.js";
 import { assetRoutes } from "../routes/assets.js";
 import { agentService } from "../services/agents.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -47,7 +48,7 @@ function appFor(actor: Request["actor"]) {
   const app = express();
   app.use(express.json({ limit: "2mb" }));
   app.use((req, _res, next) => { req.actor = actor; next(); });
-  app.use("/api", agentProfileAvatarRoutes(db, storage), assetRoutes(db, storage));
+  app.use("/api", agentProfileAvatarRoutes(db, storage), agentRoutes(db), assetRoutes(db, storage));
   app.use(((error, _req, res, _next) => res.status(error.status ?? 400).json({ error: error.message })) as ErrorRequestHandler);
   return app;
 }
@@ -73,46 +74,30 @@ it("uploads, normalizes, serves privately, retries without duplication, and rese
   expect(reset.body.avatarUrl).toContain("/api/agent-avatars/");
 });
 
-it("changes only the palette, keeps an uploaded avatar, and records the change once", async () => {
+it("changes the palette through the agent update and keeps an uploaded avatar", async () => {
   const f = await fixture();
   const app = appFor({ type: "board", source: "local_implicit", userId: "board" });
-  const path = `/api/companies/${f.company.id}/agents/${f.agent.id}`;
-  const preset = await request(app).put(`${path}/palette`).send({ paletteId: "cherry-pop" }).expect(200);
-  expect(preset.body.appearance).toEqual(appearanceForPalette("cherry-pop"));
-  expect(preset.body.avatarUrl).toContain("/cherry-pop/");
-  const upload = await request(app).put(`${path}/avatar`).send({ imageBase64 }).expect(200);
-  const recolored = await request(app).put(`${path}/palette`).send({ paletteId: "arctic-blue" }).expect(200);
-  const retry = await request(app).put(`${path}/palette`).send({ paletteId: "arctic-blue" }).expect(200);
-  expect(recolored.body).toEqual({ ...upload.body, appearance: { ...upload.body.appearance, paletteId: "arctic-blue" } });
-  expect(retry.body).toEqual(recolored.body);
-  expect((await agentService(db).getById(f.agent.id))?.appearance).toEqual(recolored.body.appearance);
-  const audit = await db.select().from(activityLog).where(eq(activityLog.companyId, f.company.id));
-  expect(audit.filter(row => row.action === "agent.palette_updated").map(row => row.details)).toEqual(expect.arrayContaining([
-    { paletteId: "cherry-pop", _previous: { paletteId: "deep-tide" } },
-    { paletteId: "arctic-blue", _previous: { paletteId: "cherry-pop" } },
-  ]));
-  expect(audit.filter(row => row.action === "agent.palette_updated")).toHaveLength(2);
+  const recolored = await request(app).patch(`/api/agents/${f.agent.id}`).send({ appearance: appearanceForPalette("cherry-pop") }).expect(200);
+  expect(recolored.body.appearance).toEqual(appearanceForPalette("cherry-pop"));
+  const upload = await request(app).put(`/api/companies/${f.company.id}/agents/${f.agent.id}/avatar`).send({ imageBase64 }).expect(200);
+  const appearance = { ...upload.body.appearance, paletteId: "arctic-blue" };
+  await request(app).patch(`/api/agents/${f.agent.id}`).send({ appearance }).expect(200);
+  expect((await agentService(db).getById(f.agent.id))?.appearance).toEqual(appearance);
+  await request(app).patch(`/api/agents/${f.agent.id}`).send({ appearance: { ...appearance, paletteId: "muted-dream" } }).expect(400);
   const revisions = await db.select().from(agentConfigRevisions).where(eq(agentConfigRevisions.agentId, f.agent.id));
-  expect(revisions.filter(row => row.source === "palette-change")).toHaveLength(2);
+  expect(revisions.filter(row => row.source === "patch").map(row => row.changedKeys)).toEqual([["appearance"], ["appearance"]]);
 });
 
-it("rejects palette changes without authority, for unknown palettes, and for inactive agents", async () => {
+it("rejects palette changes by viewers and other companies", async () => {
   const f = await fixture(); const other = await fixture();
-  const path = `/api/companies/${f.company.id}/agents/${f.agent.id}/palette`;
-  const board = appFor({ type: "board", source: "local_implicit", userId: "board" });
   for (const actor of [
-    { type: "agent", agentId: other.agent.id, companyId: f.company.id },
     { type: "agent", agentId: other.agent.id, companyId: other.company.id },
-    { type: "agent", agentId: f.agent.id, companyId: f.company.id, keyScope: { kind: "skill_test", issueId: randomUUID() } },
-    { type: "board", source: "session", companyIds: [f.company.id], memberships: [{ companyId: f.company.id, status: "active", membershipRole: "viewer" }] },
-  ] satisfies Request["actor"][]) await request(appFor(actor)).put(path).send({ paletteId: "cherry-pop" }).expect(403);
-  await request(appFor({ type: "none" })).put(path).send({ paletteId: "cherry-pop" }).expect(401);
-  await request(board).put(path).send({ paletteId: "muted-dream" }).expect(400);
-  await request(board).put(path).send({ paletteId: "cherry-pop", customAvatarAssetId: randomUUID() }).expect(400);
-  await request(board).put(`/api/companies/${other.company.id}/agents/${f.agent.id}/palette`).send({ paletteId: "cherry-pop" }).expect(404);
-  await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, f.agent.id));
-  await request(board).put(path).send({ paletteId: "cherry-pop" }).expect(409);
-  expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0]?.appearance).toEqual(f.agent.appearance);
+    { type: "board", source: "session", userId: "viewer", companyIds: [f.company.id], memberships: [{ companyId: f.company.id, status: "active", membershipRole: "viewer" }] },
+  ] satisfies Request["actor"][]) {
+    const response = await request(appFor(actor)).patch(`/api/agents/${f.agent.id}`).send({ appearance: appearanceForPalette("cherry-pop") });
+    expect([403, 404]).toContain(response.status);
+  }
+  expect((await agentService(db).getById(f.agent.id))?.appearance).toEqual(f.agent.appearance);
 });
 
 it("rejects other agents, companies, viewers, and foreign asset references", async () => {

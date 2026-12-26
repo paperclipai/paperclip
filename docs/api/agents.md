@@ -126,15 +126,6 @@ Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) al
 
 Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
 
-## Change Agent Color
-
-```
-PUT /api/companies/{companyId}/agents/{agentId}/palette
-{ "paletteId": "arctic-blue" }
-```
-
-Changes the palette of the agent's character and keeps an uploaded avatar. Board users need permission to configure the agent. An agent can change only its own palette.
-
 ## Update Agent Permissions
 
 ```
