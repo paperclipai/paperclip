@@ -19,7 +19,7 @@ import {
 } from "./issue-thread-interactions";
 import type { IssueTimelineEvent } from "./issue-timeline-events";
 import { isLiveIssueRun } from "./liveIssueIds";
-import { findUIAdapter } from "../adapters/registry";
+import { adapterTranscriptMaxVisibleEntries } from "../adapters/transcript-presentation";
 import {
   summarizeNotice,
 } from "./transcriptPresentation";
@@ -29,6 +29,7 @@ type JsonObject = { [key: string]: JsonValue };
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "timed_out", "cancelled", "interrupted"]);
 
 export interface IssueChatComment extends IssueComment {
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   runId?: string | null;
   runAgentId?: string | null;
   interruptedRunId?: string | null;
@@ -47,6 +48,7 @@ export interface IssueChatComment extends IssueComment {
 }
 
 export interface IssueChatLinkedRun {
+  workPreview?: import("@/api/activity").RunWorkMark[];
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";
@@ -120,9 +122,8 @@ const ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES = 30;
 // Resolved through the registry so shared code never branches on adapter
 // identities.
 function issueChatTranscriptMaxVisibleEntries(adapterType: string | null | undefined): number {
-  if (!adapterType) return ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES;
   return (
-    findUIAdapter(adapterType)?.transcriptPresentation?.maxVisibleEntries ??
+    adapterTranscriptMaxVisibleEntries(adapterType) ??
     ISSUE_CHAT_TRANSCRIPT_MAX_VISIBLE_ENTRIES
   );
 }
@@ -546,6 +547,8 @@ function authorNameForComment(
   if (authorAgentId) {
     return agentMap?.get(authorAgentId)?.name ?? (options?.isSystemNotice ? "Paperclip" : authorAgentId.slice(0, 8));
   }
+  const actorProfile = comment.actorProfile?.trim();
+  if (actorProfile) return actorProfile;
   const authorUserId = comment.authorUserId ?? null;
   if (!authorUserId) return options?.isSystemNotice ? "Paperclip" : "You";
   const userLabel = userLabelMap?.get(authorUserId)?.trim();
@@ -586,6 +589,9 @@ function createCommentMessage(args: {
     authorType: effectiveCommentAuthorType(comment),
     authorAgentId,
     authorUserId: comment.authorUserId,
+    actorProfile: comment.actorProfile ?? null,
+    kvLabels: comment.kvLabels ?? null,
+    schemaBlocks: comment.schemaBlocks ?? null,
     // Responsible user this agent comment rode the authority of (the open cross-task write design (attribution)).
     onBehalfOfUserId: comment.onBehalfOfUserId ?? null,
     companyId: companyId ?? comment.companyId,
@@ -607,7 +613,6 @@ function createCommentMessage(args: {
     deletedByAgentId: comment.deletedByAgentId ?? null,
     deletedByUserId: comment.deletedByUserId ?? null,
     deletedByRunId: comment.deletedByRunId ?? null,
-    sourceTrust: comment.sourceTrust ?? null,
   };
   const contentText = comment.deletedAt ? "" : comment.body;
 
@@ -656,7 +661,7 @@ function createTimelineEventMessage(args: {
     ? (agentMap?.get(event.actorId)?.name ?? event.actorId.slice(0, 8))
     : event.actorType === "system"
       ? "System"
-      : (formatAssigneeUserLabel(event.actorId, currentUserId, userLabelMap) ?? "Board");
+      : (formatAssigneeUserLabel(event.actorId, currentUserId, userLabelMap) ?? "User");
 
   const lines: string[] = [
     event.followUpRequested ? `${actorName} requested follow-up` : `${actorName} updated this issue`,
@@ -819,10 +824,10 @@ function runDurationLabel(run: {
       return durationText ? `Timed out after ${durationText}` : "Run timed out";
     case "cancelled":
       if (isOperatorInterruptedRun(run.resultJson, run.errorCode)) {
-        return durationText ? `Interrupted by board after ${durationText}` : "Interrupted by board";
+        return durationText ? `Interrupted by a user after ${durationText}` : "Interrupted by a user";
       }
       if (stopReason === "paused") {
-        return durationText ? `Paused by board after ${durationText}` : "Paused by board";
+        return durationText ? `Paused by a user after ${durationText}` : "Paused by a user";
       }
       return durationText ? `Cancelled after ${durationText}` : "Run cancelled";
     case "queued":

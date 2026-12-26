@@ -68,7 +68,7 @@ const runIssueId = sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, $
  * still being delivered.
  */
 export async function markBudgetCancelledWorkForResume(db: Db, input: {
-  companyId: string; scopeType: "company" | "agent" | "project"; scopeId: string;
+  companyId: string; scopeType: "company" | "agent" | "project" | "team"; scopeId: string;
   incidentId: string; incidentOpenedAt: Date; actorUserId: string; actorSource?: string | null;
 }): Promise<string[]> {
   return db.transaction(async tx => {
@@ -83,7 +83,7 @@ export async function markBudgetCancelledWorkForResume(db: Db, input: {
     // the lifecycle operation's pauseCause, saved when the pause started, so a
     // resume that removed the holds before the Stop ran still leaves them here.
     const pauseStop = sql`${heartbeatRuns.resultJson}->'pauseStop'`;
-    const lifecycleStop = input.scopeType === "project" ? sql`false` : and(
+    const lifecycleStop = (input.scopeType === "project" || input.scopeType === "team") ? sql`false` : and(
       sql`${heartbeatRuns.resultJson}->'cancellation'->>'reason' = ${AGENT_LIFECYCLE_STOP_REASON}`,
       sql`${heartbeatRuns.resultJson}->'cancellation'->'initiator'->>'type' = 'system'`,
       input.scopeType === "agent"
@@ -93,7 +93,7 @@ export async function markBudgetCancelledWorkForResume(db: Db, input: {
     // pause's Stop may land after the incident closes. The lifecycle operation
     // recorded the cause when the pause started (pauseCause).
     const pauseCause = sql`a.lifecycle_operation->'pauseCause'`;
-    const pendingPauseStop = input.scopeType === "project" ? sql`false` : sql`exists (select 1 from agents a
+    const pendingPauseStop = (input.scopeType === "project" || input.scopeType === "team") ? sql`false` : sql`exists (select 1 from agents a
       where a.id = ${heartbeatRuns.agentId} and a.company_id = ${heartbeatRuns.companyId}
         and a.lifecycle_state = 'pausing'
         and ${input.scopeType === "agent"

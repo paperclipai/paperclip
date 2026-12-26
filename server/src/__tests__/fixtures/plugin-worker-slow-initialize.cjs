@@ -15,8 +15,16 @@ rl.on("line", (line) => {
   if (method === "initialize") {
     config = (message.params && message.params.config) || {};
     setTimeout(() => {
-      send({ jsonrpc: "2.0", id: message.id, result: { ok: true, supportedMethods: [] } });
+      send({ jsonrpc: "2.0", id: message.id, result: { ok: true, supportedMethods: config.extraSupportedMethods || [] } });
     }, Number(config.initializeDelayMs || 0));
+    return;
+  }
+
+  if (method === "configChanged") {
+    process.stderr.write(`configChanged ${message.params.companyId}\n`);
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: message.id, result: {} });
+    }, Number(message.params.config.replyDelayMs || 0));
     return;
   }
 

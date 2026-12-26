@@ -1,3 +1,4 @@
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
@@ -9,6 +10,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { assertEnvironmentSelectionForCompany } from "../routes/environment-selection.js";
 import { buildLoginLeaseAcquireArgs } from "./adapter-login-lease.js";
+import { pluginForAgentEnvironment } from "./plugin-environment-driver.js";
 import { logger } from "../middleware/logger.js";
 import { forbidden, unprocessable } from "../errors.js";
 
@@ -21,7 +23,7 @@ export async function probeCopilotConnection(db: Db, companyId: string, token: s
     const kubernetes = await environments.findKubernetesEnvironment(companyId);
     if (!kubernetes) throw unprocessable("The Kubernetes execution environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = kubernetes.id;
-  } else if (experimental.enableManagedSandboxOnly && (!environmentId || (await environments.getById(environmentId))?.driver === "local")) {
+  } else if (managedSandboxRequired(experimental) && (!environmentId || (await environments.getById(environmentId))?.driver === "local")) {
     const managed = await environments.findManagedSandboxEnvironment(companyId);
     if (!managed) throw unprocessable("The managed environment is unavailable.", { code: "copilot_environment_unavailable" });
     environmentId = managed.id;
@@ -33,6 +35,11 @@ export async function probeCopilotConnection(db: Db, companyId: string, token: s
   const environment = await environments.getById(environmentId);
   if (!environment || environment.status !== "active") throw unprocessable("Choose an active Copilot execution environment.", { code: "copilot_environment_unavailable" });
   if (environment.driver === "local") return requireVerified(await probeCopilotMetadata(token, model));
+  // An agent computer runs only for a named agent, and refuses an allocation without one. Answer that
+  // here, before any lease or token transmission, rather than as the provider's refusal.
+  if (!targetAgentId && environment.driver === "plugin" && await pluginForAgentEnvironment(db, environment)) {
+    throw unprocessable("This environment runs on an agent's own computer. Save the Copilot connection for an agent to verify it there.", { code: "copilot_environment_unavailable" });
+  }
   const runtime = environmentRuntimeService(db, runtimeOptions);
   let lease: Awaited<ReturnType<typeof runtime.acquireRunLease>> | undefined;
   let succeeded = false;

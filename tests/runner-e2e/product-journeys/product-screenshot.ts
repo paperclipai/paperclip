@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import { errors, type Page } from "@playwright/test";
 import { JourneyError } from "./types.js";
 
 export function isProductScreenshotUrl(value: string, origin: string): boolean {
@@ -19,6 +19,17 @@ export async function captureProductScreenshot(page: Page, origin: string, file:
   const product = page.locator("main#main-content");
   try { await product.waitFor({ state: "visible", timeout: timeout(10_000) }); }
   catch { throw new JourneyError("failed", "product_screen_unavailable"); }
-  if (!permitted() || !await product.isVisible() || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screen_unavailable");
-  await product.screenshot({ path: file, timeout: timeout(2000) });
+  for (const lastAttempt of [false, true]) {
+    if (!permitted() || !await product.isVisible() || !permitted()) {
+      throw new JourneyError("failed", "product_screen_unavailable");
+    }
+    const captureTimeout = timeout(lastAttempt ? 15_000 : 5_000);
+    try {
+      await product.screenshot({ path: file, timeout: captureTimeout });
+      return;
+    } catch (error) {
+      if (!(error instanceof errors.TimeoutError)) throw error;
+      if (lastAttempt || deadlineAt <= Date.now()) throw new JourneyError("failed", "product_screenshot_timeout");
+    }
+  }
 }

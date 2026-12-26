@@ -16,7 +16,7 @@ export function primaryAgentRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
-    if (!req.actor.userId) throw forbidden("Board user access required");
+    if (!req.actor.userId) throw forbidden("User access required");
     // Personal preferences follow the same self-service rules as stars and
     // resource memberships: viewers may choose their own primary too.
     if (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin

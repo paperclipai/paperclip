@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowUpDown, File, FileText, Image, Search, Video } from "lucide-react";
-import type { CompanyArtifact, Issue } from "@paperclipai/shared";
+import type { CompactIssue, CompanyArtifact, Issue } from "@paperclipai/shared";
 import { artifactsApi } from "@/api/artifacts";
 import { issuesApi } from "@/api/issues";
 import { IssueFiltersPopover } from "@/components/IssueFiltersPopover";
@@ -11,17 +11,23 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
-  applyIssueFilters,
   countActiveIssueFilters,
   defaultIssueFilterState,
   issueStatusOrder,
+  issueUpdatedTime,
+  issueUpdatedTimeRange,
   type IssueFilterState,
 } from "@/lib/issue-filters";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn, formatDate, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useIssueUpdatedFilterNow } from "@/hooks/useIssueUpdatedFilterNow";
+
+type AgentPanelTask = CompactIssue | Issue;
+const EMPTY_AGENT_TASKS: CompactIssue[] = [];
 
 /**
  * The agent-scoped side panels shown beside an agent chat: every task the
@@ -43,24 +49,30 @@ const SORT_OPTIONS: ReadonlyArray<[AgentTaskSortField, string]> = [
   ["title", "Title"],
 ];
 
-export function sortAgentTasks(
-  tasks: Issue[],
+const STATUS_ORDER_INDEX = new Map(issueStatusOrder.map((status, index) => [status, index]));
+
+export function sortAgentTasks<T extends AgentPanelTask>(
+  tasks: readonly T[],
   field: AgentTaskSortField,
   dir: "asc" | "desc",
-): Issue[] {
+): T[] {
+  if (tasks.length <= 1) return [...tasks];
   const sign = dir === "asc" ? 1 : -1;
-  return [...tasks].sort((a, b) => {
-    switch (field) {
-      case "status":
-        return sign * (issueStatusOrder.indexOf(a.status) - issueStatusOrder.indexOf(b.status));
-      case "title":
-        return sign * a.title.localeCompare(b.title);
-      case "created":
-        return sign * (new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-      default:
-        return sign * (new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime());
-    }
-  });
+  if (field === "title") {
+    return [...tasks].sort((a, b) => sign * a.title.localeCompare(b.title));
+  }
+  const keyed = tasks.map((task, index) => ({
+    task,
+    index,
+    key:
+      field === "status"
+        ? (STATUS_ORDER_INDEX.get(task.status) ?? -1)
+        : field === "created"
+          ? new Date(task.createdAt).getTime()
+          : new Date(task.updatedAt).getTime(),
+  }));
+  keyed.sort((a, b) => sign * (a.key - b.key) || a.index - b.index);
+  return keyed.map((entry) => entry.task);
 }
 
 function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode; tone?: "muted" | "error" }) {
@@ -74,7 +86,81 @@ function PanelMessage({ children, tone = "muted" }: { children: React.ReactNode;
 const cardClassName =
   "flex flex-col gap-1 rounded-lg border border-border bg-card p-3 transition-colors hover:border-foreground/20 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
-export function AgentTaskCard({ task }: { task: Issue }) {
+export function filterCompactAgentTasks<T extends AgentPanelTask>(
+  tasks: readonly T[],
+  state: IssueFilterState,
+  now?: Date,
+): T[] {
+  const updatedRange = issueUpdatedTimeRange(state, now);
+  const statusSet = state.statuses.length > 0 ? new Set(state.statuses) : null;
+  const prioritySet = state.priorities.length > 0 ? new Set(state.priorities) : null;
+  const hasAssigneeFilter = state.assignees.length > 0;
+  let includeUnassigned = false;
+  let assigneeAgentIds: Set<string> | null = null;
+  if (hasAssigneeFilter) {
+    assigneeAgentIds = new Set<string>();
+    for (const assignee of state.assignees) {
+      if (assignee === "__unassigned") {
+        includeUnassigned = true;
+      } else {
+        assigneeAgentIds.add(assignee);
+      }
+    }
+  }
+  const hasCreatorFilter = state.creators.length > 0;
+  let creatorAgentIds: Set<string> | null = null;
+  let creatorUserIds: Set<string> | null = null;
+  if (hasCreatorFilter) {
+    creatorAgentIds = new Set<string>();
+    creatorUserIds = new Set<string>();
+    for (const creator of state.creators) {
+      if (creator.startsWith("agent:")) {
+        creatorAgentIds.add(creator.slice("agent:".length));
+      } else if (creator.startsWith("user:")) {
+        creatorUserIds.add(creator.slice("user:".length));
+      }
+    }
+  }
+  const projectSet = state.projects.length > 0 ? new Set(state.projects) : null;
+
+  return tasks.filter((task) => {
+    if (updatedRange) {
+      const time = new Date(
+        issueUpdatedTime(
+          task as Pick<Issue, "updatedAt" | "lastActivityAt" | "lastExternalCommentAt">,
+        ),
+      ).getTime();
+      if (!Number.isFinite(time)) return false;
+      if (updatedRange.start != null && time < updatedRange.start) return false;
+      if (updatedRange.end != null && time >= updatedRange.end) return false;
+    }
+    if (state.liveOnly && !task.executionRunId && !task.checkoutRunId) return false;
+    if (state.routineTasksOnly && task.originKind !== "routine_execution") return false;
+    if (statusSet && !statusSet.has(task.displayStatus ?? task.status)) {
+      return false;
+    }
+    if (prioritySet && !prioritySet.has(task.priority)) return false;
+    if (hasAssigneeFilter) {
+      const isUnassigned = !task.assigneeAgentId && !task.assigneeUserId;
+      const matchesAssignee =
+        (includeUnassigned && isUnassigned)
+        || (task.assigneeAgentId != null && (assigneeAgentIds?.has(task.assigneeAgentId) ?? false));
+      if (!matchesAssignee) return false;
+    }
+    if (hasCreatorFilter) {
+      const matchesCreator =
+        (task.createdByAgentId != null && (creatorAgentIds?.has(task.createdByAgentId) ?? false))
+        || (task.createdByUserId != null && (creatorUserIds?.has(task.createdByUserId) ?? false));
+      if (!matchesCreator) return false;
+    }
+    if (projectSet && (task.projectId == null || !projectSet.has(task.projectId))) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function AgentTaskCard({ task }: { task: AgentPanelTask }) {
   return (
     <Link
       // design-allow(card-pattern): navigation <Link> card; Card renders a div and would break anchor semantics
@@ -90,7 +176,7 @@ export function AgentTaskCard({ task }: { task: Issue }) {
           {...taskStatusIconProps(task)}
           className="mt-0.5 shrink-0"
         />
-        <span className="min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground">
+        <span className={cn("min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>
           {task.title}
         </span>
       </div>
@@ -121,34 +207,56 @@ export function AgentTasksPanel({
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   const tasksQuery = useQuery({
-    queryKey: queryKeys.issues.listParticipatedByAgent(companyId, agentId),
-    queryFn: () => issuesApi.list(companyId, {
-      participantAgentId: agentId,
-      sortField: "updated",
-      sortDir: "desc",
-      limit: AGENT_TASK_LIMIT,
-    }),
+    queryKey: [...queryKeys.issues.listParticipatedByAgent(companyId, agentId), "index"] as const,
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        companyId,
+        {
+          participantAgentId: agentId,
+          projection: "index",
+          sortField: "updated",
+          sortDir: "desc",
+          limit: AGENT_TASK_LIMIT,
+        },
+        { signal },
+      ),
   });
   const tasksView = useQueryView(tasksQuery);
   const projectsQuery = useQuery({
     ...companyProjectsQuery(companyId),
   });
 
+  const agentTasks = tasksQuery.data ?? EMPTY_AGENT_TASKS;
+  const updatedFilterNow = useIssueUpdatedFilterNow(agentTasks, filters.updatedWithin);
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    const scoped = (tasksQuery.data ?? []).filter((task) => {
+    const scoped = agentTasks.filter((task) => {
       if (task.id === excludeIssueId) return false;
       if (!needle) return true;
       return task.title.toLowerCase().includes(needle)
         || (task.identifier ?? "").toLowerCase().includes(needle);
     });
-    return sortAgentTasks(applyIssueFilters(scoped, filters), sortField, sortDir);
-  }, [tasksQuery.data, excludeIssueId, query, filters, sortField, sortDir]);
+    return sortAgentTasks(filterCompactAgentTasks(scoped, filters, updatedFilterNow), sortField, sortDir);
+  }, [agentTasks, excludeIssueId, query, filters, sortField, sortDir, updatedFilterNow]);
 
   const activeFilterCount = countActiveIssueFilters(filters);
-  const total = (tasksQuery.data ?? []).filter((task) => task.id !== excludeIssueId).length;
+  const total = useMemo(() => {
+    let count = 0;
+    for (const task of agentTasks) {
+      if (task.id !== excludeIssueId) count += 1;
+    }
+    return count;
+  }, [agentTasks, excludeIssueId]);
+  const projectOptions = useMemo(
+    () => projectsQuery.data?.map((project) => ({ id: project.id, name: project.name })),
+    [projectsQuery.data],
+  );
+  const handleFilterChange = useCallback(
+    (patch: Partial<IssueFilterState>) => setFilters((current) => ({ ...current, ...patch })),
+    [],
+  );
   // Search and filters run on the most recently updated tasks only.
-  const capped = (tasksQuery.data?.length ?? 0) >= AGENT_TASK_LIMIT;
+  const capped = agentTasks.length >= AGENT_TASK_LIMIT;
 
   return (
     <section className="flex flex-col gap-3" aria-label="Agent tasks">
@@ -165,10 +273,11 @@ export function AgentTasksPanel({
         </div>
         <IssueFiltersPopover
           state={filters}
-          onChange={(patch) => setFilters((current) => ({ ...current, ...patch }))}
+          onChange={handleFilterChange}
           activeFilterCount={activeFilterCount}
-          projects={projectsQuery.data?.map((project) => ({ id: project.id, name: project.name }))}
+          projects={projectOptions}
           enableExternalObjectFilters={false}
+          enableLiveRunsFilter={false}
           buttonVariant="outline"
           iconOnly
           presentation="streamlined"
@@ -327,5 +436,32 @@ export function AgentArtifactsPanel({ companyId, agentId }: { companyId: string;
         <p className="px-1 text-xs text-muted-foreground">Showing this agent's {artifacts.length} most recent artifacts.</p>
       ) : null}
     </section>
+  );
+}
+
+/**
+ * The side panel for an agent chat that has no saved conversation yet. The
+ * chat's own task panel needs a saved issue, so this shows the same task list
+ * read-only: the agent's tasks, or, in the coordinator workspace, the empty
+ * list of tasks created from this conversation.
+ */
+export function AgentChatDraftTasksPanel({
+  companyId,
+  agentId,
+  conversationScoped,
+}: {
+  companyId: string;
+  agentId: string;
+  conversationScoped: boolean;
+}) {
+  return (
+    <div className="flex flex-col gap-3">
+      <h2 className="text-sm font-medium">Tasks</h2>
+      {conversationScoped ? (
+        <PanelMessage>Tasks created from this conversation will appear here.</PanelMessage>
+      ) : (
+        <AgentTasksPanel companyId={companyId} agentId={agentId} />
+      )}
+    </div>
   );
 }

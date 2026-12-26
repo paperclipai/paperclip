@@ -16,13 +16,14 @@ type ProfileLike = {
 
 const TOOL_PROFILE_SCOPE_PRECEDENCE: Record<ToolProfileBindingTargetType, number> = {
   // Named gateways bind one concrete MCP endpoint instance, so they should
-  // override broader run, agent, and company defaults when both match.
+  // override broader run, agent, team, and company defaults when both match.
   gateway: 0,
   issue: 1,
   routine: 2,
   agent: 3,
   project: 4,
-  company: 5,
+  team: 5,
+  company: 6,
 };
 
 function createdAtMillis(value: Date | string): number {
@@ -68,7 +69,10 @@ export function isConnectionAccessProfile(profile: ProfileLike, connectionId?: s
     return profile.profileKey === `connection-intent:${metadata.connectionId}:${metadata.agentId}`
       && (connectionId == null || metadata.connectionId === connectionId);
   }
-  if (metadata.source !== "app_gallery_finish" || typeof metadata.connectionId !== "string") return false;
+  if (
+    (metadata.source !== "app_gallery_finish" && metadata.source !== "tool_connection_install")
+    || typeof metadata.connectionId !== "string"
+  ) return false;
   if (profile.profileKey !== `app:${metadata.connectionId}`) return false;
   return connectionId === undefined || connectionId === null || metadata.connectionId === connectionId;
 }

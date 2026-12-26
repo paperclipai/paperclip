@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { executionWorkspaces, environmentLeases, type Db } from "@paperclipai/db";
 import { environmentTaskErrorCodeData, environmentTaskOperationSchema, parseEnvironmentTaskResult, JsonRpcCallError, PluginEnvironmentTaskError,
-  readEnvironmentTaskErrorCode, readEnvironmentTaskErrorDiagnostic } from "@paperclipai/plugin-sdk";
+  PluginWorkspaceOperationError, readEnvironmentTaskErrorCode, readEnvironmentTaskErrorDiagnostic,
+  readWorkspaceOperationFailureReason, workspaceOperationErrorData } from "@paperclipai/plugin-sdk";
 import { executeEnvironmentTask, isSettledReadyRunnerState, settleDispatchedEnvironmentTask } from "../services/environment-task-runtime.js";
 import { NativeExecutionContext } from "../services/native-runtime/native-execution-context.js";
+import { beginRunStartupStages, clearAllRunStartupStages, getRunStartupStage, reportPluginStartupStage } from "../services/run-startup-stage.js";
 import { createRunnerProviderLaunch, runnerLaunchPreparationDigest, runnerLaunchRunDigest, runnerProviderLaunchRequirements } from "../vendor/paperclip-runner/index.js";
 
 const state = vi.hoisted(() => ({ plugin: {} as any, release: vi.fn(), identity: vi.fn(), config: vi.fn() }));
@@ -49,10 +52,26 @@ describe("stopped Runner checkpoint settlement", () => {
   const idle = () => ({ schema: "paperclip.runner.durable.state.v1", lifecycle: "ready", lastControllerCommandSeq: 7,
     ackedSourceSeq: 11, nextSourceSeq: 12, outbox: [] as unknown[], processedCommands: { done: { status: "completed" } } as Record<string, unknown>,
     pendingTerminalDelivery: null, pendingProviderCleanup: null, warmTransition: null } as Record<string, unknown>);
-  it("treats only a ready journal at a fully settled cut as suspended", () => {
+  it("treats ready or fresh-bootstrap transport-exit journals at a fully settled cut as suspended", () => {
     expect(isSettledReadyRunnerState(idle())).toBe(true);
+    for (const recoverableFailure of [
+      "lease_expired_requires_bootstrap",
+      "transport_reconnect_deadline_exceeded",
+      "transport_reconnect_grace_exceeded",
+    ] as const) {
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure }),
+        recoverableFailure,
+      ).toBe(true);
+      expect(
+        isSettledReadyRunnerState({ ...idle(), lifecycle: "recoverable_failure", recoverableFailure, outbox: [{ sourceSeq: 12 }] }),
+        `${recoverableFailure} with pending outbox`,
+      ).toBe(false);
+    }
     for (const change of [
-      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" }, { lifecycle: "backpressure" }, { schema: "unknown" },
+      { lifecycle: "suspended" }, { lifecycle: "recoverable_failure" },
+      { lifecycle: "recoverable_failure", recoverableFailure: "provider_failed" },
+      { lifecycle: "backpressure" }, { schema: "unknown" },
       { outbox: [{ sourceSeq: 12 }] }, { outbox: undefined }, { ackedSourceSeq: 10 }, { nextSourceSeq: 0 }, { nextSourceSeq: undefined },
       { processedCommands: { turn: { status: "pending" } } }, { processedCommands: { turn: { status: "indeterminate" } } },
       { processedCommands: { turn: {} } }, { processedCommands: undefined }, { processedCommands: [] },
@@ -109,7 +128,15 @@ describe("plugin-provided Runner execution", () => {
     release();
     const result = await checked;
     if (preparationStopped) { expect(result).toEqual({ value: "completed", error: null }); expect(operations).toEqual(["stop", "status", "complete"]); }
-    else { expect(result.error?.message).toContain("termination is unconfirmed"); expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" })); }
+    else {
+      expect(result.error?.message).toContain("termination is unconfirmed");
+      expect((result.error as { cleanupDiagnostic?: unknown })?.cleanupDiagnostic).toMatchObject({
+        stage: "status",
+        terminationConfirmed: false,
+        reason: "termination_unconfirmed",
+      });
+      expect(fixture.sets).toContainEqual(expect.objectContaining({ status: "pending_cleanup", cleanupStatus: "failed" }));
+    }
   });
   it.each([true, false])("checks startup preparation proof after resume observed the stop (%s)", async preparationStopped => {
     const value = row();
@@ -129,6 +156,24 @@ describe("plugin-provided Runner execution", () => {
     await expect(settleDispatchedEnvironmentTask(fixture.db, workers as never, { companyId: "company", id: leaseId }, { executionStopObserved: true })).resolves.toBe("completed");
     expect(operations).toEqual(preparationStopped ? ["status", "complete"] : ["status", "stop", "status", "complete"]);
   });
+  it("lets the task's plugin report a startup stage only while its operation runs", async () => {
+    beginRunStartupStages({ id: "run", companyId: "company", agentId: "agent", issueId: "issue" });
+    const workers = worker();
+    let duringCall: ReturnType<typeof getRunStartupStage> = null;
+    workers.call.mockImplementation(async () => {
+      expect(reportPluginStartupStage("another-plugin", "attempt-1", "starting_environment")).toBe(false);
+      expect(reportPluginStartupStage("original", "attempt-1", "starting_environment")).toBe(true);
+      duringCall = getRunStartupStage("run");
+      return { kind: "description", taskId: "attempt-1", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
+    });
+    try {
+      await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: { kind: "describe" } });
+      expect(duringCall).toMatchObject({ stage: "starting_environment" });
+      expect(getRunStartupStage("run")).toMatchObject({ stage: "getting_ready" });
+      expect(reportPluginStartupStage("original", "attempt-1", "starting_environment")).toBe(false);
+    } finally { clearAllRunStartupStages(); }
+  });
+
   it("negotiates the transient context without reading transport for an older plugin", async () => {
     const context = new NativeExecutionContext({ binding: { companyId: "company", agentId: "agent", runId: "run" } } as never, 1_000);
     const workers = worker();
@@ -268,6 +313,32 @@ describe("plugin-provided Runner execution", () => {
     expect(environmentTaskOperationSchema.safeParse({...operation,maxBytes:11*1024*1024}).success).toBe(false);
     expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{...result,taskId:"other"})).toThrow();
   });
+  it("bounds workspace file writes to the active task identity and validated project scope", async () => {
+    const value=row();
+    const identity={runnerInstanceId:"runner",environmentLeaseId:leaseId,runId:"run",normalizedSessionId:"session",turnId:"turn",itemId:"item"};
+    Object.assign(value.lease.metadata,{runnerTaskIdentity:{...submit.runner}});
+    const bytes=Buffer.from("cases"), sha256=createHash("sha256").update(bytes).digest("hex");
+    const operation={kind:"write_file" as const,identity,projectIds:[projectId],path:"cases.json",mode:"create" as const,
+      base64:bytes.toString("base64"),byteSize:bytes.length,sha256};
+    const result={kind:"file_write",taskId:"attempt-1",outcome:"created",byteSize:bytes.length,sha256};
+    const workers=worker(result);
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).resolves.toEqual(result);
+    workers.call.mockClear();
+    for(const invalid of [{...operation,projectIds:[]},{...operation,identity:{...identity,itemId:"foreign"}}]) {
+      await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation:invalid})).rejects.toThrow();
+    }
+    value.lease.expiresAt=new Date(0);
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).rejects.toThrow("not active");
+    value.lease.expiresAt=null;
+    Object.assign(value.lease.metadata,{runnerTaskExecutionStopped:true});
+    await expect(executeEnvironmentTask(database(value).db,workers as never,{companyId:"company",leaseId,operation})).rejects.toThrow();
+    expect(workers.call).not.toHaveBeenCalled();
+    for(const path of ["/abs/cases.json","//etc/passwd","../escape","a/../b","a\\b","https://example.test/file"]) expect(environmentTaskOperationSchema.safeParse({...operation,path}).success).toBe(false);
+    for(const mode of ["replace","append"]) expect(environmentTaskOperationSchema.safeParse({...operation,mode}).success).toBe(false);
+    expect(environmentTaskOperationSchema.safeParse({...operation,byteSize:11*1024*1024}).success).toBe(false);
+    expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{...result,taskId:"other"})).toThrow();
+    expect(()=>parseEnvironmentTaskResult(operation,"attempt-1",{kind:"file",taskId:"attempt-1",base64:"",byteSize:0,sha256})).toThrow();
+  });
   it("reads only the current task's saved identity and rejects inactive checkpoint operations", async () => {
     const value = row();
     const identity = { runnerInstanceId: "runner", environmentLeaseId: "logical-lease", runId: "run",
@@ -315,7 +386,7 @@ describe("plugin-provided Runner execution", () => {
   });
   it("requires project validation for the exact configuration, provider, and projects before credential dispatch", async () => {
     const operation = { ...submit, preparedLaunchId: "configuration", accountIdentity: "account",
-      credential: { type: "codex-auth-json" as const, authJson: '{"OPENAI_API_KEY":"never-leak"}' } };
+      credential: { type: "auth-file" as const, provider: "codex" as const, content: '{"OPENAI_API_KEY":"never-leak"}' } };
     const proof = { configurationId: "configuration", provider: "openai", projectIds: [projectId] };
     for (const invalid of [undefined, { ...proof, configurationId: "other" }, { ...proof, provider: "anthropic" }, { ...proof, projectIds: [] }]) {
       const value = row(); Object.assign(value.lease.metadata, { runnerTaskProjectAuthValidation: invalid });
@@ -356,6 +427,28 @@ describe("plugin-provided Runner execution", () => {
       operation: { ...operation, credential: credentials[harness === "grok" ? "copilot" : "grok"] } })).rejects.toThrow("validation unavailable");
     expect(denied.call).not.toHaveBeenCalled();
   });
+  it("submits only adapters that the listing driver's worker supports end to end", async () => {
+    const login = ["environmentAcquireLease", "environmentInspectLease", "environmentReleaseLease", "loginPtyOpen", "loginPtyInput", "loginPtyStop", "loginPtyClose"];
+    Object.assign(state.plugin.manifestJson.environmentDrivers[0], { supportsLoginPty: true, creationOperationVersion: 1, supportedAdapters: ["codex_local", "copilot_runtime"] });
+    const validated = (provider: string) => {
+      const value = row();
+      Object.assign(value.lease.metadata, { runnerTaskProjectAuthValidation: { configurationId: "configuration", provider, projectIds: [projectId] } });
+      return value;
+    };
+    const run = (harness: string, methods: string[]) => {
+      const workers = worker(); workers.getWorker.mockReturnValue({ supportedMethods: ["environmentTask", ...methods] });
+      const provider = harness === "codex" ? "openai" : harness;
+      return { workers, result: executeEnvironmentTask(database(validated(provider)).db, workers as never, { companyId: "company", leaseId,
+        operation: { ...submit, runner: { ...submit.runner, harness } } }) };
+    };
+    await expect(run("codex", [...login, "loginPtyReadCredential"]).result).resolves.toMatchObject({ kind: "accepted" });
+    await expect(run("copilot", ["environmentAcquireLease", "environmentReleaseLease"]).result).resolves.toMatchObject({ kind: "accepted" });
+    for (const [harness, methods] of [["grok", [...login, "loginPtyReadCredential"]], ["codex", login], ["copilot", []]] as const) {
+      const { workers, result } = run(harness, [...methods]);
+      await expect(result).rejects.toThrow("harness is unavailable");
+      expect(workers.call).not.toHaveBeenCalled();
+    }
+  });
   it.each(["allowed", "denied", "wrong-configuration", "wrong-provider", "timeout"])("records only a matching successful project validation (%s)", async mode => {
     const operation = { kind: "check_project_auth" as const, configurationId: "configuration", provider: "openai" as const, projectIds: [projectId] };
     const result = { kind: "project_auth", taskId: "attempt-1", configurationId: mode === "wrong-configuration" ? "other" : "configuration",
@@ -390,7 +483,7 @@ describe("plugin-provided Runner execution", () => {
     await expect(executeEnvironmentTask(database().db, accepted as never, { companyId: "company", leaseId,
       operation: { ...operation, preparationDigest, runDigest } })).resolves.toEqual(result);
     expect(accepted.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
-      operation: expect.objectContaining({ preparationDigest, runDigest }) }), 15_000);
+      operation: expect.objectContaining({ preparationDigest, runDigest }) }), 60_000);
     const forged = `sha256:${"b".repeat(64)}`;
     for (const digests of [{ preparationDigest: forged, runDigest }, { preparationDigest, runDigest: forged },
       { preparationDigest }, { runDigest }]) {
@@ -417,7 +510,7 @@ describe("plugin-provided Runner execution", () => {
       .resolves.toEqual(result);
     expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
       companyId: "company", runId: "run", agentId: "agent", projectIds: [projectId], operation,
-    }), 15_000);
+    }), 60_000);
     expect(store.sets).toHaveLength(atSubmit || checked ? 2 : 1);
     if (atSubmit || checked) expect(new PgDialect().sqlToQuery(store.sets[1].metadata as never).params).toContain(JSON.stringify({
       runnerTaskProjectAuthValidation: { configurationId: "configuration-1", provider: "openai", projectIds: [projectId],
@@ -664,6 +757,26 @@ describe("plugin-provided Runner execution", () => {
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain("never-leak-variable");
     expect(error.cause).toBeUndefined();
   });
+  it("resumes a warm task only while its saved harness is still supported", async () => {
+    const login = ["environmentAcquireLease", "environmentInspectLease", "environmentReleaseLease", "loginPtyOpen", "loginPtyInput", "loginPtyStop", "loginPtyClose", "loginPtyReadCredential"];
+    Object.assign(state.plugin.manifestJson.environmentDrivers[0], { supportsLoginPty: true, creationOperationVersion: 1, supportedAdapters: ["codex_local"] });
+    const identity = { runnerInstanceId: "runner", environmentLeaseId: leaseId, runId: "run", normalizedSessionId: "session", turnId: "turn", itemId: "item" };
+    const operation = { kind: "resume" as const, identity, bootstrapTicket: "transient-test-ticket" };
+    const result = { kind: "resume", taskId: "attempt-1", outcome: "resumed" };
+    const resume = (saved: Record<string, unknown>, methods = ["environmentTask", ...login]) => {
+      const value = row(); value.lease.status = "retained"; value.run!.status = "succeeded";
+      Object.assign(value.lease.metadata, saved);
+      const workers = worker(result); workers.getWorker.mockReturnValue({ supportedMethods: methods });
+      return { workers, result: executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation }) };
+    };
+    await expect(resume({ runnerTaskHarness: "codex" }).result).resolves.toEqual(result);
+    await expect(resume({}).result).resolves.toEqual(result);
+    for (const [saved, methods] of [[{ runnerTaskHarness: "grok" }, undefined], [{ runnerTaskHarness: "codex" }, ["environmentTask"]]] as const) {
+      const { workers, result: resumed } = resume(saved, methods ? [...methods] : undefined);
+      await expect(resumed).rejects.toThrow("harness is unavailable");
+      expect(workers.call).not.toHaveBeenCalled();
+    }
+  });
   it("rejects wrong task receipts and sanitizes worker errors", async () => {
     await expect(executeEnvironmentTask(database().db, worker({ kind: "accepted", taskId: "other" }) as never, { companyId: "company", leaseId, operation: submit })).rejects.toThrow("reconcile the same task");
     const workers = worker(); workers.call.mockRejectedValue(new Error("private-credential"));
@@ -683,12 +796,164 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValue(Object.assign(new JsonRpcCallError({ code: -32002, message: "private-credential",
       data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) }), { extra: "private-credential" }));
     const error = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
-    expect(error.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+    expect(error.message).toBe("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.");
     expect(readEnvironmentTaskErrorCode(error)).toBe("runner_revision_mismatch");
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain("private-credential");
     expect(error.cause).toBeUndefined();
     workers.call.mockRejectedValue(new Error("The installed Runner does not match the expected revision"));
     expect(readEnvironmentTaskErrorCode(await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught))).toBeNull();
+  });
+  it("preserves closed plugin operation and RPC error codes through worker error sanitization without leaking worker text", async () => {
+    const workers = worker();
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({ code: -32003, message: "secret-provider-token-123" }));
+    const timeoutError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
+    expect(timeoutError.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+    expect(timeoutError.pluginTaskError).toEqual({
+      operation: "submit",
+      rpcErrorCode: "timeout",
+      cause: "rpc_timeout",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...timeoutError, message: timeoutError.message })).not.toContain("secret-provider-token-123");
+    expect(timeoutError.cause).toBeUndefined();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "secret-revision-token-456",
+      data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+    }));
+    const mismatchError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
+    expect(mismatchError.pluginTaskError).toEqual({
+      operation: "submit",
+      errorCode: "runner_revision_mismatch",
+      rpcErrorCode: "worker_error",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...mismatchError, message: mismatchError.message })).not.toContain("secret-revision-token-456");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "secret-mount-token-789",
+      data: workspaceOperationErrorData(new PluginWorkspaceOperationError("storage_grant_unavailable")),
+    }));
+    const grantError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
+    expect(grantError.message).toBe("Project storage access is unavailable or out of date; reconcile the project's storage before retrying");
+    expect(readWorkspaceOperationFailureReason(grantError)).toBe("storage_grant_unavailable");
+    expect(grantError.pluginTaskError).toEqual({
+      operation: "submit",
+      rpcErrorCode: "worker_error",
+      workspaceFailureReason: "storage_grant_unavailable",
+      retryable: false,
+    });
+    expect(JSON.stringify({ ...grantError, message: grantError.message })).not.toContain("secret-mount-token-789");
+    expect(grantError.cause).toBeUndefined();
+  });
+  it("classifies closed-enum cause and retryability for describe/prepare/read_state RPC worker errors without leaking worker text", async () => {
+    const workers = worker();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "describe timed out after 10084ms while sending Bearer secret-token-describe",
+    }));
+    const timeoutErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(timeoutErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_timeout",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...timeoutErr, message: timeoutErr.message })).not.toContain("secret-token-describe");
+    expect(timeoutErr.cause).toBeUndefined();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "fetch failed: ECONNREFUSED internal-secret-host.local:8443",
+    }));
+    const transportErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(transportErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...transportErr, message: transportErr.message })).not.toContain("internal-secret-host");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "403 Forbidden for api_key=secret-provider-key",
+    }));
+    const authErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(authErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_auth_error",
+      retryable: false,
+    });
+    expect(authErr.message).toContain("upstream_auth_error");
+    expect(JSON.stringify({ ...authErr, message: authErr.message })).not.toContain("secret-provider-key");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32001,
+      message: "missing capability for secret-tenant",
+    }));
+    const capabilityErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(capabilityErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "capability_denied",
+      cause: "capability_denied",
+      retryable: false,
+    });
+    expect(capabilityErr.message).toContain("capability_denied");
+    expect(JSON.stringify({ ...capabilityErr, message: capabilityErr.message })).not.toContain("secret-tenant");
+
+    // Bare numbers in ports or paths (e.g. :403, /404/) must not disable retries
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "connect ECONNREFUSED 127.0.0.1:403",
+    }));
+    const port403Err = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(port403Err.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "worker failed on task 404 in batch 400",
+    }));
+    const bareNumberErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(bareNumberErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_exception",
+      retryable: true,
+    });
   });
   it("accepts PRP identity characters and length limits", () => {
     for (const field of ["runnerId", "leaseId", "runId", "sessionId", "turnId", "itemId"]) {

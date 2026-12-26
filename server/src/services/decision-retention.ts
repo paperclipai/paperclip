@@ -4,6 +4,7 @@ import { attentionIssueCondition } from "./issue-visibility.js";
 import { issueService } from "./issues.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { notifyRetentionWork } from "./retention-work-notifications.js";
+import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { decisionArchiveDeliveryService, type ArchiveNotificationBatch } from "./decision-archive-delivery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { createHash } from "node:crypto";
@@ -137,33 +138,168 @@ export function decisionRetentionService(
   db: Db,
   options: { notifyOriginAgent?: (batch: ArchiveNotificationBatch) => Promise<unknown> } = {},
 ) {
-  async function syncItems(companyId: string, items: readonly RetentionSource[]) {
+  async function notifyRetentionBatch(
+    tx: object,
+    companyId: string,
+    entries: ReadonlyArray<{ sourceKind: AttentionSourceKind; sourceId: string }>,
+  ) {
+    const idsByKind = new Map<AttentionSourceKind, Set<string>>();
+    for (const entry of entries) {
+      let ids = idsByKind.get(entry.sourceKind);
+      if (!ids) {
+        ids = new Set();
+        idsByKind.set(entry.sourceKind, ids);
+      }
+      ids.add(entry.sourceId);
+    }
+    await Promise.all(
+      [...idsByKind.entries()].map(([kind, ids]) => {
+        const sourceId = ids.size === 1 ? [...ids][0] : undefined;
+        return notifyRetentionWork(tx, kind, { companyId, sourceId });
+      }),
+    );
+  }
+
+  async function syncItems(
+    companyId: string,
+    items: readonly RetentionSource[],
+    syncOptions: { notify?: boolean } = {},
+  ) {
+    const shouldNotify = syncOptions.notify !== false;
     if (items.length === 0) return new Map<string, DecisionRetentionState>();
     const unique = [...new Map(items.map(item => [itemSourceKey(item), item])).values()];
+    const sourcePredicate = groupedSourcePredicate(
+      decisionRetention.sourceKind,
+      decisionRetention.sourceId,
+      unique,
+    );
+    if (!sourcePredicate) return new Map<string, DecisionRetentionState>();
+    // Read-only fast path: in the steady state where every item already has a
+    // matching retention row with the same activity timestamp, avoid opening a
+    // write transaction on every read.
+    const initialRows = await db.select().from(decisionRetention).where(and(
+      eq(decisionRetention.companyId, companyId),
+      sourcePredicate,
+    ));
+    const initialByKey = new Map(initialRows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
+    const needsSync = unique.some((item) => {
+      const row = initialByKey.get(itemSourceKey(item));
+      return !row || row.sourceActivityAt.getTime() !== new Date(item.activityAt).getTime();
+    });
+    if (!needsSync) return initialByKey;
     return db.transaction(async tx => {
       const select = () => tx.select().from(decisionRetention).where(and(
         eq(decisionRetention.companyId, companyId),
-        inArray(decisionRetention.sourceId, unique.map(item => item.subject.id)),
+        sourcePredicate,
       ));
-      let rows = await select();
+      let rows = initialRows;
       const existing = new Set(rows.map(row => sourceKey(row.sourceKind, row.sourceId)));
       const missing = unique.filter(item => !existing.has(itemSourceKey(item)));
       if (missing.length) {
-        for (const item of missing) await notifyRetentionWork(tx, item.sourceKind, { companyId, sourceId: item.subject.id });
-        await tx.insert(decisionRetention).values(missing.map(item => ({
+        if (shouldNotify) {
+          await notifyRetentionBatch(
+            tx,
+            companyId,
+            missing.map(item => ({ sourceKind: item.sourceKind, sourceId: item.subject.id })),
+          );
+        }
+        const inserted = await tx.insert(decisionRetention).values(missing.map(item => ({
           companyId, sourceKind: item.sourceKind, sourceId: item.subject.id, sourceActivityAt: new Date(item.activityAt),
-        }))).onConflictDoNothing({ target: [decisionRetention.companyId, decisionRetention.sourceKind, decisionRetention.sourceId] });
-        rows = await select();
+        }))).onConflictDoNothing({ target: [decisionRetention.companyId, decisionRetention.sourceKind, decisionRetention.sourceId] }).returning();
+        rows = inserted.length === missing.length ? [...rows, ...inserted] : await select();
       }
       const byKey = new Map(rows.map(row => [sourceKey(row.sourceKind, row.sourceId), row]));
+      const changed: Array<{
+        row: DecisionRetentionState;
+        sourceKind: AttentionSourceKind;
+        sourceId: string;
+        activityAt: Date;
+      }> = [];
       for (const item of unique) {
-        const key = itemSourceKey(item), row = byKey.get(key), activityAt = new Date(item.activityAt);
+        const key = itemSourceKey(item);
+        const row = byKey.get(key);
+        const activityAt = new Date(item.activityAt);
         if (!row || row.sourceActivityAt.getTime() === activityAt.getTime()) continue;
-        await notifyRetentionWork(tx, item.sourceKind, { companyId, sourceId: item.subject.id });
-        const [updated] = await tx.update(decisionRetention).set({
-          sourceActivityAt: activityAt, version: sql`${decisionRetention.version} + 1`, updatedAt: new Date(),
-        }).where(and(eq(decisionRetention.id, row.id), ne(decisionRetention.sourceActivityAt, activityAt))).returning();
-        if (updated) byKey.set(key, updated);
+        changed.push({ row, sourceKind: item.sourceKind, sourceId: item.subject.id, activityAt });
+      }
+      if (changed.length > 0) {
+        changed.sort((a, b) => a.row.id.localeCompare(b.row.id));
+        if (shouldNotify) await notifyRetentionBatch(tx, companyId, changed);
+        const now = new Date();
+        const changedIds = changed.map(entry => entry.row.id);
+        const changedTimestamps = changed.map(entry => entry.activityAt.toISOString());
+        const updatedRows = await tx.execute<{
+          id: string;
+          company_id: string;
+          source_kind: string;
+          source_id: string;
+          source_activity_at: Date | string;
+          keep: boolean;
+          archived_at: Date | string | null;
+          archived_reason: string | null;
+          archived_by_type: string | null;
+          archived_by_agent_id: string | null;
+          archived_by_user_id: string | null;
+          archived_by_run_id: string | null;
+          version: number;
+          archive_version: number;
+          created_at: Date | string;
+          updated_at: Date | string;
+        }>(sql`
+          UPDATE ${decisionRetention} AS dr
+          SET
+            source_activity_at = v.activity_at_text::timestamptz,
+            version = dr.version + 1,
+            updated_at = ${now.toISOString()}::timestamptz
+          FROM unnest(
+            ${sql.param(changedIds)}::uuid[],
+            ${sql.param(changedTimestamps)}::text[]
+          ) AS v(id, activity_at_text)
+          WHERE dr.id = v.id
+            AND dr.source_activity_at <> v.activity_at_text::timestamptz
+          RETURNING
+            dr.id,
+            dr.company_id,
+            dr.source_kind,
+            dr.source_id,
+            dr.source_activity_at,
+            dr.keep,
+            dr.archived_at,
+            dr.archived_reason,
+            dr.archived_by_type,
+            dr.archived_by_agent_id,
+            dr.archived_by_user_id,
+            dr.archived_by_run_id,
+            dr.version,
+            dr.archive_version,
+            dr.created_at,
+            dr.updated_at
+        `);
+        for (const updated of updatedRows) {
+          byKey.set(sourceKey(updated.source_kind, updated.source_id), {
+            id: updated.id,
+            companyId: updated.company_id,
+            sourceKind: updated.source_kind,
+            sourceId: updated.source_id,
+            sourceActivityAt: new Date(updated.source_activity_at),
+            keep: Boolean(updated.keep),
+            archivedAt: updated.archived_at ? new Date(updated.archived_at) : null,
+            archivedReason: updated.archived_reason,
+            archivedByType: updated.archived_by_type,
+            archivedByAgentId: updated.archived_by_agent_id,
+            archivedByUserId: updated.archived_by_user_id,
+            archivedByRunId: updated.archived_by_run_id,
+            version: Number(updated.version),
+            archiveVersion: Number(updated.archive_version),
+            createdAt: new Date(updated.created_at),
+            updatedAt: new Date(updated.updated_at),
+          });
+        }
+        if (updatedRows.length < changed.length) {
+          for (const fresh of await select()) {
+            byKey.set(sourceKey(fresh.sourceKind, fresh.sourceId), fresh);
+          }
+        }
       }
       return byKey;
     });
@@ -445,7 +581,6 @@ export function decisionRetentionService(
     await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       for (const item of candidates) {
-        await notifyRetentionWork(txDb, item.sourceKind, { companyId: input.companyId, sourceId: item.subject.id });
         const updated = await txDb.update(decisionRetention).set({
           archivedAt: now,
           archivedReason: "idle_ttl",

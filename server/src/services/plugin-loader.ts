@@ -1,4 +1,5 @@
 import { resolveBundledPluginRuntimeLoader } from "./bundled-plugin-runtime.js";
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { finishServiceShutdown } from "../shutdown.js";
 /**
  * PluginLoader — discovery, installation, and runtime activation of plugins.
@@ -2139,6 +2140,15 @@ export function pluginLoader(
         "plugin-loader: loadAll complete",
       );
 
+      if (succeeded > 0) {
+        await notifyPluginAvailability(db).catch((err) => {
+          log.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            "plugin-loader: failed to wake availability notifications after loadAll",
+          );
+        });
+      }
+
       return {
         total: pluginsToLoad.length,
         succeeded,
@@ -2468,6 +2478,13 @@ export function pluginLoader(
         // set is exactly the plugin's configured companies — proactive access
         // never reaches an unconfigured company.
         proactiveCompanyScopes: configRows.map((row) => row.companyId),
+        loadStoredConfigs: async () => {
+          const storedRows = await registry.listConfigs(pluginId);
+          return storedRows.map((row) => ({
+            config: (row.configJson ?? {}) as Record<string, unknown>,
+            companyId: row.companyId,
+          }));
+        },
       };
 
       if (prebuiltOnly) {

@@ -1,4 +1,8 @@
 import { projectSafeChatPublicationText } from "./chat-publication-projection.js";
+import {
+  teamsQuestionFormDenialResponse,
+  teamsQuestionFormFieldErrorsResponse,
+} from "./chat-channels/microsoft-teams/question-forms.js";
 import { randomBytes } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -64,7 +68,7 @@ export type ChatQuestionFormField =
   ChatQuestionFormTextField | ChatQuestionFormSelectField;
 
 export interface ChatQuestionFormDraft {
-  nativeProvider?: "discord" | "slack";
+  nativeProvider?: "discord" | "slack" | "microsoft-teams";
   expiresAt: string;
   fields: ChatQuestionFormField[];
   interactionId: string;
@@ -81,7 +85,7 @@ export interface ChatQuestionFormOpenTokenPayload {
 }
 
 export interface ChatQuestionFormSubmitTokenPayload {
-  nativeProvider?: "discord" | "slack";
+  nativeProvider?: "discord" | "slack" | "microsoft-teams";
   expiresAt: string;
   fields: ChatQuestionFormField[];
   formActionId: string;
@@ -147,7 +151,17 @@ const CHAT_QUESTION_FORM_DENIAL_MESSAGE =
  */
 export function chatQuestionFormDenialResponse(
   payload?: ChatQuestionFormSubmitTokenPayload | null,
+  provider?: string,
 ): ModalResponse {
+  if (
+    provider === "microsoft-teams" ||
+    payload?.nativeProvider === "microsoft-teams"
+  ) {
+    return teamsQuestionFormDenialResponse(
+      payload,
+      CHAT_QUESTION_FORM_DENIAL_MESSAGE,
+    );
+  }
   const fieldId = payload?.fields[0]?.fieldId;
   return fieldId
     ? {
@@ -216,23 +230,32 @@ function questionSetQuestion(
 function formKind(
   interaction: AskUserQuestionsInteraction,
   question: AskUserQuestionsQuestion,
-  nativeProvider?: "discord" | "slack",
+  nativeProvider?: "discord" | "slack" | "microsoft-teams",
 ): "single_select" | "text" | null {
   const source = questionSetQuestion(interaction, question.id);
   if (source) {
-    if (nativeProvider === "slack" && source.answerMode === "single_select" && source.customAnswer && interaction.payload.questions.length === 1) {
+    if (
+      (nativeProvider === "slack" || nativeProvider === "microsoft-teams") &&
+      source.answerMode === "single_select" &&
+      source.customAnswer?.enabled &&
+      interaction.payload.questions.length === 1
+    ) {
       // The text modal is the Other action beside native choices. Without all
       // listed choices, keep the complete response path in Paperclip.
       const choiceCount = question.options.filter(option => !option.freeText).length;
       return choiceCount > 0 && choiceCount <= MAX_NATIVE_SELECT_OPTIONS ? "text" : null;
     }
     if (source.answerMode === "text") {
-      // Slack can show canonical validation errors without closing the modal.
-      // The canonical resolver evaluates patterns in its bounded worker, never
-      // synchronously on the webhook event loop.
-      return source.textValidation?.pattern && nativeProvider !== "slack" ? null : "text";
+      // Slack and Teams can show canonical validation errors without closing
+      // the modal. The canonical resolver evaluates patterns in its bounded
+      // worker, never synchronously on the webhook event loop.
+      return source.textValidation?.pattern &&
+        nativeProvider !== "slack" &&
+        nativeProvider !== "microsoft-teams"
+        ? null
+        : "text";
     }
-    return source.answerMode === "single_select" && !source.customAnswer
+    return source.answerMode === "single_select" && !source.customAnswer?.enabled
       ? "single_select"
       : null;
   }
@@ -246,6 +269,19 @@ function formKind(
     question.options.length === 1
   ) {
     return "text";
+  }
+  if (
+    nativeProvider === "microsoft-teams" &&
+    interaction.payload.questions.length === 1 &&
+    question.selectionMode === "single" &&
+    question.allowOther === true
+  ) {
+    const choiceCount = question.options.filter(
+      (option) => option.freeText !== true,
+    ).length;
+    if (choiceCount > 0 && choiceCount <= MAX_NATIVE_SELECT_OPTIONS) {
+      return "text";
+    }
   }
   if (
     question.selectionMode === "single" &&
@@ -264,7 +300,10 @@ function formKind(
  */
 export function createChatQuestionFormDraft(
   interaction: AskUserQuestionsInteraction,
-  options: { now?: Date; nativeProvider?: "discord" | "slack" } = {},
+  options: {
+    now?: Date;
+    nativeProvider?: "discord" | "slack" | "microsoft-teams";
+  } = {},
 ): ChatQuestionFormDraft | null {
   const maxTextLength =
     options.nativeProvider === "discord" ? 4000 : MAX_NATIVE_TEXT_LENGTH;
@@ -489,7 +528,9 @@ export function parseChatQuestionFormSubmitTokenPayload(
     !isRecord(value) ||
     value.version !== 1 ||
     (value.nativeProvider !== undefined &&
-      value.nativeProvider !== "discord" && value.nativeProvider !== "slack") ||
+      value.nativeProvider !== "discord" &&
+      value.nativeProvider !== "slack" &&
+      value.nativeProvider !== "microsoft-teams") ||
     typeof value.publicationId !== "string" ||
     typeof value.interactionId !== "string" ||
     !isChatQuestionFormSubmitActionId(value.formActionId) ||
@@ -522,7 +563,9 @@ export function parseChatQuestionFormSubmitTokenPayload(
     return null;
   }
   return {
-    ...((value.nativeProvider === "discord" || value.nativeProvider === "slack")
+    ...((value.nativeProvider === "discord" ||
+      value.nativeProvider === "slack" ||
+      value.nativeProvider === "microsoft-teams")
       ? { nativeProvider: value.nativeProvider }
       : {}),
     version: 1,
@@ -567,6 +610,7 @@ export function buildChatQuestionFormModal(
     }
   };
   if (payload.nativeProvider === "slack") appendContext("Your answers will be shared in this Slack conversation.");
+  if (payload.nativeProvider === "microsoft-teams") appendContext("Your answers will be shared in this Microsoft Teams conversation.");
   if (modalTitle !== title && !interaction.payload.questions.some(question => question.prompt === title)) appendContext(title);
   for (const text of new Set([interaction.summary, interaction.payload.questionSet?.description])) appendContext(text);
   for (const field of payload.fields) {
@@ -627,8 +671,13 @@ export function buildChatQuestionFormModal(
         : null;
     });
     if (mappedOptions.some((option) => option === null)) return null;
+    const useRadioSelect =
+      mappedOptions.length <= 5 &&
+      (payload.nativeProvider === "slack" ||
+        (payload.nativeProvider === "microsoft-teams" &&
+          question.id.startsWith("verdict:")));
     children.push(
-      (payload.nativeProvider === "slack" && mappedOptions.length <= 5 ? RadioSelect : Select)({
+      (useRadioSelect ? RadioSelect : Select)({
         id: field.fieldId,
         label,
         optional: !field.required,
@@ -796,53 +845,15 @@ export function chatQuestionFormValidationResponse(
   }
   if (args.provider !== "microsoft-teams")
     return chatQuestionFormDenialResponse();
-  const modal = buildChatQuestionFormModal(
-    args.interaction,
-    args.callbackId,
-    args.payload,
-  );
-  if (!modal) return chatQuestionFormDenialResponse();
-
-  const children: ModalElement["children"] = [
-    {
-      type: "text",
-      content: "Please check the answers below and submit again.",
-    },
-  ];
-  for (const child of modal.children) {
-    if (child.type !== "text_input" && child.type !== "select") {
-      children.push(child);
-      continue;
-    }
-    const error = validation.fieldErrors[child.id];
-    if (error)
-      children.push({ type: "text", content: `${child.label}: ${error}` });
-    const value = args.values[child.id];
-    if (child.type === "text_input") {
-      // Keep over-field-limit drafts editable, but never reflect unbounded
-      // provider text. If the global native-form ceiling trims it, say so.
-      const initialValue = value?.slice(0, MAX_NATIVE_TEXT_LENGTH);
-      if (value && value.length > MAX_NATIVE_TEXT_LENGTH) {
-        children.push({
-          type: "text",
-          content: `${child.label}: This draft was shortened to ${MAX_NATIVE_TEXT_LENGTH} characters.`,
-        });
-      }
-      children.push({
-        ...child,
-        ...(initialValue !== undefined ? { initialValue } : {}),
-      });
-    } else {
-      const option = child.options.find(
-        (candidate) => candidate.value === value,
-      );
-      children.push({
-        ...child,
-        ...(option ? { initialOption: option.value } : {}),
-      });
-    }
-  }
-  return { action: "update", modal: { ...modal, children } };
+  return teamsQuestionFormFieldErrorsResponse({
+    buildModal: buildChatQuestionFormModal,
+    callbackId: args.callbackId,
+    fieldErrors: validation.fieldErrors,
+    interaction: args.interaction,
+    maxTextLength: MAX_NATIVE_TEXT_LENGTH,
+    payload: args.payload,
+    values: args.values,
+  });
 }
 
 /**

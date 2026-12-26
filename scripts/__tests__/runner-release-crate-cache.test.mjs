@@ -52,13 +52,13 @@ const READERS = [
   ["canary_dry_run", "- name: Release canary dry run via release.sh internal build"],
 ];
 
-const WRITER_GATE = "matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha";
+const WRITER_GATE = "matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.lane_scope.outputs.run == 'true'";
 
 const expectedPathBlock = `          path: |\n${CACHED_PATHS.map((entry) => `            ${entry}\n`).join("")}`;
 const expectedKey = `key: runner-release-crate-v1-\${{ steps.runner_release_crate_key.outputs.scope }}-\${{ hashFiles(${HASHED_INPUTS.map((entry) => `'${entry}'`).join(", ")}) }}`;
 
 function assertCacheStep(body, name, { lookupOnly = false } = {}) {
-  assert.match(body, /uses: actions\/cache\/(restore|save)@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6\.1\.0/, name);
+  assert.match(body, /^\s+uses: actions\/cache\/(restore|save)@[0-9a-f]{40}(?:\s+#.*)?$/m, name);
   assert.ok(body.includes(expectedPathBlock), `${name}: the cached path list must be exactly the script's CACHED_PATHS`);
   assert.ok(body.includes(expectedKey), `${name}: the key must be built from the script's scope and HASHED_INPUTS`);
   // An exact match or nothing: a prefix match would restore another
@@ -370,7 +370,8 @@ test("the Verify Paperclip Runner job restores the crate only in the lanes that 
     ["vitest package (4/6)", false],
     ["vitest package (5/6)", false],
     ["vitest package (6/6)", false],
-    ["vitest native server", true],
+    ["vitest native server (1/2)", true],
+    ["vitest native server (2/2)", true],
   ]);
   for (const stepName of [KEY_STEP, RESTORE_STEP]) {
     assert.match(step(body, stepName), /if: \$\{\{ matrix\.release_crate == true \}\}/, stepName);

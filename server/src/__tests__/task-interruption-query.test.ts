@@ -16,7 +16,7 @@ import { captureInterruptionQuery, seedInterruptionFixture } from "./helpers/tas
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const captureTaskInterruptionFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure }));
+vi.mock("../error-reporter.js", () => ({ reportTaskInterruptionFailure: captureTaskInterruptionFailure }));
 
 describe.skipIf(!support.supported)("task interruption latest run query", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -373,6 +373,17 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     list.forEach((issue, index) => expect(result.get(issue.id)).toMatchObject(index % 2
       ? { state: "failed", canRetry: true }
       : { state: "retry_scheduled", canRetry: false, nextRetryAt: resumeAt.toISOString() }));
+  });
+
+  it.each([["git_cache_restoration_failed", true], ["ECONNRESET", false]])("names saved commits that could not be restored on task detail and list reads (%s)", async (failureCause, isNamed) => {
+    const f = await seedInterruptionFixture(db, { selected: 1, history: 1, unrelated: 0, payloadBytes: 0 });
+    await db.update(heartbeatRuns).set({ errorCode: "setup_failed", error: "made-up private text", resultJson: { failureCause } }).where(eq(heartbeatRuns.companyId, f.companyId));
+    const list = await taskInterruptionPresentations(db, f.companyId, f.input);
+    for (const presentation of [list.get(f.input[0]!.id), await taskInterruptionPresentation(db, f.input[0]!)]) {
+      expect(presentation).toMatchObject({ state: "failed" });
+      expect(presentation?.workspaceFailure?.message ?? "").toBe(isNamed ? "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save." : "");
+      expect(JSON.stringify(presentation)).not.toContain("made-up private text");
+    }
   });
 
   it("redacts workspace preparation errors on task detail and list reads", async () => {
@@ -844,4 +855,175 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
       expect(presentation).toMatchObject({ responsibility: "system", state: "working", canRetry: false });
       expect(captureTaskInterruptionFailure).not.toHaveBeenCalled();
     });
+
+  it("suppresses Retry when a batched recovery action matches the shared restore-hold pre-filter", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Restore hold", issuePrefix: `H${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Export agent", adapterType: "paperclip_runner" });
+    const [issue] = await db.insert(issues).values({
+      companyId,
+      title: "Lost export workspace",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      nativeIssueId: issue!.id,
+      scopeKind: "issue",
+      runtimeMode: "native",
+      status: "failed",
+      errorCode: "native_workspace_sync_out_unrecoverable",
+      finishedAt: new Date(Date.now() - 60_000),
+      runnerProfileJson: { nativeWorkspaceSync: { state: "prepared" } },
+    });
+    expect((await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id))
+      .toMatchObject({ state: "failed", canRetry: true });
+
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: issue!.id,
+      kind: "workspace_recovery",
+      status: "active",
+      ownerType: "board",
+      cause: "native_workspace_sync_out_unrecoverable",
+      fingerprint: `restore-hold:${runId}`,
+      nextAction: "Inspect lost workspace export.",
+      evidence: { runId },
+    });
+    const held = (await taskInterruptionPresentations(db, companyId, [issue!])).get(issue!.id);
+    expect(held).toMatchObject({ state: "failed", canRetry: false });
+  });
+
+  it("loads bounded error text for historical and current skill/configuration limit failures through PostgreSQL", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Limit fixture", issuePrefix: `L${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Limit agent", adapterType: "paperclip_runner" });
+    const [historicalIssue, currentIssue] = await db.insert(issues).values([
+      { companyId, title: "Historical limit", status: "blocked", assigneeAgentId: agentId },
+      { companyId, title: "Current limit", status: "blocked", assigneeAgentId: agentId },
+    ]).returning();
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: historicalIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        error: "PRP command run.prepare failed (/Users/secret/path): AgentCore context exceeds the Harness skill-source limit",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: currentIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_run_payload_too_large",
+        error: "PRP command run.prepare failed: Codex arguments exceed the bounded launch contract",
+        finishedAt: new Date(Date.now() - 60_000),
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [historicalIssue!, currentIssue!]);
+    const historical = presentations.get(historicalIssue!.id);
+    expect(historical).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(historical?.configurationLimitFailure?.message).toContain("AWS AgentCore");
+    expect(historical?.configurationLimitFailure?.message).not.toContain("/Users/secret/path");
+
+    const current = presentations.get(currentIssue!.id);
+    expect(current).toMatchObject({ state: "failed", canRetry: true, configurationLimitFailure: { manageSkills: true } });
+    expect(current?.configurationLimitFailure?.message).toContain("Codex");
+  });
+
+  it("loads preDispatchTaskWait and zero-provider-work receipts through PostgreSQL so waiting tasks hide the failure banner", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Task wait fixture", issuePrefix: `W${companyId.slice(0, 7)}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Wait agent", adapterType: "paperclip_runner" });
+    const [fallbackIssue, transientIssue, unprovenIssue] = await db.insert(issues).values([
+      { companyId, title: "Predecessor fallback waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Transient pre-dispatch waiting", status: "in_review", assigneeAgentId: agentId },
+      { companyId, title: "Unproven task wait", status: "in_review", assigneeAgentId: agentId },
+    ]).returning();
+    const wait = { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" };
+    await db.insert(heartbeatRuns).values([
+      {
+        companyId,
+        agentId,
+        nativeIssueId: fallbackIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_predecessor_retirement_unproven",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+          continuationScheduling: "refused",
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: transientIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "adapter_failed",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          failureCause: "40001",
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+          preDispatchTaskWait: wait,
+        },
+      },
+      {
+        companyId,
+        agentId,
+        nativeIssueId: unprovenIssue!.id,
+        scopeKind: "issue",
+        runtimeMode: "native",
+        status: "failed",
+        errorCode: "native_session_interrupted",
+        finishedAt: new Date(Date.now() - 60_000),
+        resultJson: {
+          preDispatchTaskWait: wait,
+        },
+      },
+    ]);
+
+    const presentations = await taskInterruptionPresentations(db, companyId, [fallbackIssue!, transientIssue!, unprovenIssue!]);
+    expect(presentations.get(fallbackIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(transientIssue!.id)).toMatchObject({ state: "resolved", canRetry: false });
+    expect(presentations.get(unprovenIssue!.id)).toMatchObject({ state: "failed", canRetry: true });
+
+    // A saved Retry hold on the same run must stay visible ahead of preDispatchTaskWait suppression.
+    const [fallbackRun] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeIssueId, fallbackIssue!.id))).limit(1);
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "on_demand",
+      reason: "task_retry",
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedAt: new Date(Date.now() - 30_000),
+      payload: {
+        issueId: fallbackIssue!.id,
+        taskRetry: { sourceRunId: fallbackRun!.id },
+        executionWait: { reason: "budget.blocked", message: "Company cannot start work because recorded usage has no reliable price." },
+      },
+    });
+    const heldRetry = (await taskInterruptionPresentations(db, companyId, [fallbackIssue!])).get(fallbackIssue!.id);
+    expect(heldRetry).toMatchObject({
+      state: "failed",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") },
+    });
+  });
 });

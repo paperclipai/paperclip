@@ -8,6 +8,7 @@ import type { Db } from "@paperclipai/db";
 import { healthRoutes } from "../routes/health.js";
 import * as devServerStatus from "../dev-server-status.js";
 import { serverVersion } from "../version.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 
 const mockReadPersistedDevServerStatus = vi.hoisted(() => vi.fn());
 const testServerInfo = {
@@ -63,6 +64,14 @@ function createApp(
 }
 
 describe("GET /health", () => {
+  it("exposes only valid deployment model preferences to the onboarding client", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_ONBOARDING_MODELS: '{"example_local":["preferred","compatible"]}',
+    });
+    const res = await request(app).get("/health");
+    expect(res.body.onboardingModels).toEqual({ example_local: ["preferred", "compatible"] });
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockReadPersistedDevServerStatus.mockReturnValue(undefined);
@@ -76,7 +85,16 @@ describe("GET /health", () => {
     const app = createApp();
     const res = await request(app).get("/health");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ status: "ok", version: serverVersion, serverVersion: serverVersion, commit: testServerInfo.git.fullSha, serverInfo: testServerInfo });
+    expect(res.body).toEqual({
+      status: "ok",
+      version: serverVersion,
+      serverVersion: serverVersion,
+      commit: testServerInfo.git.fullSha,
+      serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
+    });
   }, 15_000);
 
   it("keeps the self-hosted health response byte-identical and omits cloud", async () => {
@@ -90,6 +108,9 @@ describe("GET /health", () => {
       serverVersion,
       commit: testServerInfo.git.fullSha,
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     };
     expect(res.text).toBe(JSON.stringify(baseline));
     expect(Object.prototype.hasOwnProperty.call(res.body, "cloud")).toBe(false);
@@ -130,6 +151,23 @@ describe("GET /health", () => {
     expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
   });
 
+  it("publishes deployment native connector yield overrides when configured", async () => {
+    const env: Record<string, string | undefined> = {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+      PAPERCLIP_PRIMARY_HOST: "example.paperclip.app",
+      PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES: '{"box":"native","slack":"yield"}',
+    };
+    const app = createApp(undefined, testServerInfo, undefined, env);
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toEqual({
+      box: "native",
+      slack: "yield",
+    });
+    delete env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES;
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
+    env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES = "invalid";
+    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
+  });
+
   it("lists operator-hidden settings and drops unknown keys", async () => {
     const app = createApp(undefined, testServerInfo, undefined, {
       PAPERCLIP_HIDDEN_SETTINGS: "instance.plugins,instance.adapters,instance.bogus",
@@ -150,8 +188,8 @@ describe("GET /health", () => {
     expect(Object.prototype.hasOwnProperty.call(res.body, "hiddenSettings")).toBe(false);
   });
 
-  it("reveals staging experiments while retaining other Cloud settings restrictions", async () => {
-    const env = {
+  it("reveals experiments only via PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS while retaining other hidden settings restrictions", async () => {
+    const env: Record<string, string | undefined> = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
       PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
       PAPERCLIP_HIDDEN_SETTINGS: "instance.plugins,instance.experimental,instance.experimental.*",
@@ -160,15 +198,25 @@ describe("GET /health", () => {
     const production = await request(app).get("/health");
     expect(production.body.hiddenSettings).toContain("instance.experimental");
     expect(production.body.hiddenSettings).toContain("instance.experimental.enableChatConnectors");
+    expect(production.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
 
     env.PAPERCLIP_PRIMARY_HOST = "team.staging.paperclip.app";
-    const staging = await request(app).get("/health");
-    expect(staging.body.hiddenSettings).toContain("instance.plugins");
-    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
-    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
-    expect(staging.body.hiddenSettings).not.toContain("instance.experimental");
-    expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+    const stagingHostnameOnly = await request(app).get("/health");
+    expect(stagingHostnameOnly.body.hiddenSettings).toEqual(production.body.hiddenSettings);
 
+    env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS = "enableChatConnectors,enableMicrosoftTeamsBot";
+    const configured = await request(app).get("/health");
+    expect(configured.body.hiddenSettings).toContain("instance.plugins");
+    expect(configured.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
+    expect(configured.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+
+    env.PAPERCLIP_PRIMARY_HOST = "self-hosted.example.com";
+    expect((await request(app).get("/health")).body.hiddenSettings).toEqual(configured.body.hiddenSettings);
+
+    delete env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS;
     env.PAPERCLIP_PRIMARY_HOST = "team.paperclip.app";
     expect((await request(app).get("/health")).body.hiddenSettings).toEqual(production.body.hiddenSettings);
   });
@@ -179,14 +227,14 @@ describe("GET /health", () => {
     const first = await request(app).get("/health");
     expect(first.status).toBe(200);
     expect(first.body.hiddenSettings).toContain("instance.plugins");
-    expect(first.body.hiddenSettings).toContain("instance.experimental.enableMemoryConnectors");
+    expect(first.body.hiddenSettings).toContain("instance.experimental.enablePaperclipNotebook");
     expect(first.body.hiddenSettings).not.toContain("instance.experimental.enableEnvironments");
     expect(first.body.hiddenSettings.some((key: string) => key.includes("*") || key.startsWith("!"))).toBe(false);
 
-    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enableMemoryConnectors";
+    env.PAPERCLIP_HIDDEN_SETTINGS = "instance.experimental.*,!instance.experimental.enablePaperclipNotebook";
     const second = await request(app).get("/health");
     expect(second.body.hiddenSettings).toContain("instance.experimental.enableEnvironments");
-    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enableMemoryConnectors");
+    expect(second.body.hiddenSettings).not.toContain("instance.experimental.enablePaperclipNotebook");
   });
 
   it("returns 200 when the database probe succeeds", async () => {
@@ -222,6 +270,9 @@ describe("GET /health", () => {
       commit: testServerInfo.git.fullSha,
       error: "database_unreachable",
       serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
     });
   });
 
@@ -621,6 +672,135 @@ describe("GET /health", () => {
       status: "ok",
       bootstrapStatus: "ready",
       bootstrapInviteActive: false,
+    });
+  });
+
+  it("omits version and serverVersion on 503 database outages for unauthenticated callers in authenticated mode", async () => {
+    const { healthRoutes } = await import("../routes/health.js");
+    const failingDb = {
+      execute: vi.fn().mockRejectedValue(new Error("connect ECONNREFUSED")),
+    } as unknown as Db;
+
+    const anonApp = express();
+    anonApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const anonRes = await request(anonApp).get("/health").expect(503);
+    expect(anonRes.body).toEqual({
+      status: "unhealthy",
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+    });
+    expect(anonRes.body.version).toBeUndefined();
+    expect(anonRes.body.serverVersion).toBeUndefined();
+    expect(anonRes.body.serverInfo).toBeUndefined();
+    expect(anonRes.body.bootId).toBeUndefined();
+    expect(anonRes.body.processRole).toBeUndefined();
+    expect(anonRes.body.pid).toBeUndefined();
+
+    const boardApp = express();
+    boardApp.use((req, _res, next) => {
+      (req as any).actor = { type: "board", userId: "user-1", source: "session" };
+      next();
+    });
+    boardApp.use(
+      "/health",
+      healthRoutes(failingDb, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+      }),
+    );
+
+    const boardRes = await request(boardApp).get("/health").expect(503);
+    expect(boardRes.body).toEqual({
+      status: "unhealthy",
+      version: serverVersion,
+      serverVersion,
+      commit: testServerInfo.git.fullSha,
+      error: "database_unreachable",
+      serverInfo: testServerInfo,
+      processRole: "all",
+      bootId: currentControllerBootId(),
+      pid: process.pid,
+    });
+  });
+
+  it("exposes bootId, processRole, and pid when exposeFullDetails is true and omits them when redacted", async () => {
+    const defaultApp = createApp(undefined, testServerInfo, undefined, {});
+    const defaultRes = await request(defaultApp).get("/health");
+    expect(defaultRes.status).toBe(200);
+    expect(defaultRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "all",
+      pid: process.pid,
+    });
+
+    const workerApp = createApp(createHealthyDb(), testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "worker",
+    });
+    const workerRes = await request(workerApp).get("/health");
+    expect(workerRes.status).toBe(200);
+    expect(workerRes.body).toMatchObject({
+      bootId: currentControllerBootId(),
+      processRole: "worker",
+      pid: process.pid,
+    });
+
+    const invalidRoleApp = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_PROCESS_ROLE: "unknown-role",
+    });
+    const invalidRoleRes = await request(invalidRoleApp).get("/health");
+    expect(invalidRoleRes.status).toBe(200);
+    expect(invalidRoleRes.body.processRole).toBe("all");
+
+    const anonNoDbApp = express();
+    anonNoDbApp.use((req, _res, next) => {
+      (req as any).actor = { type: "none", source: "none" };
+      next();
+    });
+    anonNoDbApp.use(
+      "/health",
+      healthRoutes(undefined, {
+        deploymentMode: "authenticated",
+        deploymentExposure: "public",
+        authReady: true,
+        companyDeletionEnabled: false,
+        serverInfo: testServerInfo,
+        runtimeEnv: { PAPERCLIP_PROCESS_ROLE: "web" },
+      }),
+    );
+    const anonNoDbRes = await request(anonNoDbApp).get("/health");
+    expect(anonNoDbRes.status).toBe(200);
+    expect(anonNoDbRes.body.bootId).toBeUndefined();
+    expect(anonNoDbRes.body.processRole).toBeUndefined();
+    expect(anonNoDbRes.body.pid).toBeUndefined();
+  });
+
+  it("always exposes features.interactiveDecisionViewsEnabled as true on full-detail health", async () => {
+    const db = {
+      execute: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+    } as unknown as Db;
+
+    const res = await request(createApp(db)).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.features).toEqual({
+      companyDeletionEnabled: true,
+      interactiveDecisionViewsEnabled: true,
     });
   });
 });

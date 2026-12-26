@@ -11,6 +11,7 @@ import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  accountingDb,
   agents,
   approvals,
   toolActionRequests,
@@ -44,7 +45,7 @@ import { browserUseViewports } from "../services/browser-use-viewport.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { registerBrowserUseCleanup } from "../services/browser-use-work.js";
 import { browserUseService } from "../services/browser-use.js";
-import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../services/connector-runtime.js";
+import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../services/connector-runtime.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { listPaperclipSkillEntries } from "@paperclipai/adapter-utils/server-utils";
 import { fileURLToPath } from "node:url";
@@ -403,7 +404,10 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
       const markdown = await readFile(path.join(skill.source, "SKILL.md"), "utf8");
       expect(markdown).toContain("name: browser-use-cloud");
       expect(markdown).toContain("browser_start");
-      expect(markdown).toContain(f.connection.connectionId);
+      expect(markdown).not.toContain(f.connection.connectionId);
+      const instructions = withConnectorResources(null, assignments);
+      expect(instructions?.text).toContain(f.connection.connectionId);
+      expect(instructions?.text).not.toContain("bu_fixture_secret");
       expect(markdown).not.toContain("bu_fixture_secret");
       for (const adapterType of ["paperclip_runner", "codex_local", "claude_local", "kimi_local"]) {
         const delivery = await prepareConnectorSkillDelivery({ ...config, engine: "cli" }, adapterType);
@@ -1749,7 +1753,9 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
     });
     it("dates a new cumulative delta in its capture month and keeps that receipt's retry time stable", async () => {
       const f = await fixture();
-      const before = new Date("2026-11-30T23:59:59.900Z"), after = new Date("2026-12-01T00:00:00.100Z");
+      const ahead = new Date(Date.now() + 86_400_000);
+      const rollover = Date.UTC(ahead.getUTCFullYear(), ahead.getUTCMonth() + 1, 1);
+      const before = new Date(rollover - 100), after = new Date(rollover + 100);
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(before);
@@ -1766,7 +1772,7 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         expect(captured).toMatchObject({ eventsDrained: 0, result: { paperclipBudgetHold: {
           accountedCentsExact: "15.0000000", receipt: { totalCentsExact: "20.0000000", occurredAt: after.toISOString() },
         } } });
-        vi.setSystemTime(new Date("2026-12-01T00:00:05.100Z"));
+        vi.setSystemTime(new Date(rollover + 5_100));
         f.usage("0.99");
         await f.tick(); await f.tick();
         const events = await db.select({ cents: sql<string>`${costEvents.costCents}::text`, occurredAt: costEvents.occurredAt })
@@ -1888,6 +1894,65 @@ const actor = { actorType: "user" as const, actorId: "browser-reviewer" };
         .where(eq(connectionGrants.id, f.grant.id));
       expect(grant.status).toBe("revoked");
       expect(grant.credentialSecretRefs).toEqual([]);
+    });
+    it("does not query the main db pool while holding an open accountingDb transaction during browser_continue", async () => {
+      const f = await fixture();
+      const start = await f.service.execute(
+        f.binding,
+        f.grant,
+        randomUUID(),
+        "browser_start",
+        { task: "Initial task" },
+      );
+      f.ready();
+      f.complete();
+      await f.tick();
+
+      const acct = accountingDb(db);
+      const origTransaction = acct.transaction.bind(acct);
+      let openAccountingTxCount = 0;
+      let accountingTxEntered = 0;
+      let crossPoolSelectCalls = 0;
+      acct.transaction = (async (...args: Parameters<typeof acct.transaction>) => {
+        accountingTxEntered += 1;
+        openAccountingTxCount += 1;
+        try {
+          return await origTransaction(...args);
+        } finally {
+          openAccountingTxCount -= 1;
+        }
+      }) as typeof acct.transaction;
+
+      const selectSpy = vi.spyOn(db, "select").mockImplementation((...args: Parameters<typeof db.select>) => {
+        if (openAccountingTxCount > 0) {
+          crossPoolSelectCalls += 1;
+        }
+        return (Object.getPrototypeOf(db).select as typeof db.select).apply(db, args);
+      });
+
+      try {
+        await acct.transaction(async () => {
+          await db.select({ id: companies.id }).from(companies).where(eq(companies.id, f.company.id)).limit(1);
+        });
+        expect(crossPoolSelectCalls).toBe(1);
+
+        crossPoolSelectCalls = 0;
+        accountingTxEntered = 0;
+
+        const continued = await f.service.execute(
+          f.binding,
+          f.grant,
+          randomUUID(),
+          "browser_continue",
+          { sessionId: start.sessionId, task: "Follow-up task" },
+        );
+        expect(continued).toMatchObject({ sessionId: start.sessionId });
+        expect(accountingTxEntered).toBeGreaterThan(0);
+        expect(crossPoolSelectCalls).toBe(0);
+      } finally {
+        selectSpy.mockRestore();
+        acct.transaction = origTransaction;
+      }
     });
   },
 );

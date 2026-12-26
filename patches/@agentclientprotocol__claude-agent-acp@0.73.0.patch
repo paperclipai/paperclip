@@ -2,7 +2,7 @@ diff --git a/dist/acp-agent.js b/dist/acp-agent.js
 index 0214a50..a68121d 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
-@@ -2490,11 +2490,88 @@ export class ClaudeAcpAgent {
+@@ -2490,11 +2490,87 @@ export class ClaudeAcpAgent {
                                  break;
                              }
                              case "hook_started":
@@ -69,10 +69,9 @@ index 0214a50..a68121d 100644
 +                                // subagent sessions are off. Attach it to the spawning
 +                                // Agent/Task tool call so the client can show it there.
 +                                const progressTask = session.liveBackgroundTasks.get(message.task_id);
-+                                if (process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT === "1" &&
-+                                    progressTask?.isSubagent &&
++                                if (progressTask?.isSubagent &&
 +                                    progressTask.parentToolUseId &&
-+                                    (message.summary || message.description)) {
++                                    (message.summary || message.description || message.last_tool_name)) {
 +                                    await sendUpdate({
 +                                        sessionId: message.session_id,
 +                                        update: {
@@ -160,7 +159,7 @@ index 0214a50..a68121d 100644
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -4506,6 +4598,48 @@ export class ClaudeAcpAgent {
+@@ -4506,6 +4597,46 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -171,8 +170,6 @@ index 0214a50..a68121d 100644
 +     * client can settle its subagent card. Sent once per task.
 +     */
 +    async paperclipForwardSubagentState(session, sessionId, taskId, toolUseId, status, summary, sendUpdate) {
-+        if (process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT !== "1")
-+            return;
 +        // The terminal task_updated branch drops the live registry entry
 +        // before task_notification arrives, so remember subagent parents here.
 +        const parents = (session.paperclipSubagentParents ??= new Map());
@@ -209,7 +206,7 @@ index 0214a50..a68121d 100644
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5445,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5442,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -218,7 +215,7 @@ index 0214a50..a68121d 100644
 +            // would reintroduce host prompts, plugins, skills, and MCP servers.
 +            ...(process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT === "1" && { settingSources: ["user"] }),
 +            // Subagent progress summaries (~30s) feed the task chat's subagent card.
-+            ...(process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT === "1" && { agentProgressSummaries: true }),
++            ...(userProvidedOptions?.agentProgressSummaries === undefined && { agentProgressSummaries: true }),
              ...(settings && { settings }),
              env,
              // Override certain fields that must be controlled by ACP

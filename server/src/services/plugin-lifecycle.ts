@@ -45,6 +45,7 @@ import type {
 import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginLoader, type PluginLoader } from "./plugin-loader.js";
 import type { PluginWorkerManager, WorkerStartOptions } from "./plugin-worker-manager.js";
+import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { badRequest, notFound } from "../errors.js";
 import { runWithPluginReloadLock } from "./plugin-reload-lock.js";
 import { logger } from "../middleware/logger.js";
@@ -437,12 +438,41 @@ export function pluginLifecycleManager(
         ?? `Failed to activate plugin ${loadResult.plugin.pluginKey}`,
       );
     }
+    await notifyPluginAvailability(db).catch((err) => {
+      log.warn(
+        { pluginId, err: err instanceof Error ? err.message : String(err) },
+        "plugin lifecycle: failed to wake availability notifications after activation",
+      );
+    });
+    if (workerManager?.isRunning(pluginId)) {
+      const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+      await aiProviderPluginService(db, workerManager)
+        .ensureManagedConnectionsForPlugin(loadResult.plugin.pluginKey)
+        .catch((err) => {
+          log.warn(
+            { pluginId, err: err instanceof Error ? err.message : String(err) },
+            "plugin lifecycle: failed to auto-enable managed AI provider connections after activation",
+          );
+        });
+    }
   }
 
   async function deactivatePluginRuntime(
     pluginId: string,
     pluginKey: string,
   ): Promise<void> {
+    if (workerManager?.isRunning(pluginId)) {
+      try {
+        const { aiProviderPluginService } = await import("./ai-provider-plugin.js");
+        await aiProviderPluginService(db, workerManager).revokeAllForPlugin(pluginKey);
+      } catch (err) {
+        log.warn(
+          { pluginId, pluginKey, err: err instanceof Error ? err.message : String(err) },
+          "plugin lifecycle: failed to revoke AI provider plugin leases before shutdown",
+        );
+      }
+    }
+
     const supportsRuntimeDeactivation =
       typeof pluginLoaderInstance.hasRuntimeServices === "function"
       && typeof pluginLoaderInstance.unloadSingle === "function";

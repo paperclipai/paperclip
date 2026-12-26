@@ -323,16 +323,17 @@ export async function assertTarballEntriesConfined(
   });
   let spawnError: Error | undefined;
   let failure: Error | undefined;
-  let stderr = Buffer.alloc(0);
-  let pending: Buffer = Buffer.alloc(0);
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  let pendingChunks: Buffer[] = [];
+  let pendingBytes = 0;
   let totalBytes = 0;
   let entries = 0;
-  const validateLine = (line: Buffer) => {
-    // Count empty lines too, so whitespace cannot evade the parsing-work quota.
+  const validateLine = (line: string) => {
     if (++entries > TAR_LISTING_MAX_ENTRIES) {
       throw recordEnvironmentSyncError(new Error("Daytona syncOut tar listing entry limit exceeded (250000)"), { transferFailureKind: "listing_entry_limit" });
     }
-    try { assertTarListingLineConfined(line.toString("utf8"), rejectSpecialModes); }
+    try { assertTarListingLineConfined(line, rejectSpecialModes); }
     catch (error) {
       if (error instanceof UnsafeOutboundArchiveError) recordEnvironmentSyncError(error, { transferFailureKind: "unsafe_archive" });
       throw error;
@@ -350,11 +351,12 @@ export async function assertTarballEntriesConfined(
     stop(recordEnvironmentSyncError(new Error("Daytona syncOut tar listing validation timed out"), { transferFailureKind: "listing_timeout", errorCode: "ETIMEDOUT" }));
   }, Math.max(1, Math.min(timeoutMs, TAR_LISTING_TIMEOUT_MS)));
   child.stderr.on("data", (chunk: Buffer) => {
-    if (stderr.length + chunk.length > TAR_LISTING_MAX_STDERR_BYTES) {
+    if (stderrBytes + chunk.length > TAR_LISTING_MAX_STDERR_BYTES) {
       stop(recordEnvironmentSyncError(new Error("Daytona syncOut tar listing diagnostics exceed the byte limit"), { transferFailureKind: "listing_stderr_limit" }));
       return;
     }
-    stderr = Buffer.concat([stderr, chunk]);
+    stderrChunks.push(chunk);
+    stderrBytes += chunk.length;
   });
   try {
     for await (const chunk of child.stdout) {
@@ -368,22 +370,37 @@ export async function assertTarballEntriesConfined(
       while (start < bytes.length) {
         const newline = bytes.indexOf(10, start);
         const end = newline < 0 ? bytes.length : newline;
-        if (pending.length + end - start > TAR_LISTING_MAX_LINE_BYTES) {
+        const segmentLength = end - start;
+        if (pendingBytes + segmentLength > TAR_LISTING_MAX_LINE_BYTES) {
           throw recordEnvironmentSyncError(new Error("Daytona syncOut refusing tarball with an entry listing exceeding the byte limit"), { transferFailureKind: "listing_line_limit" });
         }
-        pending = Buffer.concat([pending, bytes.subarray(start, end)]);
-        if (newline < 0) break;
-        validateLine(pending);
-        pending = Buffer.alloc(0);
+        if (newline < 0) {
+          if (segmentLength > 0) {
+            pendingChunks.push(bytes.subarray(start, end));
+            pendingBytes += segmentLength;
+          }
+          break;
+        }
+        if (pendingBytes === 0) {
+          validateLine(bytes.toString("utf8", start, end));
+        } else {
+          if (segmentLength > 0) pendingChunks.push(bytes.subarray(start, end));
+          validateLine(Buffer.concat(pendingChunks, pendingBytes + segmentLength).toString("utf8"));
+          pendingChunks = [];
+          pendingBytes = 0;
+        }
         start = newline + 1;
       }
     }
-    if (!failure && pending.length > 0) validateLine(pending);
+    if (!failure && pendingBytes > 0) {
+      validateLine(Buffer.concat(pendingChunks, pendingBytes).toString("utf8"));
+    }
     const result = await closed;
     if (failure) throw failure;
     if (spawnError) throw spawnError;
     if (result.code !== 0) {
-      throw recordEnvironmentSyncError(new Error(`Daytona syncOut tar listing failed (${result.signal ?? result.code}): ${stderr.toString("utf8").trim()}`), {
+      const stderrText = stderrChunks.length === 0 ? "" : Buffer.concat(stderrChunks, stderrBytes).toString("utf8").trim();
+      throw recordEnvironmentSyncError(new Error(`Daytona syncOut tar listing failed (${result.signal ?? result.code}): ${stderrText}`), {
         transferFailureKind: "command_failed", exitCode: result.code ?? undefined,
       });
     }

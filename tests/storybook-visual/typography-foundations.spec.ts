@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { THREAD_PREVIEW_CASES } from "../../ui/src/components/design-sandbox/task-thread-fixtures";
+import { THREAD_PREVIEW_CASES } from "../../ui/storybook/support/design-sandbox/task-thread-fixtures";
 
 async function openStory(page: Page, id: string) {
   await page.goto(`/iframe.html?id=${id}&viewMode=story&globals=theme:dark`);

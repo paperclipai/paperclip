@@ -1,4 +1,4 @@
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
+import { textAsUuid } from "../../database-id-filter.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -638,7 +638,6 @@ export function createHeartbeatScheduling(
     try {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch, quietWindowMs } = await resolveReleaseUpdate(tx as unknown as Db);
         const released = await tx.update(issues)
           .set(patch)
@@ -673,7 +672,6 @@ export function createHeartbeatScheduling(
       // failed, and never clobber a monitor that was replaced in the meantime.
       await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch } = await resolveReleaseUpdate(tx as unknown as Db);
         await tx.update(issues).set(patch)
           .where(issueMonitorClaimCondition(claimed));
@@ -770,7 +768,11 @@ export function createHeartbeatScheduling(
     }
 
     try {
-      if (monitor?.serviceName === PROVIDER_QUOTA_MONITOR_SERVICE_NAME) {
+      // A quota monitor is armed after the source run's bounded retries are
+      // spent, so its retry is usually exhausted too; it then wakes the target
+      // like any other monitor instead of being consumed with nothing queued.
+      let wakeTarget = monitor?.serviceName !== PROVIDER_QUOTA_MONITOR_SERVICE_NAME;
+      if (!wakeTarget) {
         // Normalized monitor projections redact externalRef. Read the claimed
         // persisted policy only on this server-owned quota recovery path.
         const sourceRunId = readNonEmptyString(
@@ -825,8 +827,10 @@ export function createHeartbeatScheduling(
           );
           if (scheduled.outcome === "not_scheduled")
             throw conflict(scheduled.reason);
+          if (scheduled.outcome === "retry_exhausted") wakeTarget = true;
         }
-      } else {
+      }
+      if (wakeTarget) {
         let executionDeferredCause: string | null = null;
         let executionDeferredRecoveryActionId: string | null = null;
         const wake = await enqueueWakeup(targetAgentId, {
@@ -882,7 +886,6 @@ export function createHeartbeatScheduling(
       }
 
       const consumed = await db.transaction(async tx => {
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         return tx.update(issues)
         .set({
@@ -979,7 +982,9 @@ export function createHeartbeatScheduling(
           or exists (select 1 from ${nativeRunFinalizations} monitor_finalization
             where monitor_finalization.company_id = monitor_run.company_id
               and monitor_finalization.run_id = monitor_run.id
-              and monitor_finalization.phase not in ('committed', 'terminal_failure'))))`;
+              and monitor_finalization.phase not in ('committed', 'terminal_failure')
+              and not (monitor_finalization.result_id is null
+                and coalesce(monitor_finalization.failure_detail->>'replacementDenied', '') <> ''))))`;
   }
 
   async function triggerIssueMonitor(
@@ -1035,7 +1040,6 @@ export function createHeartbeatScheduling(
 
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const claimed = await db.transaction(async (tx) => {
-      await notifyStatusCardIssueChange(tx, issue.companyId);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx
         .update(issues)
@@ -1109,7 +1113,6 @@ export function createHeartbeatScheduling(
     for (const due of dueMonitors) {
       if (!canContinue()) break;
       const claimed = await db.transaction(async (tx) => {
-        await notifyStatusCardIssueChange(tx, due.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         const [updated] = await tx
           .update(issues)
@@ -1201,7 +1204,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),
@@ -1256,7 +1259,7 @@ export function createHeartbeatScheduling(
       .innerJoin(
         issues,
         and(
-          sql`${issues.id}::text = ${agentTaskSessions.taskKey}`,
+          eq(issues.id, textAsUuid(agentTaskSessions.taskKey)),
           eq(issues.companyId, agentTaskSessions.companyId),
           eq(issues.assigneeAgentId, agentTaskSessions.agentId),
         ),
