@@ -513,6 +513,7 @@ export function pluginLifecycleManager(
   ): Promise<T> {
     let waiting = true;
     let withdraw: (() => void) | undefined;
+    let earlyStop: Promise<void> | undefined;
     const stopCurrentWorker = async () => {
       const plugin = await registry.getById(pluginId);
       if (!waiting || !plugin || !isAllowed(plugin.status)) return;
@@ -520,12 +521,13 @@ export function pluginLifecycleManager(
       await revokeProviderLeases(pluginId, plugin.pluginKey);
       if (waiting && workerManager?.getWorker(pluginId)) await workerManager.stopWorker(pluginId);
     };
-    return withReloadLock(pluginId, operation, () => {
+    return withReloadLock(pluginId, operation, async () => {
       waiting = false;
+      await earlyStop;
       withdraw?.();
       return run();
     }, () => {
-      void stopCurrentWorker().catch((err) => log.warn(
+      earlyStop = stopCurrentWorker().catch((err) => log.warn(
         { pluginId, operation, err: err instanceof Error ? err.message : String(err) },
         "plugin lifecycle: could not stop the worker of the reload in progress",
       ));

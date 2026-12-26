@@ -197,6 +197,32 @@ describe("plugin activations outside the lifecycle manager and the per-plugin re
     expect(livePids("slow")).toEqual([]);
   }, 30_000);
 
+  it.each(["disable", "unload"] as const)("finishes the early revocation of a queued %s before the next activation can run", async (operation) => {
+    addPlugin("slow", { released: true });
+    const { lifecycle } = createRuntime();
+    let finishRevocation!: () => void;
+    const revocation = new Promise<void>((resolve) => { finishRevocation = resolve; });
+    let revoking = 0;
+    revokeAllForPlugin.mockImplementationOnce(async () => {
+      revoking += 1;
+      await revocation;
+      revoking -= 1;
+    });
+    vi.spyOn(workerManager, "isRunning").mockReturnValue(true);
+    const reload = holdLock("slow");
+    const teardown = lifecycle[operation]("slow");
+    await vi.waitFor(() => expect(revoking).toBe(1), { timeout: 10_000 });
+    let revokingAtNextActivation: number | undefined;
+    const next = runWithPluginReloadLock(workerManager, "slow", async () => { revokingAtNextActivation = revoking; });
+
+    await reload.finish();
+    await pause();
+    finishRevocation();
+    await Promise.all([teardown, next]);
+
+    expect(revokingAtNextActivation).toBe(0);
+  }, 30_000);
+
   it("ends uninstalled with no worker when an unload arrives while boot initializes the worker", async () => {
     addPlugin("slow");
     const { loader, lifecycle } = createRuntime();
