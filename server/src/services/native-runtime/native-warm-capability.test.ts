@@ -54,6 +54,14 @@ describe("native warm credential and file admission", () => {
       // Without a managed account the measured default does not change.
       expect(defaultsRemoteSandboxRunToWarm({ profile, reusableLeaseSupported: true, managedAi: null })).toBe(remoteDefault);
     });
+  it("admits a Claude API key and keeps a fresh Claude session warm by default", () => {
+    const claude: PaperclipRunnerProviderProfile = { ...copilot, acpxAgent: "claude", model: "claude-sonnet-4-6" };
+    expect(supportsManagedNativeWarmSession(claude, { provider: "anthropic", method: "api_key" })).toBe(true);
+    expect(supportsManagedNativeWarmSession(claude, { provider: "openai", method: "api_key" })).toBe(false);
+    expect(supportsManagedNativeWarmSession(claude, undefined)).toBe(false);
+    expect(defaultsToWarmFollowUp(claude, "local")).toBe(true);
+    expect(defaultsToWarmFollowUp(claude, "remote_sandbox")).toBe(true);
+  });
   it("preserves Codex warm support", () => {
     const profile: PaperclipRunnerProviderProfile = { provider: "codex", backend: "codex_app_server", model: "gpt-5.6-sol" };
     expect(supportsNativeWarmFiles(profile)).toBe(true);

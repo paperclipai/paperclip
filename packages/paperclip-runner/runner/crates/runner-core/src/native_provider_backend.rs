@@ -429,6 +429,26 @@ impl CommandExecutor for NativeProviderCommandExecutor {
         }
     }
 
+    fn prepare_idle_provider(&mut self, deadline: Instant) -> Result<bool, DurableRunnerError> {
+        if self.config.turn_scoped {
+            return Ok(true);
+        }
+        match self.selected.as_mut() {
+            Some(SelectedExecutor::Acpx(executor)) => {
+                if !executor.prepares_idle_provider() {
+                    return Ok(true);
+                }
+                self.credentials.poll(true)?;
+                if self.credentials.pending().is_some() || !executor.host_park_ready()? {
+                    return Ok(false);
+                }
+                executor.prepare_for_park(deadline)?;
+                Ok(true)
+            }
+            _ => Ok(true),
+        }
+    }
+
     fn prepare_next_turn(&mut self) -> Result<(), DurableRunnerError> {
         // A per-turn Runner exits with its run. Restarting the provider after
         // its turn would only spawn a generation for teardown; a later turn of
