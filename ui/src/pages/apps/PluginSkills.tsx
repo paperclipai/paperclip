@@ -4,6 +4,7 @@ import { Check, Loader2, Package } from "lucide-react";
 import { companySkillsApi } from "@/api/companySkills";
 import { companySkillsAutocompleteQueryOptions } from "@/lib/companySkillsAutocompleteQuery";
 import { mcpSkillsListQuery } from "@/lib/mcp-skills-query";
+import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/api/errors";
 import { QueryErrorState } from "@/components/QueryView";
@@ -47,13 +48,11 @@ export function PluginSkills({
   slug,
   name,
   connectionIds,
-  onNavigate,
 }: {
   companyId: string;
   slug: string;
   name: string;
   connectionIds: readonly string[];
-  onNavigate: (href: string) => void;
 }) {
   const queryClient = useQueryClient();
   const builtIn = BUILT_IN_SKILLS[slug];
@@ -120,13 +119,14 @@ export function PluginSkills({
               </span>
             ) : (
               <Button
-                type="button"
+                asChild
                 variant="outline"
                 size="sm"
                 className="shrink-0"
-                onClick={() => onNavigate("/skills?tab=review")}
               >
-                {skill.status === "pending_review" ? "Review" : "Open in Skills"}
+                <Link to="/skills?tab=review">
+                  {skill.status === "pending_review" ? "Review" : "Open in Skills"}
+                </Link>
               </Button>
             )}
           </SkillRow>
@@ -137,9 +137,11 @@ export function PluginSkills({
           return (
             <SkillRow key={skill.id} name={skill.name} detail={skill.description}>
               {!installedKnown ? null : installed ? (
-                <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={() => onNavigate("/skills")}>
-                  <Check aria-hidden />
-                  Added · choose agents
+                <Button asChild variant="ghost" size="sm" className="shrink-0">
+                  <Link to="/skills">
+                    <Check aria-hidden />
+                    Added · choose agents
+                  </Link>
                 </Button>
               ) : (
                 <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={pending} aria-label={`Add ${skill.name}`} onClick={() => install.mutate(skill.id)}>

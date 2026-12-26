@@ -677,5 +677,17 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
 
     expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
     expect(catalogRequestCount).toBe(0);
+
+    // Positive control: navigating to Discover triggers the catalog request and increments the counter.
+    const discoverLink = [...container.querySelectorAll("a, button")].find(
+      (element) => element.textContent?.trim() === "Discover",
+    ) as HTMLElement | undefined;
+    expect(discoverLink).toBeDefined();
+    await act(async () => {
+      discoverLink!.click();
+    });
+    await flush();
+
+    expect(catalogRequestCount).toBeGreaterThan(0);
   });
 });

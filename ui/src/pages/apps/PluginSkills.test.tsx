@@ -1,10 +1,18 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { PluginSkills } from "./PluginSkills";
+
+vi.mock("@/lib/router", () => ({
+  Link: ({ to, children, ...props }: { to: string; children: ReactNode }) => (
+    <a href={to} {...props}>
+      {children}
+    </a>
+  ),
+}));
 
 const api = vi.hoisted(() => ({
   published: vi.fn(),
@@ -37,7 +45,7 @@ async function render(slug: string, connectionIds: string[], existingClient?: Qu
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
-        <PluginSkills companyId="company-1" slug={slug} name="Linear" connectionIds={connectionIds} onNavigate={() => {}} />
+        <PluginSkills companyId="company-1" slug={slug} name="Linear" connectionIds={connectionIds} />
       </QueryClientProvider>,
     );
   });
@@ -154,8 +162,7 @@ describe("PluginSkills", () => {
     await view.unmount();
   });
 
-  it("navigates pending and declined MCP skills directly to the Skills Review tab", async () => {
-    const onNavigate = vi.fn();
+  it("renders real links for pending and declined MCP skills directly to the Skills Review tab", async () => {
     api.published.mockResolvedValue([
       {
         id: "mcp-1",
@@ -194,27 +201,12 @@ describe("PluginSkills", () => {
         lastSeenAt: "2026-11-12T16:58:00.000Z",
       },
     ]);
-    const host = document.createElement("div");
-    document.body.append(host);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const root = createRoot(host);
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <PluginSkills companyId="company-1" slug="linear" name="Linear" connectionIds={["connection-1"]} onNavigate={onNavigate} />
-        </QueryClientProvider>,
-      );
-    });
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
-    const reviewButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Review");
-    expect(reviewButton).toBeDefined();
-    await act(async () => { reviewButton!.click(); });
-    expect(onNavigate).toHaveBeenCalledWith("/skills?tab=review");
+    const view = await render("linear", ["connection-1"]);
+    const reviewLink = [...view.host.querySelectorAll("a")].find((link) => link.textContent?.trim() === "Review");
+    expect(reviewLink?.getAttribute("href")).toBe("/skills?tab=review");
 
-    const openInSkillsButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Open in Skills");
-    expect(openInSkillsButton).toBeDefined();
-    await act(async () => { openInSkillsButton!.click(); });
-    expect(onNavigate).toHaveBeenNthCalledWith(2, "/skills?tab=review");
-    await act(async () => root.unmount());
+    const openInSkillsLink = [...view.host.querySelectorAll("a")].find((link) => link.textContent?.trim() === "Open in Skills");
+    expect(openInSkillsLink?.getAttribute("href")).toBe("/skills?tab=review");
+    await view.unmount();
   });
 });
