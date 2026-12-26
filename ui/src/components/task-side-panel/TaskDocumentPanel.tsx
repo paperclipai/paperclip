@@ -79,6 +79,7 @@ export function TaskDocumentPanel({
   currentIssueId = issueId,
   agentMap,
   userProfileMap,
+  isolateUrl = false,
 }: {
   companyId?: string;
   issueId: string;
@@ -90,6 +91,8 @@ export function TaskDocumentPanel({
   currentIssueId?: string;
   agentMap?: DocumentRevisionActorMaps["agentMap"];
   userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
+  /** Keep URL/hash untouched when rendered inside an embedded right-panel task view. */
+  isolateUrl?: boolean;
 }) {
   const location = useLocation();
   const queryClient = useQueryClient();
@@ -415,7 +418,7 @@ export function TaskDocumentPanel({
           draftDirty={false}
           draftConflicted={false}
           historicalPreview={isHistoricalPreview}
-          locationHash={location.hash}
+          locationHash={isolateUrl ? "" : location.hash}
           panelOpen={annotationPanelOpen}
           onPanelOpenChange={setAnnotationPanelOpen}
           panelPlacement="popover"
@@ -425,6 +428,7 @@ export function TaskDocumentPanel({
             revisionId={effectiveRevisionId}
             documentIssueId={documentIssueId}
             currentIssueId={currentIssueId}
+            isolateUrl={isolateUrl}
           >
             {displayedDocument.body}
           </DocumentMarkdownBody>

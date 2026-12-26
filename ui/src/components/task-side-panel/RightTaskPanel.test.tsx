@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useFileViewer } from "@/context/FileViewerContext";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import type { EmbeddedTaskPanelHost, EmbeddedTaskSubPanelContext } from "./right-task-types";
 import { RightTaskPanel } from "./RightTaskPanel";
@@ -22,8 +23,24 @@ vi.mock("@/lib/router", () => ({
 vi.mock("@/components/IssueProperties", () => ({
   IssueProperties: ({ issue }: { issue: Issue }) => <div data-testid="mock-properties">Properties for {issue.identifier}</div>,
 }));
+function PlanStub({ issue, isolateUrl }: { issue: Issue; isolateUrl?: boolean }) {
+  const fileViewer = useFileViewer();
+  return (
+    <div data-testid="mock-plan" data-isolate-url={String(Boolean(isolateUrl))}>
+      Plan for {issue.identifier}
+      <a href="#document-spec">Nested spec link</a>
+      <button
+        type="button"
+        onClick={() => fileViewer?.open({ path: "src/retry.ts", line: null, column: null, projectId: null, workspaceId: null, workspace: "auto" })}
+      >
+        Open workspace file from plan
+      </button>
+    </div>
+  );
+}
+
 vi.mock("@/components/issue-properties/IssuePropertiesPlansTab", () => ({
-  IssuePropertiesPlansTab: ({ issue }: { issue: Issue }) => <div data-testid="mock-plan">Plan for {issue.identifier}</div>,
+  IssuePropertiesPlansTab: (props: { issue: Issue; isolateUrl?: boolean }) => <PlanStub {...props} />,
 }));
 vi.mock("@/components/issue-properties/IssuePropertiesArtifactsTab", () => ({
   IssuePropertiesArtifactsTab: ({
@@ -42,8 +59,18 @@ vi.mock("@/components/issue-properties/IssuePropertiesArtifactsTab", () => ({
   ),
 }));
 vi.mock("./TaskDocumentPanel", () => ({
-  TaskDocumentPanel: ({ documentKey, issueId }: { documentKey: string; issueId: string }) => (
-    <div data-testid="mock-document">Document {documentKey} on {issueId}</div>
+  TaskDocumentPanel: ({
+    documentKey,
+    issueId,
+    isolateUrl,
+  }: {
+    documentKey: string;
+    issueId: string;
+    isolateUrl?: boolean;
+  }) => (
+    <div data-testid="mock-document" data-isolate-url={String(Boolean(isolateUrl))}>
+      Document {documentKey} on {issueId}
+    </div>
   ),
 }));
 vi.mock("./TaskAttachmentPanel", () => ({
@@ -224,7 +251,7 @@ describe("RightTaskPanel", () => {
     const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]');
     expect(breadcrumb?.textContent).toContain("PAP-302");
     expect(breadcrumb?.textContent).toContain("Plan");
-    expect(container.querySelector('[data-testid="mock-plan"]')?.textContent).toBe("Plan for PAP-302");
+    expect(container.querySelector('[data-testid="mock-plan"]')?.textContent).toContain("Plan for PAP-302");
 
     // Go back via breadcrumb and confirm the composer draft survived
     const rootCrumb = [...breadcrumb!.querySelectorAll("button")].find((b) => b.textContent === "PAP-302")!;
@@ -284,10 +311,41 @@ describe("RightTaskPanel", () => {
 
     const specBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open spec")!;
     await act(async () => specBtn.click());
-    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec");
+    const docEl = container.querySelector('[data-testid="mock-document"]');
+    expect(docEl?.textContent).toContain("Document spec");
+    expect(docEl?.getAttribute("data-isolate-url")).toBe("true");
     const breadcrumb = container.querySelector('[data-testid="right-task-breadcrumb"]')!;
     expect(breadcrumb.textContent).toContain("PAP-302");
     expect(breadcrumb.textContent).toContain("Artifacts");
     expect(breadcrumb.textContent).toContain("Architecture spec");
+  });
+
+  it("intercepts nested document links and workspace-file links inside drilled sub-views", async () => {
+    await renderPanel();
+
+    const planBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Plan")!;
+    await act(async () => planBtn.click());
+    const planEl = container.querySelector('[data-testid="mock-plan"]');
+    expect(planEl?.getAttribute("data-isolate-url")).toBe("true");
+
+    // Clicking a nested #document-spec link inside Plan pushes it onto the right-panel stack
+    const nestedLink = container.querySelector<HTMLAnchorElement>('[data-testid="mock-plan"] a[href="#document-spec"]')!;
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      nestedLink.dispatchEvent(clickEvent);
+    });
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(container.querySelector('[data-testid="mock-document"]')?.textContent).toContain("Document spec");
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("spec");
+
+    // Go back to Plan and trigger a workspace-file open via FileViewerContext
+    const backBtn = container.querySelector<HTMLButtonElement>('[aria-label^="Back to"]')!;
+    await act(async () => backBtn.click());
+    const openFileBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Open workspace file from plan",
+    )!;
+    await act(async () => openFileBtn.click());
+    expect(container.querySelector('[data-testid="mock-workspace-file"]')?.textContent).toBe("File src/retry.ts");
+    expect(container.querySelector('[data-testid="right-task-breadcrumb"]')?.textContent).toContain("retry.ts");
   });
 });

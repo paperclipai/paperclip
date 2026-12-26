@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
   type ReactNode,
 } from "react";
 import type { Issue } from "@paperclipai/shared";
@@ -28,13 +29,18 @@ import { TaskDetailSubtasksPanel } from "@/components/task-detail/TaskDetailRela
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { WorkspaceFileBrowser } from "@/components/WorkspaceFileBrowser";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { FileViewerProvider, type EmbeddedFileViewerHandler } from "@/context/FileViewerContext";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { TaskRecordPanelContext } from "@/context/TaskRecordPanelContext";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useIssueArtifactUploads } from "@/hooks/useIssueArtifactUploads";
 import { taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
+import { applyCompanyPrefix } from "@/lib/company-routes";
+import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
+import { resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "@/lib/issue-document-deep-link";
 import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDetailBreadcrumb";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -258,11 +264,111 @@ export function RightTaskPanel({
     setStack((previous) => popRightTaskStackOne(previous));
   }, []);
 
+  const companyContext = useOptionalCompany();
   const topEntry = stack[stack.length - 1]!;
   const activeOwner = activeRightTaskOwner(stack);
   const activeTaskCtx = contextsByTaskRef.get(activeOwner.taskRef) ?? null;
   const activeTaskIssue = activeTaskCtx?.issue ?? null;
   const openTaskPathId = activeTaskIssue?.identifier ?? activeTaskIssue?.id ?? activeOwner.taskRef;
+  const activeTaskCompanyPrefix = useMemo(() => {
+    if (!companyContext) return null;
+    if (activeTaskIssue?.companyId) {
+      const match = companyContext.companies.find((company) => company.id === activeTaskIssue.companyId);
+      if (match?.issuePrefix) return match.issuePrefix;
+    }
+    return companyContext.selectedCompany?.issuePrefix ?? null;
+  }, [activeTaskIssue?.companyId, companyContext]);
+
+  const subViewFileViewerHandler = useMemo<EmbeddedFileViewerHandler>(
+    () => ({
+      openFile: (ref) => {
+        pushView(activeOwner.taskRef, {
+          kind: "workspace-file",
+          label: ref.path.split("/").filter(Boolean).at(-1) ?? ref.path,
+          path: ref.path,
+          workspace: ref.workspace,
+          projectId: ref.projectId ?? null,
+          workspaceId: ref.workspaceId ?? null,
+          line: ref.line ?? null,
+          column: ref.column ?? null,
+        });
+      },
+      openBrowse: (opts) => {
+        pushView(activeOwner.taskRef, {
+          kind: "files-browser",
+          label: "Files",
+          query: opts?.q ?? null,
+          folderPath: opts?.folderPath ?? null,
+          projectId: opts?.projectId ?? null,
+          workspaceId: opts?.workspaceId ?? null,
+        });
+      },
+    }),
+    [activeOwner.taskRef, pushView],
+  );
+
+  const handleSubViewClick = useCallback(
+    (event: MouseEvent<HTMLDivElement>) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey ||
+        !activeTaskIssue
+      ) {
+        return;
+      }
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const anchor = target.closest<HTMLAnchorElement>("a[href]");
+      if (!anchor || anchor.hasAttribute("download") || (anchor.target && anchor.target !== "_self")) return;
+      const rawHref = anchor.getAttribute("href");
+      if (!rawHref) return;
+
+      const currentUrl = new URL(
+        applyCompanyPrefix(
+          createIssueDetailPath(activeTaskIssue.identifier ?? activeTaskIssue.id),
+          activeTaskCompanyPrefix,
+        ),
+        window.location.origin,
+      );
+      const issueReferences = [activeTaskIssue.id, activeTaskIssue.identifier, activeOwner.taskRef].filter(
+        (id): id is string => Boolean(id),
+      );
+      const hash = sameIssueDocumentHash(rawHref, currentUrl, issueReferences);
+      if (!hash) return;
+      const route = resolveIssueDocumentDeepLink(hash);
+      if (!route) return;
+
+      event.preventDefault();
+      const documentKey = route.kind === "continuation-summary" ? "continuation-summary" : route.documentKey;
+      const parsedTarget = parseDocumentAnnotationHash(hash);
+      const docTarget = parsedTarget?.documentKey === documentKey ? parsedTarget : null;
+      const documentIssueId =
+        docTarget?.documentIssueId && docTarget.documentIssueId !== activeTaskIssue.id
+          ? docTarget.documentIssueId
+          : undefined;
+      const docSummary = !documentIssueId
+        ? (activeTaskIssue.documentSummaries ?? []).find((candidate) => candidate.key === documentKey)
+        : undefined;
+      const label = docSummary
+        ? documentDisplayTitle(docSummary)
+        : documentKey === "plan"
+          ? "Plan"
+          : documentKey;
+      pushView(activeOwner.taskRef, {
+        kind: "issue-document",
+        documentKey,
+        label,
+        ...(docTarget?.revisionId ? { revisionId: docTarget.revisionId } : {}),
+        ...(docTarget?.revisionNumber != null ? { revisionNumber: docTarget.revisionNumber } : {}),
+        ...(documentIssueId ? { documentIssueId } : {}),
+      });
+    },
+    [activeOwner.taskRef, activeTaskCompanyPrefix, activeTaskIssue, pushView],
+  );
 
   const taskEntries = useMemo(
     () => stack.filter((entry): entry is RightTaskStackEntry & { view: Extract<RightTaskSubView, { kind: "task" }> } => entry.view.kind === "task"),
@@ -393,6 +499,7 @@ export function RightTaskPanel({
             issue={activeTaskCtx.issue}
             agentMap={activeTaskCtx.documentEditor.agentMap}
             userProfileMap={activeTaskCtx.documentEditor.userProfileMap}
+            isolateUrl
           />
         ) : (
           <TaskDocumentPanel
@@ -406,6 +513,7 @@ export function RightTaskPanel({
             currentIssueId={activeTaskCtx.issue.id}
             agentMap={activeTaskCtx.documentEditor.agentMap}
             userProfileMap={activeTaskCtx.documentEditor.userProfileMap}
+            isolateUrl
           />
         );
     } else if (view.kind === "attachment") {
@@ -695,6 +803,7 @@ export function RightTaskPanel({
           <div
             data-testid="right-task-subview"
             data-right-task-subview-kind={topEntry.view.kind}
+            onClick={handleSubViewClick}
             onScroll={handleScroll}
             className={cn(
               "h-full min-h-0",
@@ -702,29 +811,35 @@ export function RightTaskPanel({
               activeMode === "padded" && "p-4 md:p-6",
             )}
           >
-            <IssueGalleryContext.Provider value={activeTaskCtx?.openIssueGallery ?? null}>
-              <TaskPanelPeekContext.Provider value={subViewTaskPeek}>
-                <TaskRecordPanelContext.Provider
-                  value={(recordId, title) =>
-                    pushView(activeOwner.taskRef, { kind: "record", recordId, label: title?.trim() || "Record" })
-                  }
-                >
-                  <TextAttachmentContext.Provider
-                    value={(attachmentId, title) =>
-                      pushView(activeOwner.taskRef, { kind: "attachment", attachmentId, label: title || "Attachment" })
+            <FileViewerProvider
+              issueId={activeTaskIssue?.id ?? activeOwner.taskRef}
+              enabled={Boolean(activeTaskCtx?.fileTabsEnabled)}
+              embeddedHandler={subViewFileViewerHandler}
+            >
+              <IssueGalleryContext.Provider value={activeTaskCtx?.openIssueGallery ?? null}>
+                <TaskPanelPeekContext.Provider value={subViewTaskPeek}>
+                  <TaskRecordPanelContext.Provider
+                    value={(recordId, title) =>
+                      pushView(activeOwner.taskRef, { kind: "record", recordId, label: title?.trim() || "Record" })
                     }
                   >
-                    {activeMode === "prose" ? (
-                      <div data-side-panel-prose-content="true" className="mx-auto w-full max-w-4xl px-6 py-4">
-                        {subViewNode}
-                      </div>
-                    ) : (
-                      subViewNode
-                    )}
-                  </TextAttachmentContext.Provider>
-                </TaskRecordPanelContext.Provider>
-              </TaskPanelPeekContext.Provider>
-            </IssueGalleryContext.Provider>
+                    <TextAttachmentContext.Provider
+                      value={(attachmentId, title) =>
+                        pushView(activeOwner.taskRef, { kind: "attachment", attachmentId, label: title || "Attachment" })
+                      }
+                    >
+                      {activeMode === "prose" ? (
+                        <div data-side-panel-prose-content="true" className="mx-auto w-full max-w-4xl px-6 py-4">
+                          {subViewNode}
+                        </div>
+                      ) : (
+                        subViewNode
+                      )}
+                    </TextAttachmentContext.Provider>
+                  </TaskRecordPanelContext.Provider>
+                </TaskPanelPeekContext.Provider>
+              </IssueGalleryContext.Provider>
+            </FileViewerProvider>
           </div>
         ) : null}
       </div>

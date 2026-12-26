@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   resolveDottasRightTaskEnabled,
@@ -57,6 +58,9 @@ describe("useDottasRightTaskEnabled", () => {
       ),
     );
     expect(container.firstElementChild?.getAttribute("data-enabled")).toBe("true");
+    const observer = client.getQueryCache().find({ queryKey: experimentalSettingsQueryOptions.queryKey })?.observers[0];
+    expect(observer?.options.staleTime).toBe(experimentalSettingsQueryOptions.staleTime);
+    expect(observer?.options.refetchOnWindowFocus).toBe(experimentalSettingsQueryOptions.refetchOnWindowFocus);
     client.clear();
   });
 });

@@ -99,6 +99,7 @@ import {
   type Ref,
 } from "react";
 import { pickTextColorForPillBg } from "@/lib/color-contrast";
+import { applyCompanyPrefix } from "@/lib/company-routes";
 import {
   Link,
   useLocation,
@@ -7701,8 +7702,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       const rawHref = anchor.getAttribute("href");
       if (!rawHref) return;
 
+      const embeddedPrefix = loadedIssueCompany?.issuePrefix ?? companyPrefix ?? null;
       const currentUrl = isEmbeddedPanel
-        ? new URL(createIssueDetailPath(issue?.identifier ?? issueId ?? ""), window.location.origin)
+        ? new URL(
+            applyCompanyPrefix(
+              createIssueDetailPath(issue?.identifier ?? issueId ?? ""),
+              embeddedPrefix,
+            ),
+            window.location.origin,
+          )
         : new URL(`${location.pathname}${location.search}${location.hash}`, window.location.origin);
       const issueReferences = [issue?.id, issue?.identifier, issueId].filter((id): id is string => !!id);
       const hash = !isEmbeddedPanel && persistedAgentChat && anchor.hasAttribute("data-sidebar-document-link")

@@ -24,6 +24,8 @@ interface IssuePropertiesPlansTabProps {
   inline?: boolean;
   agentMap?: DocumentRevisionActorMaps["agentMap"];
   userProfileMap?: DocumentRevisionActorMaps["userProfileMap"];
+  /** Ignore the center page URL hash when rendered inside an embedded right-panel task view. */
+  isolateUrl?: boolean;
 }
 
 function hasPendingPlanConfirmation(interactions: IssueThreadInteraction[] | undefined): boolean {
@@ -49,6 +51,7 @@ export function IssuePropertiesPlansTab({
   issue,
   agentMap,
   userProfileMap,
+  isolateUrl = false,
 }: IssuePropertiesPlansTabProps) {
   const queryClient = useQueryClient();
   const { data: planDocument, isLoading: planDocumentLoading } = useIssuePlanDocument(issue.id);
@@ -208,7 +211,7 @@ export function IssuePropertiesPlansTab({
             draftDirty={false}
             draftConflicted={false}
             historicalPreview={isHistoricalPreview}
-            locationHash={location.hash}
+            locationHash={isolateUrl ? "" : location.hash}
             panelOpen={annotationPanelOpen}
             onPanelOpenChange={setAnnotationPanelOpen}
             panelPlacement="popover"

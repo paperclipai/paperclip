@@ -1,8 +1,7 @@
 import { useContext } from "react";
 import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { QueryClient, QueryClientContext, useQuery } from "@tanstack/react-query";
-import { instanceSettingsApi } from "@/api/instanceSettings";
-import { queryKeys } from "@/lib/queryKeys";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 
 /** On only when opted in via Settings -> Experimental -> Dotta's Right Task. */
 export function resolveDottasRightTaskEnabled(
@@ -28,8 +27,7 @@ export function useDottasRightTaskEnabled(): { enabled: boolean; loaded: boolean
   const contextClient = useContext(QueryClientContext);
   const query = useQuery(
     {
-      queryKey: queryKeys.instance.experimentalSettings,
-      queryFn: () => instanceSettingsApi.getExperimental(),
+      ...experimentalSettingsQueryOptions,
       enabled: contextClient != null,
     },
     contextClient ?? getDetachedClient(),
