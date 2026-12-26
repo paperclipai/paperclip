@@ -27,20 +27,30 @@ The immediate receiving routine and its upstream routines remain separate
 records. Calling a second routine does not overwrite the first routine's
 involvement. Moving a task does not erase its recorded creator run.
 
-Before sending a run-failure event through the external server error-reporting
-hook (see [External Error Reporting Hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks)),
-Paperclip supplies these provenance fields so your Sentry reporter can attach
-them as tags:
+Core does not attach Sentry tags or `creationProvenance` inside
+`captureRunFailure(event)`. Instead, Core passes a database-backed
+`ServerErrorRunLinkResolver` to your external server error reporter via
+`setRunLinkResolver(resolver)` (see
+[External Error Reporting Hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks)).
+To populate the tags required by the alert rules below, your reporter must save
+that resolver (clearing it when called with `null`), invoke it with
+`{ runId: event.runId, companyId: event.companyId, agentId: event.agentId, includeCreationProvenance: true }`,
+and map the returned `creationProvenance` object (`{ status, routineIds, shareable }`)
+onto these Sentry tags (failing closed to `unknown` when lookup is unavailable or
+returns more than five routine UUIDs):
 
-| Tag | Meaning |
+| Tag | Source (`creationProvenance`) & meaning |
 | --- | --- |
-| `automation_origin_status` | `complete` when the recorded ancestry can be checked; otherwise `unknown`. |
-| `automation_routine_ids` | Comma-separated routine UUIDs found in the ancestry, or `none` for checked work with no routine ancestor. |
-| `task_shareable` | `true` for company-readable source work, `false` for private source work, or `unknown` when it cannot be established. |
+| `automation_origin_status` | `status`: `complete` when the recorded ancestry is complete (and fits within the 5-UUID tag cap); otherwise `unknown`. |
+| `automation_routine_ids` | `routineIds`: comma-separated routine UUIDs found in the ancestry, `none` for `complete` work with an empty `routineIds` list, or `unknown` when ancestry is incomplete or exceeds five UUIDs. |
+| `task_shareable` | `shareable`: `true` when `shareable === true` (company-readable source work), `false` when `shareable === false` (private source work), or `unknown` when `shareable === null` or provenance cannot be established. |
 
-The `paperclip_creation` event context contains the bounded routine ID list for
-inspection. Use the tags for alert filters and search. Custom event context is
-not an indexed substitute for tags.
+Your reporter should also attach `event_kind=run_failure`, `company_id`,
+`task_id`, `run_id`, and `task_url`/`run_url` (derived from `PAPERCLIP_PUBLIC_URL`
+and the resolver's `companyPrefix` and `taskIdentifier`), plus the bounded
+`routineIds` list in a `paperclip_creation` event context for inspection. Use the
+tags for alert filters and search. Custom event context is not an indexed
+substitute for tags.
 
 These fields describe provenance. They do not grant permission to read a source
 task, start an agent, or perform a repair.
@@ -237,14 +247,16 @@ answers whether a delivery already has an execution receipt.
 
 ## Missing or retained history
 
-Paperclip bounds the ancestry walk to 100 tasks, 16 levels, and 32 database reads.
-The provenance lookup stops starting ancestry reads after a 750 ms budget; an
-in-flight query can finish, but the walk then stops. The reporter still waits at
-most one second for enrichment. Exhausted budgets, missing, foreign,
-cyclic, or unresolved legacy creation records produce `unknown`. Five UUIDs fit
-in the routine-ID tag; longer routine ancestry is available in bounded event
-context but is also marked `unknown` for alert filtering. Slow or unavailable
-enrichment leaves the original error event intact with unknown provenance.
+Paperclip bounds the ancestry walk inside `createServerErrorRunLinkResolver` to
+100 tasks, 16 levels, 32 database reads, and a 750 ms deadline; an in-flight
+query can finish, but the walk then stops. Your reporter should also bound its
+own enrichment wait (for example to one second) before emitting the event.
+Exhausted budgets, missing, foreign, cyclic, or unresolved legacy creation
+records produce `status: "unknown"`. Map at most five UUIDs into the
+`automation_routine_ids` tag; record longer routine ancestry in bounded
+`paperclip_creation` event context and mark `automation_origin_status` as
+`unknown` for alert filtering. Slow or unavailable enrichment should leave the
+original error event intact with `unknown` provenance tags.
 
 The **complete** filter prevents these cases from creating repair tasks. Inspect
 the source in Paperclip instead of removing that filter to make an alert fire.
