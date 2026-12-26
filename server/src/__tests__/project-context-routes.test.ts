@@ -25,6 +25,7 @@ import { errorHandler } from "../middleware/index.js";
 import { projectRoutes } from "../routes/projects.js";
 import { listConversationsForPicker } from "../services/agent-chat-read-state.js";
 import { canActorReadAssetContent, filterActorReadableAssetIds } from "../services/asset-content-access.js";
+import { companyArtifactsService } from "../services/company-artifacts.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { attachProjectContextInTransaction } from "../services/project-context.js";
 import type { StorageService } from "../storage/types.js";
@@ -910,5 +911,107 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(
       (await filterActorReadableAssetIds(db, otherMemberActor, companyId, [assetRow!])).size,
     ).toBe(0);
+  });
+
+  it("returns lean artifact picker rows without hydrating document bodies or reading stored text files", async () => {
+    const [agent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Artifact Picker Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "claude_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+      })
+      .returning();
+
+    const [task] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Lean Artifact Picker Task",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "open",
+        issueNumber: 901,
+        identifier: "CTX-901",
+      })
+      .returning();
+
+    const [doc] = await db
+      .insert(documents)
+      .values({
+        companyId,
+        title: "Lean Picker Doc",
+        format: "markdown",
+        latestBody: "HUGE UNUSED DOCUMENT BODY ".repeat(100),
+        createdByAgentId: agent.id,
+      })
+      .returning();
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: task.id,
+      documentId: doc.id,
+      key: "lean-picker-doc",
+    });
+
+    const stored = await storage.putFile({
+      companyId,
+      namespace: `assets/issues/${task.id}`,
+      originalFilename: "lean-notes.txt",
+      contentType: "text/plain",
+      body: Buffer.from("should never be read by listPicker"),
+    });
+    const [asset] = await db
+      .insert(assets)
+      .values({
+        companyId,
+        provider: stored.provider,
+        objectKey: stored.objectKey,
+        contentType: stored.contentType,
+        byteSize: stored.byteSize,
+        sha256: stored.sha256,
+        originalFilename: stored.originalFilename,
+        createdByAgentId: agent.id,
+      })
+      .returning();
+    await db.insert(issueAttachments).values({
+      companyId,
+      issueId: task.id,
+      assetId: asset.id,
+    });
+
+    let getObjectCalls = 0;
+    const spyStorage: StorageService = {
+      ...storage,
+      async getObject(cid, key) {
+        getObjectCalls += 1;
+        return storage.getObject(cid, key);
+      },
+    };
+
+    const pickerResult = await companyArtifactsService(db, spyStorage).listPicker(companyId, {
+      q: "Lean",
+      limit: 10,
+    });
+
+    expect(getObjectCalls).toBe(0);
+    expect(pickerResult.items.map((item) => item.title)).toEqual(
+      expect.arrayContaining(["Lean Picker Doc", "lean-notes.txt"]),
+    );
+    for (const item of pickerResult.items) {
+      expect(Object.keys(item).sort()).toEqual([
+        "href",
+        "id",
+        "issue",
+        "mediaKind",
+        "source",
+        "title",
+        "updatedAt",
+      ]);
+    }
   });
 });

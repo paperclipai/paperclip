@@ -44,6 +44,7 @@ vi.mock("@/api/issues", () => ({
 vi.mock("@/api/artifacts", () => ({
   artifactsApi: {
     list: vi.fn(),
+    listPicker: vi.fn(),
   },
 }));
 
@@ -95,6 +96,7 @@ beforeEach(() => {
   vi.mocked(agentChatsApi.listPicker).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(issuesApi.listCompact).mockResolvedValue([]);
   vi.mocked(artifactsApi.list).mockResolvedValue({ artifacts: [], nextCursor: null });
+  vi.mocked(artifactsApi.listPicker).mockResolvedValue({ items: [], nextCursor: null });
 });
 
 afterEach(() => vi.clearAllMocks());
@@ -105,6 +107,7 @@ function mountElement(element: React.ReactElement) {
   document.body.appendChild(container);
   const root = createRoot(container);
   return {
+    client,
     container,
     async mount() {
       await act(async () => {
@@ -442,29 +445,31 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       await chatsHarness.unmount();
     }
 
-    vi.mocked(artifactsApi.list).mockResolvedValueOnce({
-      artifacts: [
+    vi.mocked(artifactsApi.listPicker).mockResolvedValueOnce({
+      items: [
         {
           id: "document:doc-1",
           source: "document",
           title: "Page 1 Spec",
           mediaKind: "document",
           href: "/issues/PAP-1",
+          updatedAt: "2026-12-26T12:00:00Z",
           issue: { id: "issue-1", identifier: "PAP-1", title: "Task 1" },
-        } as never,
+        },
       ],
       nextCursor: "cursor-page-2",
     });
-    vi.mocked(artifactsApi.list).mockResolvedValueOnce({
-      artifacts: [
+    vi.mocked(artifactsApi.listPicker).mockResolvedValueOnce({
+      items: [
         {
           id: "document:doc-2",
           source: "document",
           title: "Page 2 Spec",
           mediaKind: "document",
           href: "/issues/PAP-2",
+          updatedAt: "2026-12-26T11:00:00Z",
           issue: { id: "issue-2", identifier: "PAP-2", title: "Task 2" },
-        } as never,
+        },
       ],
       nextCursor: null,
     });
@@ -488,11 +493,12 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
-      expect(artifactsApi.list).toHaveBeenCalledWith(
+      expect(artifactsApi.listPicker).toHaveBeenCalledWith(
         "company-1",
         expect.objectContaining({ cursor: "cursor-page-2" }),
         expect.anything(),
       );
+      expect(artifactsApi.list).not.toHaveBeenCalled();
       expect(document.body.textContent).toContain("Page 2 Spec");
     } finally {
       await artifactsHarness.unmount();
@@ -573,15 +579,16 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       hasMore: false,
     });
     vi.mocked(issuesApi.listCompact).mockResolvedValue([]);
-    vi.mocked(artifactsApi.list).mockResolvedValue({
-      artifacts: Array.from({ length: itemCount }, (_, index) => ({
+    vi.mocked(artifactsApi.listPicker).mockResolvedValue({
+      items: Array.from({ length: itemCount }, (_, index) => ({
         id: `document:doc-${index + 1}`,
-        source: "document",
+        source: "document" as const,
         title: `Artifact Doc ${String(index + 1).padStart(3, "0")}`,
-        mediaKind: "document",
+        mediaKind: "document" as const,
         href: `/issues/PAP-${index + 1}`,
+        updatedAt: new Date(Date.UTC(2026, 0, 1) + index * 60_000).toISOString(),
         issue: { id: `issue-${index + 1}`, identifier: `PAP-${index + 1}`, title: `Task ${index + 1}` },
-      })) as never,
+      })),
       nextCursor: null,
     });
 
@@ -673,6 +680,183 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       expect(retryBtn).toBeTruthy();
     } finally {
       await chatsHarness.unmount();
+    }
+  });
+
+  it("preserves chats added concurrently by another user while the picker is open", async () => {
+    const initialChatItem: ProjectContextItem = {
+      id: "ctx-chat-1",
+      companyId: "company-1",
+      projectId: "proj-1",
+      kind: "chat",
+      title: "Original chat",
+      assetId: null,
+      relativePath: null,
+      contentType: null,
+      byteSize: null,
+      contentPath: null,
+      issueId: "issue-chat-1",
+      issueIdentifier: "PAP-10",
+      issueScope: "chat",
+      artifactSource: null,
+      artifactSourceId: null,
+      mediaKind: null,
+      href: null,
+      metadata: null,
+      createdByUserId: "user-1",
+      createdByAgentId: null,
+      createdAt: new Date("2026-12-26T10:00:00Z"),
+      updatedAt: new Date("2026-12-26T10:00:00Z"),
+    };
+    const concurrentChatItem: ProjectContextItem = {
+      ...initialChatItem,
+      id: "ctx-chat-concurrent",
+      title: "Added by teammate",
+      issueId: "issue-chat-concurrent",
+      issueIdentifier: "PAP-12",
+    };
+
+    vi.mocked(projectsApi.listContextPage)
+      .mockResolvedValueOnce({ items: [initialChatItem], hasMore: false, nextOffset: null })
+      .mockResolvedValue({ items: [initialChatItem, concurrentChatItem], hasMore: false, nextOffset: null });
+    vi.mocked(agentChatsApi.listPicker).mockResolvedValue({
+      items: [
+        {
+          id: "issue-chat-1",
+          title: "Original chat",
+          scope: "chat",
+          identifier: "PAP-10",
+          updatedAt: "2026-12-26T10:00:00Z",
+        },
+        {
+          id: "issue-chat-2",
+          title: "My new chat",
+          scope: "chat",
+          identifier: "PAP-11",
+          updatedAt: "2026-12-26T11:00:00Z",
+        },
+      ],
+      hasMore: false,
+    });
+
+    const harness = mountElement(<ProjectContextSection project={projectFixture} />);
+    try {
+      await harness.mount();
+
+      // Open chats picker -> snapshot records only issue-chat-1
+      const addBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add project context"]')!;
+      await act(async () => {
+        addBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        addBtn.click();
+      });
+      const addChatsItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes("Add chats"),
+      ) as HTMLElement;
+      await act(async () => {
+        addChatsItem.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      // Simulate a live update refresh while the picker is open adding concurrentChatItem
+      await act(async () => {
+        await harness.client.invalidateQueries();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      // Select My new chat and confirm -> must add issue-chat-2 and MUST NOT delete ctx-chat-concurrent
+      const newBox = await vi.waitFor(() => {
+        const el = document.querySelector<HTMLButtonElement>('button[role="checkbox"][aria-label="My new chat"]');
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      await act(async () => newBox.click());
+      const confirmBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.startsWith("Add ("),
+      )!;
+      await act(async () => {
+        confirmBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      expect(projectsApi.addContextLinks).toHaveBeenCalledWith(
+        "proj-1",
+        { chatIssueIds: ["issue-chat-2"] },
+        "company-1",
+      );
+      expect(projectsApi.removeContextItem).not.toHaveBeenCalled();
+    } finally {
+      await harness.unmount();
+    }
+  });
+
+  it("surfaces pagination failures inline while preserving loaded rows in artifacts picker and project context", async () => {
+    vi.mocked(artifactsApi.listPicker)
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: "document:doc-1",
+            source: "document",
+            title: "Loaded Artifact Page 1",
+            mediaKind: "document",
+            href: "/issues/PAP-1",
+            updatedAt: "2026-12-26T12:00:00Z",
+            issue: { id: "issue-1", identifier: "PAP-1", title: "Task 1" },
+          },
+        ],
+        nextCursor: "cursor-2",
+      })
+      .mockRejectedValueOnce(new Error("Artifact page 2 failed"));
+
+    const artifactsHarness = mountElement(
+      <ProjectArtifactsPickerDialog
+        open
+        onOpenChange={() => {}}
+        companyId="company-1"
+        initialSelected={[]}
+        onConfirm={() => {}}
+      />,
+    );
+    try {
+      await artifactsHarness.mount();
+      expect(document.body.textContent).toContain("Loaded Artifact Page 1");
+      const showMoreBtn = [...document.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("Show more"),
+      )!;
+      await act(async () => {
+        showMoreBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("Artifact page 2 failed");
+      });
+      expect(document.body.textContent).toContain("Loaded Artifact Page 1");
+    } finally {
+      await artifactsHarness.unmount();
+    }
+
+    vi.mocked(projectsApi.listContextPage)
+      .mockResolvedValueOnce({
+        items: [makeFileContextItem("ctx-1", "page1.md", "page1.md", "asset-1")],
+        hasMore: true,
+        nextOffset: 50,
+      })
+      .mockRejectedValueOnce(new Error("Context page 2 failed"));
+
+    const contextHarness = mountElement(<ProjectContextSection project={projectFixture} />);
+    try {
+      await contextHarness.mount();
+      expect(document.body.textContent).toContain("page1.md");
+      const showMoreBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Show more")!;
+      await act(async () => {
+        showMoreBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("Context page 2 failed");
+      });
+      expect(document.body.textContent).toContain("page1.md");
+    } finally {
+      await contextHarness.unmount();
     }
   });
 });

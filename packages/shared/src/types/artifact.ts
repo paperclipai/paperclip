@@ -55,3 +55,18 @@ export interface CompanyArtifactsResponse {
   selectedGroup?: CompanyArtifactGroup | null;
   nextCursor: string | null;
 }
+
+export interface CompanyArtifactPickerItem {
+  id: string;
+  source: CompanyArtifactSource;
+  mediaKind: CompanyArtifactMediaKind;
+  title: string;
+  issue: CompanyArtifactIssueSummary;
+  updatedAt: string;
+  href: string;
+}
+
+export interface CompanyArtifactsPickerResponse {
+  items: CompanyArtifactPickerItem[];
+  nextCursor: string | null;
+}

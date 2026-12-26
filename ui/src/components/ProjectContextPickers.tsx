@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
 import type {
-  CompanyArtifact,
+  CompanyArtifactPickerItem,
   CompactIssue,
   ProjectContextArtifactLinkInput,
   ProjectRepository,
@@ -71,12 +71,16 @@ export interface SelectedArtifactContext extends ProjectContextArtifactLinkInput
   title: string;
 }
 
-export function extractArtifactSourceId(artifact: CompanyArtifact): string {
+export function extractArtifactSourceId(
+  artifact: Pick<CompanyArtifactPickerItem, "id" | "source">,
+): string {
   const prefix = `${artifact.source}:`;
   return artifact.id.startsWith(prefix) ? artifact.id.slice(prefix.length) : artifact.id;
 }
 
-export function toSelectedArtifactContext(artifact: CompanyArtifact): SelectedArtifactContext {
+export function toSelectedArtifactContext(
+  artifact: Pick<CompanyArtifactPickerItem, "id" | "source" | "title" | "mediaKind" | "href" | "issue">,
+): SelectedArtifactContext {
   const sourceId = extractArtifactSourceId(artifact);
   return {
     key: `${artifact.source}:${sourceId}`,
@@ -596,9 +600,11 @@ export function ProjectChatsPickerDialog({
                     <QueryErrorState
                       size="inline"
                       error={chatsSourceError}
-                      action="load chats"
+                      action={chatsQuery.isFetchNextPageError ? "load more chats" : "load chats"}
                       onRetry={() => {
-                        void chatsQuery.refetch();
+                        void (chatsQuery.isFetchNextPageError
+                          ? chatsQuery.fetchNextPage()
+                          : chatsQuery.refetch());
                       }}
                       retrying={chatsQuery.isFetching}
                     />
@@ -609,9 +615,11 @@ export function ProjectChatsPickerDialog({
                     <QueryErrorState
                       size="inline"
                       error={issuesSourceError}
-                      action="load tasks"
+                      action={issuesQuery.isFetchNextPageError ? "load more tasks" : "load tasks"}
                       onRetry={() => {
-                        void issuesQuery.refetch();
+                        void (issuesQuery.isFetchNextPageError
+                          ? issuesQuery.fetchNextPage()
+                          : issuesQuery.refetch());
                       }}
                       retrying={issuesQuery.isFetching}
                     />
@@ -710,7 +718,7 @@ export function ProjectArtifactsPickerDialog({
   const artifactsQuery = useInfiniteQuery({
     queryKey: [queryKeys.projects.all(companyId), "context-picker-artifacts", debouncedQuery],
     queryFn: ({ pageParam, signal }) =>
-      artifactsApi.list(
+      artifactsApi.listPicker(
         companyId,
         { q: debouncedQuery || undefined, limit: PICKER_PAGE_SIZE, cursor: pageParam },
         { signal },
@@ -725,10 +733,10 @@ export function ProjectArtifactsPickerDialog({
   const loadedArtifacts = useMemo(() => {
     const byId = new Map<
       string,
-      { artifact: CompanyArtifact; mapped: SelectedArtifactContext; searchText: string }
+      { artifact: CompanyArtifactPickerItem; mapped: SelectedArtifactContext; searchText: string }
     >();
     for (const page of artifactsQuery.data?.pages ?? []) {
-      for (const artifact of page.artifacts) {
+      for (const artifact of page.items) {
         if (!byId.has(artifact.id)) {
           byId.set(artifact.id, {
             artifact,
@@ -750,6 +758,7 @@ export function ProjectArtifactsPickerDialog({
   const hasData = artifactsQuery.data !== undefined;
   const loading = !hasData && artifactsQuery.isPending;
   const error = !hasData && artifactsQuery.error ? artifactsQuery.error : null;
+  const refreshOrPageError = hasData && artifactsQuery.error ? artifactsQuery.error : null;
 
   const toggle = (mapped: SelectedArtifactContext) => {
     setSelectedMap((prev) => {
@@ -817,12 +826,31 @@ export function ProjectArtifactsPickerDialog({
                   retrying={artifactsQuery.isFetching}
                 />
               </div>
-            ) : filtered.length === 0 && !artifactsQuery.hasNextPage ? (
+            ) : filtered.length === 0 && !artifactsQuery.hasNextPage && !refreshOrPageError ? (
               <p className="px-4 py-8 text-center text-sm text-muted-foreground">
                 No matching artifacts.
               </p>
             ) : (
               <div className="divide-y divide-border/60">
+                {refreshOrPageError && (
+                  <div className="p-3">
+                    <QueryErrorState
+                      size="inline"
+                      error={refreshOrPageError}
+                      action={
+                        artifactsQuery.isFetchNextPageError
+                          ? "load more artifacts"
+                          : "load artifacts"
+                      }
+                      onRetry={() => {
+                        void (artifactsQuery.isFetchNextPageError
+                          ? artifactsQuery.fetchNextPage()
+                          : artifactsQuery.refetch());
+                      }}
+                      retrying={artifactsQuery.isFetching}
+                    />
+                  </div>
+                )}
                 {filtered.length === 0 && artifactsQuery.hasNextPage && (
                   <p className="px-4 py-6 text-center text-sm text-muted-foreground">
                     No matching artifacts in the loaded range.

@@ -727,6 +727,8 @@ export type {
   CompanyArtifactMediaKind,
   CompanyArtifactProjectSummary,
   CompanyArtifactSource,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
 } from "./artifact.js";
 

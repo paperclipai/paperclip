@@ -86,6 +86,14 @@ export function ProjectContextSection({
   const [menuOpen, setMenuOpen] = useState(false);
   const [chatsDialogOpen, setChatsDialogOpen] = useState(false);
   const [artifactsDialogOpen, setArtifactsDialogOpen] = useState(false);
+  const [chatsPickerSnapshot, setChatsPickerSnapshot] = useState<{
+    initial: SelectedChatContext[];
+    itemIdByIssueId: Map<string, string>;
+  } | null>(null);
+  const [artifactsPickerSnapshot, setArtifactsPickerSnapshot] = useState<{
+    initial: SelectedArtifactContext[];
+    itemIdByKey: Map<string, string>;
+  } | null>(null);
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -143,6 +151,7 @@ export function ProjectContextSection({
   const hasLoadedContext = contextQuery.data !== undefined;
   const contextLoading = !hasLoadedContext && contextQuery.isPending;
   const contextError = !hasLoadedContext && contextQuery.error ? contextQuery.error : null;
+  const contextRefreshOrPageError = hasLoadedContext && contextQuery.error ? contextQuery.error : null;
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: queryKeys.projects.context(project.id) });
@@ -320,6 +329,13 @@ export function ProjectContextSection({
                 <DropdownMenuItem
                   onSelect={() => {
                     setMenuOpen(false);
+                    const itemIdByIssueId = new Map<string, string>();
+                    for (const item of items) {
+                      if (item.kind === "chat" && item.issueId) {
+                        itemIdByIssueId.set(item.issueId, item.id);
+                      }
+                    }
+                    setChatsPickerSnapshot({ initial: initialChats, itemIdByIssueId });
                     setChatsDialogOpen(true);
                   }}
                 >
@@ -347,6 +363,13 @@ export function ProjectContextSection({
                 <DropdownMenuItem
                   onSelect={() => {
                     setMenuOpen(false);
+                    const itemIdByKey = new Map<string, string>();
+                    for (const item of items) {
+                      if (item.kind === "artifact" && item.artifactSource && item.artifactSourceId) {
+                        itemIdByKey.set(`${item.artifactSource}:${item.artifactSourceId}`, item.id);
+                      }
+                    }
+                    setArtifactsPickerSnapshot({ initial: initialArtifacts, itemIdByKey });
                     setArtifactsDialogOpen(true);
                   }}
                 >
@@ -375,12 +398,31 @@ export function ProjectContextSection({
                 retrying={contextQuery.isFetching}
               />
             </div>
-          ) : displayRows.length === 0 && !contextQuery.hasNextPage ? (
+          ) : displayRows.length === 0 && !contextQuery.hasNextPage && !contextRefreshOrPageError ? (
             <p className="px-3.5 py-3 text-xs text-muted-foreground">
               No files, chats, or artifacts attached yet.
             </p>
           ) : (
             <div className="divide-y divide-border/70">
+              {contextRefreshOrPageError && (
+                <div className="p-3.5">
+                  <QueryErrorState
+                    size="inline"
+                    error={contextRefreshOrPageError}
+                    action={
+                      contextQuery.isFetchNextPageError
+                        ? "load more project context"
+                        : "load project context"
+                    }
+                    onRetry={() => {
+                      void (contextQuery.isFetchNextPageError
+                        ? contextQuery.fetchNextPage()
+                        : contextQuery.refetch());
+                    }}
+                    retrying={contextQuery.isFetching}
+                  />
+                </div>
+              )}
               {displayRows.length === 0 && contextQuery.hasNextPage && (
                 <p className="px-3.5 py-3 text-xs text-muted-foreground">
                   No visible context items in the loaded range.
@@ -599,16 +641,29 @@ export function ProjectContextSection({
       {chatsDialogOpen && (
         <ProjectChatsPickerDialog
           open={chatsDialogOpen}
-          onOpenChange={setChatsDialogOpen}
+          onOpenChange={(open) => {
+            setChatsDialogOpen(open);
+            if (!open) setChatsPickerSnapshot(null);
+          }}
           companyId={project.companyId}
-          initialSelected={initialChats}
+          initialSelected={chatsPickerSnapshot?.initial ?? initialChats}
           onConfirm={(selected) => {
-            const existingIds = new Set(initialChats.map((c) => c.id));
+            const baselineItemIdByIssueId =
+              chatsPickerSnapshot?.itemIdByIssueId ??
+              new Map(
+                items
+                  .filter((item) => item.kind === "chat" && item.issueId)
+                  .map((item) => [item.issueId!, item.id] as const),
+              );
+            const currentIssueIds = new Set(initialChats.map((c) => c.id));
+            const currentItemIds = new Set(items.map((item) => item.id));
             const selectedIds = new Set(selected.map((c) => c.id));
-            const newIds = selected.map((c) => c.id).filter((id) => !existingIds.has(id));
-            const removedItemIds = items
-              .filter((item) => item.kind === "chat" && item.issueId && !selectedIds.has(item.issueId))
-              .map((item) => item.id);
+            const newIds = selected
+              .map((c) => c.id)
+              .filter((id) => !baselineItemIdByIssueId.has(id) && !currentIssueIds.has(id));
+            const removedItemIds = [...baselineItemIdByIssueId.entries()]
+              .filter(([issueId, itemId]) => !selectedIds.has(issueId) && currentItemIds.has(itemId))
+              .map(([, itemId]) => itemId);
             if (newIds.length > 0 || removedItemIds.length > 0) {
               syncLinksMutation.mutate({
                 add: newIds.length > 0 ? { chatIssueIds: newIds } : null,
@@ -622,24 +677,37 @@ export function ProjectContextSection({
       {artifactsDialogOpen && (
         <ProjectArtifactsPickerDialog
           open={artifactsDialogOpen}
-          onOpenChange={setArtifactsDialogOpen}
+          onOpenChange={(open) => {
+            setArtifactsDialogOpen(open);
+            if (!open) setArtifactsPickerSnapshot(null);
+          }}
           companyId={project.companyId}
-          initialSelected={initialArtifacts}
+          initialSelected={artifactsPickerSnapshot?.initial ?? initialArtifacts}
           onConfirm={(selected) => {
-            const existingKeys = new Set(initialArtifacts.map((a) => a.key));
+            const baselineItemIdByKey =
+              artifactsPickerSnapshot?.itemIdByKey ??
+              new Map(
+                items
+                  .filter(
+                    (item) =>
+                      item.kind === "artifact" &&
+                      item.artifactSource &&
+                      item.artifactSourceId,
+                  )
+                  .map(
+                    (item) =>
+                      [`${item.artifactSource}:${item.artifactSourceId}`, item.id] as const,
+                  ),
+              );
+            const currentKeys = new Set(initialArtifacts.map((a) => a.key));
+            const currentItemIds = new Set(items.map((item) => item.id));
             const selectedKeys = new Set(selected.map((a) => a.key));
             const added = selected
-              .filter((a) => !existingKeys.has(a.key))
+              .filter((a) => !baselineItemIdByKey.has(a.key) && !currentKeys.has(a.key))
               .map(({ key: _key, ...rest }) => rest);
-            const removedItemIds = items
-              .filter(
-                (item) =>
-                  item.kind === "artifact" &&
-                  item.artifactSource &&
-                  item.artifactSourceId &&
-                  !selectedKeys.has(`${item.artifactSource}:${item.artifactSourceId}`),
-              )
-              .map((item) => item.id);
+            const removedItemIds = [...baselineItemIdByKey.entries()]
+              .filter(([key, itemId]) => !selectedKeys.has(key) && currentItemIds.has(itemId))
+              .map(([, itemId]) => itemId);
             if (added.length > 0 || removedItemIds.length > 0) {
               syncLinksMutation.mutate({
                 add: added.length > 0 ? { artifacts: added } : null,

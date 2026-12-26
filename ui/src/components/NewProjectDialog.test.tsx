@@ -33,7 +33,7 @@ vi.mock("@/api/issues", () => ({
   issuesApi: { listCompact: vi.fn() },
 }));
 vi.mock("@/api/artifacts", () => ({
-  artifactsApi: { list: vi.fn() },
+  artifactsApi: { list: vi.fn(), listPicker: vi.fn() },
 }));
 vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFlow: () => null }));
 
@@ -46,6 +46,7 @@ beforeEach(() => {
   vi.mocked(agentChatsApi.listPicker).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(issuesApi.listCompact).mockResolvedValue([]);
   vi.mocked(artifactsApi.list).mockResolvedValue({ artifacts: [], nextCursor: null });
+  vi.mocked(artifactsApi.listPicker).mockResolvedValue({ items: [], nextCursor: null });
 });
 
 afterEach(() => vi.clearAllMocks());
