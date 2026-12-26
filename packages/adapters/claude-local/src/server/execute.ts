@@ -83,6 +83,7 @@ import {
   isClaudeRefusalResult,
   isClaudeTransientUpstreamError,
   isClaudeUnknownSessionError,
+  isClaudeUnknownSessionErrorFromStreams,
   isClaudePoisonedPreviousMessageIdError,
   isClaudeContextWindowExhaustedError,
   claudeStreamHasToolUse,
@@ -144,13 +145,23 @@ interface ClaudeRuntimeConfig {
   extraArgs: string[];
 }
 
-export function claudeSessionCwdMatchesExecutionTarget(input: {
+async function canonicalizeSessionCwd(cwd: string): Promise<string> {
+  const resolved = path.resolve(cwd);
+  return fs.realpath(resolved).catch(() => resolved);
+}
+
+export async function claudeSessionCwdMatchesExecutionTarget(input: {
   runtimeSessionCwd: string;
   effectiveExecutionCwd: string;
   executionTargetIsRemote: boolean;
-}): boolean {
+}): Promise<boolean> {
   if (input.executionTargetIsRemote || input.runtimeSessionCwd.length === 0) return true;
-  return path.resolve(input.runtimeSessionCwd) === path.resolve(input.effectiveExecutionCwd);
+  if (path.resolve(input.runtimeSessionCwd) === path.resolve(input.effectiveExecutionCwd)) return true;
+  const [sessionCwd, executionCwd] = await Promise.all([
+    canonicalizeSessionCwd(input.runtimeSessionCwd),
+    canonicalizeSessionCwd(input.effectiveExecutionCwd),
+  ]);
+  return sessionCwd === executionCwd;
 }
 
 function buildLoginResult(input: {
@@ -829,7 +840,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ? runtimeMcpServers.length === 0
         : runtimeMcpServerIdentity === runtimeMcpIdentity;
     const isValidUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(runtimeSessionId);
-    const hasMatchingSessionCwd = claudeSessionCwdMatchesExecutionTarget({
+    const hasMatchingSessionCwd = await claudeSessionCwdMatchesExecutionTarget({
       runtimeSessionCwd,
       effectiveExecutionCwd,
       executionTargetIsRemote,
@@ -1490,6 +1501,20 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
 
     const initial = await runAttempt(sessionId ?? null);
+    if (
+      sessionId &&
+      !initial.proc.timedOut &&
+      (initial.proc.exitCode ?? 0) === 0 &&
+      !(initial.parsed && initial.parsed["is_error"] === true) &&
+      isClaudeUnknownSessionErrorFromStreams({ parsed: null, stderr: initial.proc.stderr ?? "" })
+    ) {
+      await onLog(
+        "stdout",
+        `[paperclip] Claude CLI could not resume session "${sessionId}" for the current cwd; ` +
+          `initial call silently fell back to a fresh conversation. Persisted session state will ` +
+          `refresh to the new session id.\n`,
+      );
+    }
     const sessionErrorKind =
       sessionId &&
       !initial.proc.timedOut &&
