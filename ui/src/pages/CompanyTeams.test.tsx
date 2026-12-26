@@ -546,11 +546,10 @@ describe("Live Teams UI integration", () => {
   it("uses the same left-aligned max-w-6xl container as Members on both list and detail routes", async () => {
     root = createRoot(container);
 
-    // 1. Teams list route (/company/settings/teams)
     await act(async () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/PAP/company/settings/teams"]}>
+          <MemoryRouter key="list" initialEntries={["/PAP/company/settings/teams"]}>
             <Routes>
               <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
               <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
@@ -561,6 +560,7 @@ describe("Live Teams UI integration", () => {
     });
     await flushUi();
 
+    expect(container.querySelector("h1")?.textContent).toBe("Teams");
     const listContainer = container.firstElementChild as HTMLElement | null;
     expect(listContainer).not.toBeNull();
     expect(listContainer!.classList.contains("max-w-6xl")).toBe(true);
@@ -568,11 +568,10 @@ describe("Live Teams UI integration", () => {
     expect(listContainer!.classList.contains("max-w-3xl")).toBe(false);
     expect(listContainer!.classList.contains("mx-auto")).toBe(false);
 
-    // 2. Team detail route (/company/settings/teams/:teamId)
     await act(async () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter initialEntries={["/PAP/company/settings/teams/team-sales"]}>
+          <MemoryRouter key="detail" initialEntries={["/PAP/company/settings/teams/team-sales"]}>
             <Routes>
               <Route path="/PAP/company/settings/teams" element={<CompanyTeams />} />
               <Route path="/PAP/company/settings/teams/:teamId" element={<CompanyTeams />} />
@@ -582,6 +581,9 @@ describe("Live Teams UI integration", () => {
       );
     });
     await flushUi();
+
+    const detailHeading = container.querySelector("h1");
+    expect(detailHeading?.textContent).toBe("Sales");
 
     const detailWrapper = container.firstElementChild as HTMLElement | null;
     expect(detailWrapper).not.toBeNull();
@@ -590,8 +592,9 @@ describe("Live Teams UI integration", () => {
     expect(detailWrapper!.classList.contains("max-w-3xl")).toBe(false);
     expect(detailWrapper!.classList.contains("mx-auto")).toBe(false);
 
-    const detailPanel = detailWrapper!.querySelector("h1")?.closest("div.flex.w-full") as HTMLElement | null;
+    const detailPanel = detailHeading?.closest("div.flex.w-full") as HTMLElement | null;
     expect(detailPanel).not.toBeNull();
+    expect(detailPanel).not.toBe(detailWrapper);
     expect(detailPanel!.classList.contains("max-w-6xl")).toBe(true);
     expect(detailPanel!.classList.contains("min-w-0")).toBe(true);
     expect(detailPanel!.classList.contains("max-w-3xl")).toBe(false);
