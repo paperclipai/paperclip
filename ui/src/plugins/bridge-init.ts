@@ -471,7 +471,10 @@ function PluginSdkIssuesList({
     liveIssueIds,
     projectId: resolvedProjectId ?? undefined,
     collectionKey: viewStateKey,
+    viewStateKey,
     initialSearch,
+    searchFilters: issueFilters,
+    searchWithinLoadedIssues,
     newTaskLabel: createIssueLabel ? `New ${createIssueLabel}` : undefined,
     onUpdateIssue: (id: string, data: Record<string, unknown>) => updateIssue.mutate({ id, data }),
   } satisfies HostTaskCollectionProps);

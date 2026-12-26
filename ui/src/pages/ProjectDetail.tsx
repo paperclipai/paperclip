@@ -271,6 +271,7 @@ function ProjectIssuesList({
       />
     );
   }
+  const searchFilters = useMemo(() => ({ projectId }), [projectId]);
   return (
     <TaskCollection
       companyId={companyId}
@@ -281,8 +282,11 @@ function ProjectIssuesList({
       liveIssueIds={liveIssueIds}
       projectId={projectId}
       collectionKey="project-issues"
+      viewStateKey="paperclip:project-issues-view"
       ariaLabel={projectName ? `${projectName} tasks` : "Project tasks"}
       issueLinkState={issueLinkState}
+      searchFilters={searchFilters}
+      searchWithinLoadedIssues={false}
       enableAgentCreatedVisibilityFilter
       emptyMessage="No tasks in this project"
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
@@ -334,6 +338,7 @@ function ProjectPluginOperationsList({
       />
     );
   }
+  const searchFilters = useMemo(() => ({ projectId, originKindPrefix }), [projectId, originKindPrefix]);
   return (
     <TaskCollection
       companyId={companyId}
@@ -346,6 +351,8 @@ function ProjectPluginOperationsList({
       collectionKey={`project-plugin-operations:${pluginKey}`}
       ariaLabel={projectName ? `${projectName} plugin operations` : "Plugin operations"}
       issueLinkState={issueLinkState}
+      searchFilters={searchFilters}
+      searchWithinLoadedIssues={false}
       emptyMessage="No plugin operation tasks yet."
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />

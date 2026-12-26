@@ -1,15 +1,23 @@
-import { useMemo, useRef, useState, type ComponentProps } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ListChecks, SearchX } from "lucide-react";
 import type { Issue } from "@paperclipai/shared";
-import { accessApi } from "@/api/access";
+import { issuesApi } from "@/api/issues";
 import { companyLabelsQuery } from "@/lib/company-labels-query";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { formatUserLabel } from "@/lib/assignees";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  saveTaskCollectionPreferences,
+  taskCollectionPreferencesStorageKey,
+  TASK_COLLECTION_PREFERENCES_VERSION,
+} from "@/lib/task-collection-preferences";
 import { useDialogActions } from "@/context/DialogContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
+import { useIssueHierarchyContext } from "@/hooks/useIssueHierarchyContext";
 import { useIssueRowDetails } from "@/hooks/useIssueRowDetails";
+import { useShowAgentCreatedTasks } from "@/hooks/useShowAgentCreatedTasks";
 import { useTaskArchiveAction } from "@/hooks/useTaskArchiveAction";
 import { useTaskListCollection } from "@/hooks/useTaskListCollection";
 import { EmptyState } from "./EmptyState";
@@ -21,17 +29,97 @@ import { TruncatedTextMarqueeProvider } from "./TruncatedText";
 import { Button } from "./ui/button";
 import { FlyoutAppearanceProvider } from "./ui/flyout";
 import type { AvatarAgent } from "./AgentAvatar";
+import type { IssueFilterState } from "@/lib/issue-filters";
 import type { TaskListColumnId } from "@/lib/task-list";
 
 type TaskCollectionAgent = AvatarAgent & { id: string; name: string };
 type TaskCollectionProject = { id: string; name: string };
 type TaskLayout = "list" | "board";
 
-function loadTaskLayout(key: string | null): TaskLayout {
+const SERVER_SEARCH_DEBOUNCE_MS = 250;
+const HIERARCHY_ROW_BUDGET = 100;
+
+function loadTaskLayout(
+  key: string | null,
+  companyId: string | null,
+  legacyViewStateKey?: string,
+): TaskLayout {
   try {
-    if (key && localStorage.getItem(key) === "board") return "board";
+    if (key) {
+      const stored = localStorage.getItem(key);
+      if (stored === "board" || stored === "list") return stored;
+    }
+    if (legacyViewStateKey) {
+      const envelopeKey = taskCollectionPreferencesStorageKey({
+        companyId: companyId ?? "__unscoped__",
+        collectionKey: legacyViewStateKey,
+      });
+      const current = localStorage.getItem(envelopeKey);
+      if (current) {
+        const parsed = JSON.parse(current) as { version?: number; viewState?: { viewMode?: string } };
+        if (parsed.version === TASK_COLLECTION_PREFERENCES_VERSION && parsed.viewState?.viewMode === "board") {
+          return "board";
+        }
+      }
+      const legacy = localStorage.getItem(
+        companyId ? `${legacyViewStateKey}:${companyId}` : legacyViewStateKey,
+      );
+      if (legacy) {
+        const parsed = JSON.parse(legacy) as { viewMode?: string };
+        if (parsed.viewMode === "board") return "board";
+      }
+    }
   } catch {}
   return "list";
+}
+
+function persistShowAgentCreatedTasks(
+  companyId: string | null,
+  preferenceKey: string,
+  showAgentCreatedTasks: boolean,
+): void {
+  const scopedCompanyId = companyId ?? "__unscoped__";
+  const legacyViewStorageKey = companyId ? `${preferenceKey}:${companyId}` : preferenceKey;
+  let existingViewState: Record<string, unknown> = {};
+  let existingColumns: string[] = [];
+  try {
+    const raw = localStorage.getItem(
+      taskCollectionPreferencesStorageKey({ companyId: scopedCompanyId, collectionKey: preferenceKey }),
+    );
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        version?: number;
+        viewState?: Record<string, unknown>;
+        columns?: string[];
+      };
+      if (parsed.version === TASK_COLLECTION_PREFERENCES_VERSION) {
+        if (parsed.viewState && typeof parsed.viewState === "object") {
+          existingViewState = parsed.viewState;
+        }
+        if (Array.isArray(parsed.columns)) {
+          existingColumns = parsed.columns;
+        }
+      }
+    } else {
+      const legacyRaw = localStorage.getItem(legacyViewStorageKey);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") existingViewState = parsed;
+      }
+    }
+  } catch {}
+
+  saveTaskCollectionPreferences(
+    {
+      companyId: scopedCompanyId,
+      collectionKey: preferenceKey,
+      legacyViewStorageKey,
+    },
+    {
+      viewState: { ...existingViewState, showAgentCreatedTasks },
+      columns: existingColumns,
+    },
+  );
 }
 
 export function buildTaskListItems({
@@ -81,10 +169,16 @@ export interface TaskCollectionProps {
   projectId?: string;
   /** Stable key for persisting layout and column preferences per surface. */
   collectionKey: string;
+  /** Optional shared preference key used to synchronize showAgentCreatedTasks and legacy board layout state. */
+  viewStateKey?: string;
   ariaLabel?: string;
   issueLinkState?: unknown;
   initialSearch?: string;
   onSearchChange?: (query: string) => void;
+  /** Optional server-side search filter payload passed to issuesApi.listCompact when searchWithinLoadedIssues is false. */
+  searchFilters?: Record<string, unknown>;
+  /** When false and searchFilters is provided, search queries execute server-side via issuesApi.listCompact. */
+  searchWithinLoadedIssues?: boolean;
   initialColumns?: readonly TaskListColumnId[];
   enableAgentCreatedVisibilityFilter?: boolean;
   enableRoutineTasksFilter?: boolean;
@@ -118,10 +212,13 @@ export function TaskCollection({
   liveIssueIds,
   projectId,
   collectionKey,
+  viewStateKey,
   ariaLabel = "Tasks",
   issueLinkState,
   initialSearch = "",
   onSearchChange,
+  searchFilters,
+  searchWithinLoadedIssues = true,
   initialColumns,
   enableAgentCreatedVisibilityFilter = false,
   enableRoutineTasksFilter = true,
@@ -139,17 +236,19 @@ export function TaskCollection({
   const { userId } = useCoordinatorWorkspaceEnabled();
   const { openNewIssue } = useDialogActions();
   const listRef = useRef<HTMLElement>(null);
+  const preferenceKey = viewStateKey ?? collectionKey;
+  const persistedShowAgentCreatedTasks = useShowAgentCreatedTasks(companyId, preferenceKey);
 
   const layoutKey = companyId
     ? JSON.stringify(["paperclip:task-collection-layout:v1", collectionKey, companyId, userId ?? "anon"])
     : null;
   const [layoutPreference, setLayoutPreference] = useState(() => ({
     key: layoutKey,
-    layout: loadTaskLayout(layoutKey),
+    layout: loadTaskLayout(layoutKey, companyId, viewStateKey),
   }));
   const layout = layoutPreference.key === layoutKey
     ? layoutPreference.layout
-    : loadTaskLayout(layoutKey);
+    : loadTaskLayout(layoutKey, companyId, viewStateKey);
   const setLayout = (nextLayout: TaskLayout) => {
     setLayoutPreference({ key: layoutKey, layout: nextLayout });
     try {
@@ -157,25 +256,61 @@ export function TaskCollection({
     } catch {}
   };
 
-  const directory = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(companyId ?? "__no-company__"),
-    queryFn: () => accessApi.listUserDirectory(companyId!),
-    enabled: !!companyId,
+  const [queryState, setQueryState] = useState(initialSearch);
+  const [debouncedQuery, setDebouncedQuery] = useState(initialSearch);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(queryState);
+    }, SERVER_SEARCH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [queryState]);
+
+  const normalizedServerSearch = debouncedQuery.trim().toLowerCase();
+  const serverSearchEnabled = Boolean(
+    companyId
+    && searchFilters
+    && searchWithinLoadedIssues === false
+    && normalizedServerSearch.length > 0,
+  );
+
+  const serverSearchQuery = useQuery<Issue[]>({
+    queryKey: [
+      ...queryKeys.issues.list(companyId ?? "__no-company__"),
+      "task-collection-search",
+      collectionKey,
+      searchFilters,
+      normalizedServerSearch,
+    ],
+    queryFn: ({ signal }) =>
+      issuesApi.listCompact(
+        companyId!,
+        {
+          ...searchFilters,
+          q: normalizedServerSearch,
+          limit: 500,
+        },
+        { signal },
+      ) as Promise<Issue[]>,
+    enabled: serverSearchEnabled,
+    staleTime: 15_000,
   });
+
+  const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const labels = useQuery({
     ...companyLabelsQuery(companyId ?? "__no-company__"),
     enabled: !!companyId,
   });
 
+  const effectiveIssues = serverSearchEnabled && serverSearchQuery.data ? serverSearchQuery.data : issues;
   const items = useMemo(
     () =>
       buildTaskListItems({
-        issues,
+        issues: effectiveIssues,
         agents,
         projects,
         directoryUsers: directory.data?.users,
       }),
-    [issues, agents, projects, directory.data?.users],
+    [effectiveIssues, agents, projects, directory.data?.users],
   );
 
   const viewStorageKey = `paperclip:task-collection-view:v1:${collectionKey}:${userId ?? "local-board"}`;
@@ -184,24 +319,108 @@ export function TaskCollection({
     companyId,
     userId,
     viewStorageKey,
-    initialQuery: initialSearch,
-    onQueryChange: onSearchChange,
+    query: queryState,
+    onQueryChange: (next) => {
+      setQueryState(next);
+      onSearchChange?.(next);
+    },
     view: "all",
     layout,
     onLayoutChange: setLayout,
-    searchMode: "local",
+    initialFilters: enableAgentCreatedVisibilityFilter
+      ? { showAgentCreatedTasks: persistedShowAgentCreatedTasks }
+      : undefined,
+    searchMode: serverSearchEnabled ? "server" : "local",
     liveIssueIds,
     enableAgentCreatedVisibilityFilter,
   });
+
+  useEffect(() => {
+    if (!enableAgentCreatedVisibilityFilter) return;
+    if (collection.filters.showAgentCreatedTasks !== persistedShowAgentCreatedTasks) {
+      collection.updateFilters({ showAgentCreatedTasks: persistedShowAgentCreatedTasks });
+    }
+  }, [
+    enableAgentCreatedVisibilityFilter,
+    persistedShowAgentCreatedTasks,
+    collection.filters.showAgentCreatedTasks,
+  ]);
+
+  const handleUpdateFilters = (patch: Partial<IssueFilterState>) => {
+    collection.updateFilters(patch);
+    if (enableAgentCreatedVisibilityFilter && patch.showAgentCreatedTasks !== undefined) {
+      persistShowAgentCreatedTasks(companyId, preferenceKey, patch.showAgentCreatedTasks);
+    }
+  };
+
+  const hierarchyEnabled = Boolean(
+    enableAgentCreatedVisibilityFilter
+    && !collection.filters.showAgentCreatedTasks
+    && !collection.filters.routineTasksOnly
+    && collection.layout === "list"
+    && companyId
+    && !isLoading
+    && !error,
+  );
+  const matchingIssues = useMemo(
+    () => collection.matchingItems.map((item) => item.issue),
+    [collection.matchingItems],
+  );
+  const collapsedParentIds = useMemo(
+    () => [...collection.collapsedIds],
+    [collection.collapsedIds],
+  );
+  const hierarchy = useIssueHierarchyContext(
+    companyId,
+    matchingIssues,
+    collapsedParentIds,
+    hierarchyEnabled,
+    HIERARCHY_ROW_BUDGET,
+  );
+
+  const hierarchyContextItems = useMemo(() => {
+    if (!hierarchyEnabled || !hierarchy.issues.length) {
+      return null;
+    }
+    const extraItems = buildTaskListItems({
+      issues: hierarchy.issues,
+      agents,
+      projects,
+      directoryUsers: directory.data?.users,
+    });
+    const mergeUnique = (base: readonly TaskListItem[]) => {
+      const byId = new Map<string, TaskListItem>();
+      for (const item of base) byId.set(item.issue.id, item);
+      for (const item of extraItems) {
+        if (!byId.has(item.issue.id)) byId.set(item.issue.id, item);
+      }
+      return [...byId.values()];
+    };
+    return {
+      visibleItems: mergeUnique(collection.visibleItems),
+      allItems: mergeUnique(collection.companyItems),
+    };
+  }, [
+    hierarchyEnabled,
+    hierarchy.issues,
+    agents,
+    projects,
+    directory.data?.users,
+    collection.visibleItems,
+    collection.companyItems,
+  ]);
+
+  const listVisibleItems = hierarchyContextItems?.visibleItems ?? collection.visibleItems;
+  const listAllItems = hierarchyContextItems?.allItems ?? collection.companyItems;
 
   const getArchiveAction = useTaskArchiveAction(companyId, userId);
 
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId,
     listRef,
-    `${collection.visibleItems.map((item) => item.issue.id).join(",")}:${[...collection.collapsedIds].join(",")}:${collection.layout}`,
+    `${listVisibleItems.map((item) => item.issue.id).join(",")}:${collapsedParentIds.join(",")}:${collection.layout}`,
     !isLoading && !error,
-    issues,
+    effectiveIssues,
   );
   const enrichItem = (item: TaskListItem): TaskListItem => ({ ...item, issue: enrichIssueRow(item.issue) });
 
@@ -215,16 +434,28 @@ export function TaskCollection({
     ? (onNewTask ?? (() => openNewIssue(resolvedCreateDefaults)))
     : undefined;
 
+  const handleClear = () => {
+    collection.clear();
+    if (enableAgentCreatedVisibilityFilter && collection.filters.showAgentCreatedTasks) {
+      persistShowAgentCreatedTasks(companyId, preferenceKey, false);
+    }
+  };
+
   const empty = (
     <EmptyState
       icon={collection.narrowed ? SearchX : ListChecks}
       message={collection.narrowed ? emptyFilteredMessage : emptyMessage}
       action={collection.narrowed ? "Clear filters" : handleNewTask ? newTaskLabel : undefined}
-      onAction={collection.narrowed ? collection.clear : handleNewTask}
+      onAction={collection.narrowed ? handleClear : handleNewTask}
     />
   );
 
+  const kanbanLiveIssueIds = useMemo(
+    () => (liveIssueIds instanceof Set ? (liveIssueIds as Set<string>) : liveIssueIds ? new Set(liveIssueIds) : undefined),
+    [liveIssueIds],
+  );
   const shouldHideProjectFilter = hideProjectFilter ?? Boolean(projectId);
+  const collectionLoading = Boolean(isLoading || (serverSearchEnabled && serverSearchQuery.isLoading));
 
   return (
     <FlyoutAppearanceProvider>
@@ -249,7 +480,7 @@ export function TaskCollection({
               enableAgentCreatedVisibilityFilter,
               hideProjectFilter: shouldHideProjectFilter,
               state: collection.filters,
-              onChange: collection.updateFilters,
+              onChange: handleUpdateFilters,
               activeFilterCount: collection.activeFilterCount,
               agents: agents ?? [],
               projects: shouldHideProjectFilter ? [] : (projects ?? []),
@@ -276,7 +507,7 @@ export function TaskCollection({
               </Button>
             </div>
           ) : null}
-          {isLoading ? (
+          {collectionLoading ? (
             <p role="status" className="text-sm text-muted-foreground">
               Loading tasks…
             </p>
@@ -286,8 +517,8 @@ export function TaskCollection({
                 {collection.matchingItems.length ? (
                   <TaskList
                     key={`${companyId ?? ""}:${collectionKey}`}
-                    items={collection.visibleItems.map(enrichItem)}
-                    allItems={collection.companyItems.map(enrichItem)}
+                    items={listVisibleItems.map(enrichItem)}
+                    allItems={listAllItems.map(enrichItem)}
                     initialColumns={initialColumns}
                     preferenceLocation={
                       companyId && userId ? { companyId, collectionKey: `${collectionKey}:${userId}` } : undefined
@@ -315,6 +546,7 @@ export function TaskCollection({
                     showOverflowFades
                     issues={collection.matchingItems.map((item) => enrichIssueRow(item.issue))}
                     agents={agents}
+                    liveIssueIds={kanbanLiveIssueIds}
                     onUpdateIssue={onUpdateIssue}
                   />
                 ) : (

@@ -7,6 +7,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  saveTaskCollectionPreferences,
+  taskCollectionPreferencesStorageKey,
+} from "@/lib/task-collection-preferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TaskCollection } from "./TaskCollection";
 
@@ -19,6 +23,8 @@ const mocks = vi.hoisted(() => ({
   openNewIssue: vi.fn(),
   listUserDirectory: vi.fn(),
   listLabels: vi.fn(),
+  listCompact: vi.fn(),
+  lastKanbanProps: null as null | { issues: Issue[]; liveIssueIds?: ReadonlySet<string> },
 }));
 
 vi.mock("@/api/access", () => ({
@@ -29,6 +35,7 @@ vi.mock("@/api/access", () => ({
 vi.mock("@/api/issues", () => ({
   issuesApi: {
     listLabels: mocks.listLabels,
+    listCompact: mocks.listCompact,
   },
 }));
 vi.mock("@/context/CompanyContext", () => ({
@@ -51,15 +58,24 @@ vi.mock("@/hooks/useTaskArchiveAction", () => ({
   useTaskArchiveAction: () => () => undefined,
 }));
 vi.mock("@/components/KanbanBoard", () => ({
-  KanbanBoard: ({ issues }: { issues: Issue[] }) => (
-    <div data-testid="kanban-board">
-      {issues.map((issue) => (
-        <span key={issue.id} data-testid="board-card">
-          {issue.title}
-        </span>
-      ))}
-    </div>
-  ),
+  KanbanBoard: ({
+    issues,
+    liveIssueIds,
+  }: {
+    issues: Issue[];
+    liveIssueIds?: ReadonlySet<string>;
+  }) => {
+    mocks.lastKanbanProps = { issues, liveIssueIds };
+    return (
+      <div data-testid="kanban-board" data-live-count={liveIssueIds?.size ?? 0}>
+        {issues.map((issue) => (
+          <span key={issue.id} data-testid="board-card">
+            {issue.title}
+          </span>
+        ))}
+      </div>
+    );
+  },
 }));
 
 function makeIssue(overrides: Partial<Issue> = {}): Issue {
@@ -118,8 +134,17 @@ function render(node: ReactNode) {
   });
 }
 
+async function flush() {
+  for (let i = 0; i < 4; i += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.lastKanbanProps = null;
   localStorage.clear();
   const directoryUsers = [
     {
@@ -130,6 +155,7 @@ beforeEach(() => {
   ];
   mocks.listUserDirectory.mockResolvedValue({ users: directoryUsers });
   mocks.listLabels.mockResolvedValue([]);
+  mocks.listCompact.mockResolvedValue([]);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(queryKeys.access.companyUserDirectory(COMPANY_ID), { users: directoryUsers });
   client.setQueryData(queryKeys.issues.labels(COMPANY_ID), []);
@@ -168,12 +194,14 @@ describe("TaskCollection", () => {
     expect(container.textContent).toContain("PAP-1");
   });
 
-  it("toggles between list and board views and persists layout per collectionKey", () => {
+  it("toggles between list and board views, forwards liveIssueIds, and persists layout per collectionKey", () => {
+    const liveIds = new Set(["issue-1"]);
     render(
       <TaskCollection
         companyId={COMPANY_ID}
         projectId={PROJECT_ID}
         collectionKey="project-issues"
+        liveIssueIds={liveIds}
         issues={[makeIssue()]}
         agents={[{ id: "agent-1", name: "Engineer" }]}
         onUpdateIssue={vi.fn()}
@@ -188,6 +216,7 @@ describe("TaskCollection", () => {
 
     expect(container.querySelector('[data-testid="kanban-board"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="board-card"]')?.textContent).toBe("Unify project task list");
+    expect(mocks.lastKanbanProps?.liveIssueIds).toBe(liveIds);
 
     const listButton = container.querySelector('button[aria-label="List view"]') as HTMLButtonElement;
     act(() => {
@@ -223,23 +252,71 @@ describe("TaskCollection", () => {
     });
   });
 
-  it("hides agent-created tasks by default when enableAgentCreatedVisibilityFilter is true", () => {
+  it("hides agent-created tasks by default and honors persisted showAgentCreatedTasks preference", async () => {
+    const issues = [
+      makeIssue({ id: "human-1", title: "Human created task", createdByUserId: "user-1", createdByAgentId: null }),
+      makeIssue({ id: "agent-1", title: "Agent created task", createdByUserId: null, createdByAgentId: "agent-1" }),
+    ];
     render(
       <TaskCollection
         companyId={COMPANY_ID}
         projectId={PROJECT_ID}
         collectionKey="project-issues"
+        viewStateKey="paperclip:project-issues-view"
         enableAgentCreatedVisibilityFilter
-        issues={[
-          makeIssue({ id: "human-1", title: "Human created task", createdByUserId: "user-1", createdByAgentId: null }),
-          makeIssue({ id: "agent-1", title: "Agent created task", createdByUserId: null, createdByAgentId: "agent-1" }),
-        ]}
+        issues={issues}
         onUpdateIssue={vi.fn()}
       />,
     );
 
     expect(container.textContent).toContain("Human created task");
     expect(container.textContent).not.toContain("Agent created task");
+
+    saveTaskCollectionPreferences(
+      { companyId: COMPANY_ID, collectionKey: "paperclip:project-issues-view" },
+      { viewState: { showAgentCreatedTasks: true }, columns: [] },
+    );
+    await flush();
+
+    expect(container.textContent).toContain("Human created task");
+    expect(container.textContent).toContain("Agent created task");
+  });
+
+  it("executes server-backed search via issuesApi.listCompact when searchWithinLoadedIssues is false", async () => {
+    mocks.listCompact.mockResolvedValueOnce([
+      makeIssue({ id: "server-hit", identifier: "PAP-99", title: "Matched via comment text" }),
+    ]);
+
+    render(
+      <TaskCollection
+        companyId={COMPANY_ID}
+        projectId={PROJECT_ID}
+        collectionKey="project-issues"
+        searchFilters={{ projectId: PROJECT_ID }}
+        searchWithinLoadedIssues={false}
+        issues={[makeIssue()]}
+        onUpdateIssue={vi.fn()}
+      />,
+    );
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search tasks"]');
+    expect(searchInput).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(searchInput, "CommentMatch");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+    await flush();
+
+    expect(mocks.listCompact).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({ projectId: PROJECT_ID, q: "commentmatch", limit: 500 }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(container.textContent).toContain("Matched via comment text");
   });
 
   it("renders error state with retry action", () => {
@@ -262,5 +339,92 @@ describe("TaskCollection", () => {
       retryButton!.click();
     });
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles a 250-task collection across list, board, and agent-created visibility within bounded query work", async () => {
+    let listCompactCalls = 0;
+    mocks.listCompact.mockImplementation(async (_companyId: string, filters: { parentIds?: string[] }) => {
+      listCompactCalls += 1;
+      if (filters.parentIds?.includes("parent-0")) {
+        return [
+          makeIssue({
+            id: "hidden-agent-child",
+            parentId: "parent-0",
+            identifier: "PAP-900",
+            title: "Agent child fetched via bounded hierarchy",
+            createdByUserId: null,
+            createdByAgentId: "agent-1",
+          }),
+        ];
+      }
+      return [];
+    });
+
+    const largeIssues: Issue[] = Array.from({ length: 250 }, (_, index) => {
+      const isAgentCreated = index >= 150;
+      return makeIssue({
+        id: isAgentCreated ? `agent-task-${index}` : `parent-${index}`,
+        identifier: `PAP-${index + 1}`,
+        issueNumber: index + 1,
+        title: isAgentCreated ? `Agent task ${index}` : `Board task ${index}`,
+        status: index % 2 === 0 ? "todo" : "in_progress",
+        displayStatus: index % 2 === 0 ? "todo" : "in_progress",
+        createdByUserId: isAgentCreated ? null : "user-1",
+        createdByAgentId: isAgentCreated ? "agent-1" : null,
+      });
+    });
+
+    const liveIds = new Set(["parent-0", "parent-1"]);
+    render(
+      <TaskCollection
+        companyId={COMPANY_ID}
+        projectId={PROJECT_ID}
+        collectionKey="project-issues"
+        viewStateKey="paperclip:project-issues-view"
+        enableAgentCreatedVisibilityFilter
+        liveIssueIds={liveIds}
+        issues={largeIssues}
+        agents={[{ id: "agent-1", name: "Engineer" }]}
+        projects={[{ id: PROJECT_ID, name: "Paperclip" }]}
+        onUpdateIssue={vi.fn()}
+      />,
+    );
+    await flush();
+
+    // Bounded hierarchy child read should include the excluded agent child under parent-0.
+    expect(container.textContent).toContain("Agent child fetched via bounded hierarchy");
+    // Deterministic work bound: no N+1 listCompact fan-out and cached directory is not refetched.
+    expect(listCompactCalls).toBeLessThanOrEqual(4);
+    expect(mocks.listUserDirectory).toHaveBeenCalledTimes(0);
+
+    // Switch to board view: renders the 150 board-visible tasks and forwards liveIssueIds.
+    const boardButton = container.querySelector<HTMLButtonElement>('button[aria-label="Board view"]');
+    expect(boardButton).not.toBeNull();
+    await act(async () => {
+      boardButton!.click();
+    });
+    await flush();
+
+    expect(container.querySelectorAll('[data-testid="board-card"]')).toHaveLength(150);
+    expect(mocks.lastKanbanProps?.liveIssueIds).toBe(liveIds);
+
+    // Enabling showAgentCreatedTasks reveals all 250 tasks on the board without extra listCompact calls.
+    const callsBeforeToggle = listCompactCalls;
+    saveTaskCollectionPreferences(
+      { companyId: COMPANY_ID, collectionKey: "paperclip:project-issues-view" },
+      { viewState: { showAgentCreatedTasks: true }, columns: [] },
+    );
+    await flush();
+
+    expect(container.querySelectorAll('[data-testid="board-card"]')).toHaveLength(250);
+    expect(listCompactCalls).toBe(callsBeforeToggle);
+    expect(
+      localStorage.getItem(
+        taskCollectionPreferencesStorageKey({
+          companyId: COMPANY_ID,
+          collectionKey: "paperclip:project-issues-view",
+        }),
+      ),
+    ).toContain('"showAgentCreatedTasks":true');
   });
 });
