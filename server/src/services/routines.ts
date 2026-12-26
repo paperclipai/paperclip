@@ -3308,7 +3308,6 @@ export function routineService(
       let previousResponsibleUserId: string | null = null;
       const updatedRoutine = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${id} for update`);
         const locked = await txDb
           .select()
@@ -3380,6 +3379,7 @@ export function routineService(
 
         // The schedule changes under the same lock and in the same revision as the fields.
         // With the routine as it will be saved, so a schedule without a zone uses the new responsible person's.
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
         const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
