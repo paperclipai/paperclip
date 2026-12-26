@@ -72,36 +72,55 @@ function leadingWhitespaceColumns(leading: string): number {
   return columns;
 }
 
+// Blockquote markers do not change what the quoted content is: a fenced block
+// inside a quote is still code, and quoted text still counts as text. Strip
+// them before measuring a line so quoted code stays code.
+function stripQuoteMarkers(line: string): string {
+  return line.replace(/^(?: {0,3}>[ \t]?)+/, "");
+}
+
 function stripGitHubCommentCodeSpans(body: string): string {
   const kept: string[] = [];
   let fenceChar: string | null = null;
   let fenceLen = 0;
   let fenceListIndent: number | null = null;
+  let fenceQuoted = false;
   let indentedCode = false;
   let blankContext = true;
   let listIndent: number | null = null;
   for (const line of body.split(/\r\n|\r|\n/)) {
-    const leading = (line.match(/^[ \t]*/) ?? [""])[0];
+    const logical = stripQuoteMarkers(line);
+    const leading = (logical.match(/^[ \t]*/) ?? [""])[0];
     const indent = leadingWhitespaceColumns(leading);
     if (fenceChar !== null) {
-      if (fenceListIndent !== null && line.trim() !== "" && indent < fenceListIndent) {
+      // A fence opened inside a quote keeps its quote markers on each line,
+      // while `>` inside an unquoted fence is literal fence content.
+      const scanned = fenceQuoted ? logical : line;
+      const scannedIndent = fenceQuoted
+        ? indent
+        : leadingWhitespaceColumns((line.match(/^[ \t]*/) ?? [""])[0]);
+      if (fenceListIndent !== null && scanned.trim() !== "" && scannedIndent < fenceListIndent) {
         fenceChar = null;
         fenceListIndent = null;
+        fenceQuoted = false;
       } else {
-        const run = line.match(/^[ \t]*(`{3,}|~{3,})/);
-        if (run && run[1][0] === fenceChar && run[1].length >= fenceLen && /^[ \t]*(`+|~+)[ \t]*$/.test(line)) {
+        const run = scanned.match(/^[ \t]*(`{3,}|~{3,})/);
+        // The closing fence may be indented up to three spaces beyond its
+        // container; deeper indentation is literal fence content.
+        if (run && scannedIndent <= (fenceListIndent ?? 0) + 3 && run[1][0] === fenceChar && run[1].length >= fenceLen && /^[ \t]*(`+|~+)[ \t]*$/.test(scanned)) {
           fenceChar = null;
           fenceListIndent = null;
+          fenceQuoted = false;
         }
         continue;
       }
     }
     const indented = indent >= 4;
     if (indentedCode) {
-      if (line.trim() === "" || indented) continue;
+      if (logical.trim() === "" || indented) continue;
       indentedCode = false;
     }
-    if (line.trim() === "") {
+    if (logical.trim() === "") {
       blankContext = true;
       continue;
     }
@@ -110,7 +129,7 @@ function stripGitHubCommentCodeSpans(body: string): string {
     // may be indented code. A paragraph continuation line can be lazily
     // indented and keeps the list open.
     if (blankContext && listIndent !== null && indent < listIndent) listIndent = null;
-    const run = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    const run = logical.match(/^[ \t]*(`{3,}|~{3,})/);
     if (indented && blankContext && indent >= (listIndent ?? 0) + 4) {
       indentedCode = true;
       continue;
@@ -119,16 +138,21 @@ function stripGitHubCommentCodeSpans(body: string): string {
       fenceChar = run[1][0];
       fenceLen = run[1].length;
       fenceListIndent = listIndent !== null && indent >= listIndent ? listIndent : null;
+      fenceQuoted = logical !== line;
       if (listIndent !== null && indent < listIndent) listIndent = null;
       continue;
     }
-    kept.push(line);
+    kept.push(logical);
     blankContext = false;
     if (!indented) {
-      const marker = line.match(/^( {0,3})([-*+]|\d{1,9}[.)])([ \t])/);
+      const marker = logical.match(/^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+)/);
       if (marker) {
         const contentColumn = marker[1].length + marker[2].length;
-        listIndent = marker[3] === "\t" ? contentColumn + (4 - (contentColumn % 4)) : contentColumn + 1;
+        let endColumn = contentColumn;
+        for (const char of marker[3]) endColumn = char === "\t" ? endColumn + (4 - (endColumn % 4)) : endColumn + 1;
+        // Five or more padding columns count as a single space; the item's
+        // content column otherwise ends where the padding ends.
+        listIndent = endColumn - contentColumn > 4 ? contentColumn + 1 : endColumn;
       } else {
         listIndent = null;
       }

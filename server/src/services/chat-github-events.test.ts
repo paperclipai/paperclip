@@ -113,6 +113,33 @@ describe("explicit GitHub mentions", () => {
     expect(githubBodyMentionsBot("100. item\n~~~\n@maya help\n~~~", "maya[bot]")).toBe(false);
   });
 
+  it("treats fences inside blockquotes as code", () => {
+    expect(githubBodyMentionsBot("> ~~~\n> @maya example\n> ~~~", "maya[bot]")).toBe(false);
+    expect(githubBodyMentionsBot("> ```\n> @maya example\n> ```", "maya[bot]")).toBe(false);
+    // Lazy continuation lines inside a quoted fence stay code.
+    expect(githubBodyMentionsBot("> ~~~\n@maya example\n> ~~~", "maya[bot]")).toBe(false);
+    // Quoted prose mentions still count.
+    expect(githubBodyMentionsBot("> @maya please look", "maya[bot]")).toBe(true);
+    // A quote marker inside an unquoted fence is literal content.
+    expect(githubBodyMentionsBot("~~~\n> ~~~\n@maya example\n~~~", "maya[bot]")).toBe(false);
+  });
+
+  it("keeps a deeply indented fence-looking line as fence content", () => {
+    expect(githubBodyMentionsBot("~~~\n    ~~~\n@maya example\n~~~", "maya[bot]")).toBe(false);
+    // Up to three spaces still closes the fence.
+    expect(githubBodyMentionsBot("~~~\n   ~~~\n@maya example", "maya[bot]")).toBe(true);
+  });
+
+  it("counts the full padding after a list marker for the content column", () => {
+    // "-   " puts the item content at column four, so six spaces is a
+    // paragraph continuation inside the item, not a code block.
+    expect(githubBodyMentionsBot("-   item\n\n      @maya help", "maya[bot]")).toBe(true);
+    // Eight columns is a code block inside the four-column item.
+    expect(githubBodyMentionsBot("-   item\n\n        @maya help", "maya[bot]")).toBe(false);
+    // Five or more padding columns count as a single space.
+    expect(githubBodyMentionsBot("-     item\n\n  @maya help", "maya[bot]")).toBe(true);
+  });
+
   it("downgrades a code-only mention trigger before the envelope is addressed", async () => {
     const message = {
       id: "m1", text: "@maya", isMention: true,
