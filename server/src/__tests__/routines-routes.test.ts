@@ -165,6 +165,11 @@ function registerModuleMocks() {
     accessService: () => mockAccessService,
   }));
 
+  vi.doMock("../services/protected-environment-keys.js", () => ({
+    listProtectedEnvironmentKeyHolders: async () => [],
+    protectedEnvironmentKeyWarnings: () => [],
+  }));
+
   vi.doMock("../services/routines.js", () => ({
     routineService: () => mockRoutineService,
   }));
@@ -969,5 +974,96 @@ describe("routine routes", () => {
 
     expect(res.status).toBe(403);
     expect(mockRoutineService.getRevisionDiffForRoutine).not.toHaveBeenCalled();
+  });
+
+  it("rejects agent callers configuring routine env on create and patch while allowing board callers", async () => {
+    const agentApp = await createApp({ type: "agent", agentId, companyId, source: "agent_key" });
+
+    const createRes = await request(agentApp)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        title: "Injected env routine",
+        assigneeAgentId: agentId,
+        env: { SHELLOPTS: "xtrace" },
+      });
+    expect(createRes.status).toBe(403);
+    expect(createRes.body.error).toContain("environment variables");
+    expect(mockRoutineService.create).not.toHaveBeenCalled();
+
+    const patchRes = await request(agentApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ env: { SHELLOPTS: "xtrace" } });
+    expect(patchRes.status).toBe(403);
+    expect(patchRes.body.error).toContain("environment variables");
+    expect(mockRoutineService.update).not.toHaveBeenCalled();
+
+    mockAccessService.canUser.mockResolvedValue(true);
+    const boardApp = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+    });
+    const boardCreateRes = await request(boardApp)
+      .post(`/api/companies/${companyId}/routines`)
+      .send({
+        projectId,
+        title: "Board env routine",
+        assigneeAgentId: agentId,
+        env: { FOO: "bar" },
+      });
+    expect(boardCreateRes.status).toBe(201);
+    const boardPatchRes = await request(boardApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ env: { FOO: "baz" } });
+    expect(boardPatchRes.status).toBe(200);
+  });
+
+  it("rejects agent callers overriding assigneeAgentId on POST /routines/:id/run without assignment authority or when routine has env", async () => {
+    const agentApp = await createApp({ type: "agent", agentId, companyId, source: "agent_key" });
+
+    // Standalone agent key trying to run its own routine as another agent
+    const crossAgentRes = await request(agentApp)
+      .post(`/api/routines/${routineId}/run`)
+      .send({ assigneeAgentId: otherAgentId });
+    expect(crossAgentRes.status).toBe(403);
+    expect(mockRoutineService.runRoutine).not.toHaveBeenCalled();
+
+    // Even when an agent acts for a responsible user with tasks:assign, it cannot
+    // redirect a routine that carries env onto a different assigneeAgentId.
+    mockRoutineService.get.mockResolvedValueOnce({
+      ...routine,
+      responsibleUserId: "board-user",
+      env: { API_TOKEN: "secret" },
+    });
+    mockAccessService.canUser.mockResolvedValue(true);
+    const delegatedAgentApp = await createApp({
+      type: "agent",
+      agentId,
+      companyId,
+      source: "agent_jwt",
+      onBehalfOfUserId: "board-user",
+      onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "operator" }],
+    });
+    const envRedirectRes = await request(delegatedAgentApp)
+      .post(`/api/routines/${routineId}/run`)
+      .send({ assigneeAgentId: otherAgentId });
+    expect(envRedirectRes.status).toBe(403);
+    expect(envRedirectRes.body.error).toContain("environment variables");
+    expect(mockRoutineService.runRoutine).not.toHaveBeenCalled();
+
+    // Same delegated agent cannot reassign a routine carrying env via PATCH either
+    mockRoutineService.get.mockResolvedValueOnce({
+      ...routine,
+      responsibleUserId: "board-user",
+      env: { API_TOKEN: "secret" },
+    });
+    const envReassignRes = await request(delegatedAgentApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ assigneeAgentId: otherAgentId });
+    expect(envReassignRes.status).toBe(403);
+    expect(envReassignRes.body.error).toContain("environment variables");
+    expect(mockRoutineService.update).not.toHaveBeenCalled();
   });
 });

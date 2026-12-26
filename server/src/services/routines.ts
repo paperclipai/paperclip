@@ -197,6 +197,30 @@ export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
 function assertAgentWebhookAuthenticated(actor: Actor, signingMode: string | null | undefined) {
   if (actor.agentId && signingMode === "none") throw forbidden(AGENT_UNAUTHENTICATED_WEBHOOK_ERROR);
 }
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalizeJsonValue(entry)]),
+    );
+  }
+  return value ?? null;
+}
+
+function areRoutineEnvsEqual(a: unknown, b: unknown): boolean {
+  const normA = a && typeof a === "object" && !Array.isArray(a) && Object.keys(a).length === 0 ? null : a ?? null;
+  const normB = b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0 ? null : b ?? null;
+  return JSON.stringify(canonicalizeJsonValue(normA)) === JSON.stringify(canonicalizeJsonValue(normB));
+}
+
+function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
+  if (actor.agentId && env !== undefined) {
+    throw forbidden("Agents cannot configure routine environment variables");
+  }
+}
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
 
@@ -3089,6 +3113,7 @@ export function routineService(
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
+      assertAgentMayNotConfigureRoutineEnv(actor, input.env);
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -3202,6 +3227,7 @@ export function routineService(
       const nextAssigneeAgentId = patch.assigneeAgentId === undefined ? existing.assigneeAgentId : patch.assigneeAgentId;
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
+      assertAgentMayNotConfigureRoutineEnv(actor, patch.env);
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -3996,6 +4022,9 @@ export function routineService(
           throw conflict("Selected revision is already the latest revision", {
             currentRevisionId: locked.latestRevisionId,
           });
+        }
+        if (actor.agentId && !areRoutineEnvsEqual(locked.env, routineSnapshot.env)) {
+          throw forbidden("Agents cannot modify routine environment variables by restoring a revision");
         }
 
         const currentTriggers = await txDb

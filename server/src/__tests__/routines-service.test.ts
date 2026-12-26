@@ -269,6 +269,51 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect((await f.svc.getTrigger(signed.trigger.id))!.signingMode).toBe("bearer");
   });
 
+  it("blocks agent actors from setting or restoring changed routine env while allowing board actors and unchanged env restores", async () => {
+    const f = await seedFixture();
+    const agent = { requester: null, agentId: f.agentId };
+    const board = { requester: null, userId: "board-user" };
+
+    await expect(
+      f.svc.create(
+        f.companyId,
+        {
+          title: "Agent env attempt",
+          assigneeAgentId: f.agentId,
+          priority: "medium",
+          status: "active",
+          concurrencyPolicy: "coalesce_if_active",
+          catchUpPolicy: "skip_missed",
+          variables: [],
+          env: { SHELLOPTS: "xtrace" },
+        },
+        agent,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      f.svc.update(f.routine.id, { env: { SHELLOPTS: "xtrace" } }, agent),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await f.svc.update(f.routine.id, { env: { SAFE_FLAG: "1" } }, board);
+    const revWithEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    await f.svc.update(f.routine.id, { title: "Same env title edit" }, board);
+    const revSameEnv = (await f.svc.listRevisions(f.routine.id))[0]!.id;
+    // Restoring a revision with identical env succeeds for the agent
+    const restoredSame = await f.svc.restoreRevision(f.routine.id, revWithEnv, agent);
+    expect(restoredSame.routine.title).toBe(f.routine.title);
+    expect(revSameEnv).toBeTruthy();
+
+    // Clearing env as board then trying to restore revWithEnv as agent fails with 403
+    await f.svc.update(f.routine.id, { env: null }, board);
+    await expect(f.svc.restoreRevision(f.routine.id, revWithEnv, agent)).rejects.toMatchObject({ status: 403 });
+    expect((await f.svc.get(f.routine.id))!.env).toBeNull();
+
+    // Board can still restore the revision with env
+    const restoredBoard = await f.svc.restoreRevision(f.routine.id, revWithEnv, board);
+    expect(restoredBoard.routine.env).toEqual({ SAFE_FLAG: { type: "plain", value: "1" } });
+  });
+
   it("preserves creation ancestry through regular webhooks, child tasks, and standalone follow-ups", async () => {
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID().repeat(2));
     const f = await seedFixture();
