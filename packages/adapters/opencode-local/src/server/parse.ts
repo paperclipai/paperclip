@@ -130,8 +130,11 @@ export function openCodeErrorStatusCodes(stdout: string): number[] {
 }
 
 export function isOpenCodeUnknownSessionError(stdout: string, stderr: string): boolean {
-  const haystack = `${stdout}\n${stderr}`
-    .split(/\r?\n/)
+  const diagnosticStdout = stdout.split(/\r?\n/).filter((line) => {
+    const event = parseJson(line.trim());
+    return !event || asString(event.type, "") === "error";
+  });
+  const haystack = [...diagnosticStdout, ...stderr.split(/\r?\n/)]
     .map((line) => line.trim())
     .filter(Boolean)
     .join("\n");
