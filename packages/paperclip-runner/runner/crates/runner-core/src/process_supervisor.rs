@@ -33,7 +33,7 @@ const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
 const LINEAGE_KILL_PROOF_WINDOW: Duration = Duration::from_secs(5);
 const VERIFIED_RUNTIME_EXECUTABLE_ENV: &str = "PAPERCLIP_VERIFIED_RUNTIME_EXECUTABLE";
 const TRUSTED_LAUNCH_ROOT_ENV: &str = "PAPERCLIP_TRUSTED_LAUNCH_ROOT";
-const VERIFIED_COMMONJS_ARTIFACT_LOADER: &str = r#"const fs=require("node:fs");const Module=require("node:module");const filename=process.argv[1];const source=fs.readFileSync(filename,"utf8").replace(/^#![^\r\n]*(?:\r?\n|$)/,"");const artifact=new Module(filename);artifact.filename=filename;artifact.paths=[];artifact._compile(source,filename);"#;
+const VERIFIED_COMMONJS_ARTIFACT_LOADER: &str = r#"const fs=require("node:fs");const Module=require("node:module");const filename=process.argv[1];const fd=fs.openSync(filename,"r");const bytes=Buffer.alloc(fs.fstatSync(fd).size);let at=0;while(at<bytes.length){const read=fs.readSync(fd,bytes,at,bytes.length-at,at);if(read===0)throw new Error("verified artifact ended early");at+=read;}fs.closeSync(fd);const source=bytes.toString("utf8").replace(/^#![^\r\n]*(?:\r?\n|$)/,"");const artifact=new Module(filename);artifact.filename=filename;artifact.paths=[];artifact._compile(source,filename);"#;
 
 pub(crate) fn is_node_interpreter(path: &Path) -> bool {
     path.file_name()
@@ -2070,6 +2070,33 @@ mod tests {
         assert!(inherited.args[2].starts_with("/proc/self/fd/"));
         #[cfg(target_os = "macos")]
         assert!(inherited.args[2].starts_with("/dev/fd/"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_commonjs_artifact_runs_again_on_every_launch() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-commonjs-relaunch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let program = verified_artifact(&directory.join("node"), b"node");
+        let script = verified_artifact(
+            &directory.join("sidecar.cjs"),
+            b"#!/usr/bin/env node\nprocess.stdout.write(\"ran\");\n",
+        );
+        let launch = VerifiedProcessLaunch::new(
+            program,
+            vec![VerifiedProcessArgument::CommonJsArtifact(script)],
+        );
+        for _ in 0..3 {
+            let inherited = launch.inherited_command().unwrap();
+            let output = Command::new("node").args(&inherited.args).output().unwrap();
+            drop(inherited);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"ran");
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 
