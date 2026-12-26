@@ -22,6 +22,44 @@ export type IssueLabelRow = typeof labels.$inferSelect;
 
 export type IssueRow = typeof issues.$inferSelect & { displayStatus?: IssueDisplayStatus; externalConversationState?: "active" | "waiting" | null };
 
+export type IssueBaseRow = Omit<IssueRow, "displayStatus" | "externalConversationState">;
+
+export type IssueReadAccessContextRow = Pick<
+  IssueRow,
+  | "id"
+  | "companyId"
+  | "identifier"
+  | "projectId"
+  | "parentId"
+  | "assigneeAgentId"
+  | "assigneeUserId"
+  | "status"
+  | "updatedAt"
+  | "lastStatusDecisionId"
+  | "statusVersion"
+  | "originKind"
+  | "originId"
+  | "responsibleUserId"
+  | "executionPolicy"
+  | "executionWorkspaceId"
+  | "conversationAgentId"
+  | "conversationUserId"
+>;
+
+export type IssueScheduledRetryRow = {
+  runId: string;
+  status: "scheduled_retry" | "queued" | "running" | "cancelled";
+  agentId: string;
+  agentName: string | null;
+  retryOfRunId: string | null;
+  scheduledRetryAt: Date | null;
+  scheduledRetryAttempt: number;
+  scheduledRetryReason: string | null;
+  retryExhaustedReason?: string | null;
+  error?: string | null;
+  errorCode?: string | null;
+};
+
 export type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
   claimTokenHash?: unknown;
 };
@@ -30,13 +68,13 @@ type Ctx = {
   activeInboxArchiveFields: (...args: any[]) => any;
   archiveInbox: (...args: any[]) => Promise<any>;
   db: Db;
-  getBaseIssueByIdentifier: (...args: any[]) => Promise<any>;
-  getBaseIssueByUuid: (...args: any[]) => Promise<any>;
-  getCurrentScheduledRetryForIssue: (...args: any[]) => Promise<any>;
+  getBaseIssueByIdentifier: (identifier: string) => Promise<IssueBaseRow | null>;
+  getBaseIssueByUuid: (id: string) => Promise<IssueBaseRow | null>;
+  getCurrentScheduledRetryForIssue: (issueId: string, companyId: string) => Promise<IssueScheduledRetryRow | null>;
   getIssueByIdentifier: (identifier: string) => Promise<IssueWithLabels | null>;
   getIssueByUuid: (id: string) => Promise<IssueWithLabels | null>;
-  getIssueReadAccessContextByIdentifier: (...args: any[]) => Promise<any>;
-  getIssueReadAccessContextByUuid: (...args: any[]) => Promise<any>;
+  getIssueReadAccessContextByIdentifier: (identifier: string) => Promise<IssueReadAccessContextRow | null>;
+  getIssueReadAccessContextByUuid: (id: string) => Promise<IssueReadAccessContextRow | null>;
   getIssueRelationSummaryMap: (companyId: string, issueIds: string[], dbOrTx?: any) => Promise<Map<string, IssueRelationSummaryMap>>;
   getIssueRunPresenceContextByRef: (...args: any[]) => Promise<any>;
   getIssuesByRefsInCompany: (...args: any[]) => Promise<any>;
