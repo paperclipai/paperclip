@@ -745,8 +745,9 @@ const support = await getEmbeddedPostgresTestSupport();
       })),
     );
 
-    // Upload 3 files in "specs/" and 1 file in "keep/"
-    for (const rel of ["specs/a.md", "specs/b.md", "specs/sub/c.md", "keep/readme.md"]) {
+    // Upload 2 files in "specs/", seed a private task in between, upload the remaining files,
+    // then seed 2 trailing private tasks after all visible files.
+    const uploadFile = async (rel: string) => {
       const up = await request(app)
         .post(`/api/projects/${projectId}/context/files`)
         .field("relativePath", rel)
@@ -757,9 +758,76 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(up.status).toBe(201);
       expect(Array.isArray(up.body)).toBe(false);
       expect(up.body.relativePath).toBe(rel);
-    }
+    };
 
-    // Non-admin company member (otherUserId) who cannot read userId's 2 private tasks still gets readable items on page 1
+    await uploadFile("specs/a.md");
+    await uploadFile("specs/b.md");
+
+    const [middlePrivateIssue] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Hidden Private Task Middle",
+        status: "todo",
+        priority: "medium",
+        scope: "board",
+        visibility: "private",
+        createdByUserId: userId,
+        issueNumber: 303,
+        identifier: "CTX-303",
+      })
+      .returning();
+    await db.insert(projectContextItems).values({
+      companyId,
+      projectId,
+      kind: "chat",
+      title: middlePrivateIssue!.title,
+      issueId: middlePrivateIssue!.id,
+    });
+
+    await uploadFile("specs/sub/c.md");
+    await uploadFile("keep/readme.md");
+
+    const trailingPrivateIssues = await db
+      .insert(issues)
+      .values([
+        {
+          companyId,
+          title: "Hidden Private Task Tail 1",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "private",
+          createdByUserId: userId,
+          issueNumber: 304,
+          identifier: "CTX-304",
+        },
+        {
+          companyId,
+          title: "Hidden Private Task Tail 2",
+          status: "todo",
+          priority: "medium",
+          scope: "board",
+          visibility: "private",
+          createdByUserId: userId,
+          issueNumber: 305,
+          identifier: "CTX-305",
+        },
+      ])
+      .returning();
+    await db.insert(projectContextItems).values(
+      trailingPrivateIssues.map((issue) => ({
+        companyId,
+        projectId,
+        kind: "chat",
+        title: issue.title,
+        issueId: issue.id,
+      })),
+    );
+
+    // Non-admin company member (otherUserId) who cannot read userId's private tasks
+    // gets only visible items and pagination metadata (nextOffset / hasMore) derived strictly
+    // from authorized items — never exposing hidden private item counts or trailing private items.
     const memberApp = createApp(otherUserId, false);
     const pagedRes = await request(memberApp).get(`/api/projects/${projectId}/context?view=paged&limit=2&offset=0`);
     expect(pagedRes.status).toBe(200);
@@ -769,6 +837,35 @@ const support = await getEmbeddedPostgresTestSupport();
       "specs/b.md",
     ]);
     expect(pagedRes.body.hasMore).toBe(true);
+    expect(pagedRes.body.nextOffset).toBe(2);
+
+    const pagedRes2 = await request(memberApp).get(
+      `/api/projects/${projectId}/context?view=paged&limit=2&offset=${pagedRes.body.nextOffset}`,
+    );
+    expect(pagedRes2.status).toBe(200);
+    expect(pagedRes2.body.items.map((item: { relativePath: string }) => item.relativePath)).toEqual([
+      "specs/sub/c.md",
+      "keep/readme.md",
+    ]);
+    expect(pagedRes2.body.hasMore).toBe(false);
+    expect(pagedRes2.body.nextOffset).toBeNull();
+
+    // Walking 1 item at a time also produces contiguous authorized offsets 1, 2, 3, null.
+    const singleOffsets: Array<number | null> = [];
+    const singlePaths: string[] = [];
+    let walkOffset: number | null = 0;
+    while (walkOffset !== null) {
+      const step = await request(memberApp).get(
+        `/api/projects/${projectId}/context?view=paged&limit=1&offset=${walkOffset}`,
+      );
+      expect(step.status).toBe(200);
+      expect(step.body.items).toHaveLength(1);
+      singlePaths.push(step.body.items[0].relativePath);
+      singleOffsets.push(step.body.nextOffset);
+      walkOffset = step.body.hasMore ? step.body.nextOffset : null;
+    }
+    expect(singlePaths).toEqual(["specs/a.md", "specs/b.md", "specs/sub/c.md", "keep/readme.md"]);
+    expect(singleOffsets).toEqual([1, 2, 3, null]);
 
     // Remove the entire "specs" folder server-side (all 3 files, regardless of loaded page size)
     const delFolderRes = await request(app).delete(`/api/projects/${projectId}/context/folders?folder=specs`);

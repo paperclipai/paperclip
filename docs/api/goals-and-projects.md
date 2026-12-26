@@ -265,8 +265,8 @@ GET /api/projects/{projectId}/context?view=paged&limit=50&offset=0
   entries as a JSON array.
 - With `view=paged`, accepts `limit` (`1`–`200`, default `50`) and `offset`
   (`>= 0`, default `0`) and returns `{ items, hasMore, nextOffset }`.
-  Pagination scans past unreadable issue-linked rows so pages remain non-empty
-  whenever later readable items exist.
+  Unreadable issue-linked rows are filtered before pagination so `hasMore` and
+  `nextOffset` reflect only items the caller is authorized to read.
 
 ### Upload File to Project Context
 

@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   assets,
@@ -17,7 +17,7 @@ import type {
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { forbidden, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
-import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
 
 export interface ProjectContextPage {
@@ -181,15 +181,27 @@ export async function listProjectContextPage(
 ): Promise<ProjectContextPage> {
   const limit = Math.min(Math.max(Math.trunc(options?.limit ?? 50), 1), 200);
   const startOffset = Math.max(Math.trunc(options?.offset ?? 0), 0);
-  const pageLimit = sqlPositiveIntLiteral(limit + 1) as unknown as number;
   const access = authorizationService(db);
+  const readCondition = await issueReadSqlCondition(db, actor);
   const result: ProjectContextItem[] = [];
-  const MAX_SCAN_CHUNKS = 10;
 
-  let cursorOffset = startOffset;
-  let dbHasMore = false;
+  // Push issue visibility/privacy filtering into SQL before OFFSET/LIMIT so raw
+  // pagination metadata never discloses counts or positions of hidden items.
+  // For non-board actors (e.g., low-trust or scoped agents whose per-issue read
+  // policy can be stricter than issueReadSqlCondition), scan from DB offset 0 so
+  // offset/hasMore/nextOffset remain strictly over authorized items.
+  const mayPostFilter = actor.type !== "board";
+  let dbOffset = mayPostFilter ? 0 : startOffset;
+  let authorizedSkipped = mayPostFilter ? 0 : startOffset;
+  let hasMoreAuthorized = false;
+  const MAX_SCAN_CHUNKS = 20;
 
-  for (let chunk = 0; chunk < MAX_SCAN_CHUNKS && result.length < limit; chunk += 1) {
+  for (let chunk = 0; chunk < MAX_SCAN_CHUNKS; chunk += 1) {
+    const remainingToSkip = Math.max(0, startOffset - authorizedSkipped);
+    const remainingNeeded = limit - result.length + 1;
+    const fetchSize = Math.min(Math.max(remainingToSkip + remainingNeeded, limit + 1), 201);
+    const pageLimit = sqlPositiveIntLiteral(fetchSize) as unknown as number;
+
     const rawRows = await db
       .select({
         item: projectContextItems,
@@ -207,23 +219,28 @@ export async function listProjectContextPage(
         and(
           eq(projectContextItems.companyId, companyId),
           eq(projectContextItems.projectId, projectId),
+          or(
+            isNull(projectContextItems.issueId),
+            and(
+              isNotNull(issues.id),
+              eq(issues.companyId, companyId),
+              readCondition,
+            ),
+          ),
         ),
       )
       .orderBy(asc(projectContextItems.createdAt), asc(projectContextItems.id))
       .limit(pageLimit)
-      .offset(cursorOffset);
+      .offset(dbOffset);
 
     if (rawRows.length === 0) {
-      dbHasMore = false;
+      hasMoreAuthorized = false;
       break;
     }
 
-    const rawHasMore = rawRows.length > limit;
-    const rows = rawHasMore ? rawRows.slice(0, limit) : rawRows;
-
     const distinctIssueIds = [
       ...new Set(
-        rows
+        rawRows
           .map((row) => row.item.issueId)
           .filter((id): id is string => typeof id === "string" && id.length > 0),
       ),
@@ -243,29 +260,36 @@ export async function listProjectContextPage(
       }
     }
 
-    let consumed = 0;
-    for (const row of rows) {
-      consumed += 1;
+    for (const row of rawRows) {
       if (row.item.issueId && !readableIssueIds.has(row.item.issueId)) {
         continue;
       }
-      result.push(mapProjectContextRow(row));
-      if (result.length >= limit) {
+      if (authorizedSkipped < startOffset) {
+        authorizedSkipped += 1;
+        continue;
+      }
+      if (result.length < limit) {
+        result.push(mapProjectContextRow(row));
+      } else {
+        hasMoreAuthorized = true;
         break;
       }
     }
 
-    cursorOffset += consumed;
-    dbHasMore = rawHasMore || consumed < rows.length;
-    if (!dbHasMore) {
+    if (hasMoreAuthorized) {
       break;
     }
+    if (rawRows.length < fetchSize) {
+      hasMoreAuthorized = false;
+      break;
+    }
+    dbOffset += rawRows.length;
   }
 
   return {
     items: result,
-    hasMore: dbHasMore,
-    nextOffset: dbHasMore ? cursorOffset : null,
+    hasMore: hasMoreAuthorized,
+    nextOffset: hasMoreAuthorized ? startOffset + result.length : null,
   };
 }
 
