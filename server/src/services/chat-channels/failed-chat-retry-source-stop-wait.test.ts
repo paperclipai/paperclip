@@ -88,6 +88,33 @@ describe("exact chat replay while workspace recovery restarts the failed run's s
     expect(attempt.mock.calls.length).toBeGreaterThan(1);
   });
 
+  it("waits when recovery's write to the lease row makes the authority read fail with 55P03", async () => {
+    const { source, lease, companyId } = await stoppedSource();
+    const pending = await recoveryRestart(lease);
+    const check = authorize(source.id);
+    let first = true;
+    const attempt = vi.fn(async () => {
+      if (!first) return check();
+      first = false;
+      await restop(pending);
+      throw new Error("Failed query: select ... from \"environment_leases\" where (...) for share nowait",
+        { cause: Object.assign(new Error("could not obtain lock on row in relation \"environment_leases\""), { code: "55P03" }) });
+    });
+    await expect(awaitFailedChatRetrySourceStop(db, { companyId, sourceRunId: source.id,
+      signal: new AbortController().signal, pollMs: 25 }, attempt)).resolves.toBe(true);
+    expect(attempt).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not wait on a 55P03 when no stop of the source sandbox is in progress", async () => {
+    const { source, companyId } = await stoppedSource();
+    const attempt = vi.fn(async () => {
+      throw Object.assign(new Error("could not obtain lock on row"), { code: "55P03" });
+    });
+    await expect(awaitFailedChatRetrySourceStop(db, { companyId, sourceRunId: source.id,
+      signal: new AbortController().signal, pollMs: 25 }, attempt)).rejects.toMatchObject({ code: "55P03" });
+    expect(attempt).toHaveBeenCalledTimes(1);
+  });
+
   it("checks once more when the stop settles between the refusal and the pending-stop read", async () => {
     const { source, lease, companyId } = await stoppedSource();
     const pending = await recoveryRestart(lease);
