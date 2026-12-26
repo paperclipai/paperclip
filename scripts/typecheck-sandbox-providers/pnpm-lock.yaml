@@ -74,7 +74,7 @@ importers:
     dependencies:
       tar:
         specifier: 8.1.10
-        version: 8.1.12
+        version: 8.1.10
     devDependencies:
       '@types/node':
         specifier: ^24.0.0
@@ -1499,12 +1499,8 @@ packages:
     resolution: {integrity: sha512-to/OxuCk5DeVONcjjODT7aeoRq5NIPPlfPc0tNML+wLlnf6u5BcJz97Uukv3pT3jzorkFhUevylkAiBr+ZmV2w==}
     engines: {node: '>=18'}
 
-  tar@8.1.12:
-    resolution: {integrity: sha512-4XjYPYgLAbjmPxcXv/3CNUO3aNJ17yVhYGbGLlI7ZUnT9BU8Jy24Vs1+6IhLzx3DGPdTom1SNkuvvXblX4CH2w==}
-    engines: {node: '>=22'}
-
-  tar@8.2.1:
-    resolution: {integrity: sha512-UEFA/1FvBZJDftJjqng+aNGmjCOno9kKg2dpKeXDFwn08CwPCfkPOsVj1ChABiMDs/BMPvRMo11KAsKAxh+C5A==}
+  tar@8.1.10:
+    resolution: {integrity: sha512-2IlAw0dLp0+kNuJYBrd8mqvIWu7TBJUY3+C0iJW2FvjIKGlzxwVVGN37xrdjvMzCmwxBgDSSYUjJa5LvAvw5Cg==}
     engines: {node: '>=22'}
 
   teex@1.0.1:
@@ -2441,7 +2437,7 @@ snapshots:
       chalk: 5.6.2
       glob: 14.0.9
       platform: 1.3.6
-      tar: 8.2.1
+      tar: 8.1.10
       undici: 8.14.1
 
   emoji-regex@8.0.0: {}
@@ -2881,9 +2877,7 @@ snapshots:
       minizlib: 3.1.0
       yallist: 5.0.0
 
-  tar@8.1.12: {}
-
-  tar@8.2.1: {}
+  tar@8.1.10: {}
 
   teex@1.0.1:
     dependencies:
