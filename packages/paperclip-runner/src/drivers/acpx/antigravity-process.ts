@@ -1,7 +1,14 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { CERTIFICATE_ENVIRONMENT_KEYS } from "../../configured-environment.js";
 import { readProcessTable } from "./antigravity-process-lineage.js";
+
+const ANTIGRAVITY_TRANSPORT_ENVIRONMENT_KEYS = [
+  ...CERTIFICATE_ENVIRONMENT_KEYS,
+  "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+  "http_proxy", "https_proxy", "no_proxy", "all_proxy",
+] as const;
 
 export async function checkAntigravityPrivateHome(home: string): Promise<void> {
   if (!isAbsolute(home) || home.includes("\0") || resolve(home) !== home || await realpath(home) !== home) throw new Error("Invalid Antigravity private home");
@@ -9,9 +16,7 @@ export async function checkAntigravityPrivateHome(home: string): Promise<void> {
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error("Invalid Antigravity private home");
 }
 
-/** Owned setup environment; never inherits credentials, endpoints, hooks,
- * Python startup options, proxy routing, or user configuration from the host. */
-export async function antigravityPrivateEnvironment(home: string): Promise<NodeJS.ProcessEnv> {
+export async function antigravityPrivateEnvironment(home: string, host: NodeJS.ProcessEnv = process.env): Promise<NodeJS.ProcessEnv> {
   await checkAntigravityPrivateHome(home);
   for (const name of ["host-home", "config", "data", "cache", "tmp"]) {
     const directory = join(home, name);
@@ -20,7 +25,13 @@ export async function antigravityPrivateEnvironment(home: string): Promise<NodeJ
     const stat = await lstat(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error("Invalid Antigravity private home");
   }
+  const transport: NodeJS.ProcessEnv = {};
+  for (const key of ANTIGRAVITY_TRANSPORT_ENVIRONMENT_KEYS) {
+    const value = host[key];
+    if (value && !value.includes("\0")) transport[key] = value;
+  }
   return {
+    ...transport,
     PATH: "/usr/bin:/bin", HOME: join(home, "host-home"), GEMINI_HOME: home,
     XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
     // Success prevents browser openers from trying OS controllers; force file-backed token storage on both macOS and Linux.
