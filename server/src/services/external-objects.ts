@@ -979,14 +979,14 @@ export function externalObjectService(
   function summarizeObjects(objects: Array<Pick<ReturnType<typeof toSummaryObjectPayload>, "statusCategory" | "statusTone" | "liveness">>) {
     const byStatusCategory: Record<string, number> = {};
     const byLiveness: Record<string, number> = {};
-    let highestSeverity: ExternalObjectStatusTone = "neutral";
+    let highestSeverity: ExternalObjectStatusTone = "muted";
     const severityRank: Record<ExternalObjectStatusTone, number> = {
-      neutral: 0,
       muted: 0,
-      success: 1,
-      info: 2,
-      warning: 3,
-      danger: 4,
+      neutral: 1,
+      success: 2,
+      info: 3,
+      warning: 4,
+      danger: 5,
     };
     for (const object of objects) {
       byStatusCategory[object.statusCategory] = (byStatusCategory[object.statusCategory] ?? 0) + 1;
