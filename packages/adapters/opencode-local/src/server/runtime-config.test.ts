@@ -569,3 +569,124 @@ describe("prepareOpenCodeRuntimeConfig", () => {
     });
   });
 });
+
+describe("prepareOpenCodeRuntimeConfig with run-scoped MCP servers", () => {
+  const assignedServer = {
+    name: "paperclip-assigned",
+    url: "https://paperclip.example/mcp/gateways/gw_1",
+    token: "run-token-1",
+    connectionId: "a1b2c3d4-0000-4000-8000-000000000001",
+  };
+  const projectServer = {
+    name: "Paperclip projects",
+    url: "https://paperclip.example/api/mcp/project-tools",
+    token: "run-token-2",
+    connectionId: "paperclip-project-tools",
+  };
+
+  async function readRuntimeConfig(prepared: { env: Record<string, string> }) {
+    const filepath = path.join(prepared.env.XDG_CONFIG_HOME, "opencode", "opencode.json");
+    return { filepath, config: JSON.parse(await fs.readFile(filepath, "utf8")) as Record<string, unknown> };
+  }
+
+  it("adds each server with its bearer token and keeps the user's own servers", async () => {
+    const configHome = await makeConfigHome({
+      mcp: {
+        calendar: { type: "remote", url: "https://calendar.example/mcp" },
+        "paperclip-assigned": { type: "remote", url: "https://stale.example/mcp" },
+      },
+    });
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      runtimeMcpServers: [assignedServer, projectServer],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const { config } = await readRuntimeConfig(prepared);
+    expect(config.mcp).toEqual({
+      calendar: { type: "remote", url: "https://calendar.example/mcp" },
+      "paperclip-assigned": {
+        type: "remote",
+        url: assignedServer.url,
+        headers: { Authorization: "Bearer run-token-1" },
+        oauth: false,
+      },
+      "Paperclip projects": {
+        type: "remote",
+        url: projectServer.url,
+        headers: { Authorization: "Bearer run-token-2" },
+        oauth: false,
+      },
+    });
+    expect(prepared.notes).toContain("Added 2 Paperclip-managed MCP server(s) to the runtime OpenCode config.");
+  });
+
+  it("gives servers that share a name separate entries", async () => {
+    const configHome = await makeConfigHome();
+    const second = { ...assignedServer, token: "run-token-3", connectionId: "e5f6a7b8-0000-4000-8000-000000000002" };
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      runtimeMcpServers: [assignedServer, second],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const { config } = await readRuntimeConfig(prepared);
+    const mcp = config.mcp as Record<string, { headers: Record<string, string> }>;
+    expect(Object.keys(mcp)).toEqual(["paperclip-assigned", "paperclip-assigned-e5f6a7b8"]);
+    expect(mcp["paperclip-assigned-e5f6a7b8"].headers.Authorization).toBe("Bearer run-token-3");
+  });
+
+  it("writes the token-bearing config so that only its owner can read it", async () => {
+    const configHome = await makeConfigHome({ theme: "system" });
+    await fs.chmod(path.join(configHome, "opencode", "opencode.json"), 0o644);
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      runtimeMcpServers: [assignedServer],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    const { filepath } = await readRuntimeConfig(prepared);
+    expect((await fs.stat(filepath)).mode & 0o777).toBe(0o600);
+  });
+
+  it("leaves a symlinked user config unchanged", async () => {
+    const configHome = await makeConfigHome();
+    const userConfigPath = path.join(configHome, "dotfiles-opencode.json");
+    const userConfig = `${JSON.stringify({ mcp: { calendar: { type: "remote", url: "https://calendar.example/mcp" } } }, null, 2)}\n`;
+    await fs.writeFile(userConfigPath, userConfig, "utf8");
+    await fs.symlink(userConfigPath, path.join(configHome, "opencode", "opencode.json"));
+
+    const prepared = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: configHome },
+      config: {},
+      runtimeMcpServers: [assignedServer],
+    });
+    cleanupPaths.add(prepared.env.XDG_CONFIG_HOME);
+
+    expect(await fs.readFile(userConfigPath, "utf8")).toBe(userConfig);
+    const { filepath, config } = await readRuntimeConfig(prepared);
+    expect((await fs.lstat(filepath)).isSymbolicLink()).toBe(false);
+    expect(Object.keys(config.mcp as Record<string, unknown>)).toEqual(["calendar", "paperclip-assigned"]);
+  });
+
+  it("leaves the mcp section unchanged when the run has no servers", async () => {
+    const userMcp = { calendar: { type: "remote", url: "https://calendar.example/mcp" } };
+    const withUserServers = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: await makeConfigHome({ mcp: userMcp }) },
+      config: {},
+      runtimeMcpServers: [],
+    });
+    cleanupPaths.add(withUserServers.env.XDG_CONFIG_HOME);
+    const withoutServers = await prepareOpenCodeRuntimeConfig({
+      env: { XDG_CONFIG_HOME: await makeConfigHome({ theme: "system" }) },
+      config: {},
+    });
+    cleanupPaths.add(withoutServers.env.XDG_CONFIG_HOME);
+
+    expect((await readRuntimeConfig(withUserServers)).config.mcp).toEqual(userMcp);
+    expect((await readRuntimeConfig(withoutServers)).config).not.toHaveProperty("mcp");
+  });
+});
