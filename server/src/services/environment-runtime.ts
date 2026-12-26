@@ -3,7 +3,7 @@ import { ownRemoteCommandEnvironment } from "@paperclipai/adapter-utils/remote-c
 import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
-import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
+import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence, resumeReplyFailedSentinel } from "./retained-sandbox-absent-error.js";
 import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -3145,7 +3145,7 @@ function createSandboxEnvironmentDriver(
         ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
       }, Math.min(resolvePluginSandboxRpcTimeoutMs(config) ?? 60_000, input.timeoutMs ?? Number.POSITIVE_INFINITY));
       if (resumed?.providerLeaseId !== input.lease.providerLeaseId) {
-        if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError();
+        if (resumeReplyConfirmsAbsence(resumed)) throw new RetainedSandboxAbsentError(resumeReplyFailedSentinel(resumed?.metadata));
         throw new Error("The provider did not confirm the exact retained sandbox. No replacement was acquired.");
       }
       return resumed;

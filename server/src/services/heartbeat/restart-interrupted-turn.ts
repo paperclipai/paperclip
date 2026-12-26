@@ -42,13 +42,22 @@ export function isProvenTurnSettlement(event: { eventType: string; payload: unkn
 const PROVIDER_TURN_ACTIVITY_EVENTS = [...TURN_STARTED_EVENTS, ...TURN_SETTLED_EVENTS,
   "tool.execution.started", "tool.execution.completed"];
 
-async function provenRunnerExit(db: Db, run: { companyId: string; id: string }) {
+async function provenRunnerExit(db: Db, run: { companyId: string; id: string; error: string | null }) {
   const [refusal] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     eq(heartbeatRunEvents.eventType, "native.remote_runner_recovery_failed"),
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   const proof = asRecord(asRecord(refusal?.payload).remoteRunnerRecovery);
-  return proof.stage === "process_verification" && proof.reason === "process_not_running" ? proof : null;
+  if (proof.stage === "process_verification" && proof.reason === "process_not_running") return proof;
+  // The resume path can fail before the executor records the recovery event.
+  // Its run error is still a provider-confirmed proof: the lease reply named
+  // the sandbox expired or absent, so the Runner cannot be alive. The
+  // acquire-stage lease_expired is only a stale lease row and proves nothing,
+  // and a failed workspace sentinel reports field=workspace_sentinel instead:
+  // that sandbox may still exist and run, so it is not exit proof either.
+  if (run.error === `${NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH}: stage=environment_resume field=lease_expired`)
+    return { stage: "environment_resume", reason: "sandbox_absent" };
+  return null;
 }
 
 /**
