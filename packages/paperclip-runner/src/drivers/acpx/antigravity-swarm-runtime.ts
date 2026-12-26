@@ -4,8 +4,8 @@ import { join, relative, sep } from "node:path";
 import type { AcpRuntimeEvent, AcpRuntimeTurnResult } from "acpx/runtime";
 import { userInfo } from "node:os";
 import {
-  AntigravityAcpConnection, AntigravityAcpEventQueue as EventQueue, AntigravityRpcError as RpcError,
-  addAntigravityUsage as addUsage, jsonRecord as record, type Json,
+  AntigravityAcpConnection, AntigravityAcpEventQueue as EventQueue,
+  addAntigravityUsage as addUsage, isAntigravityAuthRequired, jsonRecord as record, type Json,
 } from "./antigravity-acp-connection.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
@@ -327,7 +327,7 @@ export async function openAntigravitySwarmRuntime(
     guard.sessionRequest(sessionParams);
     let opened: Json;
     try { opened = await connection.request("session/new", sessionParams, requestTimeoutMs); } catch (error) {
-      if (error instanceof RpcError && (error.error.code === -32000 || /auth/i.test(String(error.error.message)))) {
+      if (isAntigravityAuthRequired(error)) {
         throw new AntigravitySwarmError("ANTIGRAVITY_SWARM_SIGN_IN_REQUIRED",
           "The Antigravity CLI on this computer is not signed in to Google. Sign in to the CLI once, then retry.");
       }
