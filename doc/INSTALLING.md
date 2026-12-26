@@ -76,7 +76,10 @@ service or change a custom startup script's `PATH`.
 
 Managed installs pin the validated Node executable in the `paperclipai` shim
 and prepend its directory to `PATH` for child tools, including ACP servers with
-an `/usr/bin/env node` shebang. Re-run the installer using the supported
+an `/usr/bin/env node` shebang. The shim then adds its own directory,
+`~/.local/bin`, so a background service can find tools installed there, such as
+the native `claude` CLI. Tools in other directories still need a `PATH` entry
+from the service manager. Re-run the installer using the supported
 Node runtime after changing runtime installations, then restart the service.
 For example, put the supported Node's bin directory first on `PATH` and run
 `npx paperclipai@latest install --yes`. Do not use the old managed shim to
