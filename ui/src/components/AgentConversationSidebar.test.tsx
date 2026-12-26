@@ -400,4 +400,61 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(options[0]?.textContent).toContain("Second Helper");
     expect(options[1]?.textContent).toContain("Antigravity");
   });
+
+  it("orders pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const agentCount = 300;
+    const pinnedCount = 30;
+    let idReads = 0;
+    const maxLinearIdReads = agentCount * 12;
+    const agents = Array.from({ length: agentCount }, (_, index) => {
+      const id = `agent-${index}`;
+      const base = makeAgent({
+        id,
+        name: `Agent ${String(index).padStart(3, "0")}`,
+        title: "Engineer",
+        urlKey: `agent-${index}`,
+      });
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "id") {
+            idReads += 1;
+            if (idReads > maxLinearIdReads) {
+              throw new Error(`Exceeded linear work budget (${idReads} > ${maxLinearIdReads} id reads)`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+    const pinnedAgentIds = Array.from(
+      { length: pinnedCount },
+      (_, index) => `agent-${agentCount - 1 - index * 5}`,
+    );
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents,
+      activeId: "agent-0",
+      pinnedAgentIds,
+    });
+
+    expect(idReads).toBeLessThanOrEqual(agentCount * 6);
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    expect(idReads).toBeLessThanOrEqual(maxLinearIdReads);
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.length).toBe(agentCount);
+    expect(options[0]?.textContent).toContain("Agent 299");
+    expect(options[1]?.textContent).toContain("Agent 294");
+    expect(options[pinnedCount - 1]?.textContent).toContain(`Agent ${agentCount - 1 - (pinnedCount - 1) * 5}`);
+    expect(options[pinnedCount]?.textContent).toContain("Agent 000");
+  });
 });
