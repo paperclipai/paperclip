@@ -15,7 +15,7 @@ export async function fillRoutineCreateForm(page: Page, input: {
   await dialog.getByRole("button", { name: "No project", exact: true }).focus();
   await dialog.getByPlaceholder("Search projects…", { exact: true }).fill(input.projectName);
   await dialog.getByRole("button", { name: input.projectName, exact: true }).click();
-  await fillTaskPrompt(dialog.getByRole("textbox", { name: "Instructions", exact: true }), input.prompt);
+  await fillTaskPrompt(dialog, "Instructions", input.prompt);
 }
 
 /** The fixture owns exactly one schedule; use its normal page popover. */

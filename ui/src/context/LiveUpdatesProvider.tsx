@@ -93,7 +93,6 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
-import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -2412,6 +2411,16 @@ function invalidateActivityQueries(
     }
     return;
   }
+  if (action === "sidebar_preferences.pinned_navigation_updated") {
+    // Another client of this person changed pins. While a save runs here, skip
+    // the refetch so it cannot show a stale order: usePinnedNavigation reads
+    // the server again after its last save, which picks up this change.
+    const ownerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    if (ownerId && currentActor.userId && ownerId === currentActor.userId) {
+      const key = queryKeys.sidebarPreferences.pinnedNavigation(companyId, ownerId);
+      if (queryClient.isMutating({ mutationKey: key }) === 0) queryClient.invalidateQueries({ queryKey: key });
+    }
+  }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
@@ -2533,13 +2542,6 @@ function invalidateActivityQueries(
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
-  }
-
-  if (isReplayWorkContentSourceChange(action)) {
-    // A new Google or Slack source must mask session replay at once: the reset
-    // drops the cached lists, so work content stays masked until they reload.
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.connections(companyId) });
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.chatEndpoints(companyId) });
   }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
@@ -2937,34 +2939,6 @@ function invalidateActivityQueries(
       queryClient.invalidateQueries({
         queryKey: ["routines", "document-annotations", entityId, documentKey],
         ...routineInvalidationOptions,
-      });
-    }
-    return;
-  }
-
-  if (entityType === "summary_slot") {
-    // The Summarizer's authoritative PUT logs `summary_slot.write`; refresh the
-    // affected slot + its revisions so the finished summary lands instantly
-    // instead of waiting for the card's 3s generating poll tick.
-    const scopeKind = readString(details?.scopeKind);
-    const slotKey = readString(details?.slotKey);
-    const scopeId = readString(details?.scopeId);
-    if (scopeKind && slotKey) {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.detail(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.revisions(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
       });
     }
     return;

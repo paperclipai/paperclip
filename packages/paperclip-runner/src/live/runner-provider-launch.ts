@@ -11,6 +11,7 @@ import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import type { CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
 import type { ExternalBotProviderKind } from "../contracts/external-provider.js";
+import type { PreparedLaunchPolicy } from "../control-plane/durable-prp-control-plane.js";
 
 // Environment plugins may advertise managed GitHub commands only with the
 // matching Runner source that preserves helper selectors through Claude ACPX.
@@ -75,6 +76,38 @@ export function runnerProviderLaunchRequirements(
   };
   // PRP hashes strict JSON; absent settings must not remain undefined properties.
   return JSON.parse(JSON.stringify(requirements)) as RunnerProviderLaunchRequirements;
+}
+
+/** The requirements a launch's provider descriptor may omit, kept with its durable configuration binding. */
+export function preparedLaunchPolicy(requirements: RunnerProviderLaunchRequirements): PreparedLaunchPolicy {
+  return {
+    approvalPolicy: requirements.approvalPolicy,
+    readOnly: requirements.readOnly,
+    preparedConversation: requirements.preparedConversation,
+    includeCollaborationModeInstructions: requirements.includeCollaborationModeInstructions,
+  };
+}
+
+/**
+ * The thread parameters a controller rebuilds a launch's requirements from when it no longer has them: the policy kept
+ * with the launch's configuration binding, or, for a binding saved before that, what the recorded provider descriptor
+ * shows. Only Codex and OpenCode descriptors record the whole policy; ACPX records none of it.
+ */
+export function recoveredRunnerLaunchParams(
+  provider: Record<string, unknown>,
+  policy?: PreparedLaunchPolicy,
+): Record<string, unknown> {
+  const providerPolicy = provider.providerPolicy;
+  const readOnly = policy ? policy.readOnly : provider.readOnly === true || provider.collaborationMode === "plan"
+    || (typeof providerPolicy === "object" && providerPolicy !== null && (providerPolicy as Record<string, unknown>).readOnly === true);
+  return {
+    model: provider.model,
+    approvalPolicy: policy ? policy.approvalPolicy : provider.approvalPolicy,
+    permissions: readOnly ? "paperclip-runner-workspace-read-only" : "paperclip-runner-workspace-only",
+    conversationMode: policy ? (policy.preparedConversation ? "prepared" : "task") : provider.conversationMode,
+    config: { include_collaboration_mode_instructions: policy
+      ? policy.includeCollaborationModeInstructions : provider.includeCollaborationModeInstructions !== false },
+  };
 }
 
 /** Resolve assigned resource locations without changing their policy or content identities. */

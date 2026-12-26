@@ -81,6 +81,8 @@ Build from the 4px spacing unit. Task rows keep an 8px gap and 16px horizontal p
 
 In the refreshed sidebar, use the production uppercase group style for Recents and the task Properties section headings. Unselected navigation labels and navigation icons share the Connect apps foreground. Keep the selected label at full contrast and preserve status and avatar colors. Center a 24px agent portrait in the 16px navigation slot to match the visible size of a task icon. In dark mode, use a white switch thumb on gray and green tracks.
 
+Keep New task, Chat, Tasks and Inbox above one scroll region for pinned shortcuts, More and Recents in the Coordinator sidebar. Keep the account and Connect apps controls below it. When content scrolls behind Inbox, show a full-width divider using `--border` with six pixels of clearance from the navigation highlight. Fade the scrolling rows into the sidebar surface using the existing edge-fade width. At the top, hide the divider and top fade.
+
 Fit the company mark inside a rounded square. In mixed task header pairs, overlap the agent avatar on the right, above the user avatar. Use `--muted-foreground` for the animated page-loading paperclip in both themes.
 
 With UI Refresh on, Skills and Plugins share `CatalogTile`. Align the icon, title and corner action above a two-line description. Keep skill source and agent usage in a quiet footer.
@@ -97,7 +99,7 @@ Use 36px controls for a fine pointer and 44px controls on small or touch screens
 
 Only one tooltip should be visible. Opening a task status hint dismisses the previous hint without moving keyboard focus. Preserve the link through pointer down and click. Touch taps go straight to the task.
 
-With UI Refresh enabled, keep pending questions and confirmations anchored above the composer while the conversation scrolls independently. After 78px of upward scrolling, wait 60ms (`--motion-question-fold-delay`) before folding. On the way down, start opening as soon as the last row appears above the folded card and any controls stacked above it. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Both transitions finish in 400ms with `--motion-question-fold` and `--motion-ease-question-fold`, even if scrolling stops. Keep the manual controls available and switch instantly with reduced motion.
+With UI Refresh enabled, keep pending questions and confirmations anchored above the composer over an invariant resting-height spacer while the conversation scrolls independently. Fold and unfold the card 1:1 with scroll distance across its expanded-minus-compact height so the bottom of the latest message is never covered by the card while scrolling up or down. Queued chat messages scroll with the conversation. The task queue and file summary move with the card. Keep the dock transparent between the rounded surfaces so the conversation shows through the gaps. Keep the manual controls available and snap cleanly with reduced motion.
 
 ## Elevation & Depth
 
@@ -194,10 +196,17 @@ failed request. A background receipt must not clear or close a later draft.
 
 ## Mobile navigation and text fields
 
-The fixed bottom navigation uses an opaque surface so scrolling content cannot
-show through its labels. On touch devices, editable controls use at least the
-16px base typography token to prevent Safari's automatic focus zoom. Larger
-title sizes remain larger.
+The mobile bottom navigation is a floating, pill-shaped Liquid Glass capsule
+suspended above the bottom safe area (`--mobile-nav-pill-height` +
+`--mobile-nav-float-offset` = `--mobile-nav-height`, preserving all overlay and
+composer offsets). It uses clean translucent backdrop refraction, a diagonal
+1px specular optical rim, and a spring-animated sliding glass lens for the
+active destination, falling back to an opaque surface when
+`prefers-reduced-transparency: reduce` is set or `backdrop-filter` is
+unavailable (and disabling the slide/morph animation under
+`prefers-reduced-motion: reduce`). On touch devices, editable controls use at
+least the 16px base typography token to prevent Safari's automatic focus zoom.
+Larger title sizes remain larger.
 
 The bottom navigation responds to accumulated scrolling, ignoring small
 reversals and Safari's edge bounce. It glides out and eases back in with shared
@@ -205,16 +214,16 @@ motion tokens. Keep page padding stable while the navigation moves, and honor
 reduced-motion preferences.
 
 Mobile task conversations size their shell to the visible viewport, with one
-message scroller and a normal flex footer for the composer. Navigation stays at
-the layout viewport bottom, behind the keyboard.
+full-height message scroller and constant bottom padding for the resting
+composer and navigation. Navigation stays at the layout viewport bottom, behind
+the keyboard.
 
-A task conversation is the one exception to stable page padding. Its message
-scroller drives the navigation, measured from the latest message. Reading back
-through the thread slides the composer and the navigation away together, and
-the thread takes the freed height. The chrome hides only after the reader is
-farther back than that freed height, so hiding never snaps the thread to the
-latest message. Moving back toward the latest message, or reaching it, brings
-both back. An open keyboard always keeps the composer on screen.
+The message scroller drives both bars, measured from the latest message. The
+composer overlays the bottom of the thread above the navigation so reading back
+through the thread slides both bars away together on the compositor without
+resizing the scroller or shifting the reading position. Moving back toward the
+latest message, or reaching it, brings both back with zero layout jump. An open
+keyboard keeps the composer in flow above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -1106,8 +1115,19 @@ status picker with its monospaced task ID, project and people. The title remains
 editable and the existing task-actions menu stays at the upper right. Typography
 and spacing use the shared tokens; toggling off restores the ordinary header.
 
-Task breadcrumbs link the immediate parent before the current task. Each task
-title displays at most 48 Unicode code points, including an ellipsis; saved
+In the refreshed desktop Tasks view, the collection heading keeps its position
+and typography when it becomes the link back to the list. A fresh selection
+opens at the editable title. Message links and restored reading positions take
+precedence. The status picker precedes the editable title. Both scroll behind
+the fixed bar at full size. As the last line passes the divider, a separate
+status picker and compact title rise and fade in together beside Tasks.
+The ID and any Live badge switch to the right when their row reaches the bar.
+The compact title truncates to fit. Opening a task uses the slow pane reveal and returning
+to the list uses the base duration. Reduced motion skips both transitions
+and switches the title in place.
+
+Task breadcrumbs link the immediate parent before the current task. Other task
+titles display at most 48 Unicode code points, including an ellipsis; saved
 titles, hover text and accessible names retain the full title. The parent uses
 at most 40% of the breadcrumb row, and both titles truncate when space runs out.
 Parent breadcrumbs show only the task title, with no identifier, at every width.

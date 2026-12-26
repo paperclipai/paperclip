@@ -5,6 +5,7 @@ import {
   SECRET_PROJECTION_CLASSES,
   SECRET_PROVIDER_CONFIG_STATUSES,
   SECRET_PROVIDERS,
+  SECRET_SCOPES,
   SECRET_STATUSES,
 } from "../constants.js";
 
@@ -93,6 +94,8 @@ export const envConfigSchema = z.record(z.string(), envBindingSchema);
 export const createSecretSchema = z.object({
   name: z.string().min(1),
   key: secretKeySchema.optional(),
+  scope: z.enum(SECRET_SCOPES).optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   provider: z.enum(SECRET_PROVIDERS).optional(),
   providerConfigId: z.string().guid().optional().nullable(),
   managedMode: z.enum(SECRET_MANAGED_MODES).optional(),
@@ -165,6 +168,7 @@ export type RotateSecret = z.infer<typeof rotateSecretSchema>;
 export const updateSecretSchema = z.object({
   name: z.string().min(1).optional(),
   key: secretKeySchema.optional(),
+  ownerTeamId: z.string().guid().optional().nullable(),
   status: z.enum(SECRET_STATUSES).optional(),
   providerConfigId: z.string().guid().optional().nullable(),
   description: z.string().optional().nullable(),

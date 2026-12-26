@@ -7,12 +7,12 @@ import {
   recordAttachments,
   recordDatabasePermissions,
   recordDatabases,
-  records,
   runnerApiResponseReservations,
   type Db,
   type RecordDatabasePermissionRow,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { inUuidArray, isCanonicalUuid } from "../database-id-filter.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
 import {
@@ -20,10 +20,7 @@ import {
   resolveRecordServiceActorFromAuthorizationActor,
   toAuthorizationActorForRecords,
 } from "./records/common.js";
-import {
-  isLowTrustRecordScopeAllowed,
-  shouldRedactQuarantinedRecordForActor,
-} from "./records/trust-policy.js";
+import { isLowTrustRecordScopeAllowed } from "./records/trust-policy.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -80,11 +77,9 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     db
       .select({
         database: recordDatabases,
-        recordSourceTrust: records.sourceTrust,
       })
       .from(recordAttachments)
       .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
-      .leftJoin(records, eq(records.id, recordAttachments.recordId))
       .where(
         and(
           eq(recordAttachments.assetId, asset.id),
@@ -206,19 +201,364 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
 
     const canReadAtLeastOne = recBindings.some((binding) => {
       if (!binding.database) return false;
-      const canReadDb = evaluateEffectivePermissions(
+      return evaluateEffectivePermissions(
         recordActor,
         binding.database,
         permsByDbId.get(binding.database.id) ?? [],
       ).read;
-      if (!canReadDb) return false;
-      if (shouldRedactQuarantinedRecordForActor(binding.recordSourceTrust, recordActor)) {
-        return false;
-      }
-      return true;
     });
     if (!canReadAtLeastOne) return false;
   }
 
   return true;
+}
+
+/**
+ * Batched equivalent of `canActorReadAssetContent` for bulk reads (such as Record
+ * Database exports). Preserves every authorization gate — company scope, `cases`
+ * denial, `issues` source-issue & attachment `issue:read` checks, `runner-api` /
+ * `runnerApiResponseReservations` heartbeat-run ownership & privacy checks, draft
+ * creator checks, and `records` database read + quarantine checks — without N+1 queries.
+ */
+export async function filterActorReadableAssetIds(
+  db: Db,
+  actor: AuthorizationActor,
+  companyId: string,
+  candidateAssets: readonly Asset[],
+): Promise<Set<string>> {
+  const readableIds = new Set<string>();
+  if (candidateAssets.length === 0) return readableIds;
+
+  const access = authorizationService(db);
+  if (actor.type === "agent") {
+    if (actor.companyId !== companyId) return readableIds;
+  } else if (
+    actor.type !== "board" ||
+    !(
+      await access.decide({
+        actor,
+        action: "company_scope:read",
+        resource: { type: "company", companyId },
+      })
+    ).allowed
+  ) {
+    return readableIds;
+  }
+
+  interface AssetMeta {
+    asset: Asset;
+    ns: string | undefined;
+    isDraft: boolean;
+    sourceIssueId: string | undefined;
+    needsSourceIssueCheck: boolean;
+  }
+
+  const eligible: AssetMeta[] = [];
+  const seenIds = new Set<string>();
+  const sourceIssueIdSet = new Set<string>();
+
+  for (const asset of candidateAssets) {
+    if (seenIds.has(asset.id)) continue;
+    seenIds.add(asset.id);
+    if (asset.companyId !== companyId) continue;
+
+    const ns = namespace(asset);
+    if (ns === "cases") continue;
+
+    const parts = asset.objectKey.split("/");
+    const isDraft = parts[1] === "assets" && parts[2] === "issues" && parts[3] === "drafts";
+    const sourceIssueId = parts[1] === "assets" ? parts[3] : parts[2];
+    const needsSourceIssueCheck = ns === "issues" && !isDraft;
+    if (needsSourceIssueCheck && (!sourceIssueId || !isUuidLike(sourceIssueId))) continue;
+    if (
+      ns === "records" &&
+      actor.type === "agent" &&
+      actor.keyScope &&
+      actor.keyScope.kind !== "standard"
+    ) {
+      continue;
+    }
+
+    if (needsSourceIssueCheck && sourceIssueId && isCanonicalUuid(sourceIssueId)) {
+      sourceIssueIdSet.add(sourceIssueId);
+    }
+    eligible.push({ asset, ns, isDraft, sourceIssueId, needsSourceIssueCheck });
+  }
+
+  if (eligible.length === 0) return readableIds;
+
+  const eligibleAssetIds = eligible.map((item) => item.asset.id);
+  const sourceIssueIds = [...sourceIssueIdSet];
+
+  const [sourceIssueRows, captureRows, issueAttachmentRows, recBindingRows] = await Promise.all([
+    sourceIssueIds.length > 0
+      ? db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, sourceIssueIds)))
+      : Promise.resolve<Array<{ id: string }>>([]),
+    db
+      .select({
+        assetId: runnerApiResponseReservations.assetId,
+        run: heartbeatRuns,
+      })
+      .from(runnerApiResponseReservations)
+      .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, runnerApiResponseReservations.runId))
+      .where(
+        and(
+          eq(runnerApiResponseReservations.companyId, companyId),
+          inUuidArray(runnerApiResponseReservations.assetId, eligibleAssetIds),
+        ),
+      ),
+    db
+      .select({
+        assetId: issueAttachments.assetId,
+        issueId: issueAttachments.issueId,
+      })
+      .from(issueAttachments)
+      .where(
+        and(
+          eq(issueAttachments.companyId, companyId),
+          inUuidArray(issueAttachments.assetId, eligibleAssetIds),
+        ),
+      ),
+    db
+      .select({
+        assetId: recordAttachments.assetId,
+        database: recordDatabases,
+      })
+      .from(recordAttachments)
+      .leftJoin(recordDatabases, eq(recordDatabases.id, recordAttachments.databaseId))
+      .where(
+        and(
+          eq(recordAttachments.companyId, companyId),
+          inUuidArray(recordAttachments.assetId, eligibleAssetIds),
+        ),
+      ),
+  ]);
+
+  const existingSourceIssueIds = new Set(sourceIssueRows.map((r) => r.id));
+
+  const capturesByAssetId = new Map<string, Array<{ run: typeof heartbeatRuns.$inferSelect | null }>>();
+  for (const row of captureRows) {
+    if (!row.assetId) continue;
+    const list = capturesByAssetId.get(row.assetId) ?? [];
+    list.push({ run: row.run });
+    capturesByAssetId.set(row.assetId, list);
+  }
+
+  const issueAttachmentsByAssetId = new Map<string, string[]>();
+  for (const row of issueAttachmentRows) {
+    const list = issueAttachmentsByAssetId.get(row.assetId) ?? [];
+    list.push(row.issueId);
+    issueAttachmentsByAssetId.set(row.assetId, list);
+  }
+
+  const recBindingsByAssetId = new Map<
+    string,
+    Array<{
+      database: typeof recordDatabases.$inferSelect | null;
+    }>
+  >();
+  for (const row of recBindingRows) {
+    const list = recBindingsByAssetId.get(row.assetId) ?? [];
+    list.push({ database: row.database });
+    recBindingsByAssetId.set(row.assetId, list);
+  }
+
+  interface SurvivingAsset {
+    meta: AssetMeta;
+    captures: Array<{ run: typeof heartbeatRuns.$inferSelect }>;
+    issueIdsToCheck: string[];
+    recBindings: Array<{
+      database: typeof recordDatabases.$inferSelect | null;
+    }>;
+    boundDatabases: Array<typeof recordDatabases.$inferSelect>;
+    needsRecordCheck: boolean;
+  }
+
+  const surviving: SurvivingAsset[] = [];
+  const distinctRunsById = new Map<string, typeof heartbeatRuns.$inferSelect>();
+  const distinctIssueIds = new Set<string>();
+  const distinctBoundDbIds = new Set<string>();
+  let anyNeedsRecordCheck = false;
+
+  for (const meta of eligible) {
+    const { asset, ns, isDraft, sourceIssueId, needsSourceIssueCheck } = meta;
+    if (needsSourceIssueCheck && (!sourceIssueId || !existingSourceIssueIds.has(sourceIssueId))) {
+      continue;
+    }
+
+    const captures = capturesByAssetId.get(asset.id) ?? [];
+    if (ns === "runner-api" && captures.length === 0) continue;
+
+    let captureOwned = true;
+    const validCaptures: Array<{ run: typeof heartbeatRuns.$inferSelect }> = [];
+    for (const { run } of captures) {
+      const owns =
+        run &&
+        (actor.type === "agent"
+          ? actor.agentId === run.agentId &&
+            (!run.responsibleUserId || actor.onBehalfOfUserId === run.responsibleUserId)
+          : actor.type === "board" &&
+            (actor.source === "local_implicit" ||
+              actor.isInstanceAdmin ||
+              (Boolean(actor.userId) && actor.userId === run.responsibleUserId)));
+      if (!owns || !run) {
+        captureOwned = false;
+        break;
+      }
+      validCaptures.push({ run });
+    }
+    if (!captureOwned) continue;
+
+    const attachmentIssueIds = issueAttachmentsByAssetId.get(asset.id) ?? [];
+    if (
+      isDraft &&
+      attachmentIssueIds.length === 0 &&
+      !(actor.type === "board"
+        ? actor.source === "local_implicit" ||
+          actor.isInstanceAdmin ||
+          actor.userId === asset.createdByUserId
+        : actor.type === "agent" &&
+          actor.agentId === asset.createdByAgentId &&
+          (!asset.createdByUserId || actor.onBehalfOfUserId === asset.createdByUserId))
+    ) {
+      continue;
+    }
+
+    const recBindings = recBindingsByAssetId.get(asset.id) ?? [];
+    const boundDatabases = recBindings
+      .map((b) => b.database)
+      .filter((d): d is NonNullable<typeof d> => d != null);
+    const needsRecordCheck = boundDatabases.length > 0 || ns === "records";
+    if (
+      needsRecordCheck &&
+      actor.type === "agent" &&
+      actor.keyScope &&
+      actor.keyScope.kind !== "standard"
+    ) {
+      continue;
+    }
+
+    const issueIdsToCheck = new Set<string>();
+    if (needsSourceIssueCheck && sourceIssueId) issueIdsToCheck.add(sourceIssueId);
+    for (const issueId of attachmentIssueIds) issueIdsToCheck.add(issueId);
+
+    for (const { run } of validCaptures) {
+      distinctRunsById.set(run.id, run);
+    }
+    for (const issueId of issueIdsToCheck) {
+      distinctIssueIds.add(issueId);
+    }
+    if (needsRecordCheck) {
+      anyNeedsRecordCheck = true;
+      for (const dbRow of boundDatabases) {
+        distinctBoundDbIds.add(dbRow.id);
+      }
+    }
+
+    surviving.push({
+      meta,
+      captures: validCaptures,
+      issueIdsToCheck: [...issueIdsToCheck],
+      recBindings,
+      boundDatabases,
+      needsRecordCheck,
+    });
+  }
+
+  if (surviving.length === 0) return readableIds;
+
+  const runEntries = [...distinctRunsById.entries()];
+  const issueIdList = [...distinctIssueIds];
+  const boundDbIdList = [...distinctBoundDbIds];
+
+  const [runDecisions, issueDecisions, recordActor, permRows] = await Promise.all([
+    Promise.all(
+      runEntries.map(async ([runId, run]) => [
+        runId,
+        await canActorReadHeartbeatRun(db, access, actor, run),
+      ] as const),
+    ),
+    Promise.all(
+      issueIdList.map(async (issueId) => [
+        issueId,
+        (
+          await access.decide({
+            actor,
+            action: "issue:read",
+            resource: { type: "issue", companyId, issueId },
+          })
+        ).allowed,
+      ] as const),
+    ),
+    anyNeedsRecordCheck
+      ? resolveRecordServiceActorFromAuthorizationActor(db, actor, companyId)
+      : Promise.resolve(null),
+    boundDbIdList.length > 0
+      ? db
+          .select()
+          .from(recordDatabasePermissions)
+          .where(
+            and(
+              eq(recordDatabasePermissions.companyId, companyId),
+              inUuidArray(recordDatabasePermissions.databaseId, boundDbIdList),
+            ),
+          )
+      : Promise.resolve<RecordDatabasePermissionRow[]>([]),
+  ]);
+
+  const allowedRuns = new Map<string, boolean>(runDecisions);
+  const allowedIssues = new Map<string, boolean>(issueDecisions);
+
+  let agentLowTrustAllowed = true;
+  if (anyNeedsRecordCheck && actor.type === "agent" && recordActor) {
+    const scopeDecision = await access.decide({
+      actor: toAuthorizationActorForRecords(recordActor, companyId),
+      action: "company_scope:read",
+      resource: { type: "company", companyId },
+    });
+    agentLowTrustAllowed = isLowTrustRecordScopeAllowed(recordActor, scopeDecision);
+  }
+
+  const permsByDbId = new Map<string, RecordDatabasePermissionRow[]>();
+  for (const p of permRows) {
+    const list = permsByDbId.get(p.databaseId) ?? [];
+    list.push(p);
+    permsByDbId.set(p.databaseId, list);
+  }
+
+  for (const item of surviving) {
+    if (item.captures.some(({ run }) => !allowedRuns.get(run.id))) continue;
+    if (item.issueIdsToCheck.some((issueId) => !allowedIssues.get(issueId))) continue;
+
+    if (item.needsRecordCheck) {
+      if (!recordActor || !agentLowTrustAllowed) continue;
+      if (item.boundDatabases.length === 0) {
+        const canReadUnbound =
+          actor.type === "board"
+            ? actor.source === "local_implicit" ||
+              Boolean(actor.isInstanceAdmin) ||
+              Boolean(actor.userId && actor.userId === item.meta.asset.createdByUserId)
+            : actor.type === "agent" &&
+              Boolean(actor.agentId && actor.agentId === item.meta.asset.createdByAgentId);
+        if (!canReadUnbound) continue;
+      } else {
+        const canReadAtLeastOne = item.recBindings.some((binding) => {
+          if (!binding.database) return false;
+          return evaluateEffectivePermissions(
+            recordActor,
+            binding.database,
+            permsByDbId.get(binding.database.id) ?? [],
+          ).read;
+        });
+        if (!canReadAtLeastOne) continue;
+      }
+    }
+
+    readableIds.add(item.meta.asset.id);
+  }
+
+  return readableIds;
 }

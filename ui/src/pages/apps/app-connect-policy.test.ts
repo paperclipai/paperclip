@@ -1,5 +1,7 @@
 import { APP_STORE_DEFINITIONS, aiConnectionRouterAppDefinition, aiProviderPluginAppDefinition, appSupportsCatalogSetup, pluginAppSlug } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
+import { resolveKnownAppSlugHref } from "./AppSlugRedirect";
+import { microsoftTeamsChatConnectHref } from "./AppsConnect";
 import {
   MCP_DIRECT_OAUTH_CONNECT_SLUGS,
   appSourceConnectHref,
@@ -115,7 +117,13 @@ describe("app connect policy", () => {
       const href = appSourceConnectHref(app.slug);
       const searchParams = new URL(href, "http://paperclip.test").searchParams;
 
-      expect(canEnterAppsConnect(searchParams, { chatConnectorsEnabled: true }), app.slug).toBe(true);
+      expect(
+        canEnterAppsConnect(searchParams, {
+          chatConnectorsEnabled: true,
+          microsoftTeamsBotEnabled: true,
+        }),
+        app.slug,
+      ).toBe(true);
       expect(resolveAppsConnectRouteKey({ sourceSlug: searchParams.get("source") }), app.slug).toBe(app.slug);
     }
   });
@@ -142,10 +150,63 @@ describe("app connect policy", () => {
     expect(canEnterAppsConnect(new URLSearchParams("source=agentmail"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=speko"))).toBe(true);
     expect(canEnterAppsConnect(new URLSearchParams("source=slack"))).toBe(true);
-    for (const source of ["slackbot", "discord", "telegram", "microsoft-teams", "imessage-photon"]) {
+    for (const source of ["slackbot", "discord", "telegram", "imessage-photon"]) {
       expect(canEnterAppsConnect(new URLSearchParams({ source })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source, reconnect: "connection-1" })), source).toBe(false);
       expect(canEnterAppsConnect(new URLSearchParams({ source }), { chatConnectorsEnabled: true }), source).toBe(true);
     }
+  });
+
+  it("gates Microsoft Teams Bot exclusively on microsoftTeamsBotEnabled including legacy microsoft-teams deep links", () => {
+    expect(resolveAppsConnectRouteKey({ sourceSlug: "microsoft-teams" })).toBe("microsoft-teams-bot");
+    expect(resolveAppsConnectRouteKey({ sourceSlug: "microsoft-teams-bot" })).toBe("microsoft-teams-bot");
+
+    for (const source of ["microsoft-teams-bot", "microsoft-teams"]) {
+      expect(canEnterAppsConnect(new URLSearchParams({ source })), source).toBe(false);
+      expect(
+        canEnterAppsConnect(new URLSearchParams({ source }), {
+          chatConnectorsEnabled: true,
+          microsoftTeamsBotEnabled: false,
+        }),
+        source,
+      ).toBe(false);
+      expect(
+        canEnterAppsConnect(new URLSearchParams({ source, reconnect: "connection-1" }), {
+          chatConnectorsEnabled: true,
+          microsoftTeamsBotEnabled: false,
+        }),
+        source,
+      ).toBe(false);
+      expect(
+        canEnterAppsConnect(new URLSearchParams({ source, resume: "connection-1" }), {
+          chatConnectorsEnabled: true,
+          microsoftTeamsBotEnabled: false,
+        }),
+        source,
+      ).toBe(false);
+      expect(
+        canEnterAppsConnect(new URLSearchParams({ source }), {
+          chatConnectorsEnabled: false,
+          microsoftTeamsBotEnabled: true,
+        }),
+        source,
+      ).toBe(true);
+    }
+
+    expect(
+      microsoftTeamsChatConnectHref(
+        "microsoft-teams",
+        new URLSearchParams("source=microsoft-teams&agentId=agent-1&intent=intent-1"),
+      ),
+    ).toBe("/apps/chat/connect?agentId=agent-1&intent=intent-1&provider=microsoft-teams&purpose=chat");
+    expect(
+      microsoftTeamsChatConnectHref(
+        "microsoft-teams-bot",
+        new URLSearchParams("source=microsoft-teams-bot&resume=endpoint-1"),
+      ),
+    ).toBe("/apps/chat/connect?resume=endpoint-1&provider=microsoft-teams&purpose=chat");
+    expect(microsoftTeamsChatConnectHref("slack", new URLSearchParams("source=slack"))).toBeNull();
+    expect(resolveKnownAppSlugHref("microsoft-teams")).toBe("/apps/plugin/gallery%3Amicrosoft-teams-bot");
+    expect(resolveKnownAppSlugHref("microsoft-teams-bot")).toBe("/apps/plugin/gallery%3Amicrosoft-teams-bot");
   });
 });

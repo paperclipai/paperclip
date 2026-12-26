@@ -1,5 +1,4 @@
 import { dotDeviceMintSchema,dotDeviceMintDigest } from "./dot-device-mint.js";
-import { cloudStackAuthConfigFromEnv } from "../cloud-stack-jws.js";
 import { unauthorized } from "../../errors.js";
 import type { Request } from "express";
 import { CLOUD_CONTROL_HEADER,verifyCloudControlAssertion,getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
@@ -15,7 +14,7 @@ export function verifyMcpDeviceMintContext(req:Pick<Request,"get">,resource:stri
     try {
       if(compactJws.length>8192)throw new Error();
       const parsed=dotDeviceMintSchema.parse(body);
-      const expectedInstanceId=options?.instanceId!==undefined?options.instanceId:(cloudStackAuthConfigFromEnv()?.instanceId??null);
+      const expectedInstanceId=options?.instanceId??null;
       if(!expectedInstanceId||parsed.expected_instance_id!==expectedInstanceId||parsed.resource!==resource)throw new Error();
       const parts=compactJws.split(".");if(parts.length!==3)throw new Error();
       const untrusted:unknown=JSON.parse(Buffer.from(parts[1]!,"base64url").toString("utf8"));
@@ -38,6 +37,6 @@ export function consumeMcpDeviceMintContext(context:McpDeviceMintContext|undefin
 
 export function assertCurrentMcpDeviceMint(context:McpDeviceMintContext,resource:string,options?:{instanceId?:string|null}){
   const identity=getCloudRuntimeIdentity();
-  const currentInstanceId=options?.instanceId!==undefined?options.instanceId:(cloudStackAuthConfigFromEnv()?.instanceId??null);
+  const currentInstanceId=options?.instanceId??null;
   if(!identity||context.stackId!==identity.stackId||(resource!==identity.canonicalOrigin+"/mcp/paperclip"&&resource!==identity.canonicalOrigin+"/mcp/runner")||context.expiresAt<=Date.now()||context.instanceId&&context.instanceId!==currentInstanceId)throw unauthorized("MCP device mint identity changed");
 }

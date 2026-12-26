@@ -1,11 +1,8 @@
-// Exact-version peer-dependency gate, shared by every optional-SDK bootstrap
-// (OpenTelemetry in `instrumentation.ts`, Sentry in `sentry.ts`).
+// Exact-version peer-dependency gate for optional-SDK bootstraps
+// (OpenTelemetry in `instrumentation.ts`).
 //
 // This module has no module-init side effect — it only defines functions. A
-// bootstrap module imports it and calls `checkExactPeerVersions` itself. That
-// matters for `sentry.ts`: a direct import of `instrumentation.ts` would run
-// the OpenTelemetry bootstrap (`instrumentationReady`) as a side effect of
-// loading the Sentry gate, which this module avoids.
+// bootstrap module imports it and calls `checkExactPeerVersions` itself.
 
 import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -68,10 +65,9 @@ function readInstalledPackageVersion(packageName: string): string | null {
  * Verify that every package in `packageNames` is installed at the exact
  * version `peerDependencies` declares. The caller passes only the packages it
  * needs checked — the OpenTelemetry bootstrap passes the four common packages
- * plus the one exporter `OTEL_EXPORTER_OTLP_PROTOCOL` selected, and the
- * Sentry gate passes `["@sentry/node"]`. Never throws: a missing manifest, a
- * missing package, or an unreadable `package.json` all resolve to a reported
- * issue, not an exception.
+ * plus the one exporter `OTEL_EXPORTER_OTLP_PROTOCOL` selected. Never throws: a
+ * missing manifest, a missing package, or an unreadable `package.json` all
+ * resolve to a reported issue, not an exception.
  *
  * `peerDependencies` defaults to this manifest's own declared versions
  * (`readOwnPeerDependencies()`), which is what each bootstrap uses. A test
@@ -79,8 +75,7 @@ function readInstalledPackageVersion(packageName: string): string | null {
  * against a package it controls without writing into `node_modules`.
  *
  * The returned `diagnostic` string names the OpenTelemetry endpoint variable,
- * because the OpenTelemetry bootstrap logs it directly. The Sentry gate reads
- * `detail` instead and builds its own diagnostic line — see `sentry.ts`.
+ * because the OpenTelemetry bootstrap logs it directly.
  */
 export function checkExactPeerVersions(
   packageNames: readonly string[],

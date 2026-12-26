@@ -35,6 +35,23 @@ import type {
   McpBrokerVerifySubscriptionAuthorityParams,
   McpBrokerVerifySubscriptionAuthorityResult,
 } from "./mcp-broker.js";
+import type {
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+import type {
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -771,6 +788,72 @@ export interface PluginDefinition {
   onVerifyMcpSubscriptionAuthority?(
     params: McpBrokerVerifySubscriptionAuthorityParams,
   ): Promise<McpBrokerVerifySubscriptionAuthorityResult>;
+
+  /**
+   * Read managed starter-trial inference status for a company through an
+   * operator-trusted `ai.trial.provide` plugin.
+   */
+  onGetTrialInferenceStatus?(
+    params: TrialInferenceGetStatusParams,
+  ): Promise<TrialInferenceStatusResult | null>;
+
+  /**
+   * Resolve short-lived upstream credentials for starter-trial inference
+   * through an operator-trusted `ai.trial.provide` plugin.
+   * Security: never log `apiKey`.
+   */
+  onResolveTrialInferenceCredentials?(
+    params: TrialInferenceResolveCredentialsParams,
+  ): Promise<TrialInferenceCredentialsResult | null>;
+
+  /**
+   * Handle exhaustion reporting for a company's starter-trial inference through
+   * an operator-trusted `ai.trial.provide` plugin.
+   */
+  onMarkTrialInferenceExhausted?(
+    params: TrialInferenceMarkExhaustedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Handle notification that trial agents have been migrated onto user-owned
+   * AI connections through an operator-trusted `ai.trial.provide` plugin.
+   */
+  onNotifyTrialAgentsMigrated?(
+    params: TrialInferenceOnAgentsMigratedParams,
+  ): Promise<TrialInferenceAckResult>;
+
+  /**
+   * Authorize an incoming read-only operator inspection request through an
+   * operator-trusted `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry single-use permit tokens).
+   */
+  onAuthorizeInspectionRead?(
+    params: InspectionAuthorizeReadParams,
+  ): Promise<InspectionAuthorizeReadResult>;
+
+  /**
+   * Authorize an incoming run-liveness query through an operator-trusted
+   * `inspection.authority.provide` plugin.
+   * Security: never log `headers` (may carry signed liveness tokens).
+   */
+  onAuthorizeInspectionLiveness?(
+    params: InspectionAuthorizeLivenessParams,
+  ): Promise<InspectionAuthorizeLivenessResult>;
+
+  /**
+   * Optionally format an already-redacted, size-bounded read-only inspection
+   * result through an operator-trusted `inspection.authority.provide` plugin.
+   * Return `null` to keep Core's default JSON response.
+   */
+  onFormatInspectionResponse?(
+    params: InspectionFormatResponseParams,
+  ): Promise<InspectionFormatResponseResult | null>;
+  /**
+   * Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin.
+   */
+  onEvaluateTeamPolicy?(
+    params: Record<string, unknown>,
+  ): Promise<{ allowed?: boolean; reason?: string; code?: string } | null>;
 }
 
 // ---------------------------------------------------------------------------

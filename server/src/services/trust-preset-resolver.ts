@@ -1,3 +1,15 @@
+import { and, eq, inArray, isNull, ne } from "drizzle-orm";
+import {
+  agents,
+  companySecretBindings,
+  companySecrets,
+  issueAccessGrants,
+  issues,
+  projectAccessMembers,
+  projects,
+  teamMembers,
+  type Db,
+} from "@paperclipai/db";
 import {
   DEFAULT_TRUST_PRESET,
   LOW_TRUST_REVIEW_PRESET,
@@ -8,6 +20,9 @@ import {
   trustAuthorizationPolicySchema,
   trustPresetSchema,
 } from "@paperclipai/shared";
+import { getActorTeamIds, readOncePerRequest } from "./authorization-read-scope.js";
+
+type DbOrTx = Pick<Db, "select">;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -37,6 +52,11 @@ export type ResolveCoreTrustPresetInput = {
     companyId?: string | null;
     executionPolicy?: unknown;
   } | null;
+  /**
+   * Dynamic boundary derived from a `low_trust_review` agent's single active team.
+   * Intersected with any narrower explicit agent/project/issue/run boundaries.
+   */
+  teamBoundary?: LowTrustBoundary | null;
 };
 
 export const TRUST_PRESET_DENY_REASONS = [
@@ -331,6 +351,16 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   }
 
   let boundary: (LowTrustBoundary & { companyId: string }) | null = null;
+  const hasExplicitBoundary = sources.some((source) => source.boundary !== null);
+  if (input.teamBoundary) {
+    const parsedTeamBoundary = parseBoundary(input.teamBoundary, "agent", sourcePresets);
+    if (isTrustPresetResolution(parsedTeamBoundary)) return parsedTeamBoundary;
+    if (parsedTeamBoundary) {
+      const merged = mergeBoundary(boundary, parsedTeamBoundary, input.companyId, "agent", sourcePresets);
+      if (isTrustPresetResolution(merged)) return merged;
+      boundary = merged;
+    }
+  }
   for (const source of sources) {
     if (!source.boundary) continue;
     const merged = mergeBoundary(boundary, source.boundary, input.companyId, source.source, sourcePresets);
@@ -338,7 +368,9 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     boundary = merged;
   }
 
-  if (!boundary || !hasBoundaryScope(boundary)) {
+  const teamProvidesEmptyProjectScope =
+    Boolean(input.teamBoundary) && !hasExplicitBoundary && boundary !== null;
+  if (!boundary || (!hasBoundaryScope(boundary) && !teamProvidesEmptyProjectScope)) {
     return deny(
       "missing_low_trust_boundary_scope",
       null,
@@ -353,6 +385,151 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
     boundary,
     sourcePresets,
   };
+}
+
+/**
+ * Checks whether an agent's own permissions declare the `low_trust_review` preset.
+ */
+export function isAgentLowTrustPreset(companyId: string, permissions: unknown): boolean {
+  const resolution = resolveCoreTrustPreset({
+    companyId,
+    agent: { companyId, permissions },
+  });
+  return (
+    resolution.kind === "low_trust_review" ||
+    resolution.sourcePresets.agent === LOW_TRUST_REVIEW_PRESET
+  );
+}
+
+/**
+ * Dynamically derives a `LowTrustBoundary` for a `low_trust_review` agent
+ * belonging to a single active team `T`:
+ *  - All projects owned by or shared with Team `T`
+ *  - All other `low_trust_review` agents in Team `T` (NEVER standard-trust agents)
+ *  - All secrets owned by Team `T` (`scope = 'team'`, `ownerTeamId = T`)
+ *
+ * Returns `null` if the agent is not in an active team, or belongs to more than
+ * one active team (fail-closed for single-team invariant).
+ */
+export async function loadTeamDerivedLowTrustBoundary(
+  db: DbOrTx,
+  input: {
+    companyId: string;
+    agentId: string;
+  },
+): Promise<LowTrustBoundary | null> {
+  const { companyId, agentId } = input;
+  const activeTeamIds = await getActorTeamIds(db, companyId, "agent", agentId);
+  if (activeTeamIds.length !== 1) return null;
+  const teamId = activeTeamIds[0]!;
+
+  return readOncePerRequest(
+    `team_low_trust_boundary:${companyId}:${teamId}:${agentId}`,
+    async () => {
+      const [ownedProjects, sharedProjects, sharedIssues, teamAgentMembers, teamSecrets] = await Promise.all([
+        db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.companyId, companyId), eq(projects.ownerTeamId, teamId))),
+        db
+          .select({ projectId: projectAccessMembers.projectId })
+          .from(projectAccessMembers)
+          .where(
+            and(
+              eq(projectAccessMembers.companyId, companyId),
+              eq(projectAccessMembers.subjectType, "team"),
+              eq(projectAccessMembers.subjectId, teamId),
+            ),
+          ),
+        db
+          .select({ issueId: issueAccessGrants.issueId })
+          .from(issueAccessGrants)
+          .innerJoin(
+            issues,
+            and(eq(issues.id, issueAccessGrants.issueId), eq(issues.companyId, companyId)),
+          )
+          .where(
+            and(
+              eq(issueAccessGrants.subjectType, "team"),
+              eq(issueAccessGrants.subjectId, teamId),
+              isNull(issueAccessGrants.revokedAt),
+            ),
+          ),
+        db
+          .select({ subjectId: teamMembers.subjectId })
+          .from(teamMembers)
+          .where(
+            and(
+              eq(teamMembers.companyId, companyId),
+              eq(teamMembers.teamId, teamId),
+              eq(teamMembers.subjectType, "agent"),
+            ),
+          ),
+        db
+          .select({ id: companySecretBindings.id })
+          .from(companySecretBindings)
+          .innerJoin(
+            companySecrets,
+            and(
+              eq(companySecrets.id, companySecretBindings.secretId),
+              eq(companySecrets.companyId, companySecretBindings.companyId),
+            ),
+          )
+          .where(
+            and(
+              eq(companySecretBindings.companyId, companyId),
+              eq(companySecrets.scope, "team"),
+              eq(companySecrets.ownerTeamId, teamId),
+              eq(companySecrets.status, "active"),
+              isNull(companySecrets.deletedAt),
+            ),
+          ),
+      ]);
+
+      const peerAgentIds = [
+        ...new Set(teamAgentMembers.map((row) => row.subjectId).filter((id) => id !== agentId)),
+      ];
+      let allowedAgentIds: string[] = [];
+      if (peerAgentIds.length > 0) {
+        const peerAgents = await db
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            permissions: agents.permissions,
+          })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.companyId, companyId),
+              inArray(agents.id, peerAgentIds),
+              ne(agents.status, "terminated"),
+            ),
+          );
+        allowedAgentIds = peerAgents
+          .filter((peer) => isAgentLowTrustPreset(companyId, peer.permissions))
+          .map((peer) => peer.id)
+          .sort();
+      }
+
+      const projectIds = [
+        ...new Set([
+          ...ownedProjects.map((row) => row.id),
+          ...sharedProjects.map((row) => row.projectId),
+        ]),
+      ].sort();
+      const issueIds = [...new Set(sharedIssues.map((row) => row.issueId))].sort();
+      const allowedSecretBindingIds = [...new Set(teamSecrets.map((row) => row.id))].sort();
+
+      return {
+        mode: LOW_TRUST_REVIEW_PRESET,
+        companyId,
+        projectIds,
+        ...(issueIds.length > 0 ? { issueIds } : {}),
+        allowedAgentIds,
+        allowedSecretBindingIds,
+      };
+    },
+  );
 }
 
 export function isIssueWithinLowTrustBoundary(

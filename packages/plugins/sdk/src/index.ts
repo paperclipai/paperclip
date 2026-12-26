@@ -276,6 +276,22 @@ export type {
   McpBrokerVerifySubscriptionAuthorityParams,
   McpBrokerVerifySubscriptionAuthorityResult,
   McpBrokerErrorData,
+  TrialMigrationModelOption,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
 } from "./protocol.js";
 
 // Plugin context and all client interfaces

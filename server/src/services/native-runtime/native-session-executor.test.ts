@@ -68,6 +68,7 @@ import { basename, dirname, join, posix, relative } from "node:path";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import {
   activityLog,
+  agents,
   budgetReservations,
   heartbeatRuns,
   environmentLeases,
@@ -577,6 +578,7 @@ import {
   runtimeQuestionFallbackFromEvent,
   resolveNativeRuntimeRequest,
   resolveNativeHarnessPersistenceProfile,
+  prepareNativeSessionOpenTimeoutRetry,
   runnerdStateProvesIncompleteBootstrap,
   semanticProviderPlanMarkdown,
   sha256DirectoryTree,
@@ -593,8 +595,11 @@ import {
   remoteProviderStateNeverOpened,
   providerSessionReplaceableAfterStateLoss,
   NATIVE_HARNESS_STATE_MISMATCH,
+  captureClaimTimeRemoteBootstrapProof,
   restoreRemoteSuspendedRunnerCheckpoint,
+  retireAndRelaunchSettledWarmPluginTask,
 } from "./native-session-executor.js";
+import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
 beforeEach(() => {
@@ -7947,8 +7952,10 @@ describe("retained native cleanup activation", () => {
         expect(transactionOpen).toBe(true);
         expect(statement.params).toContain(run.companyId);
         if (statement.sql.includes("from heartbeat_runs")) return [{ id: run.nativeIssueId }];
-        if (statement.sql.includes("origin_kind")) return [{ id: run.nativeIssueId, originKind: null, originId: null }];
-        if (statement.sql.includes("with recursive affected")) return [{ issueId: run.nativeIssueId }];
+        if (statement.sql.includes("affected(id) as")) {
+          expect(statement.params).toContainEqual([run.nativeIssueId]);
+          return [{ issueId: run.nativeIssueId, isSeed: true, originKind: null, originId: null }];
+        }
         throw new Error(`Unexpected cleanup fixture query: ${statement.sql}`);
       },
       select: () => ({
@@ -18295,6 +18302,243 @@ describe("native session bounded recovery", () => {
       }
     }
   });
+  it("admits remote session.open timeout bootstrap_retry when controller state proves incomplete bootstrap without quarantining remote state", async () => {
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-remote-open-timeout-"));
+    const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
+    const remoteExecution: NativeExecutionInput = {
+      ...execution,
+      binding: { ...execution.binding, runId: `remote-open-timeout-${randomUUID()}` },
+    };
+    const scoped = scopedRunnerdStateRoot(remoteExecution);
+    const controlPlanePath = join(scoped, "control-plane", "control-plane-state.json");
+    const baseState = {
+      schema: "paperclip.runner.durable.control-plane-state.v2",
+      identity: {
+        runnerInstanceId: "runner-1",
+        environmentLeaseId: remoteExecution.binding.executionWorkspaceId,
+        runId: remoteExecution.binding.runId,
+        normalizedSessionId: `session-${remoteExecution.binding.runId}`,
+        turnId: `turn-${remoteExecution.binding.runId}`,
+        itemId: `item-${remoteExecution.binding.runId}`,
+      },
+      connectionCount: 1,
+      ackedSourceSeq: 0,
+      committedEvents: [],
+      commands: [
+        { type: "run.prepare", status: "completed" },
+        { type: "session.open", status: "pending" },
+      ],
+    };
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+    };
+    try {
+      await mkdir(join(scoped, "control-plane"), { recursive: true, mode: 0o700 });
+      await writeFile(controlPlanePath, JSON.stringify(baseState));
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).resolves.toBe(true);
+      expect(existsSync(controlPlanePath)).toBe(true);
+
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failure = new Error("runner_ingress_unavailable: PRP command session.open timed out (runner connected; pending ahead 0; last runner event none)");
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, updates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            originalFailureCode: "provider_session_open_timeout",
+            recoveryMode: "bootstrap_retry",
+            recoverable: true,
+            providerSessionEstablished: false,
+            providerEventsExist: false,
+            checkpointExists: false,
+          },
+        });
+        expect(finalizationUpdate?.nextAttemptAt).toBeInstanceOf(Date);
+        expect(updateIssue).not.toHaveBeenCalled();
+        expect(existsSync(controlPlanePath)).toBe(true);
+      } finally {
+        service.mockRestore();
+      }
+
+      // Fail-closed negative cases: committed events, completed session.open, turn commands, adopted state, or mismatched runId.
+      for (const unsafeState of [
+        { ...baseState, committedEvents: [{ sourceSeq: 1, eventType: "session.started" }], ackedSourceSeq: 1 },
+        { ...baseState, commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "completed" }] },
+        { ...baseState, commands: [{ type: "run.prepare", status: "completed" }, { type: "session.open", status: "pending" }, { type: "turn.start", status: "pending" }] },
+        { ...baseState, bootstrapHistory: { adopted: true } },
+        { ...baseState, identity: { ...baseState.identity, runId: "other-run" } },
+      ]) {
+        await writeFile(controlPlanePath, JSON.stringify(unsafeState));
+        await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false)).resolves.toBe(false);
+      }
+
+      // End-to-end fail-closed check when committed events exist in the local controller root.
+      await writeFile(controlPlanePath, JSON.stringify({
+        ...baseState,
+        committedEvents: [{ sourceSeq: 1, eventType: "session.started" }],
+        ackedSourceSeq: 1,
+      }));
+      const failClosedUpdates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failClosedError = new Error("runner_ingress_unavailable: PRP command session.open timed out");
+      state.execute.mockReset().mockRejectedValueOnce(failClosedError);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const failClosedUpdateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const failClosedService = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: failClosedUpdateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, failClosedUpdates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failClosedError);
+        const finalizationUpdate = failClosedUpdates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: "native_session_interrupted",
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: "ambiguous_state",
+          },
+        });
+        expect(failClosedUpdateIssue).toHaveBeenCalledWith(remoteExecution.binding.issueId, { status: "blocked" }, expect.anything());
+      } finally {
+        failClosedService.mockRestore();
+      }
+    } finally {
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
+      await rm(stateBase, { recursive: true, force: true });
+    }
+  });
+  it("admits remote session.open timeout bootstrap_retry using checkpoint proof when controller state is an external marker", async () => {
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-remote-open-timeout-checkpoint-"));
+    const previousStateDir = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+    process.env.PAPERCLIP_RUNNER_STATE_DIR = stateBase;
+    const runId = `remote-open-timeout-cp-${randomUUID()}`;
+    const remoteExecution: NativeExecutionInput = {
+      ...execution,
+      binding: { ...execution.binding, runId },
+      session: { ...execution.session, normalizedSessionId: `session-${runId}` },
+    };
+    const scoped = scopedRunnerdStateRoot(remoteExecution);
+    const controlPlanePath = join(scoped, "control-plane", "control-plane-state.json");
+    const remoteTarget = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId: "env-1",
+      leaseId: "lease-1",
+    };
+    let controller: DurablePrpControlPlane | undefined;
+    const evidenceSpy = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRemoteBootstrapEvidence");
+    try {
+      const identity = {
+        runnerInstanceId: "runner-1",
+        environmentLeaseId: remoteExecution.binding.executionWorkspaceId,
+        runId: remoteExecution.binding.runId,
+        normalizedSessionId: `session-${runId}`,
+        turnId: `turn-${runId}`,
+        itemId: `item-${runId}`,
+      };
+      controller = new DurablePrpControlPlane({
+        stateDirectory: join(scoped, "control-plane"),
+        identity,
+        expectedRunnerVersion: "bootstrap-fixture",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      controller.queueCommand("run.prepare", {});
+      controller.queueCommand("session.open", { reuse: "same_session" });
+      controller.setCheckpointPersistence(async () => undefined);
+      await controller.flushCheckpoint();
+      await controller.stop();
+      controller = undefined;
+
+      const markerBefore = JSON.parse(await readFile(controlPlanePath, "utf8")) as Record<string, unknown>;
+      expect(markerBefore.schema).toBe("paperclip.runner.external-control-plane-state.v1");
+
+      const db = leaseDb(remoteExecution);
+      evidenceSpy.mockResolvedValue({ proof: "bootstrap_incomplete", runnerInstanceId: "runner-1" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(true);
+      expect(evidenceSpy).toHaveBeenCalledWith(db, remoteExecution.binding, `session-${runId}`);
+      expect(JSON.parse(await readFile(controlPlanePath, "utf8"))).toEqual(markerBefore);
+
+      // Local runners never admit external-control-plane-state markers.
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, true, db)).resolves.toBe(false);
+
+      const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+      const failure = new Error("runner_ingress_unavailable: PRP command session.open timed out (runner connected; pending ahead 0; last runner event none)");
+      state.execute.mockReset().mockRejectedValueOnce(failure);
+      state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+      const updateIssue = vi.fn(async () => ({ status: "blocked", statusVersion: 1 }));
+      const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(remoteExecution, {}, {}, updates),
+          execution: remoteExecution,
+          runnerInstanceId: "runner-1",
+          runnerExecutionTarget: remoteTarget,
+        })).rejects.toBe(failure);
+        const finalizationUpdate = updates.filter(
+          (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+        ).at(-1)?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            originalFailureCode: "provider_session_open_timeout",
+            recoveryMode: "bootstrap_retry",
+            recoverable: true,
+          },
+        });
+        expect(finalizationUpdate?.nextAttemptAt).toBeInstanceOf(Date);
+        expect(updateIssue).not.toHaveBeenCalled();
+        expect(JSON.parse(await readFile(controlPlanePath, "utf8"))).toEqual(markerBefore);
+      } finally {
+        service.mockRestore();
+      }
+
+      // Fail-closed negative cases with external marker: session already opened, runner mismatch, missing checkpoint, or mismatched marker identity.
+      evidenceSpy.mockResolvedValueOnce({ proof: "session_opened_without_turn", runnerInstanceId: "runner-1" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+      evidenceSpy.mockResolvedValueOnce({ proof: "bootstrap_incomplete", runnerInstanceId: "other-runner" });
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+      evidenceSpy.mockResolvedValueOnce(null);
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+
+      evidenceSpy.mockResolvedValue({ proof: "bootstrap_incomplete", runnerInstanceId: "runner-1" });
+      await writeFile(controlPlanePath, JSON.stringify({
+        schema: "paperclip.runner.external-control-plane-state.v1",
+        identity: { ...identity, runId: "other-run" },
+      }));
+      await expect(prepareNativeSessionOpenTimeoutRetry(remoteExecution, false, db)).resolves.toBe(false);
+    } finally {
+      evidenceSpy.mockRestore();
+      await controller?.stop();
+      if (previousStateDir === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      else process.env.PAPERCLIP_RUNNER_STATE_DIR = previousStateDir;
+      await rm(stateBase, { recursive: true, force: true });
+    }
+  });
   it("blocks a denied Cursor task and gives recovery to the operator without another provider attempt", async () => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const failure = new NativePermissionDeclinedError();
@@ -18531,6 +18775,74 @@ describe("native session bounded recovery", () => {
     expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
     expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(false);
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+  });
+
+  it("preserves an acknowledged operator Stop when executeEnvironmentTask throws lease-not-active", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const stop: Record<string, unknown> = {};
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      Object.assign(stop, {
+        cancelledByActorType: "user",
+        cancelledByUserId: "board",
+        cancellation: {
+          reason: "Cancelled by user",
+          source: "control_plane",
+          expected: true,
+          initiator: { type: "user", id: "board" },
+          recordedAt: new Date().toISOString(),
+        },
+        nativeCancellation: {
+          schema: "paperclip.native-cancellation.v1",
+          ...execution.binding,
+          scope: "run",
+          reasonCode: "cancellation_run_only",
+          dispatched: true,
+          dispatchState: "acknowledged",
+          intentAuditId: "intent",
+          acknowledgementAuditId: "ack",
+        },
+      });
+      throw new Error("Plugin-provided Runner execution lease is not active");
+    });
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, stop, updates),
+        execution,
+        runnerInstanceId: "operator-stop-lease-inactive-race",
+      })).rejects.toThrow("native_cancellation_pending_recovery");
+      expect(updates.some(update => update.table === heartbeatRuns && update.values.status === "failed")).toBe(false);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(false);
+      expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
+    } finally {
+      service.mockRestore();
+    }
+  });
+
+  it("still fails as native_session_interrupted on lease-not-active when no stop receipt exists", async () => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const failure = new Error("Plugin-provided Runner execution lease is not active");
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(execution, {}, {}, updates),
+        execution,
+        runnerInstanceId: "lease-inactive-without-stop",
+      })).rejects.toBe(failure);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(false);
+      expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_session_interrupted")).toBe(true);
+      expect(state.upsertRecoveryAction).toHaveBeenCalledOnce();
+    } finally {
+      service.mockRestore();
+    }
   });
 
   it("waits for an in-flight governance pause Stop to save its acknowledgement before judging a missing result", async () => {
@@ -18911,6 +19223,140 @@ describe("native session bounded recovery", () => {
       }
     },
   );
+
+  it.each([
+    {
+      label: "non-recoverable notification_transport_failed on local target",
+      pluginSandbox: false,
+      failure: new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 1",
+      ),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "recoverable runner exit on local non-plugin target",
+      pluginSandbox: false,
+      failure: new Error("native_runner_process_exited: runnerd exited unexpectedly with code 1"),
+      expectExactResumeAllowed: true,
+    },
+    {
+      label: "non-recoverable adopted runner exit notification_transport_failed on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+      ),
+      expectExactResumeAllowed: false,
+    },
+    {
+      label: "pre-auth adopted runner exit on remote plugin sandbox target",
+      pluginSandbox: true,
+      failure: new Error(
+        "native_adopted_runner_exited: runner exited before PRP authentication: diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
+      expectExactResumeAllowed: false,
+    },
+  ])("handles mid-turn runner exits cleanly (%s)", async ({ pluginSandbox, failure, expectExactResumeAllowed }) => {
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    state.execute.mockReset().mockRejectedValueOnce(failure);
+    state.upsertRecoveryAction.mockReset().mockResolvedValue({});
+    const priorEvent = {
+      schema: "paperclip.prp.v1",
+      eventType: "turn.started",
+      runId: execution.binding.runId,
+      normalizedSessionId: execution.session.normalizedSessionId ?? `session-${execution.binding.runId}`,
+      sourceSeq: 1,
+      turnId: "turn-1",
+      payload: { origin: "provider" },
+    } as unknown as PrpEvent;
+    const db = leaseDb(
+      execution,
+      {},
+      {},
+      updates,
+      { sessionCheckpoint: { providerSessionId: "provider-existing", cursor: "13" } },
+      "running",
+      [priorEvent],
+    );
+    const updateIssue = vi.fn(async () => null);
+    const service = vi
+      .spyOn(issueServiceModule, "issueService")
+      .mockReturnValue({ update: updateIssue } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(
+        executePaperclipNativeSession({
+          db,
+          execution,
+          runnerInstanceId: "runner",
+          ...(pluginSandbox
+            ? {
+                runnerExecutionTarget: {
+                  kind: "remote",
+                  transport: "sandbox",
+                  remoteCwd: ".",
+                  leaseId: "lease-1",
+                  runnerTask: async () => ({ kind: "status", taskId: "task-1", phase: "failed", executionStopped: true }),
+                  sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-1" },
+                } as never,
+              }
+            : {}),
+        }),
+      ).rejects.toThrow();
+
+      if (expectExactResumeAllowed) {
+        const retryUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure",
+        )?.values;
+        expect(retryUpdate).toMatchObject({
+          phase: "retryable_failure",
+          failureCode: "native_session_interrupted",
+          failureDetail: {
+            recoveryMode: "exact_checkpoint_resume",
+            recoverable: true,
+            originalFailureCode: "native_runner_process_exited",
+          },
+        });
+      } else {
+        const finalizationUpdate = updates.find(
+          (entry) => entry.table === nativeRunFinalizations && entry.values.phase === "terminal_failure",
+        )?.values;
+        expect(finalizationUpdate).toMatchObject({
+          phase: "terminal_failure",
+          failureCode: "native_runner_process_exited",
+          nextAttemptAt: null,
+          failureDetail: {
+            recoveryMode: "ambiguous_state",
+            recoverable: false,
+            originalFailureCode:
+              failure instanceof NativeProviderTerminalFailure
+                ? "notification_transport_failed"
+                : "native_runner_process_exited",
+            providerSessionEstablished: true,
+            checkpointExists: true,
+          },
+        });
+        expect(updates.some((entry) => entry.table === nativeRunFinalizations && entry.values.phase === "retryable_failure")).toBe(false);
+        const runFailureUpdate = updates.find(
+          (entry) => entry.table === heartbeatRuns && entry.values.status === "failed",
+        )?.values;
+        expect(runFailureUpdate).toMatchObject({
+          status: "failed",
+          errorCode: "native_runner_process_exited",
+        });
+      }
+    } finally {
+      service.mockRestore();
+    }
+  });
 
   it("stops same-run retries when the execution provider proves task admission was rejected", () => {
     for (const prefix of ["", "runner_ingress_unavailable: runnerd exited unexpectedly with code 1: "]) {
@@ -20943,7 +21389,7 @@ describe("runnerd provider runtime wiring", () => {
       const continuation = executePaperclipNativeSession({ db: nextDb, execution: next,
         runnerInstanceId: "runner", useRunnerd: true,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-b",
-          remoteCwd: "/home/daytona/workspace",
+          remoteCwd: "/home/daytona/workspace", providerKey: "daytona",
           runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
           sandboxLeaseAcquisition: { outcome: nextOutcome, providerLeaseId: "sandbox-b" } } as never });
       if (settles) {
@@ -20965,6 +21411,107 @@ describe("runnerd provider runtime wiring", () => {
       await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
     }
     expect(close).toHaveBeenCalledOnce();
+    expect(nextClose).toHaveBeenCalledTimes(settles ? 1 : 0);
+  });
+
+  it.each([
+    ["settled", true],
+    ["restart-orphaned-tool-input", false],
+  ] as const)("handles a resumed follow-up on sandbox-b when prior warm sandbox-a is still retained (%s)", async (mode, settles) => {
+    const first = { ...scopedNativeExecution(`warm-retained-other-sandbox-${mode}`),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      executionMode: "default" as const, planningContext: null, runtimeContext: nativeRuntimeContextFixture() };
+    first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-next` } };
+    const environmentId = `warm-retained-other-sandbox-${mode}`;
+    const identity = { runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: `runner-warm-retained-${mode}`, environmentLeaseId: "lease-a", turnId: "turn-first", itemId: "item-first" };
+    const root = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await rm(root, { recursive: true, force: true });
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+      ...durableControlPlaneState(identity),
+      commands: [{ type: "turn.start", status: "completed" }],
+      committedEvents: [
+        ...(mode === "restart-orphaned-tool-input" ? [{
+          eventType: "semantic_tool.input", sourceEventId: "connections-search-input",
+          envelope: { ...identity, payload: { payload: { semantic_tool: {
+            callId: "connections-search-call", operationId: "connections_search", input: { query: "aws" } } } } },
+        }] : []),
+        { eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } },
+      ],
+    }));
+    const nextClose = vi.fn<() => Promise<void>>(async () => undefined);
+    const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "done", completionClaim: { contractRevision: first.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
+    if (!validated.ok) throw new Error("Invalid completion fixture");
+    const result = { result: validated.result, terminal: { runTerminalState: "succeeded" },
+      turnId: "turn", normalizedSessionId: first.session.normalizedSessionId!,
+      providerSessionId: "provider", driverKind: "test", driverVersion: "1",
+      nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    const feedback = vi.spyOn(completionFeedback, "nativeCompletionFeedback").mockResolvedValue("accepted");
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      expect(options.existingSession).toBeUndefined();
+      await options.onSession?.({ close: nextClose });
+      return result;
+    });
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: {
+        id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+        resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+        processPid: null, processGroupId: null, processStartedAt: null,
+      },
+      owner: {
+        runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null,
+        leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        controllerBootId: controller.bootId,
+      },
+    };
+    const priorRetainedLease = {
+      id: "lease-a", companyId: first.binding.companyId, heartbeatRunId: first.binding.runId,
+      status: "retained", releasedAt: null, cleanupStatus: null,
+      provider: "daytona", providerLeaseId: "sandbox-a",
+      metadata: { driver: "daytona" },
+    };
+    const nextDb = leaseDb(next);
+    const ordinarySelect = nextDb.select.bind(nextDb);
+    nextDb.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "succeeded").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      if (fields && "providerLeaseId" in fields && "status" in fields) {
+        return { from: () => ({ where: async () => [priorRetainedLease] }) };
+      }
+      return ordinarySelect(fields as never);
+    }) as Db["select"];
+    try {
+      const continuation = executePaperclipNativeSession({ db: nextDb, execution: next,
+        runnerInstanceId: "runner", useRunnerd: true,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-b",
+          remoteCwd: "/home/daytona/workspace", providerKey: "daytona",
+          runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-b" } } as never });
+      if (settles) {
+        await expect(continuation).resolves.toMatchObject({ exitCode: 0 });
+        expect(existsSync(join(root, "continuity-breaks"))).toBe(true);
+      } else {
+        await expect(continuation).rejects.toThrow("prior_owner_terminal_state_indeterminate");
+        expect(existsSync(join(root, "continuity-breaks"))).toBe(false);
+      }
+    } finally {
+      feedback.mockRestore();
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" }).catch(() => undefined);
+    }
     expect(nextClose).toHaveBeenCalledTimes(settles ? 1 : 0);
   });
 
@@ -21195,7 +21742,7 @@ describe("runnerd provider runtime wiring", () => {
       await expect(executePaperclipNativeSession({ db: nextDb, execution: next,
         runnerInstanceId: "runner-new", useRunnerd: true,
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: "lease-b",
-          remoteCwd: "/home/daytona/workspace",
+          remoteCwd: "/home/daytona/workspace", providerKey: "daytona",
           runner: { execute: vi.fn(async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false })) },
           sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "sandbox-b" } } as never }))
         .resolves.toMatchObject({ exitCode: 0 });
@@ -25742,6 +26289,406 @@ describe("runnerd provider runtime wiring", () => {
       || request.args.includes("paperclip-runner-claim-unstarted-session"))).toBe(false);
   });
 
+  describe("scheduled remote bootstrap_retry resumed_not_suspended handling", () => {
+    async function runScheduledBootstrapRetryRestore(options: {
+      sandboxRunnerRunId?: string;
+      sandboxProcessedCommands?: Record<string, unknown>;
+      sandboxOutbox?: Array<Record<string, unknown>>;
+      sandboxPendingTerminalDelivery?: Record<string, unknown> | null;
+      sandboxCompactedCommandCount?: number;
+      sandboxRunnerAliveAndUnstoppable?: boolean;
+      dbHasProviderEvent?: boolean;
+      dbHasSessionCheckpoint?: boolean;
+      sandboxProviderState?: Record<string, unknown>;
+      sandboxProviderStateMissing?: boolean;
+      sandboxRunnerStateMissing?: boolean;
+      sandboxProbeForceUnavailable?: boolean;
+      seedPriorMigrationStopProof?: boolean;
+      sandboxRunnerLifecycle?: string;
+      sandboxRunnerInstanceId?: string;
+    } = {}) {
+      const targetExecution = parseNativeExecutionInput({
+        ...scopedNativeExecution(`scheduled-bootstrap-retry-${randomUUID()}`),
+        schema: "paperclip.native-execution-input.v5",
+        executionMode: "default",
+        planningContext: null,
+        runtimeContext: nativeRuntimeContextFixture(),
+        provider: { ...execution.provider, approvalPolicy: "never" },
+        session: { ...execution.session, normalizedSessionId: `session-${randomUUID()}`, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+      } as unknown as NativeExecutionInput);
+      const leaseOwner = `boot-3:1:${randomUUID()}`;
+      const sandboxRunId = options.sandboxRunnerRunId ?? targetExecution.binding.runId;
+      const sandboxRunnerState = {
+        schema: "paperclip.runner.durable.state.v1",
+        runnerInstanceId: options.sandboxRunnerInstanceId ?? "attempt-1-runner",
+        environmentLeaseId: "lease-attempt-1",
+        runId: sandboxRunId,
+        normalizedSessionId: targetExecution.session.normalizedSessionId!,
+        turnId: `turn-${sandboxRunId}`,
+        itemId: `item-${sandboxRunId}`,
+        lifecycle: options.sandboxRunnerLifecycle ?? "ready",
+        nextSourceSeq: 1,
+        ackedSourceSeq: 0,
+        lastControllerCommandSeq: 1,
+        reconnectCount: 0,
+        maxOutboxBytes: 65536,
+        peakOutboxBytes: 0,
+        outbox: options.sandboxOutbox ?? [],
+        processedCommands: options.sandboxProcessedCommands ?? {
+          "cmd-prepare": { commandId: "cmd-prepare", commandType: "run.prepare", status: "completed", logicalEffectCount: 1, result: {} },
+        },
+        compactedCommandFilter: "",
+        compactedCommandCount: options.sandboxCompactedCommandCount ?? 0,
+        diagnostics: [],
+        backpressure: false,
+        recoverableFailure: null,
+        unrecoverableOutcome: null,
+        harnessGeneration: 1,
+        stopAfterFlush: false,
+        pendingTerminalDelivery: options.sandboxPendingTerminalDelivery ?? null,
+        pendingProviderCleanup: null,
+        warmTransition: null,
+      };
+      const db = {
+        transaction: async <T>(fn: (tx: Db) => Promise<T>) => fn(db as unknown as Db),
+        execute: async () => [],
+        select: (fields?: Record<string, unknown>) => ({
+          from: (table: unknown) => {
+            const isCompetingRunLookup = table === heartbeatRuns && fields !== undefined && Object.keys(fields).length === 1 && "id" in fields;
+            const rows = table === nativeRunFinalizations
+              ? [{
+                  runId: targetExecution.binding.runId,
+                  companyId: targetExecution.binding.companyId,
+                  issueId: targetExecution.binding.issueId,
+                  phase: "observed",
+                  attempt: 2,
+                  leaseOwner,
+                  leaseExpiresAt: new Date(Date.now() + 60_000),
+                  resultId: null,
+                  recoveryHistory: [
+                    sameRunResumeClaimEntry({
+                      at: new Date(),
+                      controllerBootId: "boot-3",
+                      providerAttempt: 2,
+                      failureDetail: {
+                        recoveryMode: "bootstrap_retry",
+                        recoverable: true,
+                        providerSessionEstablished: false,
+                        checkpointExists: false,
+                      },
+                    }),
+                  ],
+                }]
+              : table === heartbeatRuns && !isCompetingRunLookup
+                ? [{
+                    id: targetExecution.binding.runId,
+                    agentId: targetExecution.binding.agentId,
+                    companyId: targetExecution.binding.companyId,
+                    nativeIssueId: targetExecution.binding.issueId,
+                    nativeSessionId: targetExecution.session.normalizedSessionId!,
+                    runnerInstanceId: "attempt-2-runner",
+                    completionContractId: targetExecution.completionContract.id,
+                    completionContractSha256: targetExecution.completionContract.sha256,
+                    resultJson: {},
+                    runnerProfileJson: {
+                      nativeExecutionInput: targetExecution,
+                      ...(options.dbHasSessionCheckpoint ? { sessionCheckpoint: { providerSessionId: "sess-1" } } : {}),
+                    },
+                    runtimeMode: "native",
+                    status: "running",
+                    finishedAt: null,
+                    processPid: null,
+                    processGroupId: null,
+                    processStartedAt: null,
+                  }]
+                : table === issues
+                  ? [{
+                      id: targetExecution.binding.issueId,
+                      companyId: targetExecution.binding.companyId,
+                      assigneeAgentId: targetExecution.binding.agentId,
+                      status: "in_progress",
+                      executionRunId: targetExecution.binding.runId,
+                      checkoutRunId: null,
+                    }]
+                  : table === agents
+                    ? [{
+                        id: targetExecution.binding.agentId,
+                        companyId: targetExecution.binding.companyId,
+                        status: "active",
+                      }]
+                    : table === heartbeatRunEvents && options.dbHasProviderEvent
+                      ? [{ id: randomUUID(), runId: targetExecution.binding.runId, seq: 1, eventType: "session.started", sourceEventId: "evt-1" }]
+                      : [];
+            const query = {
+              then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+              innerJoin: () => query,
+              leftJoin: () => query,
+              unionAll: () => query,
+              where: () => query,
+              groupBy: () => query,
+              orderBy: () => query,
+              for: () => query,
+              limit: () => query,
+            };
+            return query;
+          },
+        }),
+      } as unknown as Db;
+
+      let sessionRootPresent = true;
+      const execute = vi.fn(async (request: { args: string[] }) => {
+        const script = request.args[1] ?? "";
+        const tag = request.args[2] ?? "";
+        if (request.args[0] === "--build-metadata") {
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: JSON.stringify({
+              schema: "paperclip-runner/runnerd-build-metadata/v1",
+              binaryName: "paperclip-runnerd",
+              packageName: "@paperclipai/paperclip-runner",
+              binaryContractVersion: 2,
+              durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"],
+              prpTransportModes: ["listen_ws"],
+            }),
+          };
+        }
+        if (request.args[0] === "--version") {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "codex-cli 0.177.4" };
+        }
+        if (tag === "paperclip-runner-recovery-identity" || script.includes("cat --")) {
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "nonce\n1806\n2026-11-13T08:30:36.187Z\nattempt-1-runner\nlinux:abcd-1234:100\n" };
+        }
+        if (tag === "paperclip-runner-recovery-check") {
+          return options.sandboxRunnerAliveAndUnstoppable
+            ? { exitCode: 0, timedOut: false, stderr: "", stdout: "" }
+            : { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (tag === "paperclip-runner-recovery-signal") {
+          return options.sandboxRunnerAliveAndUnstoppable
+            ? { exitCode: 1, timedOut: false, stderr: "signal failed", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (script.includes("provider-state") && script.includes("runner-state")) {
+          if (!options.sandboxProviderState || options.sandboxRunnerStateMissing || options.sandboxProbeForceUnavailable) {
+            return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+          }
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
+        }
+        if (tag === "paperclip-runner-unlaunched-bootstrap") {
+          const hasProviderState = !options.sandboxProviderStateMissing && options.sandboxProviderState !== undefined;
+          const hasRunnerState = !options.sandboxRunnerStateMissing;
+          return hasRunnerState || hasProviderState
+            ? { exitCode: 1, timedOut: false, stderr: "", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (script.includes("provider-state")) {
+          if (options.sandboxProviderStateMissing) {
+            return { exitCode: 1, timedOut: false, stderr: "missing provider-state", stdout: "" };
+          }
+          const defaultUnopenedProviderState = {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "prepared",
+            threadId: null,
+            providerSessionId: null,
+            activeProviderTurnId: null,
+            ambiguousTurnStartPending: false,
+          };
+          return {
+            exitCode: 0,
+            timedOut: false,
+            stderr: "",
+            stdout: Buffer.from(JSON.stringify(options.sandboxProviderState ?? defaultUnopenedProviderState)).toString("base64"),
+          };
+        }
+        if (script.includes("base64")) {
+          if (options.sandboxRunnerStateMissing) {
+            return { exitCode: 1, timedOut: false, stderr: "missing runner-state", stdout: "" };
+          }
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: Buffer.from(JSON.stringify(sandboxRunnerState)).toString("base64") };
+        }
+        if (tag === "paperclip-runner-bootstrap-restart") {
+          sessionRootPresent = false;
+          return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        if (tag === "paperclip-runner-claim-unstarted-session") {
+          return sessionRootPresent
+            ? { exitCode: 1, timedOut: false, stderr: "mkdir: cannot create directory: File exists", stdout: "" }
+            : { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+        }
+        return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+      });
+
+      const artifactDir = await mkdtemp(join(tmpdir(), "paperclip-bootstrap-retry-art-"));
+      const artifactBin = join(artifactDir, "paperclip-runnerd");
+      await writeFile(artifactBin, "#!/bin/sh\nexit 0\n");
+
+      const target = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: "lease-attempt-3",
+        providerKey: "daytona",
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-sandbox" },
+        runner: { execute, syncIn: vi.fn(async () => undefined) },
+      } as never;
+
+      try {
+        await captureClaimTimeRemoteBootstrapProof({
+          db,
+          execution: targetExecution,
+          runnerExecutionTarget: target,
+          bootstrapRetryLeaseOwner: leaseOwner,
+        });
+        if (options.seedPriorMigrationStopProof) {
+          recordRemoteBootstrapRestartProof(targetExecution.binding.runId, "absent_confirmed", "attempt-1-runner");
+        }
+
+        state.createBackend.mockClear();
+        state.createTransport.mockClear();
+        await createRunnerdBackend({
+          db,
+          execution: targetExecution,
+          runnerInstanceId: "attempt-3-runner",
+          leaseOwner,
+          runnerRemoteBinaryPath: artifactBin,
+          runnerRemoteCodexPath: artifactBin,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: target,
+        } as never);
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & { prepareExternalRunnerState: () => Promise<void> };
+        const stateRoot = transportOptions.stateDirectory!;
+        await mkdir(join(stateRoot, "control-plane"), { recursive: true });
+        await writeFile(join(stateRoot, "control-plane", "control-plane-state.json"), JSON.stringify({
+          schema: "paperclip.runner.durable.control-plane-state.v2",
+          identity: {
+            runnerInstanceId: "attempt-3-runner",
+            environmentLeaseId: targetExecution.binding.executionWorkspaceId,
+            runId: targetExecution.binding.runId,
+            normalizedSessionId: targetExecution.session.normalizedSessionId!,
+            turnId: `turn-${targetExecution.binding.runId}`,
+            itemId: `item-${targetExecution.binding.runId}`,
+          },
+          connectionCount: 0,
+          committedEvents: [],
+          commands: [
+            { type: "run.prepare", status: "pending" },
+            { type: "session.open", status: "pending" },
+          ],
+        }));
+        try {
+          await transportOptions.prepareExternalRunnerState();
+        } finally {
+          await rm(stateRoot, { recursive: true, force: true });
+        }
+        return { execute };
+      } finally {
+        await rm(artifactDir, { recursive: true, force: true });
+      }
+    }
+
+    it("moves aside stale pre-turn same-run sandbox state during scheduled bootstrap_retry", async () => {
+      const { execute } = await runScheduledBootstrapRetryRestore();
+      expect(execute.mock.calls.some(([req]) => req.args[2] === "paperclip-runner-bootstrap-restart")).toBe(true);
+    });
+
+    it("moves aside stale same-run sandbox state with unopened provider-state across rotated runnerInstanceId", async () => {
+      const { execute } = await runScheduledBootstrapRetryRestore({
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "prepared",
+          threadId: null,
+          providerSessionId: null,
+          activeProviderTurnId: null,
+          ambiguousTurnStartPending: false,
+        },
+      });
+      expect(execute.mock.calls.some(([req]) => req.args[2] === "paperclip-runner-bootstrap-restart")).toBe(true);
+    });
+
+    it("fails closed with runner_identity when rotated sandbox provider-state has an opened thread", async () => {
+      await expect(runScheduledBootstrapRetryRestore({
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "session_open",
+          threadId: "opened-thread-1",
+          providerSessionId: "sess-1",
+          activeProviderTurnId: null,
+        },
+      })).rejects.toThrow("runner_harness_state_mismatch: runner_identity");
+    });
+
+    it.each([
+      { label: "foreign runId", options: { sandboxRunnerRunId: "foreign-run-id" } },
+      { label: "turn.start in processedCommands", options: { sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
+      { label: "turn.started in outbox", options: { sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
+      { label: "turn.started in outbox even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }] } },
+      { label: "turn.start in processedCommands even when prior migration stop proof was recorded", options: { seedPriorMigrationStopProof: true, sandboxProcessedCommands: { c1: { commandId: "c1", commandType: "turn.start", status: "completed" } } } },
+      { label: "provider-state.json missing or unreadable on scheduled retry", options: { sandboxProviderStateMissing: true } },
+      {
+        label: "session.open completed and provider-state has opened thread when probe fails",
+        options: {
+          seedPriorMigrationStopProof: true,
+          sandboxProbeForceUnavailable: true,
+          sandboxProcessedCommands: {
+            c1: { commandId: "c1", commandType: "run.prepare", status: "completed" },
+            c2: { commandId: "c2", commandType: "session.open", status: "completed" },
+          },
+          sandboxOutbox: [{ eventType: "session.started", sourceSeq: 1 }],
+          sandboxProviderState: {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "session_open",
+            threadId: "opened-thread-1",
+            providerSessionId: "sess-1",
+            activeProviderTurnId: null,
+          },
+        },
+      },
+      {
+        label: "runner-state missing while provider-state has opened thread",
+        options: {
+          seedPriorMigrationStopProof: true,
+          sandboxRunnerStateMissing: true,
+          sandboxProviderState: {
+            schema: "paperclip.runner.codex-provider-state.v1",
+            lifecycle: "session_open",
+            threadId: "opened-thread-1",
+            providerSessionId: "sess-1",
+            activeProviderTurnId: null,
+          },
+        },
+      },
+      { label: "pendingTerminalDelivery set", options: { sandboxPendingTerminalDelivery: { eventId: "evt" } } },
+      { label: "compactedCommandCount non-zero", options: { sandboxCompactedCommandCount: 1 } },
+      { label: "live stale runner cannot be stopped", options: { sandboxRunnerAliveAndUnstoppable: true } },
+      { label: "DB has provider event", options: { dbHasProviderEvent: true } },
+      { label: "DB has sessionCheckpoint", options: { dbHasSessionCheckpoint: true } },
+    ])("fails closed when $label", async ({ options }) => {
+      await expect(runScheduledBootstrapRetryRestore(options)).rejects.toThrow("runner_harness_state_mismatch: resumed_");
+    });
+
+    it("fails closed on suspended unopened provider-state when outbox has turn.started even with prior migration proof", async () => {
+      await expect(runScheduledBootstrapRetryRestore({
+        seedPriorMigrationStopProof: true,
+        sandboxRunnerInstanceId: "attempt-3-runner",
+        sandboxRunnerLifecycle: "suspended",
+        sandboxOutbox: [{ eventType: "turn.started", sourceSeq: 1 }],
+        sandboxProviderState: {
+          schema: "paperclip.runner.codex-provider-state.v1",
+          lifecycle: "prepared",
+          threadId: null,
+          providerSessionId: null,
+          activeProviderTurnId: null,
+          ambiguousTurnStartPending: false,
+        },
+      })).rejects.toThrow("runner_harness_state_mismatch: provider_identity_incomplete");
+    });
+  });
+
   it.each(["claude", "codex"].flatMap(provider => (["per_turn", "warm"] as const).flatMap(policy => ["canonical", "suspend-ack-lost", "suspend-ack-unproven", "suspend-ack-journal-changed", "resumed", "resumed-timeout", "local-receipt", "local-receipt-late-notice", "local-receipt-late-work", "local-receipt-missing-terminal", "local-receipt-pending-command", "quarantined", "empty-runner", "empty-runner-quarantined", "nonempty-runner", "wrong-identity", "active", "foreign-scope", "no-stop-proof", "not-suspended", "pending-outbox", "pending-command", "missing-terminal", "ambiguous", "contradictory"].filter(mode => policy === "per_turn" || !mode.startsWith("resumed")).map(mode => [provider, policy, mode] as const))))(
     "recovers a blocked %s %s plugin checkpoint on a replacement lease: %s", async (provider, policy, mode) => {
       const { permissionPolicy: _permissionPolicy, ...claudeProfile } = QUALIFIED_ACPX_PROFILES.claude;
@@ -27629,8 +28576,11 @@ describe("runnerd provider runtime wiring", () => {
             const rows = [currentLease, rootLease];
             const query = {
               then: Promise.resolve(rows).then.bind(Promise.resolve(rows)),
+              innerJoin: () => query,
               leftJoin: () => query,
+              unionAll: () => query,
               where: () => query,
+              groupBy: () => query,
               orderBy: () => query,
               for: () => query,
               limit: () => query,
@@ -28059,7 +29009,7 @@ describe("runnerd provider runtime wiring", () => {
     const readWorkspaceFile = vi.fn(async () => Buffer.from("proof"));
     const writeWorkspaceFile = vi.fn(async () => "created" as const);
     const release = vi.fn(async () => {}), resume = vi.fn(async () => "resumed" as const);
-    const owner = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockReturnValue({ launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, isRetired: () => false, retireSupersededTask: async () => false, retiredBeforeClaim: () => false, relaunchMayHaveStarted: () => false, configuredEnvironmentDelivered: () => false, credentialsUpdated: vi.fn(), rebind:vi.fn() });
+    const owner = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockReturnValue({ launcher, registration, driver, readWorkspaceFile, writeWorkspaceFile, release, resume, isRetired: () => false, retireSupersededTask: async () => false, withSameTaskRetirementTransport: async (_t, work) => work(), retiredBeforeClaim: () => false, relaunchMayHaveStarted: () => false, configuredEnvironmentDelivered: () => false, credentialsUpdated: vi.fn(), rebind:vi.fn() });
     const description = { kind: "description" as const, launchPreparationVersion: 1 as const, projectAuthCheckVersion: 1 as const,
       releaseResumeVersion: 1 as const, resumeLaunchInputsVersion: 1 as const,
       ...(kind === "codex" ? { workspaceFileReadVersion: 1 as const, workspaceFileWriteVersion: 1 as const } : {}),
@@ -28381,6 +29331,410 @@ describe("runnerd provider runtime wiring", () => {
         if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
       }
     });
+
+  it.each(["created", "replacement"] as const)(
+    "forgets an unretired released warm plugin-task owner on a fresh %s sandbox instead of throwing supervisor busy",
+    async (freshOutcome) => {
+      await closeIdleWarmNativeSessionsForRestart();
+      const previousHome = process.env.PAPERCLIP_HOME;
+      process.env.PAPERCLIP_HOME = isolatedStateDirectory;
+      const first = scopedNativeExecution(`released-unretired-fresh-${freshOutcome}`);
+      first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+      const source = {
+        runnerInstanceId: `released-unretired-runner-${freshOutcome}`,
+        environmentLeaseId: `released-unretired-lease-${freshOutcome}`,
+        runId: first.binding.runId,
+        normalizedSessionId: first.session.normalizedSessionId!,
+        turnId: "settled-turn",
+        itemId: "settled-item",
+      };
+      const root = await initializeScopedRunnerRoot(first, source.runnerInstanceId);
+      await writeRunnerAuthority(root, source, "ready");
+      const home = join(isolatedStateDirectory, `released-unretired-account-${freshOutcome}`);
+      await mkdir(home, { recursive: true });
+      await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+      const task = vi.fn(async () => ({
+        kind: "description",
+        taskId: "retained-task",
+        launchPreparationVersion: 1,
+        projectAuthCheckVersion: 1,
+        warmTaskVersion: 1,
+        releaseResumeVersion: 1,
+        runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+      }));
+      const target = {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        remoteCwd: ".",
+        environmentId: `released-unretired-env-${freshOutcome}`,
+        leaseId: source.environmentLeaseId,
+        runnerTask: task,
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "retained-task" },
+      };
+      const release = vi.fn(async () => structuredClone(source));
+      const stopError = new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+      const close = vi.fn<() => Promise<void>>(async () => { throw stopError; });
+      const detachControllerForRestart = vi.fn(async () => undefined);
+      const session = { release, close, detachControllerForRestart };
+      const validated = validatePrpStructuredRunResult({
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "Completed",
+        completionClaim: {
+          contractRevision: first.completionContract.contract.revision,
+          objectiveSatisfied: true,
+          criteria: [],
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+        artifacts: [],
+        attentionRequests: [],
+      });
+      if (!validated.ok) throw new Error("Invalid completion fixture");
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => {
+          await options.onCheckpoint?.({
+            backendKind: "runner",
+            driverKind: first.session.driverKind,
+            sessionId: "driver-session",
+            identity: { ...first.binding, sessionId: source.normalizedSessionId },
+            providerSessionId: "provider-session",
+            activeTurnId: null,
+            pendingRuntimeRequests: [],
+          });
+          await options.onSession?.(session);
+          return {
+            result: validated.result,
+            terminal: { runTerminalState: "succeeded" },
+            turnId: source.turnId,
+            normalizedSessionId: source.normalizedSessionId,
+            providerSessionId: "provider-session",
+            driverKind: "test",
+            driverVersion: "1",
+            nativeEventCount: 1,
+            highestContiguousSourceSeq: 1,
+            usage: null,
+          };
+        })
+        .mockResolvedValueOnce({
+          result: validated.result,
+          terminal: { runTerminalState: "succeeded" },
+          turnId: "fresh-turn",
+          normalizedSessionId: source.normalizedSessionId,
+          providerSessionId: "provider-session-fresh",
+          driverKind: "test",
+          driverVersion: "1",
+          nativeEventCount: 1,
+          highestContiguousSourceSeq: 1,
+          usage: null,
+        });
+      const resume = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("retained-task");
+      const freshDb = (runExecution: NativeExecutionInput) => {
+        const db = leaseDb(runExecution);
+        const ordinarySelect = db.select.bind(db);
+        db.select = ((fields?: Record<string, unknown>) =>
+          fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+            ? priorNativeRunDb(first, "succeeded").select(fields as never)
+            : ordinarySelect(fields as never)) as Db["select"];
+        return db;
+      };
+      try {
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(first),
+          execution: first,
+          runnerInstanceId: source.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: target,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "selected-revision",
+          managedAiAccountIdentity: "selected-account",
+        })).resolves.toMatchObject({ sessionId: source.normalizedSessionId });
+        expect(release).toHaveBeenCalledOnce();
+        await rm(join(root, "runner"), { recursive: true, force: true });
+        await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+          ...durableControlPlaneState(source),
+          commands: [{ status: "completed" }],
+          committedEvents: [{ eventType: "run.terminal", envelope: source }],
+        }));
+
+        // Next run on the same reused sandbox must retire the released owner after a config change,
+        // and plugin stop fails, leaving retirementUnproven + closeOnReleaseReason set.
+        const changed = {
+          ...first,
+          binding: { ...first.binding, runId: `${first.binding.runId}-reused` },
+          provider: { ...first.provider, model: "gpt-next-model" },
+        } as NativeExecutionInput;
+        const reusedTarget = {
+          ...target,
+          sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "retained-task" },
+        };
+        await expect(executePaperclipNativeSession({
+          db: freshDb(changed),
+          execution: changed,
+          runnerInstanceId: source.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: reusedTarget,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "selected-revision",
+          managedAiAccountIdentity: "selected-account",
+        })).rejects.toMatchObject({
+          code: "native_predecessor_retirement_unproven",
+          predecessorRunId: first.binding.runId,
+          providerLeaseId: "retained-task",
+        });
+
+        // A retry on the same sandbox must still refuse to launch over the unretired owner.
+        const sameSandboxRetry: NativeExecutionInput = {
+          ...changed,
+          binding: { ...changed.binding, runId: `${first.binding.runId}-same-sandbox` },
+        };
+        await expect(executePaperclipNativeSession({
+          db: freshDb(sameSandboxRetry),
+          execution: sameSandboxRetry,
+          runnerInstanceId: source.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: reusedTarget,
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "selected-revision",
+          managedAiAccountIdentity: "selected-account",
+        })).rejects.toMatchObject({
+          code: "native_predecessor_retirement_unproven",
+          predecessorRunId: first.binding.runId,
+          providerLeaseId: "retained-task",
+        });
+        expect(state.execute).toHaveBeenCalledTimes(1);
+        const closesBeforeFresh = close.mock.calls.length;
+
+        // Retry on a fresh sandbox must forget the unretired released owner instead of failing
+        // with native_session_supervisor_busy or native_session_released_owner_scope_mismatch.
+        const freshRun: NativeExecutionInput = {
+          ...changed,
+          binding: { ...changed.binding, runId: `${first.binding.runId}-fresh` },
+        };
+        const freshTask = vi.fn(async (operation: unknown) => {
+          if ((operation as { kind?: string })?.kind === "read_state") {
+            return {
+              kind: "state",
+              taskId: "fresh-task",
+              state: {
+                ...durableRunnerState(source, "suspended"),
+                outbox: [],
+                pendingTerminalDelivery: null,
+                pendingProviderCleanup: null,
+                warmTransition: null,
+              },
+            };
+          }
+          return {
+            kind: "description",
+            taskId: "fresh-task",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            releaseResumeVersion: 1,
+            runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+          };
+        });
+        await expect(executePaperclipNativeSession({
+          db: freshDb(freshRun),
+          execution: freshRun,
+          runnerInstanceId: source.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          runnerExecutionTarget: {
+            ...target,
+            leaseId: `fresh-lease-${freshOutcome}`,
+            runnerTask: freshTask,
+            sandboxLeaseAcquisition: { outcome: freshOutcome, providerLeaseId: "fresh-task" },
+          },
+          managedAiCredentialHome: home,
+          managedAiCredentialIdentity: "selected-revision",
+          managedAiAccountIdentity: "selected-account",
+        })).resolves.toMatchObject({ sessionId: source.normalizedSessionId });
+        expect(state.execute).toHaveBeenCalledTimes(2);
+        expect(state.execute.mock.calls.at(-1)?.[0].existingSession).toBeUndefined();
+        expect(close).toHaveBeenCalledTimes(closesBeforeFresh);
+        expect(detachControllerForRestart).toHaveBeenCalledOnce();
+      } finally {
+        resume.mockRestore();
+        close.mockResolvedValue(undefined);
+        await closeIdleWarmNativeSessionsForRestart().catch(() => undefined);
+        if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
+      }
+    },
+  );
+
+  it("keeps failing closed with native_session_supervisor_busy if local detach fails while replacing an unretired released owner", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const previousHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = isolatedStateDirectory;
+    const first = scopedNativeExecution("released-unretired-detach-fail");
+    first.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: 60_000 };
+    const source = {
+      runnerInstanceId: "released-unretired-detach-runner",
+      environmentLeaseId: "released-unretired-detach-lease",
+      runId: first.binding.runId,
+      normalizedSessionId: first.session.normalizedSessionId!,
+      turnId: "settled-turn",
+      itemId: "settled-item",
+    };
+    const root = await initializeScopedRunnerRoot(first, source.runnerInstanceId);
+    await writeRunnerAuthority(root, source, "ready");
+    const home = join(isolatedStateDirectory, "released-unretired-detach-account");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+    const task = vi.fn(async () => ({
+      kind: "description",
+      taskId: "retained-task",
+      launchPreparationVersion: 1,
+      projectAuthCheckVersion: 1,
+      warmTaskVersion: 1,
+      releaseResumeVersion: 1,
+      runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+    }));
+    const target = {
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: ".",
+      environmentId: "released-unretired-detach-env",
+      leaseId: source.environmentLeaseId,
+      runnerTask: task,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "retained-task" },
+    };
+    const release = vi.fn(async () => structuredClone(source));
+    const close = vi.fn<() => Promise<void>>(async () => { throw new Error("plugin stop unavailable"); });
+    const detachControllerForRestart = vi.fn<() => Promise<void>>(async () => { throw new Error("local detach failed"); });
+    const session = { release, close, detachControllerForRestart };
+    const validated = validatePrpStructuredRunResult({
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: "Completed",
+      completionClaim: {
+        contractRevision: first.completionContract.contract.revision,
+        objectiveSatisfied: true,
+        criteria: [],
+        remainingWork: [],
+      },
+      evidence: [],
+      verification: [],
+      artifacts: [],
+      attentionRequests: [],
+    });
+    if (!validated.ok) throw new Error("Invalid completion fixture");
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onCheckpoint?.({
+        backendKind: "runner",
+        driverKind: first.session.driverKind,
+        sessionId: "driver-session",
+        identity: { ...first.binding, sessionId: source.normalizedSessionId },
+        providerSessionId: "provider-session",
+        activeTurnId: null,
+        pendingRuntimeRequests: [],
+      });
+      await options.onSession?.(session);
+      return {
+        result: validated.result,
+        terminal: { runTerminalState: "succeeded" },
+        turnId: source.turnId,
+        normalizedSessionId: source.normalizedSessionId,
+        providerSessionId: "provider-session",
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 1,
+        highestContiguousSourceSeq: 1,
+        usage: null,
+      };
+    });
+    const resume = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("retained-task");
+    const freshDb = (runExecution: NativeExecutionInput) => {
+      const db = leaseDb(runExecution);
+      const ordinarySelect = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) =>
+        fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+          ? priorNativeRunDb(first, "succeeded").select(fields as never)
+          : ordinarySelect(fields as never)) as Db["select"];
+      return db;
+    };
+    try {
+      await executePaperclipNativeSession({
+        db: leaseDb(first),
+        execution: first,
+        runnerInstanceId: source.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: target,
+        managedAiCredentialHome: home,
+        managedAiCredentialIdentity: "selected-revision",
+        managedAiAccountIdentity: "selected-account",
+      });
+      await rm(join(root, "runner"), { recursive: true, force: true });
+      await writeFile(join(root, "control-plane/control-plane-state.json"), JSON.stringify({
+        ...durableControlPlaneState(source),
+        commands: [{ status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: source }],
+      }));
+      const changed = {
+        ...first,
+        binding: { ...first.binding, runId: `${first.binding.runId}-reused` },
+        provider: { ...first.provider, model: "gpt-next-model" },
+      } as NativeExecutionInput;
+      await expect(executePaperclipNativeSession({
+        db: freshDb(changed),
+        execution: changed,
+        runnerInstanceId: source.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: { ...target, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-task" } },
+        managedAiCredentialHome: home,
+        managedAiCredentialIdentity: "selected-revision",
+        managedAiAccountIdentity: "selected-account",
+      })).rejects.toMatchObject({ code: "native_predecessor_retirement_unproven" });
+
+      const freshTarget = {
+        ...target,
+        leaseId: "fresh-lease-detach-fail",
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "fresh-task" },
+      };
+      const firstFresh = { ...changed, binding: { ...changed.binding, runId: `${first.binding.runId}-fresh-1` } };
+      await expect(executePaperclipNativeSession({
+        db: freshDb(firstFresh),
+        execution: firstFresh,
+        runnerInstanceId: source.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: freshTarget,
+        managedAiCredentialHome: home,
+        managedAiCredentialIdentity: "selected-revision",
+        managedAiAccountIdentity: "selected-account",
+      })).rejects.toThrow("local detach failed");
+      expect(detachControllerForRestart).toHaveBeenCalledOnce();
+
+      // Now that local detach failed, retirementUnproven is cleared and retries must fail closed.
+      const secondFresh = { ...changed, binding: { ...changed.binding, runId: `${first.binding.runId}-fresh-2` } };
+      await expect(executePaperclipNativeSession({
+        db: freshDb(secondFresh),
+        execution: secondFresh,
+        runnerInstanceId: source.runnerInstanceId,
+        useRunnerd: true,
+        runnerIngressAuthorized: true,
+        runnerExecutionTarget: freshTarget,
+        managedAiCredentialHome: home,
+        managedAiCredentialIdentity: "selected-revision",
+        managedAiAccountIdentity: "selected-account",
+      })).rejects.toThrow("native_session_supervisor_busy");
+      expect(detachControllerForRestart).toHaveBeenCalledOnce();
+    } finally {
+      resume.mockRestore();
+      close.mockResolvedValue(undefined);
+      detachControllerForRestart.mockResolvedValue(undefined);
+      await closeIdleWarmNativeSessionsForRestart().catch(() => undefined);
+      if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
+    }
+  });
 
   it.each((["codex", "claude"] as const).flatMap(provider => (["current", "stale", ...(provider === "codex" ? ["foreign runner", "foreign lease"] : [])] as const)
     .map(receipt => [provider, receipt] as const)))(
@@ -32117,6 +33471,124 @@ describe("runnerd provider runtime wiring", () => {
     }
   });
 
+  it("claims its own bootstrap sandbox after shutdown when a prior per-turn run still holds a retained lease on a different sandbox", async () => {
+    const first = { ...scopedNativeExecution("restart-retained-other-sandbox"),
+      schema: "paperclip.native-execution-input.v5" as const,
+      provider: { kind: "codex" as const, model: null, approvalPolicy: "never" as const },
+      executionMode: "default" as const, planningContext: null, runtimeContext: nativeRuntimeContextFixture() };
+    first.session.lifecyclePolicy = { mode: "per_turn", idleTimeoutMs: null };
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-follow-up` } };
+    const identity = { runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: "runner-prior-retained", environmentLeaseId: "lease-a", turnId: "turn-first", itemId: "item-first" };
+    const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await mkdir(join(scoped, "control-plane"), { recursive: true });
+    await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+      ...durableControlPlaneState(identity),
+      commands: [{ type: "turn.start", status: "completed" }],
+      committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+    }));
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: {
+        id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+        resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
+        processPid: null, processGroupId: null, processStartedAt: null,
+      },
+      owner: {
+        runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null,
+        leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        controllerBootId: controller.bootId,
+      },
+    };
+    const priorRetainedLease = {
+      id: "lease-a", companyId: first.binding.companyId, heartbeatRunId: first.binding.runId,
+      status: "retained", releasedAt: null, cleanupStatus: null,
+      provider: "daytona", providerLeaseId: "sandbox-a",
+      metadata: { driver: "daytona" },
+    };
+    const db = leaseDb(next);
+    const ordinarySelect = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "succeeded").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      if (fields && "providerLeaseId" in fields && "status" in fields) {
+        return { from: () => ({ where: async () => [priorRetainedLease] }) };
+      }
+      return ordinarySelect(fields as never);
+    }) as Db["select"];
+    const remoteCwd = join(isolatedStateDirectory, "remote-restart-retained-other-sandbox");
+    const runtimeRoot = join(remoteCwd, ".paperclip-runtime/paperclip-runner");
+    const remoteSession = join(runtimeRoot, "sessions", createHash("sha256").update(next.session.normalizedSessionId!).digest("hex"));
+    await mkdir(runtimeRoot, { recursive: true });
+    const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
+      if (command.args?.[0] === "--build-metadata") return { exitCode: 0, timedOut: false, stderr: "", stdout: JSON.stringify({
+        schema: "paperclip-runner/runnerd-build-metadata/v1", binaryName: "paperclip-runnerd",
+        packageName: "@paperclipai/paperclip-runner", binaryContractVersion: 2,
+        durableSessionCapabilities: ["unlimited_runtime", "connection_lease_renewal"], prpTransportModes: ["listen_ws"],
+      }) };
+      if (command.args?.[0] === "--version") return { exitCode: 0, timedOut: false, stdout: "codex-cli 0.177.4", stderr: "" };
+      if (command.command === "sh" && (command.args?.[2] ?? "").startsWith("paperclip-runner-")) {
+        try { return { exitCode: 0, timedOut: false, stdout: execFileSync("sh", command.args, { encoding: "utf8", stdio: "pipe" }), stderr: "" }; }
+        catch { return { exitCode: 1, timedOut: false, stdout: "", stderr: "" }; }
+      }
+      if (command.args?.[1]?.includes("base64")) return { exitCode: 1, timedOut: false, stdout: "", stderr: "" };
+      return { exitCode: 0, timedOut: false, stdout: "", stderr: "" };
+    });
+    const syncIn = vi.fn(async () => undefined);
+    const storage = vi.spyOn(harnessStorage, "durableNativeHarnessStorage").mockReturnValue(null);
+    onTestFinished(() => { storage.mockRestore(); });
+    state.createBackend.mockClear();
+    state.createTransport.mockClear();
+    const controllerArtifact = join(isolatedStateDirectory, "restart-retained-other-runnerd");
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    const backend = await createRunnerdBackend({
+      db, execution: next, runnerInstanceId: "runner", runnerIngressAuthorized: true,
+      restartRecovery: { kind: "bootstrap_incomplete" as const, runId: next.binding.runId, leaseOwner: "controller",
+        controllerGeneration: 1, providerAttempt: 0, restartKind: "hard" as const, recoveryRequestId: null },
+      runnerRemoteBinaryPath: controllerArtifact,
+      runnerRemoteCodexPath: controllerArtifact,
+      runnerExecutionTarget: {
+        kind: "remote", transport: "sandbox", remoteCwd, environmentId: "environment-new",
+        leaseId: "lease-own", providerKey: "daytona", reusableLeaseConfigured: true,
+        effectiveCapabilities: { runnerWebSocketIngress: true },
+        getRunnerIngressEndpoint: async () => ({ kind: "authenticated_websocket", websocketUrl: "wss://sandbox.invalid/runner",
+          secretHeaders: [{ name: "Authorization", value: "fixture-ingress-secret" }], generation: "1",
+          refresh: vi.fn(), close: vi.fn(async () => undefined) }),
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "sandbox-own" },
+        runner: { execute: remoteExecute, syncIn },
+      } as never,
+    });
+    expect(backend).toBeDefined();
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const options = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+      prepareExternalRunnerState: () => Promise<void>;
+      controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
+    };
+    const nextController = new DurablePrpControlPlane({
+      stateDirectory: join(options.stateDirectory!, "control-plane"),
+      identity: options.prpIdentity! as ConstructorParameters<typeof DurablePrpControlPlane>[0]["identity"],
+      expectedRunnerVersion: "bootstrap-fixture",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    });
+    const registration = await options.controlPlaneRegistration(nextController);
+    try {
+      await expect(options.prepareExternalRunnerState()).resolves.toBeUndefined();
+      expect(existsSync(join(scoped, "continuity-breaks"))).toBe(true);
+      expect(existsSync(remoteSession)).toBe(true);
+    } finally {
+      await registration.release();
+      await nextController.stop();
+    }
+  });
+
   it("archives failover evidence with an explicitly replaced provider session", async () => {
     const remoteCwd = join(isolatedStateDirectory, "remote");
     const remoteExecute = vi.fn(async (command: { command: string; args?: string[] }) => {
@@ -33156,6 +34628,85 @@ it("records a runner process exit that closed the provider event stream as runne
   expect(nativeSessionFailureSourceCode(new NativeProviderTerminalFailure("notification_transport_failed", false,
     "Notification transport failed closed: tool said native_runner_process_exited: oops"))).toBe("native_provider_terminal_failed");
 });
+it("classifies adopted runner exits as runner loss rather than provider terminal failures while preserving guards", () => {
+  const midTurn = new NativeProviderTerminalFailure(
+    "notification_transport_failed",
+    false,
+    "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+  );
+  expect(nativeSessionFailureSourceCode(midTurn)).toBe("native_runner_process_exited");
+  const midTurnWithDiagnostics = new NativeProviderTerminalFailure(
+    "notification_transport_failed",
+    false,
+    "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active: recoverableFailure=transport_reconnect_grace_exceeded",
+  );
+  expect(nativeSessionFailureSourceCode(midTurnWithDiagnostics)).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(new Error("native_adopted_runner_exited: runner exited before PRP authentication")),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active"),
+    ),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "native_adopted_runner_exited: runner exited before PRP authentication: recoverableFailure=transport_reconnect_grace_exceeded; lifecycle=recoverable_failure; diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
+    ),
+  ).toBe("native_runner_process_exited");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "codex_turn_start_protocol_failure: notification_transport_failed: Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active: diagnostics=runner stopped after an error: Codex provider failed: stream closed",
+      ),
+    ),
+  ).toBe("native_runner_process_exited");
+  // Guards: non-transport failures, tool prose, unconfirmed exits, predecessor retirement, warm unproven, and auth timeouts stay distinct.
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure(
+        "provider_turn_failed",
+        false,
+        "Notification transport failed closed: native_adopted_runner_exited: oops",
+      ),
+    ),
+  ).toBe("native_provider_terminal_failed");
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativeProviderTerminalFailure(
+        "notification_transport_failed",
+        false,
+        "Notification transport failed closed: tool said native_adopted_runner_exited: oops",
+      ),
+    ),
+  ).toBe("native_provider_terminal_failed");
+  expect(nativeSessionFailureSourceCode(new Error("runner_process_termination_unconfirmed: native_adopted_runner_exited"))).toBe(
+    "native_session_interrupted",
+  );
+  expect(
+    nativeSessionFailureSourceCode(
+      new NativePredecessorRetirementUnprovenError(
+        null,
+        "lease-1",
+        new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active"),
+      ),
+    ),
+  ).toBe("native_predecessor_retirement_unproven");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error(
+        "runner_state_identity_mismatch: remote_warm_session_unproven: native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+      ),
+    ),
+  ).toBe("runner_harness_state_mismatch");
+  expect(
+    nativeSessionFailureSourceCode(
+      new Error("native_adopted_runner_authentication_timeout: the existing runner did not authenticate within 5000ms"),
+    ),
+  ).toBe("native_adopted_runner_authentication_timeout");
+});
 it("keeps an ACPX missing runtime package failure actionable and stops automatic retries", () => {
   const failure = new Error('PRP command session.open failed: {"result":{"code":"command_execution_failed","message":"failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=runtime_package_missing)"},"status":"failed"}');
   const code = nativeSessionFailureSourceCode(failure);
@@ -33480,6 +35031,12 @@ it("classifies deterministic plugin task resume authorization refusals permanent
   const now = new Date("2026-12-20T00:00:00.000Z");
   const expectedDispositionByReason: Record<PluginTaskResumeRefusal, "permanent" | "transient"> = {
     predecessor_candidate_missing: "permanent",
+    predecessor_candidate_missing_prior_run_is_next: "permanent",
+    predecessor_candidate_missing_no_prior_lease: "permanent",
+    predecessor_candidate_missing_identity_mismatch: "permanent",
+    predecessor_candidate_missing_portable_successor: "permanent",
+    predecessor_candidate_missing_session_not_retained: "permanent",
+    predecessor_candidate_missing_resumed_by_successor: "permanent",
     predecessor_candidate_ambiguous: "permanent",
     predecessor_task_missing: "permanent",
     identity_mismatch: "permanent",
@@ -35066,7 +36623,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         } else if (mode === "active_predecessor_run") {
           await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_run_active)");
         } else {
-          await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing)");
+          await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing_identity_mismatch)");
         }
       } finally {
         restoreSpy?.mockRestore();
@@ -36323,6 +37880,781 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
       60_000,
     );
 
+    it(
+      "retires and replaces resumed retained task after settled claim_released adoption exit when describe returns retained task until stopped and completed",
+      async () => {
+        let task1Stopped = false;
+        let resumedTask1 = false;
+        let stoppedAfterResume = false;
+        let postStopStatusReads = 0;
+        let completedAfterResume = false;
+        let acquireLeaseCount = 0;
+        const recordedOps: Array<{ kind: string; taskId: string }> = [];
+        const runnerInstanceId = randomUUID();
+        const fixture = await seedReusablePluginLeaseFixture({
+          prefix: "settled-warm-resumed-retire",
+          initialProviderLeaseId: "task-1",
+          run1Status: "running",
+          workerCall: async (method, params) => {
+            if (method === "environmentAcquireLease") {
+              acquireLeaseCount += 1;
+              return { providerLeaseId: "task-2", metadata: { creationOperationId: params.creationOperationId } };
+            }
+            if (method !== "environmentTask") return undefined;
+            const op = params.operation as Record<string, unknown>;
+            const kind = String(op.kind ?? "");
+            recordedOps.push({
+              kind,
+              taskId: String(params.taskId ?? ""),
+            });
+            switch (kind) {
+              case "resume":
+                resumedTask1 = true;
+                stoppedAfterResume = false;
+                postStopStatusReads = 0;
+                completedAfterResume = false;
+                return { kind: "resume", taskId: params.taskId, outcome: "resumed" };
+              case "stop":
+                if (params.taskId === "task-1" && resumedTask1) stoppedAfterResume = true;
+                return { kind: "accepted", taskId: params.taskId };
+              case "complete":
+                if (params.taskId === "task-1" && resumedTask1) completedAfterResume = true;
+                return { kind: "accepted", taskId: params.taskId };
+              case "status": {
+                if (params.taskId === "task-1" && stoppedAfterResume) {
+                  postStopStatusReads += 1;
+                }
+                // First post-stop probe reports async stop still settling; second probe confirms stopped.
+                const stopped =
+                  params.taskId === "task-1" &&
+                  task1Stopped &&
+                  (!stoppedAfterResume || postStopStatusReads >= 2);
+                return {
+                  kind: "status",
+                  taskId: params.taskId,
+                  phase: stopped ? "failed" : "running",
+                  ...(stopped ? { exitCode: 1 } : {}),
+                  executionStopped: stopped,
+                  sessionStateAvailable: true,
+                };
+              }
+              case "read_state": {
+                const id = op.identity as Record<string, unknown>;
+                return {
+                  kind: "state",
+                  taskId: params.taskId,
+                  state: { ...durableRunnerState(id as never, "ready"), ...id, outbox: [] },
+                };
+              }
+              case "archive_state": {
+                const id = op.identity as Record<string, unknown>;
+                return {
+                  kind: "state",
+                  taskId: params.taskId,
+                  state: { ...durableRunnerState(id as never, "suspended"), ...id, outbox: [] },
+                };
+              }
+              case "describe":
+                return {
+                  kind: "description",
+                  taskId: params.taskId,
+                  launchPreparationVersion: 1,
+                  projectAuthCheckVersion: 1,
+                  warmTaskVersion: 1,
+                  releaseResumeVersion: 1,
+                  resumeIdentityVersion: 1,
+                  executionContextVersion: 1,
+                  configuredEnvironmentVersion: 1,
+                  runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+                };
+              default:
+                return { kind: "accepted", taskId: params.taskId };
+            }
+          },
+        });
+        const identity1 = {
+          runId: fixture.run1Id,
+          normalizedSessionId: fixture.normalizedSessionId,
+          runnerInstanceId,
+          environmentLeaseId: fixture.lease1.id,
+          turnId: "turn-1",
+          itemId: "item-1",
+        };
+        const validated = validatePrpStructuredRunResult({
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "done",
+          summary: "done",
+          completionClaim: { contractRevision: fixture.first.completionContract.contract.revision, objectiveSatisfied: true, criteria: [], remainingWork: [] },
+          evidence: [],
+          verification: [],
+          artifacts: [],
+          attentionRequests: [],
+        });
+        if (!validated.ok) throw new Error("Invalid completion fixture");
+
+        const { environmentService } = await import("../environments.js");
+        const envSvc = environmentService(fixture.pgDb);
+        const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
+        const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+        const ownerSpy = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner");
+        const originalCreateBackend = state.createBackend.getMockImplementation()!;
+
+        try {
+          const runnerEnv = { ANTHROPIC_API_KEY: "synthetic-fixture" };
+          const target1 = await fixture.resolveTarget(fixture.lease1);
+          let root1 = "";
+          const checkpoint = {
+            identity: {
+              runId: fixture.run1Id,
+              sessionId: fixture.normalizedSessionId,
+              companyId: fixture.companyId,
+              issueId: fixture.issueId,
+              agentId: fixture.agentId,
+            },
+            driverKind: fixture.first.session.driverKind,
+            providerSessionId: "provider-1",
+            activeTurnId: null,
+            pendingRuntimeRequests: [],
+            semanticResult: { summary: "prior" },
+            terminal: { runTerminalState: "succeeded" as const },
+          };
+          state.execute.mockReset()
+            .mockImplementationOnce(async options => {
+              state.createTransport.mockClear();
+              state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+              root1 = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+              await fixture.writeAuthority(root1, identity1, "ready");
+              await options.onCheckpoint?.(checkpoint);
+              await options.onSession?.({ close: vi.fn(async () => undefined) });
+              return {
+                result: validated.result,
+                terminal: { runTerminalState: "succeeded" },
+                turnId: identity1.turnId,
+                normalizedSessionId: fixture.normalizedSessionId,
+                providerSessionId: "provider-1",
+                driverKind: fixture.first.session.driverKind,
+                driverVersion: "1",
+                nativeEventCount: 1,
+                highestContiguousSourceSeq: 1,
+                usage: null,
+              };
+            })
+            .mockImplementationOnce(async options => {
+              await options.onSession?.({ close: vi.fn(async () => undefined) });
+              return {
+                result: validated.result,
+                terminal: { runTerminalState: "succeeded" },
+                turnId: "turn-2",
+                normalizedSessionId: fixture.normalizedSessionId,
+                providerSessionId: "provider-1",
+                driverKind: fixture.next.session.driverKind,
+                driverVersion: "1",
+                nativeEventCount: 1,
+                highestContiguousSourceSeq: 1,
+                usage: null,
+              };
+            });
+
+          await expect(executePaperclipNativeSession({
+            db: fixture.pgDb,
+            execution: fixture.first,
+            runnerInstanceId: identity1.runnerInstanceId,
+            useRunnerd: true,
+            runnerIngressAuthorized: true,
+            managedAiCredentialIdentity: "rev-1",
+            managedAiAccountIdentity: "acct-1",
+            managedAiCredentialHome: fixture.credHome,
+            runnerEnvironment: runnerEnv,
+            runnerExecutionTarget: target1,
+          })).resolves.toMatchObject({ exitCode: 0 });
+          await closeIdleWarmNativeSessionsForRestart();
+
+          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+            status: "succeeded",
+            finishedAt: new Date(Date.now() - 300_000),
+          }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+          await commitPriorRunFinalization(fixture);
+          await fixture.pgDb.update(environmentLeases).set({
+            status: "retained",
+            metadata: {
+              ...fixture.lease1.metadata,
+              runnerTaskDispatched: true,
+              runnerTaskExecutionStopped: false,
+              runnerTaskSessionRetained: false,
+              runnerTaskIdentity: {
+                runnerId: identity1.runnerInstanceId,
+                leaseId: fixture.lease1.id,
+                runId: fixture.run1Id,
+                sessionId: fixture.normalizedSessionId,
+                turnId: identity1.turnId,
+                itemId: identity1.itemId,
+              },
+            },
+          }).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+
+          const [lease1Latest] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+          const pluginId = String(lease1Latest!.metadata!.pluginId);
+          await fixture.pgDb.update(fixture.dbModule.plugins).set({
+            manifestJson: {
+              capabilities: ["environment.drivers.register", "agents.lifecycle.manage"],
+              resourceLifecycle: ["agent_runtime"],
+              environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
+            } as never,
+          }).where(fixture.eq(fixture.dbModule.plugins.id, pluginId));
+          await fixture.pgDb.update(fixture.dbModule.agents).set({
+            lifecycleRequiredPluginIds: [pluginId],
+          }).where(fixture.eq(fixture.dbModule.agents.id, fixture.agentId));
+          const lease2 = await envSvc.acquireLease({
+            companyId: fixture.companyId,
+            environmentId: fixture.environmentId,
+            issueId: fixture.issueId,
+            heartbeatRunId: fixture.run2Id,
+            leasePolicy: "reuse_by_environment",
+            replacesReusableLeaseId: fixture.lease1.id,
+            provider: fixture.lease1.provider,
+            providerLeaseId: "task-1",
+            metadata: {
+              driver: "plugin",
+              pluginId: lease1Latest!.metadata!.pluginId,
+              pluginKey: lease1Latest!.metadata!.pluginKey,
+              driverKey: "tasks",
+              runnerTaskLease: true,
+              runnerTaskReused: true,
+              runnerTaskPreviousLeaseId: fixture.lease1.id,
+              agentId: fixture.agentId,
+              runnerTaskIdentity: lease1Latest!.metadata!.runnerTaskIdentity,
+            },
+          });
+          await fixture.pgDb.update(fixture.dbModule.issues).set({ executionRunId: fixture.run2Id })
+            .where(fixture.eq(fixture.dbModule.issues.id, fixture.issueId));
+          const target2 = await fixture.resolveTarget(lease2);
+          let prefetchContextId: string | undefined;
+          let replacementDescribeContextId: string | undefined;
+          if (target2?.kind === "remote" && target2.transport === "sandbox" && target2.runnerTask) {
+            const originalTask = target2.runnerTask;
+            (target2 as { runnerTask: typeof originalTask }).runnerTask = async (operation, context) => {
+              const kind = (operation as { kind?: string }).kind;
+              const execContextId = (context as { executionContext?: { id?: string } } | undefined)?.executionContext?.id;
+              if (kind === "connection" && resumedTask1) {
+                prefetchContextId = execContextId;
+              }
+              if (kind === "describe" && resumedTask1 && (!stoppedAfterResume || !completedAfterResume)) {
+                return {
+                  kind: "description",
+                  taskId: "task-1",
+                  launchPreparationVersion: 1,
+                  projectAuthCheckVersion: 1,
+                  warmTaskVersion: 1,
+                  releaseResumeVersion: 1,
+                  resumeIdentityVersion: 1,
+                  executionContextVersion: 1,
+                  configuredEnvironmentVersion: 1,
+                  runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+                };
+              }
+              const result = await originalTask(operation, context);
+              if (
+                kind === "describe" &&
+                resumedTask1 &&
+                stoppedAfterResume &&
+                completedAfterResume &&
+                (result as { taskId?: string } | undefined)?.taskId === "task-2"
+              ) {
+                replacementDescribeContextId ??= execContextId;
+              }
+              return result;
+            };
+          }
+          await chmod(root1, 0o700);
+          await chmod(join(root1, "control-plane"), 0o700);
+          await chmod(join(root1, "runner"), 0o700);
+          await fixture.writeAuthority(root1, identity1, "ready");
+          await chmod(root1, 0o700);
+          await chmod(join(root1, "control-plane"), 0o700);
+          await chmod(join(root1, "runner"), 0o700);
+          await chmod(join(root1, "control-plane", "control-plane-state.json"), 0o600);
+          await chmod(join(root1, "runner", "runner-state.json"), 0o600);
+
+          inspected.mockImplementationOnce(async request => ({
+            identity: identity1,
+            checkpoint: checkpoint as never,
+            previousExecution: fixture.first,
+            reuseProcess: request.canReuseProcess(fixture.first),
+            releasedSource: identity1,
+            releasedSourceRunner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+            remote: { providerLeaseId: "task-1", remoteCwd: "." },
+            revalidate: async () => undefined,
+          }));
+
+          ownerSpy.mockClear();
+          let replacementBackendVerified = false;
+          state.createBackend
+            .mockImplementationOnce((backendExec, backendOpts) => {
+              state.createTransport.mockClear();
+              backendOpts.codexTransportFactory!();
+              const transportOpts = state.createTransport.mock.calls.at(-1)![0] as {
+                releaseResume?: { resume: (source: typeof identity1, ticket: string) => Promise<{ outcome: string }> };
+                controlPlaneRegistration?: (
+                  authority: unknown,
+                  source?: typeof identity1,
+                ) => Promise<{
+                  prefetchEndpoint?: () => Promise<void>;
+                  activate?: () => Promise<void>;
+                  ready?: () => Promise<void>;
+                  release: (mode?: "release" | "detach") => Promise<void>;
+                }>;
+              };
+              return {
+                ...originalCreateBackend(backendExec, backendOpts),
+                recoverSession: async () => {
+                  const resumed = await transportOpts.releaseResume!.resume(identity1, "ticket-1");
+                  expect(typeof resumed === "string" ? resumed : resumed.outcome).toBe("resumed");
+                  task1Stopped = true;
+                  const cpRegDir = join(root1, "cp-reg");
+                  await mkdir(cpRegDir, { recursive: true, mode: 0o700 });
+                  const authority = new DurablePrpControlPlane({
+                    stateDirectory: cpRegDir,
+                    identity: identity1,
+                    expectedRunnerVersion: "fixture",
+                    expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+                  });
+                  const reg = await transportOpts.controlPlaneRegistration!(authority, identity1);
+                  await reg.prefetchEndpoint?.();
+                  await reg.activate?.();
+                  let exitError: unknown;
+                  try {
+                    await reg.ready?.();
+                  } catch (error) {
+                    exitError = error;
+                  }
+                  await reg.release("detach");
+                  return {
+                    recovered: false,
+                    reason: "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+                    cause: Object.assign(
+                      new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active", {
+                        cause: exitError ?? undefined,
+                      }),
+                      {
+                        code: "runner_remote_process_identity_unavailable",
+                        remoteRunnerRecovery: (exitError as { remoteRunnerRecovery?: unknown } | undefined)?.remoteRunnerRecovery,
+                      },
+                    ),
+                  };
+                },
+              };
+            })
+            .mockImplementationOnce((backendExec, backendOpts) => {
+              replacementBackendVerified = true;
+              return originalCreateBackend(backendExec, backendOpts);
+            });
+
+          await expect(executePaperclipNativeSession({
+            db: fixture.pgDb,
+            execution: fixture.next,
+            runnerInstanceId: randomUUID(),
+            useRunnerd: true,
+            runnerIngressAuthorized: true,
+            managedAiCredentialIdentity: "rev-1",
+            managedAiAccountIdentity: "acct-1",
+            managedAiCredentialHome: fixture.credHome,
+            runnerEnvironment: runnerEnv,
+            runnerExecutionTarget: target2,
+          })).resolves.toMatchObject({ exitCode: 0 });
+          expect(replacementBackendVerified).toBe(true);
+          expect(postStopStatusReads).toBeGreaterThanOrEqual(2);
+          expect(prefetchContextId).toEqual(expect.any(String));
+          expect(replacementDescribeContextId).toEqual(expect.any(String));
+          expect(replacementDescribeContextId).not.toBe(prefetchContextId);
+          expect(ownerSpy.mock.calls.at(-1)?.[0]).toMatchObject({ taskId: "task-2", resumeFrom: "task-1" });
+          const resumeIdx = recordedOps.findIndex(entry => entry.kind === "resume" && entry.taskId === "task-1");
+          const stopIdx = recordedOps.findIndex((entry, idx) => idx > resumeIdx && entry.kind === "stop" && entry.taskId === "task-1");
+          const completeIdx = recordedOps.findIndex((entry, idx) => idx > stopIdx && entry.kind === "complete" && entry.taskId === "task-1");
+          const task2OpIdx = recordedOps.findIndex((entry, idx) => idx > completeIdx && entry.taskId === "task-2");
+          expect(resumeIdx).toBeGreaterThanOrEqual(0);
+          expect(stopIdx).toBeGreaterThan(resumeIdx);
+          expect(completeIdx).toBeGreaterThan(stopIdx);
+          expect(task2OpIdx).toBeGreaterThan(completeIdx);
+          expect(acquireLeaseCount).toBe(1);
+        } finally {
+          state.createBackend.mockReset().mockImplementation(originalCreateBackend);
+          ownerSpy.mockRestore();
+          inspected.mockRestore();
+          projection.mockRestore();
+          await fixture.cleanup();
+        }
+      },
+      60_000,
+    );
+
+    it.each(["execution_unstopped", "session_state_unavailable_at_stop"] as const)(
+      "fails closed with NativePredecessorRetirementUnprovenError when settled exit retirement stop is unconfirmed (%s)",
+      async mode => {
+        let task1Stopped = false;
+        let stopAttempted = false;
+        let postStopStatusReads = 0;
+        let completeCalled = false;
+        let acquireCalled = false;
+        let clockOffsetMs = 0;
+        const realDateNow = Date.now;
+        const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realDateNow() + clockOffsetMs);
+        onTestFinished(() => nowSpy.mockRestore());
+        const runnerInstanceId = randomUUID();
+        const fixture = await seedReusablePluginLeaseFixture({
+          prefix: `settled-warm-retire-unsafe-${mode}`,
+          initialProviderLeaseId: "task-1",
+          run1Status: "running",
+          workerCall: async (method, params) => {
+            if (method === "environmentAcquireLease") {
+              acquireCalled = true;
+              return { providerLeaseId: "task-2", metadata: { creationOperationId: params.creationOperationId } };
+            }
+            if (method !== "environmentTask") return undefined;
+            const op = params.operation as Record<string, unknown>;
+            switch (op.kind) {
+              case "stop":
+                stopAttempted = true;
+                return { kind: "accepted", taskId: params.taskId };
+              case "complete":
+                completeCalled = true;
+                return { kind: "accepted", taskId: params.taskId };
+              case "status": {
+                if (stopAttempted) {
+                  postStopStatusReads += 1;
+                  if (mode === "execution_unstopped" && postStopStatusReads >= 2) {
+                    clockOffsetMs = 16_000;
+                  }
+                }
+                const stopped =
+                  mode === "execution_unstopped"
+                    ? task1Stopped && !stopAttempted
+                    : task1Stopped;
+                return {
+                  kind: "status",
+                  taskId: params.taskId,
+                  phase: stopped ? "failed" : "running",
+                  ...(stopped ? { exitCode: 1 } : {}),
+                  executionStopped: stopped,
+                  sessionStateAvailable:
+                    mode === "session_state_unavailable_at_stop" && stopAttempted
+                      ? false
+                      : true,
+                };
+              }
+              case "read_state": {
+                const id = op.identity as Record<string, unknown>;
+                return {
+                  kind: "state",
+                  taskId: params.taskId,
+                  state: { ...durableRunnerState(id as never, "ready"), ...id, outbox: [] },
+                };
+              }
+              case "describe":
+                return {
+                  kind: "description",
+                  taskId: params.taskId,
+                  launchPreparationVersion: 1,
+                  projectAuthCheckVersion: 1,
+                  warmTaskVersion: 1,
+                  releaseResumeVersion: 1,
+                  resumeIdentityVersion: 1,
+                  configuredEnvironmentVersion: 1,
+                  runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+                };
+              default:
+                return { kind: "accepted", taskId: params.taskId };
+            }
+          },
+        });
+        const identity1 = {
+          runId: fixture.run1Id,
+          normalizedSessionId: fixture.normalizedSessionId,
+          runnerInstanceId,
+          environmentLeaseId: fixture.lease1.id,
+          turnId: "turn-1",
+          itemId: "item-1",
+        };
+        const validated = validatePrpStructuredRunResult({
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "done",
+          summary: "done",
+          completionClaim: { contractRevision: fixture.first.completionContract.contract.revision, objectiveSatisfied: true, criteria: [], remainingWork: [] },
+          evidence: [],
+          verification: [],
+          artifacts: [],
+          attentionRequests: [],
+        });
+        if (!validated.ok) throw new Error("Invalid completion fixture");
+
+        const { environmentService } = await import("../environments.js");
+        const envSvc = environmentService(fixture.pgDb);
+        const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
+        const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+        const originalCreateBackend = state.createBackend.getMockImplementation()!;
+
+        try {
+          const runnerEnv = { ANTHROPIC_API_KEY: "synthetic-fixture" };
+          const target1 = await fixture.resolveTarget(fixture.lease1);
+          let root1 = "";
+          state.execute.mockReset().mockImplementationOnce(async options => {
+            state.createTransport.mockClear();
+            state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+            root1 = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+            await fixture.writeAuthority(root1, identity1, "ready");
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: identity1.turnId,
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-1",
+              driverKind: fixture.first.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          });
+
+          await expect(executePaperclipNativeSession({
+            db: fixture.pgDb,
+            execution: fixture.first,
+            runnerInstanceId: identity1.runnerInstanceId,
+            useRunnerd: true,
+            runnerIngressAuthorized: true,
+            managedAiCredentialIdentity: "rev-1",
+            managedAiAccountIdentity: "acct-1",
+            managedAiCredentialHome: fixture.credHome,
+            runnerEnvironment: runnerEnv,
+            runnerExecutionTarget: target1,
+          })).resolves.toMatchObject({ exitCode: 0 });
+          await closeIdleWarmNativeSessionsForRestart();
+
+          await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+            status: "succeeded",
+            finishedAt: new Date(Date.now() - 300_000),
+          }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+          await commitPriorRunFinalization(fixture);
+          await fixture.pgDb.update(environmentLeases).set({
+            status: "retained",
+            metadata: {
+              ...fixture.lease1.metadata,
+              runnerTaskDispatched: true,
+              runnerTaskExecutionStopped: false,
+              runnerTaskSessionRetained: false,
+              runnerTaskIdentity: {
+                runnerId: identity1.runnerInstanceId,
+                leaseId: fixture.lease1.id,
+                runId: fixture.run1Id,
+                sessionId: fixture.normalizedSessionId,
+                turnId: identity1.turnId,
+                itemId: identity1.itemId,
+              },
+            },
+          }).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+
+          const [lease1Latest] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+          const lease2 = await envSvc.acquireLease({
+            companyId: fixture.companyId,
+            environmentId: fixture.environmentId,
+            issueId: fixture.issueId,
+            heartbeatRunId: fixture.run2Id,
+            leasePolicy: "reuse_by_environment",
+            replacesReusableLeaseId: fixture.lease1.id,
+            provider: fixture.lease1.provider,
+            providerLeaseId: "task-1",
+            metadata: {
+              driver: "plugin",
+              pluginId: lease1Latest!.metadata!.pluginId,
+              pluginKey: lease1Latest!.metadata!.pluginKey,
+              driverKey: "tasks",
+              runnerTaskLease: true,
+              runnerTaskReused: true,
+              runnerTaskPreviousLeaseId: fixture.lease1.id,
+              agentId: fixture.agentId,
+              runnerTaskIdentity: lease1Latest!.metadata!.runnerTaskIdentity,
+            },
+          });
+          await fixture.pgDb.update(fixture.dbModule.issues).set({ executionRunId: fixture.run2Id })
+            .where(fixture.eq(fixture.dbModule.issues.id, fixture.issueId));
+          const target2 = await fixture.resolveTarget(lease2);
+          await chmod(root1, 0o700);
+          await chmod(join(root1, "control-plane"), 0o700);
+          await chmod(join(root1, "runner"), 0o700);
+          await fixture.writeAuthority(root1, identity1, "ready");
+          await chmod(root1, 0o700);
+          await chmod(join(root1, "control-plane"), 0o700);
+          await chmod(join(root1, "runner"), 0o700);
+
+          task1Stopped = false;
+          inspected.mockResolvedValueOnce({
+            identity: identity1,
+            checkpoint: {
+              identity: {
+                runId: fixture.run1Id,
+                sessionId: fixture.normalizedSessionId,
+                companyId: fixture.companyId,
+                issueId: fixture.issueId,
+                agentId: fixture.agentId,
+              },
+              driverKind: fixture.first.session.driverKind,
+              providerSessionId: "provider-1",
+              activeTurnId: null,
+              semanticResult: { summary: "prior" },
+              terminal: { runTerminalState: "succeeded" as const },
+            } as never,
+            previousExecution: fixture.first,
+            reuseProcess: true,
+            remote: { providerLeaseId: "task-1", remoteCwd: "." },
+            revalidate: async () => undefined,
+          });
+          state.createBackend.mockImplementationOnce((backendExec, backendOpts) => {
+            state.createTransport.mockClear();
+            backendOpts.codexTransportFactory!();
+            const transportOpts = state.createTransport.mock.calls.at(-1)![0] as {
+              adoptExistingRunner?: {
+                isAlive: () => Promise<boolean>;
+                readExitError?: () => Promise<Error | null>;
+              };
+            };
+            return {
+              ...originalCreateBackend(backendExec, backendOpts),
+              recoverSession: async () => {
+                task1Stopped = true;
+                await transportOpts.adoptExistingRunner?.isAlive();
+                const exitError = await transportOpts.adoptExistingRunner?.readExitError?.();
+                return {
+                  recovered: false,
+                  reason: "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
+                  cause: Object.assign(
+                    new Error("native_adopted_runner_exited: the verified runner exited while its durable authority was active", {
+                      cause: exitError ?? undefined,
+                    }),
+                    {
+                      code: "runner_remote_process_identity_unavailable",
+                      remoteRunnerRecovery: (exitError as { remoteRunnerRecovery?: unknown } | null)?.remoteRunnerRecovery,
+                    },
+                  ),
+                };
+              },
+            };
+          });
+          state.execute.mockImplementationOnce(async options => {
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: "turn-2",
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-1",
+              driverKind: fixture.next.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          });
+
+          let rejectedError: unknown;
+          try {
+            await executePaperclipNativeSession({
+              db: fixture.pgDb,
+              execution: fixture.next,
+              runnerInstanceId: randomUUID(),
+              useRunnerd: true,
+              runnerIngressAuthorized: true,
+              managedAiCredentialIdentity: "rev-1",
+              managedAiAccountIdentity: "acct-1",
+              managedAiCredentialHome: fixture.credHome,
+              runnerEnvironment: runnerEnv,
+              runnerExecutionTarget: target2,
+            });
+          } catch (error) {
+            rejectedError = error;
+          }
+          expect(rejectedError).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+          expect(readRemoteRunnerRecoveryError(rejectedError)).toMatchObject({
+            stage: "process_verification",
+            reason: "process_not_running",
+            runnerLifecycle: "ready",
+            runnerSettled: true,
+          });
+          expect(stopAttempted).toBe(true);
+          expect(completeCalled).toBe(false);
+          expect(acquireCalled).toBe(false);
+        } finally {
+          nowSpy.mockRestore();
+          state.createBackend.mockReset().mockImplementation(originalCreateBackend);
+          inspected.mockRestore();
+          projection.mockRestore();
+          await fixture.cleanup();
+        }
+      },
+      60_000,
+    );
+
+    it("propagates post-retirement createBackend failures without wrapping as NativePredecessorRetirementUnprovenError", async () => {
+      const postRetirementBoom = new Error("post_retirement_backend_failed");
+      const runnerTask = vi.fn(async (operation: unknown) => {
+        const kind = (operation as { kind?: string }).kind;
+        if (kind === "status") {
+          return {
+            kind: "status",
+            taskId: "task-1",
+            phase: "failed",
+            exitCode: 1,
+            executionStopped: true,
+            sessionStateAvailable: true,
+          };
+        }
+        if (kind === "describe") {
+          return {
+            kind: "description",
+            taskId: "task-2",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+          };
+        }
+        return { kind: "accepted", taskId: "task-1" };
+      });
+      await expect(
+        retireAndRelaunchSettledWarmPluginTask({
+          target: {
+            kind: "remote",
+            transport: "sandbox",
+            environmentId: "env-1",
+            leaseId: "lease-2",
+            remoteCwd: ".",
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "task-1" },
+            runnerTask,
+          } as never,
+          warmConfigDigest: "digest-1",
+          pluginTaskDescriptionTaskId: "task-1",
+          recovery: {
+            identity: { runId: "run-1" } as never,
+            portableSourceTaskId: undefined,
+            remote: { providerLeaseId: "task-1", remoteCwd: "." },
+          },
+          failureCause: new RemoteRunnerRecoveryError({
+            stage: "process_verification",
+            reason: "process_not_running",
+            runnerLifecycle: "ready",
+            runnerSettled: true,
+          }),
+          controlPlaneStatePath: undefined,
+          preRecoveryControlPlaneStateBytes: null,
+          rotateStartupContext: async () => undefined,
+          activateRelaunch: async () => undefined,
+          createBackend: async () => {
+            throw postRetirementBoom;
+          },
+          pollMs: 1,
+        }),
+      ).rejects.toBe(postRetirementBoom);
+    });
+
     it.each([
       "unsettled_outbox",
       "unsettled_runner_outbox",
@@ -37108,5 +39440,651 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
     expect(serialized).toContain("turn-warm-2");
     expect(serialized).toContain("item-warm-2");
     expect(serialized).toContain("lease-first");
+  });
+
+  it.each([
+    { label: "config change (retireWarmEntry)", mode: "config_change" as const },
+    { label: "session identity change (retire_superseded_warm)", mode: "session_change" as const },
+  ])("retires an in-process warm pluginTask predecessor through the successor's same-task claimant transport on $label", async ({ mode }) => {
+    const tempDir = await mkdtemp(join(tmpdir(), `paperclip-same-task-retire-${mode}-`));
+    const environmentId = randomUUID();
+    const checkpointReg = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration").mockReturnValue(async () => undefined);
+    onTestFinished(async () => {
+      checkpointReg.mockRestore();
+      vi.unstubAllEnvs();
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
+      await rm(tempDir, { recursive: true, force: true });
+    });
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(tempDir, "state"));
+    const controllerArtifact = join(tempDir, "same-task-retire-runnerd");
+    const credDir = join(tempDir, "cred");
+    await mkdir(credDir, { recursive: true });
+    await writeFile(join(credDir, "auth.json"), "{}", { mode: 0o600 });
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    const sessionId1 = randomUUID(), sessionId2 = mode === "session_change" ? randomUUID() : sessionId1;
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const first: NativeExecutionInputV1 = {
+      ...execution,
+      binding: { ...execution.binding, companyId, agentId, issueId, runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: sessionId1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
+    };
+    const second: NativeExecutionInputV1 = {
+      ...first,
+      binding: { ...first.binding, runId: randomUUID() },
+      ...(mode === "config_change"
+        ? { provider: { ...first.provider, model: "gpt-5.4-mini" } }
+        : { session: { ...first.session, normalizedSessionId: sessionId2 } }),
+    };
+
+    const makeDescription = (taskId: string) => ({
+      kind: "description",
+      taskId,
+      runner: { version: "backup-fixture", digest: `sha256:${"a".repeat(64)}` },
+      executionContextVersion: 1,
+      launchPreparationVersion: 1,
+      projectAuthCheckVersion: 1,
+      warmTaskVersion: 1,
+    });
+    const makePrepared = (taskId: string, requirements: RunnerProviderLaunchRequirements) => ({
+      kind: "prepared",
+      taskId,
+      launch: {
+        configurationId: `launch-${requirements.identity.runId}`,
+        requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+        provider: createRunnerProviderLaunch(requirements, {
+          options: {},
+          root: "/runner",
+          cwd: "/workspace",
+          codexHome: "/account",
+          codexCommand: "/bin/codex",
+          providerNodeCommand: "/bin/node",
+          opencodeProxyPath: "",
+          acpxSidecarPath: "",
+        }),
+      },
+    });
+
+    const claimantChangedStopError = () => Object.assign(new Error("Sandbox cleanup placement changed"), {
+      pluginTaskError: {
+        operation: "stop",
+        rpcErrorCode: "worker_error",
+        cause: "worker_exception",
+        retryable: true,
+      },
+    });
+
+    const runnerTask1 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+      if (op.kind === "describe") return makeDescription("sandbox-warm");
+      if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-warm", op.requirements);
+      if (op.kind === "check_project_auth") {
+        return { kind: "project_auth", taskId: "sandbox-warm", configurationId: op.configurationId ?? "cfg", provider: op.provider ?? "openai", allowed: true };
+      }
+      if (op.kind === "status") {
+        return { kind: "status", taskId: "sandbox-warm", phase: "running", executionStopped: false, sessionStateAvailable: false };
+      }
+      if (op.kind === "stop") {
+        // Predecessor's superseded lease is rejected once successor claims the same physical sandbox task.
+        throw claimantChangedStopError();
+      }
+      if (op.kind === "credentials") {
+        return { kind: "credentials", taskId: "sandbox-warm", credential: null };
+      }
+      if (op.kind === "connection") {
+        return {
+          kind: "connection",
+          taskId: "sandbox-warm",
+          endpoint: {
+            kind: "authenticated_websocket",
+            websocketUrl: "wss://sandbox.invalid/runner",
+            secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }],
+            generation: "1",
+          },
+        };
+      }
+      return { kind: "accepted", taskId: "sandbox-warm" };
+    });
+
+    let successorStoppedTask1 = false;
+    const runnerTask2 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+      if (op.kind === "describe") return makeDescription("sandbox-warm");
+      if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-warm", op.requirements);
+      if (op.kind === "check_project_auth") {
+        return { kind: "project_auth", taskId: "sandbox-warm", configurationId: op.configurationId ?? "cfg", provider: op.provider ?? "openai", allowed: true };
+      }
+      if (op.kind === "stop") {
+        successorStoppedTask1 = true;
+        return { kind: "accepted", taskId: "sandbox-warm" };
+      }
+      if (op.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "sandbox-warm",
+          phase: successorStoppedTask1 ? "completed" : "running",
+          ...(successorStoppedTask1 ? { exitCode: 0 } : {}),
+          executionStopped: successorStoppedTask1,
+          sessionStateAvailable: false,
+        };
+      }
+      if (op.kind === "complete") {
+        return { kind: "accepted", taskId: "sandbox-warm" };
+      }
+      if (op.kind === "connection") {
+        return {
+          kind: "connection",
+          taskId: "sandbox-warm",
+          endpoint: {
+            kind: "authenticated_websocket",
+            websocketUrl: "wss://sandbox.invalid/runner",
+            secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }],
+            generation: "2",
+          },
+        };
+      }
+      return { kind: "accepted", taskId: "sandbox-warm" };
+    });
+
+    const makeTarget = (leaseId: string, outcome: "created" | "resumed", task: typeof runnerTask1) => ({
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId,
+      leaseId,
+      providerKey: "daytona",
+      reusableLeaseConfigured: true,
+      sandboxLeaseAcquisition: { outcome, providerLeaseId: "sandbox-warm" },
+      effectiveCapabilities: { runnerWebSocketIngress: true },
+      runner: { execute: vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })), syncIn: vi.fn(async () => undefined) },
+      runnerTask: task,
+      getRunnerIngressEndpoint: async () => ({
+        kind: "authenticated_websocket" as const,
+        websocketUrl: "wss://sandbox.invalid/runner",
+        secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }],
+        generation: "1",
+        refresh: vi.fn(),
+        close: vi.fn(async () => undefined),
+      }),
+    });
+
+    const db1 = leaseDb(first);
+    (db1 as unknown as Record<string, unknown>).transaction = async (fn: (tx: Db) => Promise<unknown>) => fn(db1);
+    (db1 as unknown as Record<string, unknown>).execute = async () => [];
+    const select1 = db1.select.bind(db1);
+    db1.select = ((fields?: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        if (table === environmentLeases) {
+          const rows = [{ metadata: { driver: "plugin", runnerTaskLease: true }, status: "active", providerLeaseId: "sandbox-warm", companyId, heartbeatRunId: first.binding.runId }];
+          const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), innerJoin: () => query, where: () => query, limit: () => query };
+          return query;
+        }
+        const base = select1(fields as never).from(table as never) as unknown as Record<string, unknown>;
+        return Object.assign(base, { innerJoin: () => base });
+      },
+    })) as unknown as Db["select"];
+
+    let controller1: DurablePrpControlPlane | undefined;
+    let registration1: Awaited<ReturnType<NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>>> | undefined;
+    onTestFinished(async () => {
+      try { await registration1?.release(); } catch {}
+      try { await controller1?.stop(); } catch {}
+    });
+
+    state.execute.mockReset()
+      .mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+          prepareLaunch: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["prepareLaunch"]>;
+          runnerProcessLauncher: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["runnerProcessLauncher"]>;
+          controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
+        };
+        const prpId = transportOptions.prpIdentity as NonNullable<Parameters<typeof transportOptions.controlPlaneRegistration>[1]>;
+        await transportOptions.prepareLaunch({
+          schema: "paperclip.runner.launch-requirements.v1",
+          identity: prpId,
+          provider: "codex",
+          model: "gpt-5.4",
+          instructions: "Core policy",
+          runtimeContext: null,
+          settings: {},
+          approvalPolicy: "never",
+          readOnly: false,
+          preparedConversation: false,
+          includeCollaborationModeInstructions: false,
+        });
+        controller1 = new DurablePrpControlPlane({
+          stateDirectory: join(transportOptions.stateDirectory!, "control-plane"),
+          identity: prpId,
+          expectedRunnerVersion: "backup-fixture",
+          expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+        });
+        registration1 = await transportOptions.controlPlaneRegistration(controller1);
+        const launchHandle = transportOptions.runnerProcessLauncher({
+          command: "/controller/paperclip-runnerd",
+          args: [],
+          cwd: "/controller",
+          environment: {},
+          nativeRunner: {
+            identity: prpId,
+            ticket: "ticket-1",
+            diagnosticsDirectory: "/controller/private/diagnostics",
+            stateDirectory: transportOptions.stateDirectory!,
+            runnerVersion: "backup-fixture",
+            runnerDigest: `sha256:${"a".repeat(64)}`,
+            maxOutboxBytes: 262144,
+            p0ReserveBytes: 65536,
+            lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+          },
+        } as never);
+        void launchHandle.completion.catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(runnerTask1).toHaveBeenCalledWith(expect.objectContaining({ kind: "submit" }), expect.anything());
+        });
+        await registration1.release();
+        await options.onSession?.({
+          close: vi.fn(async () => {
+            await registration1!.checkpoint!("settled");
+          }),
+        });
+        return {
+          result: { summary: "turn 1 done" },
+          terminal: { runTerminalState: "succeeded" },
+          turnId: "turn-warm-1",
+          normalizedSessionId: sessionId1,
+          providerSessionId: "provider-warm-thread",
+          driverKind: "test",
+          driverVersion: "1",
+          nativeEventCount: 0,
+          highestContiguousSourceSeq: 0,
+        };
+      })
+      .mockImplementationOnce(async () => ({
+        result: { summary: "turn 2 done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: "turn-warm-2",
+        normalizedSessionId: sessionId2,
+        providerSessionId: "provider-warm-thread-2",
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 0,
+        highestContiguousSourceSeq: 0,
+      }));
+
+    await executePaperclipNativeSession({
+      db: db1,
+      execution: first,
+      runnerInstanceId: "same-task-retire-runner",
+      useRunnerd: true,
+      runnerRemoteBinaryPath: controllerArtifact,
+      runnerRemoteCodexPath: controllerArtifact,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "acct-warm",
+      managedAiCredentialIdentity: "cred-warm",
+      managedAiCredentialHome: credDir,
+      runnerExecutionTarget: makeTarget("lease-first", "created", runnerTask1) as never,
+    });
+
+    const db2 = leaseDb(second);
+    (db2 as unknown as Record<string, unknown>).transaction = async (fn: (tx: Db) => Promise<unknown>) => fn(db2);
+    (db2 as unknown as Record<string, unknown>).execute = async () => [];
+    const select2 = db2.select.bind(db2);
+    const dialect = new PgDialect();
+    db2.select = ((fields?: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        if (table === nativeRunFinalizations || table === heartbeatRuns) {
+          const base = select2(fields as never).from(table as never) as unknown as {
+            where: (clause: unknown) => unknown;
+          };
+          return {
+            ...base,
+            where: (clause: unknown) => {
+              const params = clause ? dialect.sqlToQuery(clause as SQL).params : [];
+              if (params.includes(first.binding.runId)) {
+                const rows = table === nativeRunFinalizations
+                  ? [{ runId: first.binding.runId, companyId, issueId, phase: "committed", attempt: 1, leaseOwner: null, leaseExpiresAt: null, resultId: "prior-ok" }]
+                  : [{ id: first.binding.runId, agentId, companyId, nativeIssueId: issueId, nativeSessionId: sessionId1, runnerInstanceId: "same-task-retire-runner", status: "succeeded", runnerProfileJson: { nativeExecutionInput: first }, resultJson: {} }];
+                const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), where: () => query, limit: () => query, for: () => query };
+                return query;
+              }
+              return base.where(clause);
+            },
+          };
+        }
+        if (table === environmentLeases) {
+          const rows = [{
+            id: "lease-second",
+            companyId,
+            providerLeaseId: "sandbox-warm",
+            status: "active",
+            heartbeatRunId: second.binding.runId,
+            releasedAt: null,
+            metadata: { driver: "plugin", runnerTaskLease: true, runnerTaskReused: true, runnerTaskPreviousLeaseId: "lease-first" },
+          }];
+          const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), innerJoin: () => query, where: () => query, limit: () => query };
+          return query;
+        }
+        const base = select2(fields as never).from(table as never) as unknown as Record<string, unknown>;
+        return Object.assign(base, { innerJoin: () => base });
+      },
+    })) as unknown as Db["select"];
+
+    const resumeSpy = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("sandbox-warm");
+    let result2!: Awaited<ReturnType<typeof executePaperclipNativeSession>>;
+    try {
+      result2 = await executePaperclipNativeSession({
+        db: db2,
+        execution: second,
+        runnerInstanceId: "same-task-retire-runner",
+        useRunnerd: true,
+        runnerRemoteBinaryPath: controllerArtifact,
+        runnerRemoteCodexPath: controllerArtifact,
+        runnerIngressAuthorized: true,
+        managedAiAccountIdentity: "acct-warm",
+        managedAiCredentialIdentity: "cred-warm",
+        managedAiCredentialHome: credDir,
+        runnerExecutionTarget: makeTarget("lease-second", "resumed", runnerTask2) as never,
+      });
+    } finally {
+      resumeSpy.mockRestore();
+    }
+
+    expect(result2.exitCode).toBe(0);
+    expect(runnerTask1).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), expect.anything());
+    expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), { expectedTaskId: "sandbox-warm" });
+    expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "status" }), { expectedTaskId: "sandbox-warm" });
+    expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "complete" }), { expectedTaskId: "sandbox-warm" });
+  });
+
+  it("never substitutes the successor's runnerTask when retiring a warm predecessor on a different providerLeaseId", async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "paperclip-diff-task-retire-"));
+    const environmentId = randomUUID();
+    const checkpointReg = vi.spyOn(runnerCheckpoint, "nativeRunnerCheckpointRegistration").mockReturnValue(async () => undefined);
+    onTestFinished(async () => {
+      checkpointReg.mockRestore();
+      vi.unstubAllEnvs();
+      await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "test cleanup" });
+      await rm(tempDir, { recursive: true, force: true });
+    });
+    vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(tempDir, "state"));
+    const controllerArtifact = join(tempDir, "diff-task-retire-runnerd");
+    const credDir = join(tempDir, "cred");
+    await mkdir(credDir, { recursive: true });
+    await writeFile(join(credDir, "auth.json"), "{}", { mode: 0o600 });
+    await writeFile(controllerArtifact, "fixture bootstrap artifact");
+    const sessionId = randomUUID(), sessionId2 = randomUUID(), companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const first: NativeExecutionInputV1 = {
+      ...execution,
+      binding: { ...execution.binding, companyId, agentId, issueId, runId: randomUUID() },
+      session: { ...execution.session, normalizedSessionId: sessionId, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
+    };
+    const second: NativeExecutionInputV1 = {
+      ...first,
+      binding: { ...first.binding, runId: randomUUID() },
+      session: { ...first.session, normalizedSessionId: sessionId2 },
+    };
+
+    const makeDescription = (taskId: string) => ({
+      kind: "description",
+      taskId,
+      runner: { version: "backup-fixture", digest: `sha256:${"a".repeat(64)}` },
+      executionContextVersion: 1,
+      launchPreparationVersion: 1,
+      projectAuthCheckVersion: 1,
+      warmTaskVersion: 1,
+    });
+    const makePrepared = (taskId: string, requirements: RunnerProviderLaunchRequirements) => ({
+      kind: "prepared",
+      taskId,
+      launch: {
+        configurationId: `launch-${requirements.identity.runId}`,
+        requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+        provider: createRunnerProviderLaunch(requirements, {
+          options: {},
+          root: "/runner",
+          cwd: "/workspace",
+          codexHome: "/account",
+          codexCommand: "/bin/codex",
+          providerNodeCommand: "/bin/node",
+          opencodeProxyPath: "",
+          acpxSidecarPath: "",
+        }),
+      },
+    });
+
+    const runnerTask1 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+      if (op.kind === "describe") return makeDescription("sandbox-task-1");
+      if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-task-1", op.requirements);
+      if (op.kind === "check_project_auth") {
+        return { kind: "project_auth", taskId: "sandbox-task-1", configurationId: op.configurationId ?? "cfg", provider: op.provider ?? "openai", allowed: true };
+      }
+      if (op.kind === "status") {
+        return { kind: "status", taskId: "sandbox-task-1", phase: "running", executionStopped: false, sessionStateAvailable: false };
+      }
+      if (op.kind === "stop") {
+        throw new Error("stop failed on old sandbox");
+      }
+      if (op.kind === "connection") {
+        return {
+          kind: "connection",
+          taskId: "sandbox-task-1",
+          endpoint: {
+            kind: "authenticated_websocket",
+            websocketUrl: "wss://sandbox.invalid/runner",
+            secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }],
+            generation: "1",
+          },
+        };
+      }
+      return { kind: "accepted", taskId: "sandbox-task-1" };
+    });
+
+    const runnerTask2 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+      if (op.kind === "describe") return makeDescription("sandbox-task-2");
+      if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-task-2", op.requirements);
+      if (op.kind === "check_project_auth") {
+        return { kind: "project_auth", taskId: "sandbox-task-2", configurationId: op.configurationId ?? "cfg", provider: op.provider ?? "openai", allowed: true };
+      }
+      return { kind: "accepted", taskId: "sandbox-task-2" };
+    });
+
+    const makeTarget = (leaseId: string, providerLeaseId: string, task: typeof runnerTask1) => ({
+      kind: "remote" as const,
+      transport: "sandbox" as const,
+      remoteCwd: "/workspace",
+      environmentId,
+      leaseId,
+      providerKey: "daytona",
+      reusableLeaseConfigured: true,
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId },
+      effectiveCapabilities: { runnerWebSocketIngress: true },
+      runner: { execute: vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" })), syncIn: vi.fn(async () => undefined) },
+      runnerTask: task,
+      getRunnerIngressEndpoint: async () => ({
+        kind: "authenticated_websocket" as const,
+        websocketUrl: "wss://sandbox.invalid/runner",
+        secretHeaders: [{ name: "Authorization", value: "fixture-ingress" }],
+        generation: "1",
+        refresh: vi.fn(),
+        close: vi.fn(async () => undefined),
+      }),
+    });
+
+    const db1 = leaseDb(first);
+    (db1 as unknown as Record<string, unknown>).transaction = async (fn: (tx: Db) => Promise<unknown>) => fn(db1);
+    (db1 as unknown as Record<string, unknown>).execute = async () => [];
+    const select1 = db1.select.bind(db1);
+    db1.select = ((fields?: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        if (table === environmentLeases) {
+          const rows = [{ metadata: { driver: "plugin", runnerTaskLease: true }, status: "active", providerLeaseId: "sandbox-task-1", companyId, heartbeatRunId: first.binding.runId }];
+          const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), innerJoin: () => query, where: () => query, limit: () => query };
+          return query;
+        }
+        const base = select1(fields as never).from(table as never) as unknown as Record<string, unknown>;
+        return Object.assign(base, { innerJoin: () => base });
+      },
+    })) as unknown as Db["select"];
+
+    let controller1: DurablePrpControlPlane | undefined;
+    let registration1: Awaited<ReturnType<NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>>> | undefined;
+    onTestFinished(async () => {
+      try { await registration1?.release(); } catch {}
+      try { await controller1?.stop(); } catch {}
+    });
+
+    state.execute.mockReset()
+      .mockImplementationOnce(async options => {
+        state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+        const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
+          prepareLaunch: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["prepareLaunch"]>;
+          runnerProcessLauncher: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["runnerProcessLauncher"]>;
+          controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
+        };
+        const prpId = transportOptions.prpIdentity as NonNullable<Parameters<typeof transportOptions.controlPlaneRegistration>[1]>;
+        await transportOptions.prepareLaunch({
+          schema: "paperclip.runner.launch-requirements.v1",
+          identity: prpId,
+          provider: "codex",
+          model: "gpt-5.4",
+          instructions: "Core policy",
+          runtimeContext: null,
+          settings: {},
+          approvalPolicy: "never",
+          readOnly: false,
+          preparedConversation: false,
+          includeCollaborationModeInstructions: false,
+        });
+        controller1 = new DurablePrpControlPlane({
+          stateDirectory: join(transportOptions.stateDirectory!, "control-plane"),
+          identity: prpId,
+          expectedRunnerVersion: "backup-fixture",
+          expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+        });
+        registration1 = await transportOptions.controlPlaneRegistration(controller1);
+        const launchHandle = transportOptions.runnerProcessLauncher({
+          command: "/controller/paperclip-runnerd",
+          args: [],
+          cwd: "/controller",
+          environment: {},
+          nativeRunner: {
+            identity: prpId,
+            ticket: "ticket-1",
+            diagnosticsDirectory: "/controller/private/diagnostics",
+            stateDirectory: transportOptions.stateDirectory!,
+            runnerVersion: "backup-fixture",
+            runnerDigest: `sha256:${"a".repeat(64)}`,
+            maxOutboxBytes: 262144,
+            p0ReserveBytes: 65536,
+            lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+          },
+        } as never);
+        void launchHandle.completion.catch(() => undefined);
+        await vi.waitFor(() => {
+          expect(runnerTask1).toHaveBeenCalledWith(expect.objectContaining({ kind: "submit" }), expect.anything());
+        });
+        await registration1.release();
+        await options.onSession?.({
+          close: vi.fn(async () => {
+            await registration1!.checkpoint!("settled");
+          }),
+        });
+        return {
+          result: { summary: "turn 1 done" },
+          terminal: { runTerminalState: "succeeded" },
+          turnId: "turn-warm-1",
+          normalizedSessionId: sessionId,
+          providerSessionId: "provider-warm-thread",
+          driverKind: "test",
+          driverVersion: "1",
+          nativeEventCount: 0,
+          highestContiguousSourceSeq: 0,
+        };
+      })
+      .mockImplementationOnce(async () => ({
+        result: { summary: "turn 2 done" },
+        terminal: { runTerminalState: "succeeded" },
+        turnId: "turn-warm-2",
+        normalizedSessionId: sessionId2,
+        providerSessionId: "provider-warm-thread-2",
+        driverKind: "test",
+        driverVersion: "1",
+        nativeEventCount: 0,
+        highestContiguousSourceSeq: 0,
+      }));
+
+    await executePaperclipNativeSession({
+      db: db1,
+      execution: first,
+      runnerInstanceId: "diff-task-retire-runner",
+      useRunnerd: true,
+      runnerRemoteBinaryPath: controllerArtifact,
+      runnerRemoteCodexPath: controllerArtifact,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "acct-warm",
+      managedAiCredentialIdentity: "cred-warm",
+      managedAiCredentialHome: credDir,
+      runnerExecutionTarget: makeTarget("lease-first", "sandbox-task-1", runnerTask1) as never,
+    });
+
+    const db2 = leaseDb(second);
+    (db2 as unknown as Record<string, unknown>).transaction = async (fn: (tx: Db) => Promise<unknown>) => fn(db2);
+    (db2 as unknown as Record<string, unknown>).execute = async () => [];
+    const select2 = db2.select.bind(db2);
+    const dialect = new PgDialect();
+    db2.select = ((fields?: Record<string, unknown>) => ({
+      from: (table: unknown) => {
+        if (table === nativeRunFinalizations || table === heartbeatRuns) {
+          const base = select2(fields as never).from(table as never) as unknown as {
+            where: (clause: unknown) => unknown;
+          };
+          return {
+            ...base,
+            where: (clause: unknown) => {
+              const params = clause ? dialect.sqlToQuery(clause as SQL).params : [];
+              if (params.includes(first.binding.runId)) {
+                const rows = table === nativeRunFinalizations
+                  ? [{ runId: first.binding.runId, companyId, issueId, phase: "committed", attempt: 1, leaseOwner: null, leaseExpiresAt: null, resultId: "prior-ok" }]
+                  : [{ id: first.binding.runId, agentId, companyId, nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId: "diff-task-retire-runner", status: "succeeded", runnerProfileJson: { nativeExecutionInput: first }, resultJson: {} }];
+                const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), where: () => query, limit: () => query, for: () => query };
+                return query;
+              }
+              return base.where(clause);
+            },
+          };
+        }
+        if (table === environmentLeases) {
+          const rows = [{
+            id: "lease-second",
+            companyId,
+            providerLeaseId: "sandbox-task-2",
+            status: "active",
+            heartbeatRunId: second.binding.runId,
+            releasedAt: null,
+            metadata: { driver: "plugin", runnerTaskLease: true },
+          }];
+          const query = { then: Promise.resolve(rows).then.bind(Promise.resolve(rows)), innerJoin: () => query, where: () => query, limit: () => query };
+          return query;
+        }
+        const base = select2(fields as never).from(table as never) as unknown as Record<string, unknown>;
+        return Object.assign(base, { innerJoin: () => base });
+      },
+    })) as unknown as Db["select"];
+
+    const result2 = await executePaperclipNativeSession({
+      db: db2,
+      execution: second,
+      runnerInstanceId: "diff-task-retire-runner",
+      useRunnerd: true,
+      runnerRemoteBinaryPath: controllerArtifact,
+      runnerRemoteCodexPath: controllerArtifact,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "acct-warm",
+      managedAiCredentialIdentity: "cred-warm",
+      managedAiCredentialHome: credDir,
+      runnerExecutionTarget: makeTarget("lease-second", "sandbox-task-2", runnerTask2) as never,
+    });
+
+    expect(result2.exitCode).toBe(0);
+    expect(runnerTask1).toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), { expectedTaskId: "sandbox-task-1" });
+    expect(runnerTask2).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), expect.anything());
+    expect(runnerTask2).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "complete" }), expect.anything());
   });
 });

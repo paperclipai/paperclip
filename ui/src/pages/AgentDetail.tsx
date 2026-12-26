@@ -93,6 +93,10 @@ import { BuiltInBundlePanel } from "../components/BuiltInBundlePanel";
 import { ConfigureBuiltInAgentModal } from "../components/ConfigureBuiltInAgentModal";
 import { TrustPresetSection } from "../components/TrustPresetSection";
 import { AgentProjectAccessSettings } from "../components/AgentProjectAccessSettings";
+import {
+  AgentOverviewTeamsRow,
+  AgentPermissionsTeamsSection,
+} from "../components/teams/PrincipalTeamMemberships";
 import { FileTree, buildFileTree } from "../components/FileTree";
 import { ScrollToBottom } from "../components/ScrollToBottom";
 import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallout";
@@ -1713,6 +1717,11 @@ export function AgentOverview({
               <span className="text-muted-foreground">Direct reports:</span>
               <AgentDirectReports reports={directReports} />
             </div>}
+            <AgentOverviewTeamsRow
+              companyId={agent.companyId}
+              agentId={agent.id}
+              isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+            />
 
           </div>
         </AgentPanel>
@@ -2013,6 +2022,15 @@ export function ConfigurationTab({
         }
       /> : null}
 
+      {content === "permissions" && companyId ? (
+        <AgentPermissionsTeamsSection
+          companyId={companyId}
+          agentId={agent.id}
+          agentName={agent.name}
+          isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+        />
+      ) : null}
+
       {content === "permissions" ? <AgentPanel title="Capabilities" aria-label="Capabilities">
         <div className="flex flex-col pb-3">
           <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
@@ -2252,12 +2270,12 @@ export function PromptsTab({
     currentEntryFile === bundle.entryFile &&
     currentRootPath === persistedRootPath,
   );
-  const visibleFilePaths = useMemo(
-    () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draft ? [draft.path] : [])])]
-      : [...new Set([currentEntryFile, ...pendingFiles, ...(draft ? [draft.path] : [])])],
-    [bundleMatchesDraft, currentEntryFile, draft, fileOptions, pendingFiles],
-  );
+  const draftPath = draft?.path ?? null;
+  const visibleFilePathsKey = (bundleMatchesDraft
+    ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+    : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+  ).join("\0");
+  const visibleFilePaths = useMemo(() => visibleFilePathsKey.split("\0"), [visibleFilePathsKey]);
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
     [visibleFilePaths],

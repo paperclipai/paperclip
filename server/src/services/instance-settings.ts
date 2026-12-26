@@ -2,7 +2,6 @@ import { notifyPluginAvailability } from "./delivery-work-notifications.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
 import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
@@ -16,9 +15,8 @@ import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
-import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { setResolvedCloudTrialInferenceEnabled } from "./cloud-posthog-cohort.js";
+import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
 
@@ -56,7 +54,6 @@ import {
 import { eq } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
@@ -248,15 +245,18 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
   const parsed = instanceExperimentalSettingsStorageSchema.safeParse(raw ?? {});
   if (parsed.success) {
     return {
-      enableEnvironments: parsed.data.enableEnvironments ?? false,
-      enableNativeRunner: parsed.data.enableNativeRunner ?? true,
+      // Environments graduated from Experimental; ignore historical off values.
+      enableEnvironments: true,
+      // Paperclip Runner graduated from Experimental; ignore historical off values.
+      enableNativeRunner: true,
       enableAiConnectionRouters: parsed.data.enableAiConnectionRouters ?? false,
       enableManagedSandboxOnly: parsed.data.enableManagedSandboxOnly ?? false,
       enableIsolatedWorkspaces: parsed.data.enableIsolatedWorkspaces ?? false,
       remoteWorkspaceStorageEnabled: parsed.data.remoteWorkspaceStorageEnabled ?? true,
       enableIsolatedWorkspacesByDefault: parsed.data.enableIsolatedWorkspacesByDefault ?? false,
       enableStreamlinedLeftNavigation: parsed.data.enableStreamlinedLeftNavigation ?? true,
-      enableStreamlinedUi: parsed.data.enableStreamlinedUi ?? true,
+      // Streamlined UI graduated from Experimental; ignore historical off values.
+      enableStreamlinedUi: true,
       // Apps graduated from Experimental. Ignore historical off values while
       // continuing to accept the compatibility key in stored settings.
       enableApps: true,
@@ -270,12 +270,9 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
-      // GitHub review bots graduated from Experimental; ignore historical off values.
-      enableGitHubReviewBots: true,
-      enableMemoryConnectors: parsed.data.enableMemoryConnectors ?? false,
+      enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
-      enableDreamdataConnector: parsed.data.enableDreamdataConnector ?? false,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
@@ -285,22 +282,22 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableExternalObjects: parsed.data.enableExternalObjects ?? false,
-      enableSmokeLab: parsed.data.enableSmokeLab ?? false,
+      // External Objects graduated from Experimental; ignore historical off values.
+      enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
-      enableSummaries: parsed.data.enableSummaries ?? false,
-      enableStatusCards: parsed.data.enableStatusCards ?? false,
+      // Status Cards have been removed; ignore historical on values.
+      enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
-      enableDecisions: parsed.data.enableDecisions ?? false,
-      enableFastResponses: parsed.data.enableFastResponses ?? false,
+      enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
+      // Fast responses graduated from Experimental; ignore historical off values.
+      enableFastResponses: true,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
       enableSimplifiedEnglishInteractions: parsed.data.enableSimplifiedEnglishInteractions ?? false,
-      enableFirstTaskPlanProposal: parsed.data.enableFirstTaskPlanProposal ?? false,
       enableCloudTrialInference: parsed.data.enableCloudTrialInference ?? false,
       autoRestartDevServerWhenIdle: parsed.data.autoRestartDevServerWhenIdle ?? false,
       enableWorkspaceBranchReconcileForward: parsed.data.enableWorkspaceBranchReconcileForward ?? true,
@@ -311,15 +308,17 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
       enableWorktreeRunExecution: parsed.data.enableWorktreeRunExecution ?? false,
-      enableInteractiveDecisionViews: parsed.data.enableInteractiveDecisionViews ?? false,
+      // Interactive decision views graduated from Experimental; ignore historical off values.
+      enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableTeams: parsed.data.enableTeams ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
     };
   }
   return {
-    enableEnvironments: false,
+    enableEnvironments: true,
     enableNativeRunner: true,
     enableAiConnectionRouters: false,
     enableManagedSandboxOnly: false,
@@ -339,11 +338,9 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMuse: false,
     enableGrokBot: false,
     enableChatConnectors: false,
-    enableGitHubReviewBots: true,
-    enableMemoryConnectors: false,
+    enableMicrosoftTeamsBot: false,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
-    enableDreamdataConnector: false,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
@@ -355,22 +352,19 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableExternalObjects: false,
-    enableSmokeLab: false,
+    enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
-    enableSummaries: false,
     enableStatusCards: false,
     enableResponsibilities: false,
     enableRecords: false,
-    enableDecisions: false,
-    enableFastResponses: false,
+    enableInstallableRoutines: false,
+    enableFastResponses: true,
     enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
     enableServerInfoDebugView: false,
     enablePaperclipDeveloperMode: false,
     enableSimplifiedEnglishInteractions: false,
-    enableFirstTaskPlanProposal: false,
     enableCloudTrialInference: false,
     autoRestartDevServerWhenIdle: false,
     enableWorkspaceBranchReconcileForward: true,
@@ -378,8 +372,9 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableOwnerInstanceAdmin: false,
     enableSandboxDuplexBridge: false,
     enableMcpTasks: false,
-    enableInteractiveDecisionViews: false,
+    enableInteractiveDecisionViews: true,
     enableCodeMode: false,
+    enableTeams: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,
@@ -413,15 +408,20 @@ export function applyManagedExperimentalOverlay(
     [ManagedExperimentalFeatureKey, boolean]
   >) {
     // Existing Cloud stack configs may still carry retired flags. Accept the
-    // document during rollout, but never let retired flags disable Apps, Agent Chat, MCP aggregators,
-    // Assistant connections (MCP), the AWS connector, or GitHub review bots.
+    // document during rollout, but never let retired flags override always-on or removed features.
     if (
       key === "enableApps"
       || key === "enableAgentChat"
       || key === "enableMcpAggregators"
       || key === "enablePublicMcp"
+      || key === "enableEnvironments"
+      || key === "enableNativeRunner"
       || key === "enableAwsConnector"
-      || key === "enableGitHubReviewBots"
+      || key === "enableExternalObjects"
+      || key === "enableFastResponses"
+      || key === "enableInteractiveDecisionViews"
+      || key === "enableStatusCards"
+      || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
     managedKeys[key] = { managed: true, managedBy: PAPERCLIP_CLOUD_MANAGED_BY };
@@ -481,7 +481,7 @@ export function applyCloudCatalogDefaults(
  * `updateExperimental` persists the whole normalized object, and the schema
  * normalizes an omitted flag to its self-hosted default. Without this step an
  * unrelated experimental write (say, turning on Decisions) would store
- * `enableNativeRunner: true` or `enableChatConnectors: false` on a managed
+ * `enableChatConnectors: false` on a managed
  * instance whose tenant row had never mentioned the flag; every later read
  * would then treat the stored boolean as an explicit tenant choice and stop
  * re-asserting the Cloud default.
@@ -527,18 +527,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   const runtimeEnv = options.runtimeEnv ?? process.env;
   const managedConfig = getManagedInstanceConfig(runtimeEnv);
   const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured
-    ? explicitVisible.keys.size > 0
-    : stagingFallback;
-  const isVisibleExperimentalSetting = explicitVisible.configured
-    ? (key: string) => explicitVisible.keys.has(key)
-    : isCloudStagingExperimentalSetting;
+  const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
   const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
     ? {
       ...managedConfig,
       features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
+        .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
     }
     : managedConfig;
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
@@ -691,8 +685,18 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
-        // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
-        if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
+        // Retired keys are ignored on read, so an old client's write must not be rejected.
+        if (
+          key === "enablePublicMcp"
+          || key === "enableEnvironments"
+          || key === "enableNativeRunner"
+          || key === "enableAwsConnector"
+          || key === "enableExternalObjects"
+          || key === "enableFastResponses"
+          || key === "enableInteractiveDecisionViews"
+          || key === "enableStatusCards"
+          || key === "enableStreamlinedUi"
+        ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {
           throw forbidden(`${key} is enabled by Paperclip Cloud and cannot be disabled on this instance`, {
             code: "settings_operator_managed",
@@ -744,7 +748,6 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const now = new Date();
       const [updated] = await db.transaction(async tx => {
         await announceInstanceSettingsChange(tx);
-        if (patch.enableStatusCards !== undefined) await notifyStatusCardEvaluation(tx);
         await notifyPluginAvailability(tx);
         if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
@@ -753,8 +756,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse || toExperimentalView(current.experimental).enableNativeRunner !== toExperimentalView(nextExperimental).enableNativeRunner) await notifyMuseContactVerification(tx);
-        if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
+        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse) await notifyMuseContactVerification(tx);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
           await notifyRunDispatch(tx);

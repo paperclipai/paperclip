@@ -1,4 +1,4 @@
-import { uiStyle } from "@/lib/ui-refresh";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { CoordinatorPresentation } from "./coordinator/CoordinatorPresentation";
 import { CoordinatorChatReferencesProvider } from "./coordinator/CoordinatorChatReferences";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -320,23 +320,23 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const hasSecondarySidebar = secondarySidebar != null;
   const mobileContextualNav = !isMobile ? null : isCompanySettingsRoute ? (
     <div className="border-b border-border px-4 pb-3">
-      <Suspense fallback={null}>
+      <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-9" />}>
         <CompanySettingsNav />
       </Suspense>
     </div>
   ) : isAgentChatRoute ? (
     <AgentConversationsSidebar mobileSwitcher />
   ) : shellRoute.builtInContextualSurface === "agent" && agentId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AgentContextualMobileNav agentRef={agentId} />
     </Suspense>
   ) : appDetailApplicationId ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppDetailMobileNav kind="application" applicationId={appDetailApplicationId} />
     </Suspense>
   ) : appsRouteHasRail(companyPathSegments, showAppsDeveloperTabs)
     && appsRouteHasMobileNav(location.pathname, showAppsDeveloperTabs) ? (
-    <Suspense fallback={null}>
+    <Suspense fallback={<div aria-hidden="true" data-testid="mobile-contextual-nav-skeleton" className="h-11 border-b border-border bg-background" />}>
       <AppsMobileNav />
     </Suspense>
   ) : null;
@@ -502,48 +502,55 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     onGoToInbox: () => navigate("/inbox"),
   });
 
-  // Swipe gesture to open/close sidebar on mobile
+  // Swipe gesture to close sidebar on mobile.
+  // Left-edge swipe-right is intentionally not intercepted because mobile
+  // browsers use it for back navigation.
   useEffect(() => {
-    if (!isMobile) return;
+    if (!isMobile || !sidebarOpen) return;
 
-    const EDGE_ZONE = 30; // px from left edge to start open-swipe
     const MIN_DISTANCE = 50; // minimum horizontal swipe distance
     const MAX_VERTICAL = 75; // max vertical drift before we ignore
 
     let startX = 0;
     let startY = 0;
+    let tracking = false;
 
     const onTouchStart = (e: TouchEvent) => {
-      const t = e.touches[0]!;
+      const t = e.touches[0];
+      if (!t) return;
       startX = t.clientX;
       startY = t.clientY;
+      tracking = true;
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      const t = e.changedTouches[0]!;
+      if (!tracking) return;
+      tracking = false;
+      const t = e.changedTouches[0];
+      if (!t) return;
       const dx = t.clientX - startX;
       const dy = Math.abs(t.clientY - startY);
 
       if (dy > MAX_VERTICAL) return; // vertical scroll, ignore
 
-      // Swipe right from left edge → open
-      if (!sidebarOpen && startX < EDGE_ZONE && dx > MIN_DISTANCE) {
-        setSidebarOpen(true);
-        return;
-      }
-
       // Swipe left when open → close
-      if (sidebarOpen && dx < -MIN_DISTANCE) {
+      if (dx < -MIN_DISTANCE) {
         setSidebarOpen(false);
       }
     };
 
+    const onTouchCancel = () => {
+      tracking = false;
+    };
+
     document.addEventListener("touchstart", onTouchStart, { passive: true });
     document.addEventListener("touchend", onTouchEnd, { passive: true });
+    document.addEventListener("touchcancel", onTouchCancel, { passive: true });
 
     return () => {
       document.removeEventListener("touchstart", onTouchStart);
       document.removeEventListener("touchend", onTouchEnd);
+      document.removeEventListener("touchcancel", onTouchCancel);
     };
   }, [isMobile, sidebarOpen, setSidebarOpen]);
 
@@ -585,6 +592,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     main.addEventListener("scroll", recordScroll, { passive: true });
     return () => main.removeEventListener("scroll", recordScroll);
   }, []);
+
+  const taskPage = !isMobile && uiRefresh && streamlinedUiEnabled && companyPathSegments[0] === "issues"
+    ? (isTaskDetailRoute ? "detail" : "list")
+    : null;
+  const previousTaskPage = useRef(taskPage);
+  useLayoutEffect(() => {
+    const previous = previousTaskPage.current;
+    previousTaskPage.current = taskPage;
+    const main = mainContentRef.current;
+    if (!main || !previous || !taskPage || previous === taskPage) return;
+    main.dataset.taskTransition = taskPage === "detail" ? "open" : "return";
+    return () => { delete main.dataset.taskTransition; };
+  }, [taskPage, location.pathname]);
 
   useLayoutEffect(() => {
     const main = mainContentRef.current;

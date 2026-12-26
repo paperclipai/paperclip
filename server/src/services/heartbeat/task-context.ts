@@ -1,3 +1,4 @@
+import { GROK_CHAT_OFFER_MARKDOWN_KEY, RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -13,8 +14,6 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
-import { forbidden } from "../../errors.js";
-import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -50,7 +49,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableStatusCards?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableInstallableRoutines?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -85,11 +84,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
-  if (!exposeLowTrustRaw && isLowTrustQuarantined(issueContext?.sourceTrust)) {
-    throw forbidden(
-      "This task is quarantined low-trust output and requires human promotion before a standard agent can run it.",
-    );
-  }
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
@@ -149,10 +143,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       return null;
     }
     const continuationSummaryValue = summaryRead.value;
-    const safeContinuationSummaryValue =
-      continuationSummaryValue && !exposeLowTrustRaw
-        ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
-        : continuationSummaryValue;
+    const safeContinuationSummaryValue = continuationSummaryValue;
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
@@ -397,14 +388,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const continuationSummary = summary.value;
   const issueAncestors = ancestors.value;
   const pinnedSkillTestContext = pinnedSkillTestRead.value;
-  const safeContinuationSummary =
-    continuationSummary && !exposeLowTrustRaw
-      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-      : continuationSummary;
-  const safeWakeCommentContext =
-    wakeCommentContext && !exposeLowTrustRaw
-      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
-      : wakeCommentContext;
+  const safeContinuationSummary = continuationSummary;
+  const safeWakeCommentContext = wakeCommentContext;
   if (continuationSummary) {
     context.paperclipContinuationSummary = {
       key: safeContinuationSummary!.key,
@@ -518,28 +503,26 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   if (personTimeZone) context.paperclipConversationTimeZone = personTimeZone;
   else delete context.paperclipConversationTimeZone;
   const isNativeReview = readNativeReviewAssignmentContext(context) !== null;
-  const isMuseRuntime =
-    heartbeatExternalProvider({
-      run: {
-        runtimeMode: run.runtimeMode ?? null,
-        runnerProfileJson: run.runnerProfileJson,
-      },
-      agent: {
-        adapterType: agent.adapterType,
-        adapterConfig: agent.adapterConfig,
-      },
-    }) === "muse";
+  const externalProvider = heartbeatExternalProvider({
+    run: {
+      runtimeMode: run.runtimeMode ?? null,
+      runnerProfileJson: run.runnerProfileJson,
+    },
+    agent: {
+      adapterType: agent.adapterType,
+      adapterConfig: agent.adapterConfig,
+    },
+  });
   const codeModeToolAvailable =
     experimentalInstanceSettings.enableCodeMode === true &&
     agent.adapterType === "paperclip_runner" &&
-    !isMuseRuntime &&
+    externalProvider !== "muse" &&
     !isNativeReview;
   const taskMarkdownInput = {
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
     personTimeZone,
     conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
-    statusCardsEnabled: experimentalInstanceSettings.enableStatusCards === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
     codeModeEnabled: experimentalInstanceSettings.enableCodeMode === true,
     codeModeToolAvailable,
@@ -610,21 +593,30 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
+  context.paperclipInstallableRoutinesEnabled = experimentalInstanceSettings.enableInstallableRoutines === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
-  context.paperclipInteractiveDecisionViewsEnabled = experimentalInstanceSettings.enableInteractiveDecisionViews === true;
+  context.paperclipInteractiveDecisionViewsEnabled = true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // A wake with no task builds no task markdown; never let that read as "null".
-  const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
-  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean }) =>
+  const compactPlanBody = false;
+  const grokChatOffer = externalProvider === "grok_bot" && context.source === "issue.comment" && context.conversationMode === true
+    && issueRef?.workMode === "standard" && isConversation(issueContext) && issueContext?.originKind === "manual"
+    && !liveVoiceGuidance && !paperclipWakePayload?.externalChatProvider;
+  const markdown = (options: { includeDescription?: boolean; includeWakeComments?: boolean; includePlanBody?: boolean; grokChatOffer?: "full" | "compact" }) =>
     assignmentPrefix
       + [buildPaperclipTaskMarkdown({ ...taskMarkdownInput, taskPlan, ...options }), standingChecks].filter(Boolean).join("\n\n")
       + chatCompletionInstruction(context);
   let taskMarkdown = markdown({});
-  let taskMarkdownAssignment = markdown({ includeWakeComments: false });
+  let taskMarkdownAssignment = markdown({ includeWakeComments: false, ...(grokChatOffer ? { grokChatOffer: "full" } : {}) });
   const taskMarkdownCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody });
   const taskMarkdownAssignmentCompact = markdown({ includeDescription: false, includePlanBody: compactPlanBody, includeWakeComments: false });
+  if (grokChatOffer) {
+    context[GROK_CHAT_OFFER_MARKDOWN_KEY] = markdown({ includeWakeComments: false, grokChatOffer: "compact" });
+  } else {
+    delete context[GROK_CHAT_OFFER_MARKDOWN_KEY];
+  }
   if (issueRef) {
     context.paperclipIssue = {
       id: issueRef.id,
@@ -663,15 +655,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   context.paperclipTaskCommunicationGuidance = [context.paperclipTaskCommunicationGuidance, FAST_RESPONSE_AGENT_GUIDANCE].filter(Boolean).join("\n\n");
   if (issueRef) {
+    const renderedMarkdown: Partial<Record<(typeof RENDERED_TASK_MARKDOWN_KEYS)[number], unknown>> =
+      Object.fromEntries(RENDERED_TASK_MARKDOWN_KEYS.map(key => [key, context[key]]));
     const redactedWakeContext = redactRegisteredSecretValues(
       {
         paperclipIssue: context.paperclipIssue,
         paperclipWakeComment: context.paperclipWakeComment,
         paperclipTaskCommunicationGuidance: context.paperclipTaskCommunicationGuidance,
-        paperclipTaskMarkdown: context.paperclipTaskMarkdown,
-        paperclipTaskMarkdownCompact: context.paperclipTaskMarkdownCompact,
-        paperclipTaskMarkdownAssignment: context.paperclipTaskMarkdownAssignment,
-        paperclipTaskMarkdownAssignmentCompact: context.paperclipTaskMarkdownAssignmentCompact,
+        ...renderedMarkdown,
       },
       issueRedactionValues,
     );
@@ -681,21 +672,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       context.paperclipWakeComment =
         redactedWakeContext.paperclipWakeComment;
     }
-    if (redactedWakeContext.paperclipTaskMarkdown) {
-      context.paperclipTaskMarkdown =
-        redactedWakeContext.paperclipTaskMarkdown;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownCompact) {
-      context.paperclipTaskMarkdownCompact =
-        redactedWakeContext.paperclipTaskMarkdownCompact;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignment) {
-      context.paperclipTaskMarkdownAssignment =
-        redactedWakeContext.paperclipTaskMarkdownAssignment;
-    }
-    if (redactedWakeContext.paperclipTaskMarkdownAssignmentCompact) {
-      context.paperclipTaskMarkdownAssignmentCompact =
-        redactedWakeContext.paperclipTaskMarkdownAssignmentCompact;
+    for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+      if (redactedWakeContext[key]) context[key] = redactedWakeContext[key];
     }
   }
   if (issueRef) {

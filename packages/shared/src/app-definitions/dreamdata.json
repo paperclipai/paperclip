@@ -1,6 +1,5 @@
 {
   "schemaVersion": 1,
-  "experimentalFeatureKey": "enableDreamdataConnector",
   "slug": "dreamdata",
   "name": "Dreamdata",
   "description": "Run and build Analytics Hub reports, query and save B2B audiences, inspect multi-touch company journeys, and create dashboards in Dreamdata.",

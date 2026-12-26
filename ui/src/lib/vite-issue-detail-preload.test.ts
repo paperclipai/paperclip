@@ -159,6 +159,13 @@ it.each([
   ["/ACME/issues", "?status=todo", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "", {
     [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
+    "paperclip.selectedCompanyId": "comp-1",
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "streamlined" }),
+  }],
+  ["/ACME/issues", "", {
+    [TASKS_BARE_ROUTE_CONTEXT_KEY]: JSON.stringify({ userId: "user-1", mode: "coordinator" }),
     "paperclip:task-list-view:v1:coordinator:user-1": "inbox",
   }],
 ])("starts the early Mine snapshot fetch on bare %s%s when active workspace stored view resolves to Mine", (pathname, search, storageEntries) => {
@@ -206,6 +213,10 @@ it.each([
   ["/ACME/issues", "?participantAgentId=agent-1", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "?originKind=routine_execution", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues", "?q=latency", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updated=7d", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updatedFrom=2026-01-01", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updatedTo=2026-01-31", STREAMLINED_MINE_STORAGE],
+  ["/ACME/issues", "?updated=7d", COORDINATOR_MINE_STORAGE],
   ["/ACME/inbox/unread", "", STREAMLINED_MINE_STORAGE],
   ["/ACME/issues/ACME-1", "", STREAMLINED_MINE_STORAGE],
   ["/issues", "", STREAMLINED_MINE_STORAGE],

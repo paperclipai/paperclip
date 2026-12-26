@@ -44,6 +44,7 @@ const apiPrefixes: Record<string, string> = {
   "built-in-agents.ts": "/api",
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
+  "microsoft-teams-tools.ts": "/api",
   "email.ts": "/api",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
@@ -81,6 +82,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "instance-database-backups.ts": "/api",
   "instance-server-metrics.ts": "/api",
+  "runtime-perf-diagnostics.ts": "/api",
   "instance-settings.ts": "/api",
   "issues.ts": "/api",
   "issue-document-batch.ts": "/api",
@@ -101,13 +103,14 @@ const apiPrefixes: Record<string, string> = {
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
   "routine-suggestions.ts": "/api",
+  "routine-templates.ts": "/api",
+  "routine-template-offers.ts": "/api",
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
-  "summary-slots.ts": "/api",
-  "status-cards.ts": "/api",
   "records.ts": "/api",
+  "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
   "coordination.ts": "/api",
@@ -121,6 +124,7 @@ const apiPrefixes: Record<string, string> = {
   "responsibility-status-reports.ts": "/api",
   "responsibility-metrics.ts": "/api",
   "responsibility-runs.ts": "/api",
+  "teams.ts": "/api",
   "teams-catalog.ts": "/api",
   "tool-access.ts": "/api",
   "voice-sessions.ts": "/api",
@@ -161,10 +165,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // documented in doc/muse-personal-agent.md and the shared protocol contract.
   // Board connection/qualification management remains in this OpenAPI document.
   ...MUSE_PUBLIC_ROUTES.map(route => `${route.method} ${route.path}`),
-  // Inspection uses its own versioned Cloud-permit/managed-run protocol,
-  // documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
+  // Inspection uses an operator-trusted `inspection.authority.provide` plugin
+  // protocol, documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
   // Ordinary board sessions and agent API keys cannot invoke these endpoints.
-  "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
   "POST /api/customer-success/v1/read-v3",
@@ -771,7 +774,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Decisions via enableDecisions");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 
@@ -782,24 +785,6 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("controlled by the hosting operator");
       expect(operation.description).not.toContain("/instance/experimental");
     }
-  });
-
-  it("tells agents that archiving keeps a status card and where a person restores it", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const patch = res.body.paths["/api/status-cards/{id}"].patch;
-    expect(patch.description).toContain("it is not deleted");
-    expect(patch.description).toContain("give them the returned href as a Markdown link");
-    expect(patch.description).toContain("Restoring (archived: false) starts a fresh full summary");
-  });
-
-  it("tells agents that creating or refreshing a status card only queues the summarizer, so they reply now with its link", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const create = res.body.paths["/api/companies/{companyId}/status-cards"].post;
-    expect(create.description).toContain("The response is returned before any summary exists");
-    expect(create.description).toContain("reply now with the returned href as a Markdown link");
-    const refresh = res.body.paths["/api/status-cards/{id}/refresh"].post;
-    expect(refresh.description).toContain("Queues a refresh; it does not return a new summary");
-    expect(refresh.description).toContain("Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href");
   });
 
   it("documents exact failed-run selection and durable accepted retry responses", async () => {
@@ -1810,13 +1795,42 @@ it("documents explicit owner removals in the timeline response event enum", () =
   ]);
 });
 
-it("documents canonical saved-resource links in catalog team install responses", () => {
+  it("documents canonical saved-resource links in catalog team install responses", () => {
   const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/teams/catalog/{catalogId}/install"].post;
   expect(operation.description).toContain("resourceLinks");
   const schema = operation.responses[201].content["application/json"].schema;
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+it("documents experimental routine templates and offer lifecycle endpoints with board-only human actions", () => {
+  const spec = buildOpenApiSpec() as any;
+  const boardSecurity = [{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }];
+
+  const listOp = spec.paths["/api/companies/{companyId}/routine-templates"].get;
+  expect(listOp.description).toContain("enableInstallableRoutines");
+  expect(listOp.parameters.map((p: { name: string }) => p.name)).toEqual(
+    expect.arrayContaining(["companyId", "q", "category", "connection", "role"]),
+  );
+
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}"].get.description).toContain(
+    "enableInstallableRoutines",
+  );
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}/install"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["200"]).toBeDefined();
+
+  for (const path of [
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/accept",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/decline",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline",
+  ]) {
+    const op = spec.paths[path].post;
+    expect(op.security).toEqual(boardSecurity);
+    expect(op["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    expect(op.description).toContain("enableInstallableRoutines");
+  }
 });
 
 it("documents runtimeConfig.aiConnection modes and hiring verification on POST /api/companies/{companyId}/agent-hires", () => {

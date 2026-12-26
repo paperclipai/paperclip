@@ -311,13 +311,21 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         for (const id of [fullId.slice(0, 8), "not-a-uuid", ` ${fullId}`, `${fullId}\n`, `{${fullId}\n}`]) {
           for (const pending of routineResourceRequests(app, id)) {
             const response = await pending;
-            expect(response.status, JSON.stringify(response.body)).toBe(404);
-            expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
-              ? "Routine trigger not found" : "Routine not found" });
+            const expectsPreValidateAuth =
+              actor.type === "none" &&
+              (pending.method === "PATCH" || (pending.method === "POST" && !pending.url.includes("/restore")));
+            if (expectsPreValidateAuth) {
+              expect(response.status, JSON.stringify(response.body)).toBe(401);
+              expect(response.body).toEqual({ error: "Authentication required" });
+            } else {
+              expect(response.status, JSON.stringify(response.body)).toBe(404);
+              expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+                ? "Routine trigger not found" : "Routine not found" });
+            }
           }
         }
         const invalidBody = await request(app).patch("/api/routines/not-a-uuid").send({ title: 42 });
-        expect(invalidBody.status).toBe(400);
+        expect(invalidBody.status).toBe(actor.type === "none" ? 401 : 400);
         for (const spy of spies) expect(spy).not.toHaveBeenCalled();
       } finally {
         for (const spy of spies) spy.mockRestore();
@@ -340,9 +348,17 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       for (const [id, tid] of [[routineId, triggerId], [routineId.toUpperCase(), `{${triggerId}}`], [randomUUID(), randomUUID()]]) {
         for (const pending of routineResourceRequests(app, id!, tid!)) {
           const response = await pending;
-          expect(response.status, JSON.stringify(response.body)).toBe(404);
-          expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
-            ? "Routine trigger not found" : "Routine not found" });
+          const expectsPreValidateAuth =
+            actor.type === "none" &&
+            (pending.method === "PATCH" || (pending.method === "POST" && !pending.url.includes("/restore")));
+          if (expectsPreValidateAuth) {
+            expect(response.status, JSON.stringify(response.body)).toBe(401);
+            expect(response.body).toEqual({ error: "Authentication required" });
+          } else {
+            expect(response.status, JSON.stringify(response.body)).toBe(404);
+            expect(response.body).toEqual({ error: pending.url.includes("/routine-triggers/")
+              ? "Routine trigger not found" : "Routine not found" });
+          }
         }
       }
     }
@@ -1283,14 +1299,19 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
       const routineId = createdRes.body.id as string;
       const rev1Id = createdRes.body.latestRevisionId as string;
 
+      const blockedEnvPatchRes = await request(agentApp)
+        .patch(`/api/routines/${routineId}`)
+        .send({
+          env: {
+            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
+          },
+        });
+      expect(blockedEnvPatchRes.status, JSON.stringify(blockedEnvPatchRes.body)).toBe(403);
+
       const updatedRes = await request(agentApp)
         .patch(`/api/routines/${routineId}`)
         .send({
           description: "Review open PRs.\nEligible PRs: ONLY cryppadotta PRs.",
-          env: {
-            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
-            PLAIN_SECRET: { type: "plain", value: "plain-secret-never-returned" },
-          },
         });
       expect(updatedRes.status, JSON.stringify(updatedRes.body)).toBe(200);
       const rev2Id = updatedRes.body.latestRevisionId as string;
@@ -1327,17 +1348,29 @@ describeEmbeddedPostgres("routine routes end-to-end", () => {
         companyIds: [companyId],
       });
 
-      const diffRes = await request(boardApp).get(`/api/routines/${routineId}/revisions/${rev2Id}/diff`);
+      const boardEnvPatchRes = await request(boardApp)
+        .patch(`/api/routines/${routineId}`)
+        .send({
+          env: {
+            GH_TOKEN: { type: "secret_ref", secretId: secret!.id, version: "latest" },
+            PLAIN_SECRET: { type: "plain", value: "plain-secret-never-returned" },
+          },
+        });
+      expect(boardEnvPatchRes.status, JSON.stringify(boardEnvPatchRes.body)).toBe(200);
+      const rev3Id = boardEnvPatchRes.body.latestRevisionId as string;
+      expect(rev3Id).not.toBe(rev2Id);
+
+      const diffRes = await request(boardApp).get(`/api/routines/${routineId}/revisions/${rev3Id}/diff`);
       expect(diffRes.status, JSON.stringify(diffRes.body)).toBe(200);
       expect(diffRes.body.routine).toMatchObject({
         id: routineId,
         title: "Hourly PR follow-up",
-        latestRevisionId: rev2Id,
-        latestRevisionNumber: 2,
+        latestRevisionId: rev3Id,
+        latestRevisionNumber: 3,
         canRestore: true,
       });
-      expect(diffRes.body.baseRevision?.id).toBe(rev1Id);
-      expect(diffRes.body.targetRevision?.id).toBe(rev2Id);
+      expect(diffRes.body.baseRevision?.id).toBe(rev2Id);
+      expect(diffRes.body.targetRevision?.id).toBe(rev3Id);
       expect(diffRes.body.lookups.agents[agentId]).toBeTruthy();
       expect(diffRes.body.lookups.secrets[secret!.id]).toBe("GITHUB_TOKEN");
       expect(JSON.stringify(diffRes.body)).not.toContain("super-secret-value-never-returned");

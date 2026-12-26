@@ -1,7 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
-import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../../oauth-broker-types.js";
 import { createSlackSetupClient, object, providerFailure } from "./provider-client.js";
 
 export type SlackManagerClient = Pick<PaperclipCloudConnector,

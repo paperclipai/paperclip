@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BudgetOverview } from "../../../packages/shared/src/types/budget.js";
 import type { ToolRunDecisionLookup } from "../../../packages/shared/src/types/tool-access.js";
-import type { StatusCard, StatusCardUpdate } from "../../../packages/shared/src/validators/status-card.js";
+import type { StatusCard, StatusCardUpdate } from "./status-card-types.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { ChatRun } from "../chat-flow.js";
 import { connectNotes, startNotesProvider, type NotesProvider, type ProviderCall, notesReadResponse } from "./external-provider.js";

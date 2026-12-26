@@ -20,7 +20,6 @@ import { LOW_TRUST_PR_PROPOSE_TOOL_CLASS, LOW_TRUST_REVIEW_PRESET } from "@paper
 import { githubCredentialsFixture } from "../../__tests__/helpers/github-credentials-fixture.js";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { resolveGitHubOperationCredentials, resolveGitHubPullRequestProposalCredentials } from "../github-operation-credentials.js";
-import { buildLowTrustSourceTrust } from "../source-trust.js";
 import { workProductService } from "../work-products.js";
 import { recoverToolCallback } from "../../vendor/paperclip-runner/index.js";
 import { nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
@@ -177,6 +176,13 @@ describe("controller-mediated propose_pull_request integration", () => {
         assigneeAgentId: binding.agentId,
         checkoutRunId: binding.runId,
         executionRunId: binding.runId,
+        ...(!opts?.standardTrust
+          ? {
+              visibility: "private" as const,
+              privacyRootIssueId: binding.issueId,
+              createdByUserId: "A",
+            }
+          : {}),
       })
       .where(eq(issues.id, binding.issueId));
 
@@ -275,13 +281,6 @@ describe("controller-mediated propose_pull_request integration", () => {
     expect(wp!.type).toBe("pull_request");
     expect(wp!.status).toBe("draft");
     expect(wp!.isPrimary).toBe(true);
-    expect(wp!.sourceTrust).toMatchObject({
-      preset: LOW_TRUST_REVIEW_PRESET,
-      disposition: "quarantined",
-      sourceIssueId: scenario.issueId,
-      sourceRunId: scenario.runId,
-      sourceAgentId: scenario.agentId,
-    });
 
     const replayed = await authority.execute({
       callId: "call-propose-1",
@@ -339,11 +338,6 @@ describe("controller-mediated propose_pull_request integration", () => {
           draft: true,
           proposedByLowTrust: true,
         },
-        sourceTrust: buildLowTrustSourceTrust({
-          issueId: scenario.issueId,
-          runId: scenario.runId,
-          agentId: scenario.agentId,
-        }),
         createdByRunId: scenario.runId,
       },
       scenario.agentId,
