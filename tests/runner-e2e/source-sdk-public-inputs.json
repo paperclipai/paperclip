@@ -760,7 +760,7 @@
     "packages/shared/src/types/task-workspace.ts": "a23afa13d2cb58dc2eb72692ed28c16ed6fb84fb",
     "packages/shared/src/types/teams-catalog.ts": "632fe75f8e5a4cfc455843c2a1a2daff28a022be",
     "packages/shared/src/types/teams.ts": "8d6607974a4c6d0759359a5116a4d1ffa70f629f",
-    "packages/shared/src/types/tool-access.ts": "fa77f3c5d0d277bfd8d39e3a26bd585a94522922",
+    "packages/shared/src/types/tool-access.ts": "5028f07604c7d8ad7ea41084861fc98ddbeadd95",
     "packages/shared/src/types/user-profile.ts": "1ac26e033a79fab21dc267fd983959814c8b680f",
     "packages/shared/src/types/voice-sessions.ts": "6944cafe39e833cdf906c4ff5107b132d50d85db",
     "packages/shared/src/types/work-product.ts": "26f9129f606a207ce7a218ccef40f96747283086",
