@@ -71,6 +71,7 @@ export function useConnectionPermissionSave({ companyId, connectionId, connectio
         queryKeys.tools.policies(companyId!),
         queryKeys.tools.connections(companyId!),
         queryKeys.apps.attention(companyId!),
+        queryKeys.aiConnections.prefix,
       ]) void client.invalidateQueries({ queryKey });
     },
     onError,
