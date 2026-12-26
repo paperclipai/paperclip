@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Ellipsis, Pencil, X } from "lucide-react";
+import { Check, Columns3, Pencil, X } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
@@ -17,6 +17,7 @@ import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
+import { cn, relativeTime } from "@/lib/utils";
 import { Identity } from "@/components/Identity";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AgentStatusBadge } from "@/components/StatusBadge";
@@ -52,9 +53,10 @@ function AgentRosterColumnSettings({
             variant="ghost"
             size="icon-xs"
             className="task-list-settings-trigger"
+            title="Columns"
             aria-label="Columns"
           >
-            <Ellipsis aria-hidden />
+            <Columns3 aria-hidden />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="task-list-options" aria-label="Columns">
@@ -90,10 +92,12 @@ function AgentRosterColumnSettings({
 }
 
 /** Shared by both roster layouts. Mount with a company key to isolate selection. */
-export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent, renderChat, renderStatus }: {
+export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent, renderChat, renderStatus, renderEnvironment, renderLastRun }: {
   companyId: string; agents: Agent[]; visibleAgents: Agent[]; renderAgent: (agent: Agent) => ReactNode;
   renderChat?: (agent: Agent) => ReactNode;
   renderStatus?: (agent: Agent) => ReactNode;
+  renderEnvironment?: (agent: Agent) => ReactNode;
+  renderLastRun?: (agent: Agent) => ReactNode;
 }) {
   const client = useQueryClient();
   const cloud = Boolean(useCloudInstance());
@@ -180,15 +184,24 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       />
     )}
     {notice && <p role="status" className="flex items-center gap-2 text-sm"><Check className="size-4" aria-hidden />{notice}</p>}
-    <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full text-left text-sm">
-      <thead className="text-xs text-muted-foreground [&_th]:px-3 [&_th]:py-3 [&_th]:font-normal"><tr>
-        <th className="w-10"><Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} /></th>
+    <div className="overflow-x-auto"><table aria-label="Agent roster" className="agent-roster w-full border-separate border-spacing-y-0.5 text-left text-sm">
+      <thead className="group/roster-head text-xs text-muted-foreground [&_th]:border-b [&_th]:border-border/60 [&_th]:px-3 [&_th]:py-2.5 [&_th]:font-normal"><tr>
+        <th className="w-10">
+          <span className={cn(
+            "inline-flex opacity-0 transition-opacity group-hover/roster-head:opacity-100 group-focus-within/roster-head:opacity-100 pointer-coarse:opacity-100",
+            some && "opacity-100",
+          )}>
+            <Checkbox aria-label="Select all visible editable agents" checked={all ? true : some ? "indeterminate" : false} disabled={!selectable.length} onCheckedChange={toggleAll} />
+          </span>
+        </th>
         <th scope="col">{visible.length} {visible.length === 1 ? "agent" : "agents"}</th>
         {renderChat && <th scope="col"><span className="sr-only">Chat</span></th>}
         {visibleColumnSet.has("status") && <th scope="col">Status</th>}
         {visibleColumnSet.has("harness") && <th scope="col">Harness</th>}
         {visibleColumnSet.has("model") && <th scope="col">Default model</th>}
         {visibleColumnSet.has("connection") && <th scope="col">Connection</th>}
+        {visibleColumnSet.has("environment") && <th scope="col">Environment</th>}
+        {visibleColumnSet.has("lastRun") && <th scope="col">Last run</th>}
         {showCreatedBy && <th scope="col">Created by</th>}
         <th scope="col" className="w-10 text-right">
           <AgentRosterColumnSettings
@@ -203,14 +216,32 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         const creator = showCreatedBy
           ? resolveAgentCreatorProfile(agent.createdByUserId, userProfiles, directoryLoaded)
           : null;
-        return <tr key={agent.id} data-state={selected.includes(agent.id) ? "selected" : undefined} className="group/agent-row border-t border-border data-[state=selected]:bg-accent/30 hover:bg-accent/50 focus-within:bg-accent/50 [&_td]:px-3 [&_td]:align-middle">
-        <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}><Checkbox aria-label={`Select ${agent.name}`} checked={selectedAgents.some(a => a.id === agent.id)} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} /></td>
-        <td className="min-w-64 p-0">{renderAgent(agent)}</td>
+        const isSelected = selectedAgents.some(a => a.id === agent.id);
+        return <tr key={agent.id} data-state={selected.includes(agent.id) ? "selected" : undefined} className="group/agent-row transition-colors data-[state=selected]:bg-accent/55 hover:bg-accent/55 focus-within:bg-accent/55 [&_td]:px-3 [&_td]:align-middle [&_td:first-child]:rounded-l-lg [&_td:last-child]:rounded-r-lg">
+        <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}>
+          <span className={cn(
+            "inline-flex opacity-0 transition-opacity group-hover/agent-row:opacity-100 group-focus-within/agent-row:opacity-100 pointer-coarse:opacity-100",
+            (isSelected || some) && "opacity-100",
+          )}>
+            <Checkbox aria-label={`Select ${agent.name}`} checked={isSelected} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} />
+          </span>
+        </td>
+        <td className="min-w-48 p-0">{renderAgent(agent)}</td>
         {renderChat && <td>{renderChat(agent)}</td>}
         {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
         {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
+        {visibleColumnSet.has("environment") && (
+          <td className="whitespace-nowrap text-xs text-muted-foreground">
+            {renderEnvironment ? renderEnvironment(agent) : "—"}
+          </td>
+        )}
+        {visibleColumnSet.has("lastRun") && (
+          <td className="whitespace-nowrap text-xs text-muted-foreground">
+            {renderLastRun ? renderLastRun(agent) : (agent.lastHeartbeatAt ? relativeTime(agent.lastHeartbeatAt) : "—")}
+          </td>
+        )}
         {showCreatedBy && (
           <td className="text-xs">
             {creator ? (

@@ -222,8 +222,14 @@ describeEmbeddedPostgres("chat prefix bootstrap performance & Server-Timing", ()
     const actorNameUserLookups = queries.filter((q) => /^select "id", "name" from "user"/i.test(q.sql.trim()));
     expect(actorNameUserLookups).toHaveLength(0);
 
-    const inputFactsQueries = queries.filter((q) => /min_created_at_iso/i.test(q.sql));
+    const inputFactsQueries = queries.filter(
+      (q) =>
+        /\bselect\s+distinct\s+on\b/i.test(q.sql) &&
+        /\bfrom\s+"activity_log"/i.test(q.sql) &&
+        /"created_at"\s*>=/i.test(q.sql),
+    );
     expect(inputFactsQueries).toHaveLength(1);
+    expect(inputFactsQueries[0]!.sql).not.toMatch(/min_created_at_iso/i);
 
     expect(queries.length).toBeLessThanOrEqual(21);
 

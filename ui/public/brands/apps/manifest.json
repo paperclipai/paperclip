@@ -1279,13 +1279,29 @@
       "localAsset": "/brands/apps/microlink.png"
     },
     {
+      "slug": "microsoft-foundry",
+      "provider": "Microsoft Foundry",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microsoft-foundry.svg",
+      "aliases": [
+        "azure-foundry",
+        "azure-ai-foundry"
+      ]
+    },
+    {
       "slug": "microsoft-teams",
       "provider": "Microsoft Teams",
-      "catalogVisible": true,
+      "catalogVisible": false,
       "localAsset": "/brands/apps/microsoft-teams.svg",
       "aliases": [
         "teams"
       ]
+    },
+    {
+      "slug": "microsoft-teams-bot",
+      "provider": "Microsoft Teams Bot",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/microsoft-teams.svg"
     },
     {
       "slug": "mintlify",
@@ -2185,6 +2201,13 @@
     {
       "slug": "youcom",
       "provider": "You.com",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/youcom.svg",
+      "darkAsset": "/brands/apps/youcom-dark.svg"
+    },
+    {
+      "slug": "youcom-inference",
+      "provider": "You.com Inference Router",
       "catalogVisible": true,
       "localAsset": "/brands/apps/youcom.svg",
       "darkAsset": "/brands/apps/youcom-dark.svg"

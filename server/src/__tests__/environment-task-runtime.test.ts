@@ -796,7 +796,7 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValue(Object.assign(new JsonRpcCallError({ code: -32002, message: "private-credential",
       data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) }), { extra: "private-credential" }));
     const error = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
-    expect(error.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+    expect(error.message).toBe("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.");
     expect(readEnvironmentTaskErrorCode(error)).toBe("runner_revision_mismatch");
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain("private-credential");
     expect(error.cause).toBeUndefined();

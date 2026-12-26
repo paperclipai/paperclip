@@ -59,8 +59,6 @@ export const RULES = [
  * a reason. The list shrinks as surfaces migrate to the shared error handling.
  */
 export const ALLOWLIST = new Set([
-  "ui/src/artifact-directions/main.tsx:retry-false",
-  "ui/src/wizard-preview-main.tsx:retry-false",
   "ui/src/fixtures/TaskChatPerfHarness.tsx:retry-false",
   "ui/src/components/TaskChatThread.tsx:is-error-render",
   "ui/src/components/transcript/RunTranscriptView.tsx:is-error-render",

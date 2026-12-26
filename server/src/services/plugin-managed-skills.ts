@@ -289,7 +289,7 @@ function managedSkills(
     const results = await skills.importPackageFiles(
       companyId,
       buildPackageFiles(options.pluginKey, declaration),
-      { onConflict: "replace", allowSlugCollision: true, skipInventoryRefresh: true },
+      { onConflict: "replace", allowSlugCollision: true },
     );
     const imported = results.find((result) =>
       result.skill.key === canonicalSkillKey(options.pluginKey, declaration.skillKey)

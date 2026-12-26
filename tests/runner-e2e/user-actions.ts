@@ -27,7 +27,10 @@ export async function withBrowserEvent<T>(observe: () => Promise<T>, action: () 
 }
 
 /** Rich editors interpret pasted Markdown; fill inserts literal paragraph text. */
-export async function fillTaskPrompt(editor: Locator, prompt: string): Promise<void> {
+export async function fillTaskPrompt(dialog: Locator, name: string, prompt: string): Promise<void> {
+  const editor = dialog.getByRole("textbox", { name, exact: true });
+  await editor.focus();
+  await dialog.getByTestId("lazy-markdown-editor-fallback").waitFor({ state: "detached", timeout: 20_000 });
   if (!/^ {0,3}(?:`{3,}|~{3,})/m.test(prompt)
     || await editor.evaluate(element => element.tagName === "TEXTAREA")) {
     await editor.fill(prompt);
@@ -95,7 +98,7 @@ export async function createTaskThroughUi(input: {
     await expect(titleInput).toBeVisible();
     await titleInput.fill(input.title);
   } else if (await titleInput.isVisible()) await titleInput.fill(input.title);
-  await fillTaskPrompt(dialog.getByRole("textbox", { name: "editable markdown", exact: true }), input.prompt);
+  await fillTaskPrompt(dialog, "editable markdown", input.prompt);
   if (input.workMode !== "standard") {
     await dialog.getByRole("button", { name: "Add to composer", exact: true }).click();
     await input.page.getByTestId(input.workMode === "planning" ? "composer-add-plan" : "composer-add-ask").click();

@@ -72,6 +72,7 @@ type SlackPreparationScope = {
   authorities: Map<string, Promise<SlackTaskAuthority>>;
   authorizations: Map<string, Promise<SlackTaskAuthorization>>;
   runOrigins: Map<string, Promise<SlackRunOriginResult>>;
+  revisions: Map<string, Promise<string>>;
 };
 
 const preparationScopes = new AsyncLocalStorage<SlackPreparationScope>();
@@ -105,6 +106,7 @@ export function withSlackPreparationScope<T>(
       authorities: new Map(),
       authorizations: new Map(),
       runOrigins: new Map(),
+      revisions: new Map(),
     },
     action,
   );
@@ -153,6 +155,25 @@ export function invalidateSlackPreparationAuthority(
   scope.authorities.clear();
   scope.authorizations.clear();
   scope.runOrigins.clear();
+  scope.revisions.clear();
+}
+
+export function memoizeSlackPreparationRevision(
+  db: Db,
+  binding: { companyId: string; agentId: string },
+  key: string,
+  compute: () => Promise<string>,
+): Promise<string> {
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return compute();
+  const existing = scope.revisions.get(key);
+  if (existing) return existing;
+  const pending = compute().catch((error) => {
+    if (scope.revisions.get(key) === pending) scope.revisions.delete(key);
+    throw error;
+  });
+  scope.revisions.set(key, pending);
+  return pending;
 }
 
 export async function resolveSlackTaskAuthority(

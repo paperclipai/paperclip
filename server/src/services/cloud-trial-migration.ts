@@ -9,9 +9,15 @@ import {
 import {
   defaultMigrationTargetForProvider,
   isAgentUsingCloudTrialInference,
+  migrationTargetOverridesFromOptions,
+  resolveCloudTrialModel,
+  type AiProvider,
+  type CloudTrialMigrationTarget,
+  type CloudTrialMigrationTargetOverrides,
   type MigrateCloudTrialAgentsInput,
   type MigrateCloudTrialAgentsResult,
   type MigratedCloudTrialAgentSummary,
+  type TrialMigrationModelOption,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -22,8 +28,8 @@ import { connectionManagementService } from "./connection-management.js";
 import { heartbeatService } from "./heartbeat.js";
 import { publishLiveEvent } from "./live-events.js";
 import { toolAccessService } from "./tool-access.js";
-import { trackCloudPostHogEvent } from "../telemetry.js";
-import { readJsonRecord, type CloudTrialKeyStore } from "./cloud-trial-key-store.js";
+import { emitServerTelemetryPluginEvent } from "../telemetry.js";
+import { readJsonRecord, type CloudTrialState } from "./cloud-trial-types.js";
 import {
   canActorConfigureTrialAgent,
   filterReadableHeldIssues,
@@ -34,6 +40,40 @@ import {
 export interface CloudTrialMigrationActor {
   userId: string;
   actor?: AuthorizationActor;
+}
+
+export interface CloudTrialMigrationPluginPolicy {
+  defaultModel?: string | null;
+  migrationTargetModels?: readonly TrialMigrationModelOption[] | null;
+}
+
+export function resolveEffectiveMigrationTargets(
+  state: CloudTrialState,
+  pluginPolicy?: CloudTrialMigrationPluginPolicy,
+): CloudTrialMigrationTargetOverrides {
+  const pluginOverrides = migrationTargetOverridesFromOptions(
+    pluginPolicy?.migrationTargetModels,
+  );
+  if (!pluginOverrides.openrouter && pluginPolicy?.defaultModel?.trim()) {
+    const normalizedDefaultModel = resolveCloudTrialModel(pluginPolicy.defaultModel);
+    if (normalizedDefaultModel) {
+      pluginOverrides.openrouter = {
+        model: normalizedDefaultModel,
+      };
+    }
+  }
+  const envOverrides = state.configuredMigrationTargets();
+  const merged: CloudTrialMigrationTargetOverrides = { ...pluginOverrides };
+  for (const [provider, override] of Object.entries(envOverrides) as Array<
+    [AiProvider, Partial<CloudTrialMigrationTarget> | undefined]
+  >) {
+    if (!override) continue;
+    merged[provider] = {
+      ...merged[provider],
+      ...override,
+    };
+  }
+  return merged;
 }
 
 /**
@@ -52,7 +92,8 @@ export async function migrateCloudTrialAgents(
   companyId: string,
   input: MigrateCloudTrialAgentsInput,
   actorCtx: CloudTrialMigrationActor,
-  keyStore: CloudTrialKeyStore,
+  state: CloudTrialState,
+  pluginPolicy?: CloudTrialMigrationPluginPolicy,
 ): Promise<MigrateCloudTrialAgentsResult> {
   // 1. Verify the connection + grant belong to this company and are active.
   const [grantRow] = await db
@@ -116,6 +157,19 @@ export async function migrateCloudTrialAgents(
     }
   }
 
+  const targetSpec = defaultMigrationTargetForProvider(
+    input.provider,
+    input.method,
+    input.model,
+    resolveEffectiveMigrationTargets(state, pluginPolicy),
+  );
+  if (!targetSpec) {
+    throw badRequest(
+      `No migration target model is configured for provider "${input.provider}". Provide a model or supply migrationTargetModels from the trial inference plugin.`,
+      { code: "cloud_trial_migration_model_required", provider: input.provider },
+    );
+  }
+
   // 3. Check & add missing connection install access atomically under the
   // connection write lock so concurrent access changes are never overwritten.
   if (targets.length > 0) {
@@ -167,12 +221,6 @@ export async function migrateCloudTrialAgents(
     }
   }
 
-  const targetSpec = defaultMigrationTargetForProvider(
-    input.provider,
-    input.method,
-    input.model,
-    keyStore.configuredMigrationTargets(),
-  );
   const binding = {
     provider: input.provider,
     method: input.method,
@@ -263,7 +311,7 @@ export async function migrateCloudTrialAgents(
   // subtasks), scoped strictly to migrated agents and issues readable by the
   // migrating actor.
   const migratedAgentIdSet = new Set(migratedAgentIds);
-  const inMemoryHeldIssues = keyStore.getHeldIssues(companyId);
+  const inMemoryHeldIssues = state.getHeldIssues(companyId);
   const dbHeldIssues =
     migratedAgentIds.length > 0
       ? await findHeldTrialIssuesFromDb(db, companyId).catch(() => [])
@@ -330,7 +378,7 @@ export async function migrateCloudTrialAgents(
           resumedRunIds.push(woke.id);
           resumedIssueIds.push(held.id);
           resumedIssueId ??= held.id;
-          keyStore.removeHeldIssue(companyId, held.id);
+          state.removeHeldIssue(companyId, held.id);
         }
       } catch (err) {
         heldWakeupFailedCount += 1;
@@ -345,11 +393,11 @@ export async function migrateCloudTrialAgents(
       // Remove holds explicitly denied by access policy (not failed lookups).
       for (const held of migratedAgentHeldIssues) {
         if (!resumableIds.has(held.id)) {
-          keyStore.removeHeldIssue(companyId, held.id);
+          state.removeHeldIssue(companyId, held.id);
         }
       }
       if (remainingTrialAgents.length === 0 && heldWakeupFailedCount === 0) {
-        keyStore.clearHeldIssues(companyId);
+        state.clearHeldIssues(companyId);
       }
     }
 
@@ -421,12 +469,12 @@ export async function migrateCloudTrialAgents(
     },
   });
 
-  const exhaustedAtMs = keyStore.getExhaustedAtMs();
+  const exhaustedAtMs = state.getExhaustedAtMs(companyId);
   const secondsSinceExhausted =
     exhaustedAtMs !== null
-      ? Math.max(0, Math.round((keyStore.now() - exhaustedAtMs) / 1000))
+      ? Math.max(0, Math.round((state.now() - exhaustedAtMs) / 1000))
       : undefined;
-  trackCloudPostHogEvent(
+  void emitServerTelemetryPluginEvent(
     "cloud_trial.migrated",
     {
       provider: input.provider,

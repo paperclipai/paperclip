@@ -44,9 +44,16 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
+  options?: {
+    codeModeEnabled?: boolean;
+    installableRoutinesEnabled?: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
+    liveApps?: boolean;
+  },
 ): string {
   const codeModeEnabled = options?.codeModeEnabled === true;
+  const installableRoutinesEnabled = options?.installableRoutinesEnabled === true;
+  const interactiveDecisionViewsEnabled = options?.interactiveDecisionViewsEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
@@ -69,6 +76,8 @@ export function nativeToolContractFingerprintForTarget(
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
           runPaperclipScript: "experimental_enable_code_mode_gated.v1",
           codeModeEnabled,
+          ...(installableRoutinesEnabled ? { installableRoutinesEnabled: true } : {}),
+          ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -199,9 +208,13 @@ export function resolveValidLockedToolContractFingerprint(input: {
   const allowed = new Set<string>();
   for (const liveApps of [false, true]) {
     for (const codeModeEnabled of [false, true]) {
-      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-        codeModeEnabled, liveApps,
-      }));
+      for (const installableRoutinesEnabled of [false, true]) {
+        for (const interactiveDecisionViewsEnabled of [false, true]) {
+          allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+            codeModeEnabled, installableRoutinesEnabled, interactiveDecisionViewsEnabled, liveApps,
+          }));
+        }
+      }
     }
   }
   if (input.providerKind === "codex") {
@@ -713,6 +726,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -741,6 +756,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -753,6 +770,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       })
     : null;
   if (checkpoint)
@@ -807,6 +826,8 @@ export function rebindNativeSessionCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
@@ -841,7 +862,12 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
+      {
+        codeModeEnabled: input.codeModeEnabled === true,
+        installableRoutinesEnabled: input.installableRoutinesEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+        liveApps: usesLiveApps(input.currentExecution),
+      },
     );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     return null;

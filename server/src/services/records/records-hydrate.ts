@@ -35,11 +35,13 @@ import {
 } from "@paperclipai/shared";
 import { notFound } from "../../errors.js";
 import { authorizationService, issueReadSqlCondition } from "../authorization.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { prepareDocumentRevisionStorageInTx } from "../document-revision-delta.js";
 import {
   assertDatabasePermission,
   decodeRefParam,
   evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDocumentSummary,
@@ -50,6 +52,7 @@ import {
 import { loadHydratedAttachmentsForRecordsInTx } from "./records-attachments.js";
 import { loadBatchHydratedRelations } from "./records-batch-hydrate-loaders.js";
 import { appendRecordChangeInTx } from "./records-history.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
 
 function extractExternalRef(row: CompanyRecordRow): RecordExternalRef | null {
   if (!row.externalProvider || !row.externalId) return null;
@@ -131,6 +134,7 @@ export function projectHydratedCompanyRecord(params: {
   docMeta?: { hasBody: boolean; body: string | null };
   includeBody: boolean;
   linkedIssueCount: number;
+  actor?: RecordServiceActor;
 }): CompanyRecord {
   const {
     row,
@@ -142,6 +146,7 @@ export function projectHydratedCompanyRecord(params: {
     docMeta,
     includeBody,
     linkedIssueCount,
+    actor,
   } = params;
   const rawValues = row.values ?? {};
   const properties = projectRecordPropertiesOutput(
@@ -151,7 +156,7 @@ export function projectHydratedCompanyRecord(params: {
     attachmentsByColumnId,
   );
 
-  return {
+  const projected: CompanyRecord = {
     id: row.id,
     companyId: row.companyId,
     databaseId: row.databaseId,
@@ -179,6 +184,8 @@ export function projectHydratedCompanyRecord(params: {
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
+
+  return projected;
 }
 
 export async function hydrateCompanyRecordsInTx(params: {
@@ -271,6 +278,7 @@ export async function hydrateCompanyRecordsInTx(params: {
       docMeta: row.documentId ? docById.get(row.documentId) : undefined,
       includeBody,
       linkedIssueCount: issueCounts.get(row.id) ?? 0,
+      actor,
     }),
   );
 }
@@ -293,6 +301,7 @@ export function assembleCompanyRecordDetail(params: {
   documentSummary: RecordDocumentSummary | null;
   linkedIssues: RecordLinkedIssueSummary[];
   effectivePermissions?: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+  actor?: RecordServiceActor;
 }): CompanyRecordDetail {
   const {
     row,
@@ -304,6 +313,7 @@ export function assembleCompanyRecordDetail(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   } = params;
 
   const hydratedBase = projectHydratedCompanyRecord({
@@ -318,9 +328,10 @@ export function assembleCompanyRecordDetail(params: {
     },
     includeBody: true,
     linkedIssueCount: linkedIssues.length,
+    actor,
   });
 
-  return {
+  const detail: CompanyRecordDetail = {
     ...hydratedBase,
     body: documentSummary?.body ?? null,
     document: documentSummary,
@@ -329,6 +340,8 @@ export function assembleCompanyRecordDetail(params: {
     ...(database.accessMode !== undefined ? { databaseAccessMode: database.accessMode } : {}),
     ...(effectivePermissions !== undefined ? { effectivePermissions } : {}),
   };
+
+  return detail;
 }
 
 export async function hydrateCompanyRecordDetailInTx(params: {
@@ -422,9 +435,11 @@ export async function hydrateCompanyRecordDetailInTx(params: {
 
   const effectivePermissions =
     database.accessMode && permRows
-      ? evaluateEffectivePermissions(
+      ? await evaluateEffectivePermissionsForActor(
+          tx,
           actor,
           {
+            companyId,
             accessMode: database.accessMode,
             createdByUserId: database.createdByUserId ?? null,
           },
@@ -456,6 +471,7 @@ export async function hydrateCompanyRecordDetailInTx(params: {
     documentSummary,
     linkedIssues,
     effectivePermissions,
+    actor,
   });
 }
 
@@ -735,6 +751,15 @@ export async function linkIssuesToRecordInTx(params: {
 
   for (const item of items) {
     const issue = await resolveIssueInCompanyOrThrow(tx, companyId, item.issueRef, actor);
+    if (actor) {
+      await assertLowTrustTaskWriteAllowed(
+        tx,
+        companyId,
+        { id: issue.id, companyId: issue.companyId },
+        toAuthorizationActorForRecords(actor, companyId),
+        { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+      );
+    }
     const relationship = item.relationship ?? "related";
     const note = item.note ?? null;
 
@@ -887,6 +912,15 @@ export async function unlinkIssueFromRecordInTx(params: {
   await assertDatabasePermission(tx, database, actor, "update", permissionRows);
 
   const issue = await resolveIssueInCompanyOrThrow(tx, companyId, issueRef, actor);
+  if (actor) {
+    await assertLowTrustTaskWriteAllowed(
+      tx,
+      companyId,
+      { id: issue.id, companyId: issue.companyId },
+      toAuthorizationActorForRecords(actor, companyId),
+      { forceLowTrustWriter: isLowTrustRecordActor(actor) },
+    );
+  }
   const deleted = await tx
     .delete(recordIssueLinks)
     .where(

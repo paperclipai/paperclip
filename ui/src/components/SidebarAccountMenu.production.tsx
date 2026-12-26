@@ -15,7 +15,6 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCanInviteCompanyMembers } from "@/hooks/useCompanyInviteAccess";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useSignOut } from "@/hooks/useSignOut";
-import { useStagingCommit } from "@/hooks/useStagingCommit";
 import { userProfilePath } from "@/lib/userProfileLinks";
 import { useSidebar } from "../context/SidebarContext";
 import { useCompany } from "../context/CompanyContext";
@@ -136,27 +135,32 @@ export function SidebarAccountMenu({
     slotTypes: ["sidebarAccountMenuAction"],
     companyId: selectedCompanyId,
   });
+  const headerMetaSlotsResult = usePluginSlots({
+    slotTypes: ["sidebarAccountMenuHeaderMeta"],
+    companyId: selectedCompanyId,
+  });
   const footerActionSlots = footerActionSlotsResult?.slots ?? [];
   const footerActionError = footerActionSlotsResult?.errorMessage ?? null;
   const accountMenuActionSlots = accountMenuActionSlotsResult?.slots ?? [];
   const accountMenuActionError = accountMenuActionSlotsResult?.errorMessage ?? null;
+  const headerMetaSlots = headerMetaSlotsResult?.slots ?? [];
+  const headerMetaError = headerMetaSlotsResult?.errorMessage ?? null;
   const hasPluginFooterAction = !footerActionError && footerActionSlots.length > 0;
   const hasPluginAccountMenuAction = !accountMenuActionError && accountMenuActionSlots.length > 0;
-  // Self-hosted invites need the `users:invite` grant. Offer the shortcut only
-  // to boards with role-default access (company owner/admin/operator,
-  // instance admins, local boards). The server checks the actual grants.
-  const canInviteMembers = useCanInviteCompanyMembers(!isCloud);
-  const inviteHref = !isCloud && canInviteMembers ? INVITES_PATH : null;
-  const showInvite =
+  const hasPluginHeaderMeta = !headerMetaError && headerMetaSlots.length > 0;
+  // Invites need the `users:invite` grant. Skip the access check and hide the
+  // shortcut when the hosting operator hides either Members or Invites.
+  const inviteSurfaceVisible =
     hiddenSettingsLoaded &&
-    inviteHref !== null &&
     !hidesCompanyPage(hiddenSettings, "company.members") &&
     !hidesCompanyPage(hiddenSettings, "company.invites");
+  const canInviteMembers = useCanInviteCompanyMembers(inviteSurfaceVisible);
+  const inviteHref = canInviteMembers ? INVITES_PATH : null;
+  const showInvite = inviteSurfaceVisible && inviteHref !== null;
   const showStandaloneInvite = !hasPluginAccountMenuAction && showInvite;
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen } = useSidebar();
   const open = controlledOpen ?? internalOpen;
-  const stagingCommit = useStagingCommit(open);
   const setOpen = onOpenChange ?? setInternalOpen;
   const { data: session } = useQuery({
     queryKey: queryKeys.auth.session,
@@ -208,7 +212,7 @@ export function SidebarAccountMenu({
         >
           <div className="h-24 bg-(image:--gradient-extract-25)" />
           <div className="-mt-8 px-4 pb-4">
-            {/* The profile link is a stretched overlay so the staging SHA anchor can sit beside the email without nesting anchors. */}
+            {/* The profile link is a stretched overlay so header metadata links can sit beneath the email without nesting anchors. */}
             <div className="relative flex items-start gap-3">
               <Link
                 to={profileHref}
@@ -225,17 +229,25 @@ export function SidebarAccountMenu({
               <div className="pointer-events-none relative min-w-0 flex-1 pt-1">
                 <h2 className="truncate text-base font-semibold text-foreground">{displayName}</h2>
                 <p className="truncate text-sm text-muted-foreground">{secondaryLabel}</p>
-                {stagingCommit ? (
-                  <a
-                    className="pointer-events-auto block truncate font-mono text-(length:--text-micro) leading-(--profile-popover-meta-line-height) text-muted-foreground hover:underline focus-visible:underline"
-                    href={`https://github.com/paperclipai/paperclip/commit/${stagingCommit}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    aria-label={`View commit ${stagingCommit} on GitHub`}
-                    title={stagingCommit}
-                  >
-                    SHA {stagingCommit.slice(0, 7)}
-                  </a>
+                {hasPluginHeaderMeta ? (
+                  <div className="pointer-events-auto">
+                    {headerMetaSlots.map((slot) => (
+                      <PluginSlotMount
+                        key={`${slot.pluginId}:${slot.pluginVersion}:${slot.id}`}
+                        slot={slot}
+                        context={{
+                          companyId: selectedCompanyId,
+                          companyPrefix: selectedCompany?.issuePrefix ?? null,
+                        }}
+                        componentProps={{
+                          sidebarAccountMenuHeaderMeta: {
+                            menuOpen: open,
+                          },
+                        }}
+                        fallback={null}
+                      />
+                    ))}
+                  </div>
                 ) : null}
               </div>
             </div>

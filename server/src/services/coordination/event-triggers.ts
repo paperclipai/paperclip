@@ -9,6 +9,7 @@ import {
   evaluateCelBoolean, humanizeRoutineEventTrigger, type CanonicalRecordView, type RecordEventType,
   type ReviewEventType, type RoutineEventTriggerDto, type UpsertRoutineEventTriggerInput,
 } from "@paperclipai/shared";
+import { filterRecordEventTriggersForTrustInTx } from "./event-trigger-trust.js";
 import { notFound } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.js";
@@ -304,7 +305,11 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
   const nowIso = now.toISOString();
 
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({
+      trigger: routineEventTriggers,
+      assigneeAgentId: routines.assigneeAgentId,
+      projectId: routines.projectId,
+    })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
     .where(
@@ -317,7 +322,14 @@ export async function bufferMatchingRecordEventTriggersInTx(params: {
       ),
     );
 
-  for (const { trigger } of triggers) {
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx,
+    companyId,
+    databaseId,
+    triggers,
+  });
+
+  for (const { trigger } of eligibleTriggers) {
     if (!(trigger.eventTypes ?? []).includes(eventType)) continue;
 
     if (trigger.filterCel) {
@@ -385,34 +397,25 @@ export async function bufferMatchingReviewEventTriggersInTx(params: {
   note?: string | null;
   now?: Date;
 }): Promise<void> {
-  const {
-    tx,
-    companyId,
-    databaseId,
-    recordId,
-    requirementId,
-    recordRequirementId,
-    reviewEventType,
-    afterView,
-  } = params;
+  const { tx, companyId, databaseId, recordId, requirementId, recordRequirementId, reviewEventType, afterView } = params;
   const now = params.now ?? new Date();
   const nowIso = now.toISOString();
-
   const triggers = await tx
-    .select({ trigger: routineEventTriggers })
+    .select({ trigger: routineEventTriggers, assigneeAgentId: routines.assigneeAgentId, projectId: routines.projectId })
     .from(routineEventTriggers)
     .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
-    .where(
-      and(
-        eq(routineEventTriggers.companyId, companyId),
-        eq(routineEventTriggers.watchDatabaseId, databaseId),
-        eq(routineEventTriggers.kind, "review_event"),
-        eq(routineEventTriggers.enabled, true),
-        eq(routines.status, "active"),
-      ),
-    );
-
-  for (const { trigger } of triggers) {
+    .where(and(
+      eq(routineEventTriggers.companyId, companyId),
+      eq(routineEventTriggers.watchDatabaseId, databaseId),
+      eq(routineEventTriggers.kind, "review_event"),
+      eq(routineEventTriggers.enabled, true),
+      eq(routines.status, "active"),
+    ));
+  if (triggers.length === 0) return;
+  const eligibleTriggers = await filterRecordEventTriggersForTrustInTx({
+    tx, companyId, databaseId, triggers,
+  });
+  for (const { trigger } of eligibleTriggers) {
     if (trigger.watchRequirementId && trigger.watchRequirementId !== requirementId) continue;
     if (!(trigger.eventTypes ?? []).includes(reviewEventType)) continue;
 
@@ -739,7 +742,11 @@ export function coordinationDeadlinesService(
 
       // 2. Flush due routine_event_triggers batches
       const dueTriggers = await db
-        .select({ trigger: routineEventTriggers })
+        .select({
+          trigger: routineEventTriggers,
+          assigneeAgentId: routines.assigneeAgentId,
+          projectId: routines.projectId,
+        })
         .from(routineEventTriggers)
         .innerJoin(companies, eq(companies.id, routineEventTriggers.companyId))
         .innerJoin(routines, eq(routines.id, routineEventTriggers.routineId))
@@ -760,7 +767,9 @@ export function coordinationDeadlinesService(
         if (!canContinue()) break;
 
         // 2a. Non-destructively read the batch under a FOR UPDATE lock on the trigger row.
-        // Buffer rows remain durable in Postgres until dispatchRoutineBatch succeeds!
+        // Re-verify assignee DB read permission inside the locked transaction so permission
+        // revocation never dispatches, and newly-regained access + newly-buffered events
+        // are never silently discarded.
         const claimed = await db.transaction(async (rawTx) => {
           const tx = rawTx as unknown as DbOrTx;
           const [locked] = await tx
@@ -770,6 +779,35 @@ export function coordinationDeadlinesService(
             .for("update")
             .limit(1);
           if (!locked) return null;
+
+          const [freshRoutine] = await tx
+            .select({
+              assigneeAgentId: routines.assigneeAgentId,
+              projectId: routines.projectId,
+            })
+            .from(routines)
+            .where(
+              and(eq(routines.companyId, trigger.companyId), eq(routines.id, trigger.routineId)),
+            )
+            .limit(1);
+          const allowedAtFlush = freshRoutine
+            ? await filterRecordEventTriggersForTrustInTx({
+                tx,
+                companyId: trigger.companyId,
+                databaseId: trigger.watchDatabaseId,
+                triggers: [freshRoutine],
+              })
+            : [];
+          if (allowedAtFlush.length === 0) {
+            await tx
+              .delete(routineTriggerEventBuffer)
+              .where(eq(routineTriggerEventBuffer.triggerId, trigger.id));
+            await tx
+              .update(routineEventTriggers)
+              .set({ nextFlushAt: null, updatedAt: now })
+              .where(eq(routineEventTriggers.id, trigger.id));
+            return null;
+          }
 
           const buffered = await tx
             .select()

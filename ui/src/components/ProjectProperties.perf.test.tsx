@@ -67,6 +67,10 @@ vi.mock("./ProjectRepositories", () => ({
   ProjectRepositories: () => null,
 }));
 
+vi.mock("./ProjectContextSection", () => ({
+  ProjectContextSection: () => null,
+}));
+
 vi.mock("./ProjectAccessMembers", () => ({
   ProjectAccessMembers: () => null,
 }));

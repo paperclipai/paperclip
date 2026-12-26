@@ -1,64 +1,191 @@
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { isSidebarPinKeyForCompany, type SidebarPinnedNavigationPreference } from "@paperclipai/shared";
+import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
+import { useQueryView } from "@/components/QueryView";
+import { queryKeys } from "@/lib/queryKeys";
+import { bindAccount } from "@/lib/account-scope";
+import { useAccountBoundMutation } from "./useAccountBoundMutation";
 export { projectPinKey } from "@/lib/navigation-pin-keys";
 
-const UPDATED = "paperclip:pinned-navigation-updated";
-const EMPTY = "[]";
-const DEFAULT_PINS = JSON.stringify(["/apps"]);
+/** Shown until the person first saves pins in a company. */
+export const DEFAULT_PINNED_NAVIGATION: readonly string[] = ["/apps"];
+const NO_PINS: readonly string[] = [];
+const SAVE_FAILED = "Couldn’t save pinned items. Try again.";
+const LOAD_FAILED = "Couldn’t load pinned items.";
+const MIGRATION_FAILED = "Couldn’t save this browser’s pinned items, so your other devices don’t show them yet.";
 
-function read(key: string | null) {
-  try { return key ? localStorage.getItem(key) ?? DEFAULT_PINS : EMPTY; }
-  catch { return EMPTY; }
+/** The server's pins, or a browser's local pins that the server has not saved yet. */
+type CachedPinnedNavigation = SidebarPinnedNavigationPreference & { unsaved?: true };
+
+/** Browsers kept pins for every company under one user key before the server did. */
+export function legacyPinnedNavigationStorageKey(userId: string) {
+  return `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(userId)}`;
 }
 
-function parse(value: string): string[] {
+/** This company's pins from a browser that kept them locally, or null when it kept none. */
+export function readLegacyPinnedNavigation(companyId: string, userId: string): string[] | null {
+  let raw: string | null;
+  try { raw = localStorage.getItem(legacyPinnedNavigationStorageKey(userId)); }
+  catch { return null; }
+  if (raw === null) return null;
   try {
-    const entries: unknown = JSON.parse(value);
-    return Array.isArray(entries) ? [...new Set(entries.filter((entry): entry is string => typeof entry === "string"))] : [];
-  } catch { return []; }
+    const entries: unknown = JSON.parse(raw);
+    if (!Array.isArray(entries)) return null;
+    return [...new Set(entries.filter((entry): entry is string =>
+      typeof entry === "string" && isSidebarPinKeyForCompany(entry, companyId)))];
+  } catch { return null; }
 }
 
-/** Personal browser navigation preference. Stores route names, never work data. */
-export function usePinnedNavigation(userId: string | null | undefined) {
-  const key = userId ? `paperclip.coordinator.pinned-nav.v1:${encodeURIComponent(userId)}` : null;
-  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
-  const subscribe = useCallback((notify: () => void) => {
-    const storage = (event: StorageEvent) => { if (event.key === key || event.key === null) notify(); };
-    const updated = (event: Event) => { if ((event as CustomEvent<string>).detail === key) notify(); };
-    window.addEventListener("storage", storage);
-    window.addEventListener(UPDATED, updated);
-    return () => { window.removeEventListener("storage", storage); window.removeEventListener(UPDATED, updated); };
-  }, [key]);
-  const snapshot = useSyncExternalStore(subscribe, () => read(key), () => EMPTY);
-  const pins = useMemo(() => parse(snapshot), [snapshot]);
+/** Pin writes for one person in one company, in the order they started. */
+const writeQueues = new Map<string, Promise<unknown>>();
 
-  const keys = useMemo(() => new Set(pins), [pins]);
+/** Runs `write` after every earlier pin write in `scope` has finished. */
+function inOrder<T>(scope: string, write: () => Promise<T>): Promise<T> {
+  const next = (writeQueues.get(scope) ?? Promise.resolve()).catch(() => undefined).then(write);
+  writeQueues.set(scope, next);
+  next.catch(() => undefined).finally(() => {
+    if (writeQueues.get(scope) === next) writeQueues.delete(scope);
+  });
+  return next;
+}
 
-  function save(next: string[]) {
-    if (!key) return;
+/** True when the server has confirmed that the signed-in account is `userId`. */
+function isSignedInAs(client: QueryClient, account: ReturnType<typeof bindAccount>, userId: string) {
+  const session = client.getQueryData<{ user?: { id?: string }; session?: { userId?: string } } | null>(queryKeys.auth.session);
+  return account.isCurrentAccount() && (session?.user?.id ?? session?.session?.userId) === userId;
+}
+
+async function loadPinnedNavigation(
+  client: QueryClient,
+  companyId: string,
+  userId: string,
+  scope: string,
+  signal: AbortSignal,
+): Promise<CachedPinnedNavigation> {
+  const saved = await sidebarPreferencesApi.getPinnedNavigation(companyId);
+  if (saved.pins !== null) return saved;
+  // A browser that kept pins locally saves them once, so every client sees them.
+  const legacy = readLegacyPinnedNavigation(companyId, userId);
+  if (legacy === null) return saved;
+  // The server saves for the session's account, so only save this person's browser
+  // pins once the server has confirmed that this person is signed in.
+  const account = bindAccount(client);
+  await account.whenAccountReady();
+  if (!isSignedInAs(client, account, userId)) return saved;
+  // Queue this write with the person's pin changes, so it cannot land after a newer one.
+  return inOrder(scope, async () => {
+    // A pin change cancels this read; its list wins.
+    if (signal.aborted || !isSignedInAs(client, account, userId)) return saved;
+    // A pin change here or on another client may have saved pins since the read above.
+    const latest = await sidebarPreferencesApi.getPinnedNavigation(companyId);
+    if (latest.pins !== null || signal.aborted || !isSignedInAs(client, account, userId)) return latest;
     try {
-      localStorage.setItem(key, JSON.stringify(next));
-      setFailure(null);
-      window.dispatchEvent(new CustomEvent(UPDATED, { detail: key }));
+      return await sidebarPreferencesApi.updatePinnedNavigation(companyId, { pins: legacy });
     } catch {
-      setFailure({ key, message: "Couldn’t save pinned items. Allow browser storage and try again." });
+      // Keep showing this browser's pins, and tell the person the save failed.
+      return { pins: legacy, updatedAt: null, unsaved: true };
     }
-  }
+  });
+}
 
-  function toggle(to: string) {
-    if (!key) return;
-    const current = parse(read(key));
-    save(current.includes(to) ? current.filter(entry => entry !== to) : [...current, to]);
-  }
+function pinsOf(preference: SidebarPinnedNavigationPreference | undefined): readonly string[] {
+  if (!preference) return NO_PINS;
+  return preference.pins ?? DEFAULT_PINNED_NAVIGATION;
+}
 
-  function reorder(visibleOrder: string[]) {
-    if (!key) return;
-    const current = parse(read(key));
-    const currentKeys = new Set(current);
+/**
+ * The person's ordered sidebar pins in one company. The server keeps them, so
+ * every client (browser, mobile, desktop) shows the same pins. Stores route
+ * names and record keys, never work data.
+ */
+export function usePinnedNavigation(companyId: string | null | undefined, userId: string | null | undefined) {
+  const queryClient = useQueryClient();
+  const enabled = Boolean(companyId && userId);
+  const queryKey = useMemo(
+    () => queryKeys.sidebarPreferences.pinnedNavigation(companyId ?? "__none__", userId ?? "__anon__"),
+    [companyId, userId],
+  );
+  const scopeId = queryKey.join(":");
+  const query = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => loadPinnedNavigation(queryClient, companyId!, userId!, scopeId, signal),
+    enabled,
+    staleTime: 30_000,
+  });
+  const [failure, setFailure] = useState<{ scope: string; message: string } | null>(null);
+
+  const mutation = useAccountBoundMutation({
+    mutationKey: queryKey,
+    // Saves run one at a time, in order, so the last change wins.
+    scope: { id: scopeId },
+    mutationFn: (pins: string[]) => inOrder(scopeId, () => sidebarPreferencesApi.updatePinnedNavigation(companyId!, { pins })),
+    onMutate: () => setFailure(null),
+    onError: () => setFailure({ scope: scopeId, message: SAVE_FAILED }),
+    // After the last queued save, read the server's list. This repairs a failed
+    // save and picks up a change that another client made while saves ran here.
+    onSettled: () => {
+      const pending = queryClient.getMutationCache().findAll({ mutationKey: queryKey, status: "pending" }).length;
+      if (pending <= 1) void queryClient.invalidateQueries({ queryKey });
+    },
+  });
+
+  const pins = enabled ? pinsOf(query.data) : NO_PINS;
+  const keys = useMemo(() => new Set(pins), [pins]);
+  const canPin = enabled && query.data !== undefined;
+
+  const save = useCallback((next: string[]) => {
+    // A read already in flight would replace this change with the old list.
+    void queryClient.cancelQueries({ queryKey });
+    queryClient.setQueryData<CachedPinnedNavigation>(queryKey, current => ({
+      pins: next,
+      updatedAt: current?.updatedAt ?? null,
+    }));
+    mutation.mutate(next);
+  }, [mutation, queryClient, queryKey]);
+
+  // Read the cache, not the render's pins, so quick changes build on each other.
+  const current = useCallback(() => {
+    const cached = queryClient.getQueryData<SidebarPinnedNavigationPreference>(queryKey);
+    return cached ? [...pinsOf(cached)] : null;
+  }, [queryClient, queryKey]);
+
+  const toggle = useCallback((to: string) => {
+    if (!enabled) return;
+    const list = current();
+    if (!list) return;
+    save(list.includes(to) ? list.filter(entry => entry !== to) : [...list, to]);
+  }, [current, enabled, save]);
+
+  const reorder = useCallback((visibleOrder: string[]) => {
+    if (!enabled) return;
+    const list = current();
+    if (!list) return;
+    const currentKeys = new Set(list);
     const ordered = [...new Set(visibleOrder)].filter(entry => currentKeys.has(entry));
     const visible = new Set(ordered);
     let index = 0;
-    save(current.map(entry => visible.has(entry) ? ordered[index++] : entry));
-  }
+    // Pins that are not on screen (a deleted agent, a hidden page) keep their slots.
+    save(list.map(entry => visible.has(entry) ? ordered[index++]! : entry));
+  }, [current, enabled, save]);
 
-  return { pins, keys, toggle, reorder, canPin: !!key, error: failure?.key === key ? failure.message : null };
+  // While the server is unreachable the app's connection banner explains it,
+  // so a failed read only shows here when nothing else does.
+  const view = useQueryView(query);
+  const saveError = failure?.scope === scopeId ? failure.message : null;
+  const readError = !enabled ? null
+    : query.data === undefined && view.kind === "error" ? LOAD_FAILED
+      : query.data?.unsaved ? MIGRATION_FAILED
+        : null;
+
+  return {
+    pins: pins as string[],
+    keys,
+    toggle,
+    reorder,
+    canPin,
+    error: saveError ?? readError,
+    /** Reads the pins again (and retries saving this browser's pins). Null when there is nothing to retry. */
+    retry: saveError === null && readError !== null ? view.retry : null,
+  };
 }

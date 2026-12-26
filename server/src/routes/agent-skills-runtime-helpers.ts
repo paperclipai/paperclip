@@ -77,13 +77,9 @@ export async function buildAgentSkillSnapshotPayload(input: {
   skillListingEnvKeys?: readonly string[];
   resolveSecrets: () => Promise<{ config: Record<string, unknown> }>;
   getExperimentalSettings: () => Promise<{ enableBetaSkills?: boolean }>;
-  listReadOnlyRuntimeSkillEntries?: (
+  listReadOnlyRuntimeSkillEntries: (
     companyId: string,
     opts?: { versionSelections?: Map<string, string | null> },
-  ) => Promise<PaperclipSkillEntry[]>;
-  listRuntimeSkillEntries: (
-    companyId: string,
-    opts?: { materializeMissing?: boolean; versionSelections?: Map<string, string | null> },
   ) => Promise<PaperclipSkillEntry[]>;
   withAssignedSkillVersions: (
     snapshot: AdapterSkillSnapshot,
@@ -111,12 +107,7 @@ export async function buildAgentSkillSnapshotPayload(input: {
       const versionSelections = skillVersionSelectionMap(preference.desiredSkillEntries, {
         versionPinsEnabled: betaSkillsEnabled,
       });
-      return typeof input.listReadOnlyRuntimeSkillEntries === "function"
-        ? input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, { versionSelections })
-        : input.listRuntimeSkillEntries(input.agent.companyId, {
-            materializeMissing: false,
-            versionSelections,
-          });
+      return input.listReadOnlyRuntimeSkillEntries(input.agent.companyId, { versionSelections });
     })(),
     resolveConnectorAssignments(input.db, {
       companyId: input.agent.companyId,

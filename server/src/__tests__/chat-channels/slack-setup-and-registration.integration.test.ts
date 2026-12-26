@@ -2,7 +2,7 @@ import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import * as activityLogModule from "../../services/activity-log.js";
 import { chatSlackManagerGrants, chatSlackRegistrations, toolOauthStates } from "@paperclipai/db";
-import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector, SealedConnectorCredentials } from "../../services/oauth-broker-types.js";
 import { buildSlackAppManifest, SLACK_MANAGER_SCOPES } from "@paperclipai/shared";
 import { registerChatActionWork } from "../../services/chat-action-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
@@ -427,7 +427,7 @@ describeEmbeddedPostgres("chat channels: slack setup and registration", () => {
       it("keeps configured Cloud drafts managed when the broker profile disappears", async () => {
         const f = await managedFixture();
         f.broker.getSlackManagerAppId.mockResolvedValue(null);
-        expect(f.grants.defaultMethod()).toBe("managed");
+        expect(await f.grants.defaultMethod(f.companyId)).toBe("managed");
         expect(await f.grants.choices(f.companyId, actor)).toEqual({ managedAvailable: false, defaultMethod: "managed", workspaces: [] });
         const next = await f.service.create(f.companyId, { provider: "slack", assignedAgentId: f.assignedAgentId }, actor.userId);
         expect(next.setup.slackSetupMethod).toBe("managed");

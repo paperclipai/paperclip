@@ -178,19 +178,24 @@ export async function ensureNativeCompletionContract(input: {
   humanResponseId?: string | null;
 }) {
   return input.db.transaction(async (tx) => {
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(
-      ${nativeCompletionContractLockKey(input.companyId, input.issue.id)}, 0))`);
+    // Pipeline the transaction-scoped advisory lock and the latest-contract read
+    // on the same connection: keep both Drizzle queries lazy (no chained .then())
+    // so Promise.all dispatches pg_advisory_xact_lock strictly before SELECT.
+    const [, latestRows] = await Promise.all([
+      tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(
+        ${nativeCompletionContractLockKey(input.companyId, input.issue.id)}, 0))`),
+      tx
+        .select()
+        .from(completionContracts)
+        .where(and(
+          eq(completionContracts.companyId, input.companyId),
+          eq(completionContracts.issueId, input.issue.id),
+        ))
+        .orderBy(desc(completionContracts.revision))
+        .limit(1),
+    ]);
+    const latest = latestRows[0] ?? null;
     const policy = resolveNativeCompletionPolicy(input.issue);
-    const latest = await tx
-      .select()
-      .from(completionContracts)
-      .where(and(
-        eq(completionContracts.companyId, input.companyId),
-        eq(completionContracts.issueId, input.issue.id),
-      ))
-      .orderBy(desc(completionContracts.revision))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
     const latestRevision = latest?.revision ?? 1;
     const latestCandidate = buildNativeCompletionContract(input.issue, {
       revision: latestRevision,

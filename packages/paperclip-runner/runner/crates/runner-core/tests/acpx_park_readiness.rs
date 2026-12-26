@@ -88,7 +88,7 @@ fn fixture(
         turn_scoped: false,
         controller_silence: paperclip_runner_core::durable::DEFAULT_CONTROLLER_SILENCE,
     };
-    let descriptor = json!({
+    let mut descriptor = json!({
         "kind": "acpx", "provider": "acpx", "driver": "acpx_runtime",
         "providerVersion": "0.22.0", "agent": agent, "model": "explicit-model",
         "acpxVersion": "0.22.0", "agentServerPackage": profile["agentServerPackage"],
@@ -99,6 +99,9 @@ fn fixture(
         "instructions": "Complete the supplied work.",
         "permissionMode": "approve-all", "permissionModePinned": true,
     });
+    if profile["requiresProviderPolicy"].as_bool() == Some(true) {
+        descriptor["providerPolicy"] = json!({"readOnly": false});
+    }
     let mut executor = NativeProviderCommandExecutor::with_runner_config(&fixture.0, &config);
     executor
         .execute(&command(1, "run.prepare", json!({"provider": descriptor})))
@@ -470,7 +473,7 @@ fn rejected_read_tail_returns_a_command_error_without_starting_another_turn() {
 
 #[test]
 fn hosted_park_acpx_does_not_enable_an_unqualified_park_provider() {
-    let (_fixture, _config, mut executor, _) = fixture("grok");
+    let (_fixture, _config, mut executor, _) = fixture("copilot");
     executor
         .execute(&command(
             3,
@@ -483,6 +486,43 @@ fn hosted_park_acpx_does_not_enable_an_unqualified_park_provider() {
     assert!(!executor
         .prepare_for_park(Instant::now() + Duration::from_secs(20))
         .unwrap());
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn hosted_park_acpx_enables_qualified_grok_host_parking_and_generation_rebind() {
+    let (fixture, _config, mut executor, opened) = fixture("grok");
+    let first_pid = opened["processId"].clone();
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete on a parkable Grok release."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    assert!(executor.host_park_ready().unwrap());
+    assert!(
+        executor
+            .prepare_for_park(Instant::now() + Duration::from_secs(20))
+            .unwrap(),
+        "qualified Grok should pre-boot a dormant generation when parking"
+    );
+    assert!(executor.host_park_ready().unwrap());
+    assert!(
+        !executor
+            .prepare_for_park(Instant::now() + Duration::from_secs(20))
+            .unwrap(),
+        "an already-prepared dormant Grok generation must not restart twice"
+    );
+    let prepared_pid = fs::read_to_string(fixture.0.join("sidecar.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("processStart").cloned())
+        .last()
+        .expect("prepared Grok sidecar processStart");
+    assert_ne!(prepared_pid, first_pid);
     executor.shutdown().unwrap();
 }
 

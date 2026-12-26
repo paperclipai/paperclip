@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -147,6 +149,8 @@ export interface TaskChatMessageItem {
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
   sourceChannel?: IssueCommentMetadata["sourceChannel"];
+  /** Informational page context attached from Minichat. */
+  pageContext?: IssueCommentMetadata["pageContext"];
   /** Server-derived: this human message asked the assignee's native command (`/swarm`). */
   nativeCommand?: "swarm";
   timestamp?: string;
@@ -727,6 +731,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

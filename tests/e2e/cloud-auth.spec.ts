@@ -36,7 +36,7 @@ for (const cloudOrigin of ["https://my.paperclip.app", "https://my-staging.paper
       };
       await page.route("**/api/health", (route) => route.fulfill({ json: cloudHealth }));
       await page.route("**/api/auth/get-session", (route) => route.fulfill(authenticated ? {
-        json: { session: { id: "test-session", userId: "local-board" }, user: { id: "local-board", email: "test@example.test", name: "Test user", image: null }, sentryDsn: null },
+        json: { session: { id: "test-session", userId: "local-board" }, user: { id: "local-board", email: "test@example.test", name: "Test user", image: null } },
       } : { status: 401, json: { error: "User authentication required" } }));
       await page.route(`${cloudOrigin}/v1/stacks/test-workspace/entry-redirect?**`, async (route) => {
         handoffs++;

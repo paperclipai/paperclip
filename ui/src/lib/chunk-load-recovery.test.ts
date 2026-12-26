@@ -53,6 +53,26 @@ describe("reloadForChunkLoadError", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it("does not reload while offline and prevents default on vite:preloadError", () => {
+    const reload = vi.fn();
+    const recovery = createChunkLoadRecovery({
+      storage: () => memoryStorage(),
+      reload,
+      isOnline: () => false,
+    });
+    const target = new EventTarget();
+    const stop = recovery.startChunkLoadRecovery(target);
+    const error = new TypeError("Failed to fetch dynamically imported module: https://paperclip.example/assets/panel.js");
+    const event = preloadErrorEvent(error);
+
+    target.dispatchEvent(event);
+    stop();
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(event.defaultPrevented).toBe(true);
+    expect(recovery.readChunkLoadRecoveryOutcome(error)).toBe("offline");
+  });
+
   it("retries a fresh page that fails again, waiting longer each time for the deploy to settle", () => {
     vi.useFakeTimers();
     const storage = memoryStorage();

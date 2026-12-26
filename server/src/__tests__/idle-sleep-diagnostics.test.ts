@@ -40,7 +40,7 @@ describe("owned idle sleep diagnostics", () => {
     expect(result.diagnostics?.complete).toBe(true);
     expect(result.diagnostics?.checks.filter(check => check.state === "present").map(check => check.reason))
       .toEqual(["agent_api_keys", "budget_evaluation_work", "chat_deliveries", "heartbeat_runs", "muse_mailbox_items"]);
-    expect(f.keys()).toHaveLength(79);
+    expect(f.keys()).toHaveLength(78);
     expect(f.keys()).toEqual(expect.arrayContaining(["mcp_file_tickets", "mcp_authorization_handoffs", "controller_instances.peer_active_lease"]));
     expect(new Set(f.keys()).size).toBe(f.keys().length);
     const inventory = readFileSync(new URL("../../../doc/plans/2026-11-02-sleep-blocker-inventory.md", import.meta.url), "utf8");

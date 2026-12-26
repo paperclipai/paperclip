@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
+import { isProviderApiPlacementAgent, type Issue, type IssuePluginChatEmbed } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -378,7 +378,7 @@ export function PluginChatEmbedProvider({
   if (needsDriverCheck) {
     for (const agentId of uniqueAgentIds) {
       const resolvedAgent = resolvedAgentsById.get(agentId);
-      if (!resolvedAgent) {
+      if (!resolvedAgent || isProviderApiPlacementAgent(resolvedAgent)) {
         agentEnvEntries.push(`${agentId}\t?`);
       } else if (resolvedAgent.defaultEnvironmentId == null) {
         anyAgentInherits = true;

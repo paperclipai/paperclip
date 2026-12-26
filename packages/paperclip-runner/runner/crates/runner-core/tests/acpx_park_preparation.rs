@@ -399,9 +399,8 @@ fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     harness.executor.shutdown().unwrap();
 }
 
-#[test]
-fn antigravity_park_preparation_rebinds_compatible_attach_and_takes_cold_path_on_tool_change() {
-    let mut harness = Harness::configured_for_agent("antigravity", |_| {});
+fn assert_park_preparation_rebinds_and_cold_falls_back(agent: &str) {
+    let mut harness = Harness::configured_for_agent(agent, |_| {});
     let prepared_pid = prepared_park(&mut harness);
     let before = harness.fixture.journal().len();
     let (attached, _) = harness.attach("run-2", |_| {});
@@ -442,7 +441,7 @@ fn antigravity_park_preparation_rebinds_compatible_attach_and_takes_cold_path_on
         "catalogDigest": authorized_tool_catalog_digest(&operations).unwrap(),
         "operations": operations,
     });
-    let mut cold_fallback = Harness::configured_for_agent("antigravity", |_| {});
+    let mut cold_fallback = Harness::configured_for_agent(agent, |_| {});
     let stale_pid = prepared_park(&mut cold_fallback);
     let (attached, _) = cold_fallback.attach("run-2", |payload| {
         payload["authorizedTools"] = tools.clone();
@@ -452,6 +451,18 @@ fn antigravity_park_preparation_rebinds_compatible_attach_and_takes_cold_path_on
     cold_fallback.complete_turn("second");
     assert_eq!(cold_fallback.fixture.process_starts().len(), 3);
     cold_fallback.executor.shutdown().unwrap();
+}
+
+#[test]
+fn antigravity_park_preparation_rebinds_compatible_attach_and_takes_cold_path_on_tool_change() {
+    assert_park_preparation_rebinds_and_cold_falls_back("antigravity");
+}
+
+#[test]
+fn grok_and_codex_park_preparation_rebind_compatible_attach_and_take_cold_path_on_tool_change() {
+    for agent in ["grok", "codex"] {
+        assert_park_preparation_rebinds_and_cold_falls_back(agent);
+    }
 }
 
 #[test]

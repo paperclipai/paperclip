@@ -30,12 +30,24 @@ vi.mock("@/context/SidebarContext", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+const mockUseHiddenSettings = vi.fn(() => ({
+  hidden: new Set<string>(),
+  loaded: true,
+}));
+
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: vi.fn(),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
-  useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+  useHiddenSettings: () => mockUseHiddenSettings(),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/plugins/slots", () => ({
@@ -56,6 +68,16 @@ describe("CompanySettingsSidebar", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     vi.restoreAllMocks();
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set<string>(),
+      loaded: true,
+    });
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: vi.fn(),
+    });
   });
 
   afterEach(async () => {
@@ -238,4 +260,30 @@ describe("CompanySettingsSidebar", () => {
       expect(pluginsListMock).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    ["default", CompanySettingsSidebar],
+    ["production", ProductionCompanySettingsSidebar],
+  ] as const)("hides the Import nav item when company.import is hidden (%s)", async (_variant, SidebarComponent) => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set(["company.import"]),
+      loaded: true,
+    });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+            <SidebarComponent />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const labels = Array.from(container.querySelectorAll("a")).map((link) => link.textContent?.trim());
+    expect(labels).toContain("Export");
+    expect(labels).not.toContain("Import");
+  });
 });

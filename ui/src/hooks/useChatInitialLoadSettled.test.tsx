@@ -14,7 +14,7 @@ import { attentionApi } from "@/api/attention";
 import { browserUseApi } from "@/api/browser-use";
 import { issuesApi } from "@/api/issues";
 import { recentTasksApi } from "@/api/recentTasks";
-import { toolsApi } from "@/api/tools";
+import { providerToolIconsApi } from "@/api/provider-tool-icons";
 import { ProviderToolIcon, ProviderToolIconsProvider, useProviderToolIcons } from "@/components/ProviderToolIcon";
 import { useCoordinatorAttentionCount } from "./useCoordinatorAttentionCount";
 import { useRecentTasks } from "./useRecentTasks";
@@ -235,7 +235,7 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
 
   it("defers attention/summary, tool-icons, recent-tasks/summaries, and browsers until after first paint settle on /chats/:agentRef", async () => {
     const summarySpy = vi.spyOn(attentionApi, "summary").mockResolvedValue(summaryPayload);
-    const toolIconsSpy = vi.spyOn(toolsApi, "listProviderToolIcons").mockResolvedValue({
+    const toolIconsSpy = vi.spyOn(providerToolIconsApi, "list").mockResolvedValue({
       icons: [
         {
           gatewayToolName: "mcp.linear-abc123:list-issues",
@@ -320,7 +320,7 @@ describe("deferred sidebar/chrome/browsers queries on /chats/:agentRef", () => {
 
   it("preserves immediate fetching on non-chat pages", async () => {
     const summarySpy = vi.spyOn(attentionApi, "summary").mockResolvedValue(summaryPayload);
-    const toolIconsSpy = vi.spyOn(toolsApi, "listProviderToolIcons").mockResolvedValue({ icons: [] });
+    const toolIconsSpy = vi.spyOn(providerToolIconsApi, "list").mockResolvedValue({ icons: [] });
     const browsersSpy = vi.spyOn(browserUseApi, "list").mockResolvedValue([]);
 
     function NonChatProbe() {

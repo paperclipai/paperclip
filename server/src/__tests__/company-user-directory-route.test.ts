@@ -26,7 +26,8 @@ vi.mock("../services/index.js", () => ({
   notifyHireApproved: vi.fn(),
 }));
 
-function createDbStub() {
+function createDbStub(options: { failMembershipReads?: Error[] } = {}) {
+  const pendingMembershipFailures = [...(options.failMembershipReads ?? [])];
   const activeMemberships = [
     { principalId: "user-2", status: "active" as const, membershipRole: null },
     { principalId: "user-1", status: "active" as const, membershipRole: "owner" },
@@ -72,6 +73,8 @@ function createDbStub() {
               },
               orderBy() {
                 queries.push({ table: "company_memberships", joinedAuthUsers });
+                const failure = pendingMembershipFailures.shift();
+                if (failure) return Promise.reject(failure);
                 return Promise.resolve(
                   activeMemberships.map((member) => {
                     const authUser = joinedAuthUsers ? usersById.get(member.principalId) ?? null : null;
@@ -172,6 +175,48 @@ describe("GET /companies/:companyId/user-directory", () => {
         },
       ],
     });
+  });
+
+  it("replays the read-only directory query after the pooled connection resets", async () => {
+    // Sentry PAPERCLIP-BACKEND-CD: postgres.js failed the query with `read ECONNRESET`.
+    const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET", errno: -104, syscall: "read" });
+    const db = createDbStub({
+      failMembershipReads: [new Error("Failed query: select \"company_memberships\".\"principal_id\" …", { cause: reset })],
+    });
+    const app = createApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      memberships: [{ companyId: "company-1", membershipRole: "operator", status: "active" }],
+    }, db);
+
+    const res = await request(app).get("/api/companies/company-1/user-directory");
+
+    expect(res.status).toBe(200);
+    expect(db.queries).toEqual([
+      { table: "company_memberships", joinedAuthUsers: true },
+      { table: "company_memberships", joinedAuthUsers: true },
+    ]);
+    expect(res.body.users.map(({ principalId }: any) => principalId)).toEqual(["user-2", "user-1", "user-orphaned"]);
+  });
+
+  it("does not replay the directory query after a non-connection failure", async () => {
+    const db = createDbStub({ failMembershipReads: [new Error("permission denied for table company_memberships")] });
+    const app = createApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      memberships: [{ companyId: "company-1", membershipRole: "operator", status: "active" }],
+    }, db);
+
+    const res = await request(app).get("/api/companies/company-1/user-directory");
+
+    expect(res.status).toBe(500);
+    expect(db.queries).toEqual([{ table: "company_memberships", joinedAuthUsers: true }]);
   });
 
   it("lets a company agent read roles without allowing membership management", async () => {

@@ -8,9 +8,10 @@ import { CALL_TOOL, SEARCH_TOOL, executeAssignedAction, getAssignedMcpGateway, t
 import { runAppCatalog, type RunCatalogBudget } from "./run-app-catalog.js";
 
 const reference = z.string().min(1).max(4096);
+const cursorGuidance = "Omit cursor on the first page and with schemaTool. Only pass a non-empty nextCursor as cursor for the same query, even after an empty page. Stop when nextCursor is null or absent.";
 const search = z.strictObject({
   query: z.string().max(200),
-  cursor: z.string().min(1).max(32768).optional(),
+  cursor: z.string().min(1, cursorGuidance).max(32768).describe(cursorGuidance).optional(),
   limit: z.number().int().min(1).max(20).optional(),
   schemaTool: reference.optional(),
   schemaOffset: z.number().int().nonnegative().optional(),
@@ -23,7 +24,7 @@ const invoke = z.strictObject({
 const wrappers = [
   {
     name: SEARCH_TOOL,
-    description: "Find additional connected app actions by app or action, including actions omitted from the initial list. Empty query browses. Pass nextCursor as cursor with the same query for another page, even after an empty page. For inputSchemaRef, pass it as schemaTool with an empty query and follow nextSchemaOffset as schemaOffset. Join schemaJson chunks and parse JSON.",
+    description: `Find additional connected app actions by app or action, including actions omitted from the initial list. Empty query browses. ${cursorGuidance} For inputSchemaRef, pass it as schemaTool with an empty query and follow nextSchemaOffset as schemaOffset. Join schemaJson chunks and parse JSON.`,
     inputSchema: z.toJSONSchema(search, { target: "draft-7" }),
   },
   {
@@ -99,6 +100,10 @@ export function createLiveAssignedMcpTools(input: {
     call.tool === SEARCH_TOOL || selected?.actions.get(call.tool)?.risk === "read";
 
   return {
+    hasCustomByteBudget: budget.toolCatalog?.maxBytes != null || budget.toolCatalog?.bridge != null,
+    async discoverDirectTools() {
+      if (!deferred) await catalog.discover(budget);
+    },
     async prepareDirectTools(reserved) {
       if (deferred) return;
       const normalizedReserved = directRefs.size > 0
@@ -141,13 +146,17 @@ export function createLiveAssignedMcpTools(input: {
       if (call.tool === SEARCH_TOOL) {
         const { query, cursor, limit, schemaTool, schemaOffset } = search.parse(call.arguments);
         if (schemaTool !== undefined) {
-          if (query || cursor !== undefined || limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+          if (query) throw new Error('assigned_mcp_tool_invalid_arguments: With schemaTool, set query to "".');
+          if (cursor !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit cursor.");
+          if (limit !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments: With schemaTool, omit limit.");
           return gateway.readRunToolSchema({
             ...await catalog.authenticate(), ref: schemaTool, schemaOffset: schemaOffset ?? 0,
             maxCharacters: onDemand ? 16 * 1024 : undefined,
           });
         }
-        if (schemaOffset !== undefined) throw new Error("assigned_mcp_tool_invalid_arguments");
+        if (schemaOffset !== undefined) {
+          throw new Error("assigned_mcp_tool_invalid_arguments: schemaOffset requires schemaTool. Omit schemaOffset to search.");
+        }
         return gateway.searchRunTools({
           ...await catalog.authenticate(), query, cursor, limit, directToolRefs: directRefs,
           maxBytes: onDemand ? 32 * 1024 : undefined,

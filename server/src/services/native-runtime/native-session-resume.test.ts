@@ -830,7 +830,7 @@ describe("a source that a fresh continuation replaced", () => {
 });
 
 describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
-  // Earlier releases bundled Agent SDK 0.3.286 and Codex 0.160.0 or 0.170.0 behind
+  // Earlier releases bundled Agent SDK 0.3.286 or 0.3.328 and Codex 0.160.0 or 0.170.0 behind
   // the same bridge command digests. The saved provider records that runtime, so the
   // next run after the upgrade starts a fresh provider session in the same
   // workspace instead of resuming a conversation the new runtime cannot restore.
@@ -857,6 +857,7 @@ describe("a session saved by the previous Claude or Codex ACPX runtime", () => {
 
   it.each([
     ["claude", "claude-opus-5-5", "0.3.286"],
+    ["claude", "claude-opus-5-6", "0.3.328"],
     ["codex", "gpt-6.1-sol", "0.160.0"],
     ["codex", "gpt-6.3-astra", "0.170.0"],
   ] as const)("starts a fresh %s provider session in the same workspace", (acpxAgent, model, priorRuntime) => {

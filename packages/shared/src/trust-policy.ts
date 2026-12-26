@@ -73,7 +73,7 @@ export interface TrustAuthorizationPolicy extends Record<string, unknown> {
   protectedAgent?: ProtectedAgentAuthorizationPolicy;
 }
 
-export type SourceTrustArtifactKind = "issue" | "comment" | "document" | "work_product";
+export type SourceTrustArtifactKind = "issue" | "comment" | "document" | "work_product" | "record";
 
 export type SourceTrustDisposition = "quarantined" | "promoted";
 

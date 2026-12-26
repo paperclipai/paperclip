@@ -38,6 +38,12 @@ the caller can migrate them.
   "spentUsdCents": 12,
   "remainingUsdCents": 88,
   "defaultModel": "openrouter/openai/gpt-6-luna",
+  "migrationTargetModels": [
+    {
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-6"
+    }
+  ],
   "canMigrate": true,
   "trialAgentIds": ["11111111-1111-4111-8111-111111111111"],
   "trialAgents": [
@@ -53,9 +59,10 @@ the caller can migrate them.
 ```
 
 `status` is one of `unavailable`, `not_issued`, `active`, `exhausted`,
-`disabled`, `ineligible`, or `migrated`. `blockedRun` is either `null` or
-`{ runId, agentId, issueId, failedAt }` when a trial agent's latest run failed
-due to starter-inference exhaustion.
+`disabled`, `ineligible`, or `migrated`. `defaultModel` is supplied by the
+active `ai.trial.provide` plugin (or `null` when unavailable). `blockedRun` is
+either `null` or `{ runId, agentId, issueId, failedAt }` when a trial agent's
+latest run failed due to starter-inference exhaustion.
 
 ## Migrate Trial Agents
 
@@ -96,7 +103,7 @@ resumes the latest blocked run.
 | `provider` | `"openai"` \| `"anthropic"` \| `"google"` \| `"xai"` \| `"openrouter"` \| `"github"` | Yes | Connected AI provider |
 | `method` | `"subscription"` \| `"api_key"` | Yes | Authentication method |
 | `ownership` | `"personal"` \| `"shared"` | No (default `"personal"`) | Personal delegated vs. shared org binding |
-| `model` | string (1–200 chars) | No | Optional model override (defaults come from deployment config or provider defaults) |
+| `model` | string (1–200 chars) | No | Optional model override (required when neither the active trial plugin's `migrationTargetModels` nor `PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS` defines a target model for `provider`) |
 | `agentIds` | UUID[] (max 200) | No | Optional subset of trial agent IDs to migrate; omits to migrate all eligible trial agents |
 | `resumeBlockedWork` | boolean | No (default `true`) | Whether to wake the latest exhaustion-blocked run after migration |
 
@@ -123,7 +130,7 @@ resumes the latest blocked run.
 
 | Status | Meaning |
 |--------|---------|
-| `400` | Validation error or selected AI connection is not active |
+| `400` | Validation error, selected AI connection is not active, or no migration target model is configured for `provider` |
 | `403` | Viewer role, missing `agent_config:update`, another user's personal grant, or unauthorized connection install |
 | `404` | Selected AI connection grant was not found for `{companyId}` |
 

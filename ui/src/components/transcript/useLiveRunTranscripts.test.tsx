@@ -5,7 +5,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { instanceSettingsApi } from "@/api/instanceSettings";
-import { useLiveRunTranscripts, type RunTranscriptSource } from "./useLiveRunTranscripts";
+import {
+  setLiveRunTranscriptsAdaptersLoaderForTest,
+  useLiveRunTranscripts,
+  type RunTranscriptSource,
+} from "./useLiveRunTranscripts";
 
 const streamState = { healthy: false, epoch: 0 };
 const visibilityState = { visible: true };
@@ -29,6 +33,7 @@ function TranscriptHarness({ runs, enableRealtimeUpdates = false }: { runs: RunT
 
 describe("useLiveRunTranscripts abort lifecycle", () => {
   afterEach(() => {
+    setLiveRunTranscriptsAdaptersLoaderForTest(null);
     streamState.healthy = false;
     streamState.epoch = 0;
     visibilityState.visible = true;
@@ -555,6 +560,134 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
       expect(logSpy).toHaveBeenCalledTimes(2);
     });
     expect(logSpy).toHaveBeenLastCalledWith("run-live", 14, 256_000, expect.any(Object));
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("keeps runs hydrating until the lazy adapters chunk resolves after the log request", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-cold",
+      store: "local_file",
+      logRef: "run-cold.log",
+      content: `${JSON.stringify({ ts: "2026-04-06T12:00:00.000Z", stream: "stdout", chunk: "hello from cold run\n" })}\n`,
+    });
+
+    let resolveAdapters!: (mod: typeof import("../../adapters")) => void;
+    const adaptersPromise = new Promise<typeof import("../../adapters")>((resolve) => {
+      resolveAdapters = resolve;
+    });
+    setLiveRunTranscriptsAdaptersLoaderForTest(() => adaptersPromise);
+
+    let latestState: ReturnType<typeof useLiveRunTranscripts> | null = null;
+    function Probe({ runs }: { runs: RunTranscriptSource[] }) {
+      latestState = useLiveRunTranscripts({ runs, companyId: "company-1" });
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const runs: RunTranscriptSource[] = [
+      { id: "run-cold", status: "succeeded", adapterType: "process" },
+    ];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Probe runs={runs} />
+        </QueryClientProvider>,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Log fetch finished, but adapters chunk is still pending: run must NOT be marked hydrated yet.
+    expect(latestState!.hydratedRunIds.has("run-cold")).toBe(false);
+    expect(latestState!.isInitialHydrating).toBe(true);
+    expect(latestState!.errorsByRun.size).toBe(0);
+
+    const realAdapters = await import("../../adapters");
+    await act(async () => {
+      resolveAdapters(realAdapters);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(latestState!.hydratedRunIds.has("run-cold")).toBe(true);
+    expect(latestState!.isInitialHydrating).toBe(false);
+    expect(latestState!.transcriptByRun.get("run-cold")?.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
+
+  it("surfaces adapter chunk load errors and recovers on retry", async () => {
+    vi.spyOn(instanceSettingsApi, "getGeneral").mockResolvedValue({
+      censorUsernameInLogs: false,
+    } as Awaited<ReturnType<typeof instanceSettingsApi.getGeneral>>);
+
+    vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-err",
+      store: "local_file",
+      logRef: "run-err.log",
+      content: `${JSON.stringify({ ts: "2026-04-06T12:00:00.000Z", stream: "stdout", chunk: "recovered output\n" })}\n`,
+    });
+
+    let attempt = 0;
+    setLiveRunTranscriptsAdaptersLoaderForTest(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("chunk load failed");
+      }
+      return import("../../adapters");
+    });
+
+    let latestState: ReturnType<typeof useLiveRunTranscripts> | null = null;
+    function Probe({ runs }: { runs: RunTranscriptSource[] }) {
+      latestState = useLiveRunTranscripts({ runs, companyId: "company-1" });
+      return null;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const runs: RunTranscriptSource[] = [
+      { id: "run-err", status: "succeeded", adapterType: "process" },
+    ];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Probe runs={runs} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(latestState!.errorsByRun.get("run-err")?.message).toBe("chunk load failed");
+    });
+    expect(latestState!.isInitialHydrating).toBe(false);
+
+    await act(async () => {
+      latestState!.retry();
+    });
+
+    await vi.waitFor(() => {
+      expect(latestState!.errorsByRun.size).toBe(0);
+      expect(latestState!.hydratedRunIds.has("run-err")).toBe(true);
+      expect(latestState!.transcriptByRun.get("run-err")?.length).toBeGreaterThan(0);
+    });
 
     await act(async () => {
       root.unmount();

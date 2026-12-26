@@ -118,16 +118,13 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: state.pluginSlots, isLoading: state.pluginSlotsLoading, errorMessage: null }),
 }));
 
-vi.mock("../components/SummarySlotCard", () => ({
-  SummarySlotCard: () => null,
-}));
 
 vi.mock("../components/ExecutionWorkspaceCloseDialog", () => ({
   ExecutionWorkspaceCloseDialog: () => null,
 }));
 
-vi.mock("../components/IssuesList", () => ({
-  IssuesList: ({ issues }: { issues: Array<{ id: string; title: string }> }) => (
+vi.mock("../components/TaskCollection", () => ({
+  TaskCollection: ({ issues }: { issues: Array<{ id: string; title: string }> }) => (
     <div data-testid="workspace-issues-list">
       {issues.map((issue) => (
         <div key={issue.id}>{issue.title}</div>
