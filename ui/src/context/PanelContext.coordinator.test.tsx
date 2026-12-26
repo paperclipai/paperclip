@@ -26,4 +26,14 @@ describe("Coordinator panel visibility", () => {
     preference.enabled = true; render(); flushSync(() => panel.setPanelVisible(true));
     preference.userId = "person-b"; render(); expect(panel.panelVisible).toBe(false);
   });
+  it("restores the last Coordinator panel choice on task pages only", () => {
+    preference.enabled = true; render();
+    flushSync(() => panel.restoreCoordinatorPanel(true)); expect(panel.panelVisible).toBe(false);
+    flushSync(() => panel.togglePanelVisible()); expect(panel.panelVisible).toBe(true);
+    flushSync(() => panel.restoreCoordinatorPanel(false)); expect(panel.panelVisible).toBe(false);
+    flushSync(() => panel.restoreCoordinatorPanel(true)); expect(panel.panelVisible).toBe(true);
+    flushSync(() => panel.setPanelVisible(false));
+    flushSync(() => panel.restoreCoordinatorPanel(true)); expect(panel.panelVisible).toBe(false);
+    expect(localStorage.getItem("paperclip:panel-visible")).toBeNull();
+  });
 });
