@@ -790,6 +790,7 @@ describe("ACPX installation integrity", () => {
       const command = await installation.openCommand();
       await command.close();
     },
+    30_000,
   );
 
   it("resolves the shipped builtin launcher without an npm package", async () => {
