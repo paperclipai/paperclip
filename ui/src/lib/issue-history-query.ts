@@ -36,10 +36,14 @@ export function issueHistoryLoadState(query: IssueHistoryQuery) {
   };
 }
 
-export function fetchIssueRuns(queryClient: QueryClient, issueRef: string): Promise<RunForIssue[]> {
+export function fetchIssueRuns(
+  queryClient: QueryClient,
+  issueRef: string,
+  options?: { signal?: AbortSignal },
+): Promise<RunForIssue[]> {
   return activityApi.runsForIssue(
     issueRef,
-    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
     firstHistoryPagePublisher<RunForIssue>(queryClient, queryKeys.issues.runs(issueRef)),
   );
 }

@@ -25,7 +25,7 @@ const histories = [
     key: queryKeys.issues.runs("PAP-1"),
     options: (queryClient: QueryClient) => ({
       queryKey: queryKeys.issues.runs("PAP-1"),
-      queryFn: () => fetchIssueRuns(queryClient, "PAP-1"),
+      queryFn: ({ signal }: { signal: AbortSignal }) => fetchIssueRuns(queryClient, "PAP-1", { signal }),
     }),
   },
 ];
@@ -99,5 +99,23 @@ describe.each(histories)("issue $name history", ({ key, options }) => {
 
     await expect(queryClient.fetchQuery(options(queryClient) as never)).rejects.toThrow("503");
     expect(queryClient.getQueryState(key)).toMatchObject({ data: first, status: "error", dataUpdatedAt: 0 });
+  });
+
+  it("stops reading older pages after the last observer leaves", async () => {
+    const queryClient = client();
+    let leave!: () => void;
+    mockApi.get.mockImplementation((_path: string, request?: { signal?: AbortSignal }) => {
+      if (mockApi.get.mock.calls.length === 2) leave();
+      return request?.signal?.aborted
+        ? Promise.reject(request.signal.reason)
+        : Promise.resolve(rows(`page-${mockApi.get.mock.calls.length}`, mockApi.get.mock.calls.length < 4 ? ISSUE_HISTORY_PAGE_MAX : 1));
+    });
+
+    leave = new QueryObserver(queryClient, options(queryClient) as never).subscribe(() => {});
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(mockApi.get).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryState(key)).toMatchObject({ dataUpdatedAt: 0, fetchStatus: "idle" });
   });
 });

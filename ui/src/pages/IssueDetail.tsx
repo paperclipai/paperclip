@@ -1881,8 +1881,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     refetch: refetchLinkedRuns,
   } = useQuery<RunForIssue[] | RecentIssueRunWindow>({
     queryKey: linkedRunsKey,
-    queryFn: () => historyExpanded
-      ? fetchIssueRuns(queryClient, issueQueryRef)
+    queryFn: ({ signal }) => historyExpanded
+      ? fetchIssueRuns(queryClient, issueQueryRef, { signal })
       : fetchRecentIssueRunWindow(queryClient, issueQueryRef, { conversationMode }),
     enabled: !!issueId,
     ...(historyExpanded ? {} : { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS }),
@@ -3256,7 +3256,7 @@ function IssueDetailActivityTab({
   const { data: activity, isLoading: activityLoading } = activityQuery;
   const linkedRunsQuery = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
-    queryFn: () => fetchIssueRuns(queryClient, issueId),
+    queryFn: ({ signal }) => fetchIssueRuns(queryClient, issueId, { signal }),
     placeholderData: keepPreviousDataForSameQueryTail<RunForIssue[]>(issueId),
   });
   const { data: linkedRuns, isLoading: linkedRunsLoading } = linkedRunsQuery;

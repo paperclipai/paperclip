@@ -461,7 +461,7 @@ export function IssueRunLedger({
   });
   const { data: runs } = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
-    queryFn: () => fetchIssueRuns(queryClient, issueId),
+    queryFn: ({ signal }) => fetchIssueRuns(queryClient, issueId, { signal }),
     refetchInterval:
       hasLiveRuns || issueStatus === "in_progress" ? 5000 : false,
     placeholderData: keepPreviousDataForSameQueryTail<RunForIssue[]>(issueId),

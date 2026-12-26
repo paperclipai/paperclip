@@ -10,7 +10,7 @@ export function prefetchIssueThread(queryClient: QueryClient, issueRef: string) 
     queryClient.prefetchQuery(getIssueActivityQueryOptions(queryClient, issueRef)),
     queryClient.prefetchQuery({
       queryKey: queryKeys.issues.runs(issueRef),
-      queryFn: () => fetchIssueRuns(queryClient, issueRef),
+      queryFn: ({ signal }) => fetchIssueRuns(queryClient, issueRef, { signal }),
       staleTime: 30_000,
     }),
   ]);
