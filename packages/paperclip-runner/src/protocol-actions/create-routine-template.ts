@@ -50,6 +50,9 @@ export const createRoutineTemplateInputSchema = {
       type: "object",
       additionalProperties: true,
       required: ["frequency"],
+      properties: {
+        frequency: { type: "string", enum: ["hourly", "daily", "weekdays", "weekly", "monthly"] },
+      },
       description:
         "Default schedule: { frequency: hourly|daily|weekdays|weekly|monthly, hour?, minute?, intervalHours?, dayOfWeek?, dayOfMonth? }. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
     },

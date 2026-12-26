@@ -3499,39 +3499,13 @@
       "additionalProperties": false,
       "properties": {
         "category": {
-          "description": "Optional template category (defaults to chief-of-staff).",
-          "enum": [
-            "chief-of-staff",
-            "engineering",
-            "quality-ops",
-            "support",
-            "community"
-          ],
+          "description": "Optional category: chief-of-staff, engineering, quality-ops, support, or community.",
           "type": "string"
         },
         "defaultSchedule": {
-          "additionalProperties": false,
-          "description": "Proposed default schedule for the routine template. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
+          "additionalProperties": true,
+          "description": "Default schedule: { frequency: hourly|daily|weekdays|weekly|monthly, hour?, minute?, intervalHours?, dayOfWeek?, dayOfMonth? }. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
           "properties": {
-            "dayOfMonth": {
-              "description": "Required when frequency is monthly.",
-              "maximum": 28,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "dayOfWeek": {
-              "description": "Required when frequency is weekly.",
-              "enum": [
-                "sunday",
-                "monday",
-                "tuesday",
-                "wednesday",
-                "thursday",
-                "friday",
-                "saturday"
-              ],
-              "type": "string"
-            },
             "frequency": {
               "enum": [
                 "hourly",
@@ -3541,29 +3515,6 @@
                 "monthly"
               ],
               "type": "string"
-            },
-            "hour": {
-              "maximum": 23,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "intervalHours": {
-              "enum": [
-                1,
-                2,
-                3,
-                4,
-                6,
-                8,
-                12,
-                24
-              ],
-              "type": "integer"
-            },
-            "minute": {
-              "maximum": 59,
-              "minimum": 0,
-              "type": "integer"
             }
           },
           "required": [
@@ -3572,17 +3523,7 @@
           "type": "object"
         },
         "icon": {
-          "description": "Optional icon name for the directory card (defaults to repeat).",
-          "enum": [
-            "sunrise",
-            "git-pull-request",
-            "flask-conical",
-            "bug",
-            "message-square",
-            "life-buoy",
-            "file-text",
-            "repeat"
-          ],
+          "description": "Optional icon: sunrise, git-pull-request, flask-conical, bug, message-square, life-buoy, file-text, or repeat.",
           "type": "string"
         },
         "instructions": {
@@ -3598,10 +3539,8 @@
           "type": "string"
         },
         "optionalConnections": {
-          "description": "Optional list of optional app connection service keys.",
+          "description": "Optional connection service keys.",
           "items": {
-            "maxLength": 120,
-            "minLength": 1,
             "type": "string"
           },
           "maxItems": 20,
@@ -3609,104 +3548,31 @@
         },
         "recommendedRole": {
           "description": "Optional recommended agent role.",
-          "maxLength": 100,
-          "minLength": 1,
           "type": [
             "string",
             "null"
           ]
         },
         "recommendedSkills": {
-          "description": "Optional list of recommended skill keys.",
+          "description": "Optional recommended skill keys.",
           "items": {
-            "maxLength": 200,
-            "minLength": 1,
             "type": "string"
           },
           "maxItems": 20,
           "type": "array"
         },
         "requiredConnections": {
-          "description": "Optional list of required app connection service keys (e.g. github, slack).",
+          "description": "Optional required connection service keys (e.g. github, slack).",
           "items": {
-            "maxLength": 120,
-            "minLength": 1,
             "type": "string"
           },
           "maxItems": 20,
           "type": "array"
         },
         "setupFields": {
-          "description": "Optional setup fields shown in the install dialog.",
+          "description": "Optional setup fields: [{ key, label, type?, placeholder?, hint?, required?, default?, options? }].",
           "items": {
-            "additionalProperties": false,
-            "properties": {
-              "autoFillFrom": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "default": {
-                "maxLength": 4000,
-                "type": "string"
-              },
-              "hint": {
-                "maxLength": 1000,
-                "type": "string"
-              },
-              "key": {
-                "maxLength": 120,
-                "minLength": 1,
-                "type": "string"
-              },
-              "label": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "options": {
-                "items": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "label": {
-                      "maxLength": 200,
-                      "minLength": 1,
-                      "type": "string"
-                    },
-                    "value": {
-                      "maxLength": 200,
-                      "minLength": 1,
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "value",
-                    "label"
-                  ],
-                  "type": "object"
-                },
-                "maxItems": 50,
-                "type": "array"
-              },
-              "placeholder": {
-                "maxLength": 400,
-                "type": "string"
-              },
-              "required": {
-                "type": "boolean"
-              },
-              "type": {
-                "enum": [
-                  "text",
-                  "select"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "key",
-              "label"
-            ],
+            "additionalProperties": true,
             "type": "object"
           },
           "maxItems": 20,
@@ -3728,8 +3594,6 @@
         "tags": {
           "description": "Optional search tags.",
           "items": {
-            "maxLength": 60,
-            "minLength": 1,
             "type": "string"
           },
           "maxItems": 20,
