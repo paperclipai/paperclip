@@ -3,8 +3,10 @@ import * as p from "@clack/prompts";
 import pc from "picocolors";
 import { and, eq, gt, isNull } from "drizzle-orm";
 import { createDb, instanceUserRoles, invites } from "@paperclipai/db";
+import { readRunningPostmasterPort } from "@paperclipai/db/migration-runtime";
 import { inferBindModeFromHost } from "@paperclipai/shared";
 import { loadPaperclipEnvFile } from "../config/env.js";
+import { resolveHomeAwarePath } from "../config/home.js";
 import { readConfig, resolveConfigPath } from "../config/store.js";
 
 function hashToken(token: string) {
@@ -15,7 +17,7 @@ function createInviteToken() {
   return `pcp_bootstrap_${randomBytes(24).toString("hex")}`;
 }
 
-function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
+export async function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
   if (explicitDbUrl) return explicitDbUrl;
   const config = readConfig(configPath);
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
@@ -23,7 +25,10 @@ function resolveDbUrl(configPath?: string, explicitDbUrl?: string) {
     return config.database.connectionString;
   }
   if (config?.database.mode === "embedded-postgres") {
-    const port = config.database.embeddedPostgresPort ?? 54329;
+    const port =
+      (await readRunningPostmasterPort(resolveHomeAwarePath(config.database.embeddedPostgresDataDir))) ??
+      config.database.embeddedPostgresPort ??
+      54329;
     return `postgres://paperclip:paperclip@127.0.0.1:${port}/paperclip`;
   }
   return null;
@@ -71,7 +76,7 @@ export async function bootstrapCeoInvite(opts: {
     return;
   }
 
-  const dbUrl = resolveDbUrl(configPath, opts.dbUrl);
+  const dbUrl = await resolveDbUrl(configPath, opts.dbUrl);
   if (!dbUrl) {
     p.log.error(
       "Could not resolve database connection for bootstrap.",
