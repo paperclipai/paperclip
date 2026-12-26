@@ -22,6 +22,7 @@ export const CODEX_HELLO_PROBE_MODEL_REJECTED_CHECK_CODE = "codex_hello_probe_mo
 export async function readCodexCommandVersion(input: {
   runId: string;
   command: string;
+  argsPrefix?: string[];
   target: AdapterExecutionTarget | null | undefined;
   cwd: string;
   env: Record<string, string>;
@@ -31,7 +32,7 @@ export async function readCodexCommandVersion(input: {
       input.runId,
       input.target,
       input.command,
-      ["--version"],
+      [...(input.argsPrefix ?? []), "--version"],
       {
         cwd: input.cwd,
         env: input.env,
@@ -62,6 +63,7 @@ export async function checkCodexCliVersionForModel(input: {
   runId: string;
   model: string | null | undefined;
   command: string;
+  argsPrefix?: string[];
   target: AdapterExecutionTarget | null | undefined;
   cwd: string;
   env: Record<string, string>;
