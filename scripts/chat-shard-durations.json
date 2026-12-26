@@ -21,6 +21,7 @@
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
     "server/src/__tests__/chat-channels/github-review-publications.integration.test.ts": 28492,
     "server/src/__tests__/chat-channels/github-review-response-maintenance.integration.test.ts": 34444,
+    "server/src/__tests__/chat-channels/github-review-suppressed-publications.integration.test.ts": 22710,
     "server/src/__tests__/chat-channels/github-review-summary-fallback.integration.test.ts": 9672,
     "server/src/__tests__/chat-channels/github-review-workflow.integration.test.ts": 58821,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 62020,

@@ -6,7 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { registerGitHubTerminalResponseWork } from "./chat-channels/github/terminal-response-work.js";
-import { awaitsAutomaticContinuation, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice } from "./chat-channels/github/response-execution.js";
+import { awaitsAutomaticContinuation, githubResponseExecution, githubResponseRunColumns as responseRunColumns, latestResponseNotice, type GitHubResponseNoticeCode } from "./chat-channels/github/response-execution.js";
 import { FINISHED_RUN_STATUSES, finishedRunStatusSql, runBoundToIssue, runWokeForComment } from "./chat-channels/github/response-run-state.js";
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
 import { registerGitHubAcknowledgementWork } from "./chat-channels/github/acknowledgement-work.js";
@@ -49,6 +49,14 @@ const responseCommentDeleted = (error: unknown) => {
   const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
   return details?.code === "github_response_deleted";
 };
+const stoppedNoticeBody = "This turn stopped before completing. See the Paperclip task for details.";
+const stoppedNoticeCodes = new Set<string>(["run_stopped", "run_cancelled"] satisfies GitHubResponseNoticeCode[]);
+const isOlderStoppedNotice = (result: Record<string, unknown> | null | undefined, at: Date) =>
+  result?.final === true && !!result.id &&
+  (result.code === undefined || result.code === null || stoppedNoticeCodes.has(String(result.code))) &&
+  Date.parse(String(result.versionAt)) < at.getTime();
+const isStoppedNoticeBody = (body: string | undefined) =>
+  body?.split("\n\n<!-- paperclip-")[0]?.trim() === stoppedNoticeBody;
 const responseMarker = (source: Source) => isMainPullResponse(source) ? pullResponseMarker(source) : requestResponseMarker(source);
 
 async function findResponseComment(source: Source, api: Api, legacyMarkers: string[] = []): Promise<Comment | null> {
@@ -93,11 +101,25 @@ async function stageResponse(db: Db, source: Source) {
   return response;
 }
 
+type GitHubResponseCommentWrite = {
+  body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
+  status?: boolean;
+  code?: GitHubResponseNoticeCode;
+  closeStoppedNotice?: boolean;
+};
 export async function writeGitHubResponseComment(
   db: Db, source: Source, api: Api, lease: Lease,
-  input: { body: string; final: boolean; versionAt?: Date; acknowledgement?: boolean; preserveFinal?: boolean; pausedVersion?: string;
-    /** A Paperclip status notice (paused, stopped, no reply), not the agent's own words. */
-    status?: boolean },
+  input: GitHubResponseCommentWrite & { closeStoppedNotice: true },
+  assertCurrent: () => Promise<void>,
+): Promise<{ id: string; url: string } | undefined>;
+export async function writeGitHubResponseComment(
+  db: Db, source: Source, api: Api, lease: Lease,
+  input: GitHubResponseCommentWrite,
+  assertCurrent: () => Promise<void>,
+): Promise<{ id: string; url: string }>;
+export async function writeGitHubResponseComment(
+  db: Db, source: Source, api: Api, lease: Lease,
+  input: GitHubResponseCommentWrite,
   assertCurrent: () => Promise<void>,
 ) {
   await assertCurrent();
@@ -105,6 +127,7 @@ export async function writeGitHubResponseComment(
   const shared = isMainPullResponse(source);
   const target = shared ? await stagePullResponse(db, source) : response;
   const versionAt = input.versionAt ?? source.delivery.createdAt;
+  if (input.closeStoppedNotice && !isOlderStoppedNotice(target.result, versionAt)) return undefined;
   // The main PR comment is shared by every request. A status notice for one
   // request never replaces a newer response or a published review: it settles
   // that request against the comment as it stands, so nothing retries it later.
@@ -161,7 +184,27 @@ export async function writeGitHubResponseComment(
       const details = error instanceof HttpError ? error.details as { providerStatus?: number } | undefined : undefined;
       // Only a 404 for this exact comment proves it was deleted; a token or
       // repository-access failure is not.
-      if (details?.providerStatus === 404) throw conflict("GitHub response comment was deleted", { code: "github_response_deleted" });
+      if (details?.providerStatus === 404) {
+        if (input.closeStoppedNotice) {
+          await lease.commit(async tx => {
+            await notifyChatResponseAvailability(tx, { companyId: source.endpoint.companyId, deliveryId: source.delivery.id });
+            await tx.update(chatActions).set({
+              result: { ...target.result, final: true, code: "response_deleted" }, updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, target.id), eq(chatActions.companyId, source.endpoint.companyId),
+              eq(chatActions.endpointId, source.endpoint.id)));
+            await tx.update(chatActions).set({
+              status: "cancelled", result: { ...response.result, final: true, code: "response_deleted" }, updatedAt: new Date(),
+            }).where(and(eq(chatActions.id, response.id), eq(chatActions.companyId, source.endpoint.companyId),
+              eq(chatActions.endpointId, source.endpoint.id)));
+            await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
+              companyId: source.endpoint.companyId, endpointId: source.endpoint.id,
+              conversationId: source.conversation.id, deliveryId: source.delivery.id,
+            });
+          });
+          return undefined;
+        }
+        throw conflict("GitHub response comment was deleted", { code: "github_response_deleted" });
+      }
       throw error;
     }
     if (!previous.body?.includes(marker) || previous.user?.login !== source.endpoint.botUsername)
@@ -172,6 +215,8 @@ export async function writeGitHubResponseComment(
   await assertCurrent();
   const providerVersion = previous?.body?.match(/<!-- paperclip-response-version:([^ ]+) -->/)?.[1];
   const keepsResponse = holdsPublishedResponse(previous?.body);
+  if (input.closeStoppedNotice && (!isStoppedNoticeBody(previous?.body) ||
+      (providerVersion && Date.parse(providerVersion) >= versionAt.getTime()))) return undefined;
   if (shared && input.status && previous && (keepsResponse || (providerVersion && Date.parse(providerVersion) > versionAt.getTime())))
     return settleStatus({ id: String(previous.id), url: previous.html_url }, keepsResponse ? "published_response_kept" : "status_superseded");
   if (providerVersion && Date.parse(providerVersion) > versionAt.getTime()) throw conflict("A newer GitHub response has already been published");
@@ -194,11 +239,12 @@ export async function writeGitHubResponseComment(
   await lease.commit(async tx => {
     if (shared) await tx.update(chatActions).set({ result: {
       ...receipt, final: input.final || alreadyFinal || Boolean(preserved?.body?.includes("<!-- paperclip-response-state:final -->")),
-      versionAt: versionAt.toISOString(), deliveryId: source.delivery.id,
+      versionAt: versionAt.toISOString(), deliveryId: source.delivery.id, ...(input.code ? { code: input.code } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, target.id));
     await tx.update(chatActions).set({ status: "processed", result: {
       ...receipt, final: input.final || alreadyFinal, versionAt: versionAt.toISOString(),
       ...(input.pausedVersion ? { pausedVersion: input.pausedVersion } : {}),
+      ...(input.code ? { code: input.code } : {}),
     }, updatedAt: new Date() }).where(eq(chatActions.id, response.id));
     if (input.final || alreadyFinal) {
       await stageGitHubDeliveryReceiptRemoval(tx as unknown as Db, {
@@ -262,6 +308,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       await assertCurrent();
       let onlyExisting = false;
       let finalVersionAt: Date | undefined;
+      let noticeCode: GitHubResponseNoticeCode | undefined;
       let requestPaused = false;
       let preserveFinal = false;
       let pausedVersion: string | undefined;
@@ -306,6 +353,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         onlyExisting = preserveFinal && !existing.result?.id;
         finalBody = execution.body;
         finalVersionAt = execution.versionAt;
+        noticeCode = execution.noticeCode;
         if (finalBody === undefined && existing.result?.id && (!isMainPullResponse(source) ||
             (await stagePullResponse(db, source)).result?.id === existing.result.id)) {
           await lease.commit(async tx => { await tx.update(chatActions).set({
@@ -400,7 +448,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       }
       return writeGitHubResponseComment(db, source, api, lease,
         { body: finalBody, final: !requestPaused,
-          acknowledgement: false, status: true, preserveFinal, pausedVersion,
+          acknowledgement: false, status: true, preserveFinal, pausedVersion, code: noticeCode,
           versionAt: finalVersionAt ?? new Date() }, assertCurrent);
     });
   }
@@ -418,17 +466,20 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
       .orderBy(asc(chatMessageLinks.createdAt));
     return { run, links };
   }
-  async function finishRun(input: { companyId: string; endpointId: string; issueId: string; runId: string; closePrimary?: boolean },
+  async function finishRun(input: { companyId: string; endpointId: string; issueId: string; runId: string; closePrimary?: boolean; reviewedAt?: Date },
     primary: Source, receipt: { id: string; url: string }, api: Api, lease: Lease, assertCurrent: () => Promise<void>) {
     const { run, links } = await requestsForRun(input);
     if (run.agentId !== primary.endpoint.assignedAgentId) throw forbidden("GitHub response authority changed");
+    const reviewedAt = input.reviewedAt ?? new Date();
     for (const link of links) {
       if (!link.deliveryId || (link.deliveryId === primary.delivery.id && !input.closePrimary)) continue;
       const sibling = await context(link.deliveryId);
       if (sibling.endpoint.id !== primary.endpoint.id || sibling.number !== primary.number || sibling.replyId !== primary.replyId || sibling.conversation.id !== primary.conversation.id)
         throw forbidden("Coalesced GitHub response belongs to another conversation");
       const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, link.deliveryId), eq(chatActions.kind, "github_response_comment")));
-      if (!response || response.result?.final === true) continue;
+      const replacesStoppedNotice = input.closePrimary === true && link.deliveryId === primary.delivery.id &&
+        isOlderStoppedNotice(response?.result, reviewedAt);
+      if (!response || (response.result?.final === true && !replacesStoppedNotice)) continue;
       if (isMainPullResponse(primary) && !input.closePrimary) {
         // Every coalesced request shares the published main comment. Settle
         // receipts without replacing the assessment with a link to itself.
@@ -449,7 +500,9 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
         await writeGitHubResponseComment(db, sibling, api, lease, {
           body: link.deliveryId === primary.delivery.id
             ? `Review complete. See the [review finding](${receipt.url}).`
-            : `Handled with the [response to this request](${receipt.url}).`, final: true, versionAt: new Date(),
+            : `Handled with the [response to this request](${receipt.url}).`, final: true,
+          versionAt: replacesStoppedNotice ? reviewedAt : new Date(),
+          closeStoppedNotice: replacesStoppedNotice,
         }, async () => { await assertCurrent(); await context(link.deliveryId!); });
       } catch (error) {
         const details = error instanceof HttpError ? error.details as { code?: string; providerStatus?: number } | undefined : undefined;
