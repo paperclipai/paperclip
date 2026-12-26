@@ -295,6 +295,7 @@ export interface PreparedAdapterExecutionTargetRuntime {
     gitSnapshot: GitWorkspaceSnapshot | null;
     repositories?: NonNullable<GitWorkspaceSnapshot["repositories"]>;
   } | null;
+  workspaceRestoreMatchedBaseline?: boolean;
   cleanupWorkspaceSnapshot?(): Promise<void>;
   disposeRuntime?(): Promise<void>;
   restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
@@ -1716,6 +1717,7 @@ export async function prepareAdapterExecutionTargetRuntime(input: {
     additionalSourceDirs: prepared.additionalSourceDirs,
     additionalSourceFailures: prepared.additionalSourceFailures,
     workspaceSyncSnapshot: prepared.workspaceSyncSnapshot,
+    get workspaceRestoreMatchedBaseline() { return prepared.workspaceRestoreMatchedBaseline; },
     cleanupWorkspaceSnapshot: prepared.cleanupWorkspaceSnapshot,
     restoreWorkspace: prepared.restoreWorkspace,
   };

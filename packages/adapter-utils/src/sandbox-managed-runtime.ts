@@ -678,6 +678,7 @@ export interface PreparedSandboxManagedRuntime {
     gitSnapshot: GitWorkspaceSnapshot | null;
     repositories?: NonNullable<GitWorkspaceSnapshot["repositories"]>;
   } | null;
+  workspaceRestoreMatchedBaseline?: boolean;
   cleanupWorkspaceSnapshot(): Promise<void>;
   restoreWorkspace(onProgress?: RuntimeProgressSink): Promise<void>;
 }
@@ -2035,6 +2036,7 @@ export async function prepareSandboxManagedRuntime(input: {
   const assetDirs = Object.fromEntries(
     (input.assets ?? []).map((asset) => [asset.key, path.posix.join(runtimeRootDir, asset.key)]),
   );
+  let workspaceRestoreMatchedBaseline = false;
 
   return {
     spec: input.spec,
@@ -2048,9 +2050,11 @@ export async function prepareSandboxManagedRuntime(input: {
       syncWorkspace && baselineSnapshot
         ? { baseline: baselineSnapshot, gitSnapshot, ...(!gitSnapshot && repositories.length ? { repositories } : {}) }
         : null,
+    get workspaceRestoreMatchedBaseline() { return workspaceRestoreMatchedBaseline; },
     cleanupWorkspaceSnapshot,
     restoreWorkspace: async (onProgress?: RuntimeProgressSink) => {
       try {
+      workspaceRestoreMatchedBaseline = false;
       const restoreSink = onProgress ?? input.onProgress;
 
       // Build the ordered outbound restore task list. Each task runs one
@@ -2079,6 +2083,7 @@ export async function prepareSandboxManagedRuntime(input: {
           withWorkspaceRestoreDiagnostics("workspace", () => runStepSpan("restore.workspace", () => withRepositoryNotices(
             (message) => (input.onNotice ?? restoreSink)?.(message), () => withServerRepositoriesHeld(
             [input.workspaceLocalDir, ...repositoryFolders(repositories, input.workspaceLocalDir)], async () => {
+            let everyMergeMatchedBaseline = true;
             // Each repository owns its Git history and merge. The parent baseline also
             // records child files so restart recovery has their original merge inputs.
             for (const repository of repositories) {
@@ -2113,6 +2118,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 workspaceRestoreRetryDelaysMs: input.workspaceRestoreRetryDelaysMs,
               });
               await nested.restoreWorkspace(restoreSink);
+              if (nested.workspaceRestoreMatchedBaseline !== true) everyMergeMatchedBaseline = false;
             }
             await retryWorkspaceRestoreBeforeHostWrite(
               input.workspaceRestoreRetryDelaysMs ?? WORKSPACE_RESTORE_RETRY_DELAYS_MS,
@@ -2363,7 +2369,7 @@ export async function prepareSandboxManagedRuntime(input: {
                     omit: repositories.map((repo) => repo.path), exclude: workspaceRestoreExclude, ignoredPaths,
                   });
                   try {
-                    await mergeDirectoryWithBaseline({
+                    const merge = await mergeDirectoryWithBaseline({
                       workspaceSnapshotIsolation: input.workspaceSnapshotIsolation,
                       baseline: mergeBaseline,
                       sourceDir: extractedDir,
@@ -2392,6 +2398,7 @@ export async function prepareSandboxManagedRuntime(input: {
                           }
                         : undefined,
                     });
+                    if (!merge.matchedBaseline) everyMergeMatchedBaseline = false;
                   } finally { if (mergeBaseline !== baselineSnapshot) await disposeDirectorySnapshot(mergeBaseline); }
                 });
               } finally {
@@ -2402,6 +2409,7 @@ export async function prepareSandboxManagedRuntime(input: {
                 }
               }
             }));
+            workspaceRestoreMatchedBaseline = everyMergeMatchedBaseline;
           }, { retryDelaysMs: input.workspaceRestoreRetryDelaysMs }))), restoreSink, (diagnostic) => { outboundDiagnostics[0] = diagnostic; }),
         );
       }

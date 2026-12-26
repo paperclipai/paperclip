@@ -868,17 +868,22 @@ async function finalizePreparedRuntime(input: {
   else await input.runtime.restoreWorkspace();
   return measureRunPhase("execution.workspace_commit", async () => {
     await input.assertOwnership?.();
-    const finalSnapshot =
-      await import("@paperclipai/adapter-utils/workspace-restore-merge").then(
-        ({ captureDirectorySnapshotOffThread: captureDirectorySnapshot }) =>
-          captureDirectorySnapshot(input.descriptor.binding.localCwd, {
-            exclude: input.runtime.workspaceSyncSnapshot?.baseline.exclude ?? [],
-            ignoredPaths: input.runtime.workspaceSyncSnapshot?.baseline.ignoredPaths,
-            diskBacked: true,
-          }),
-      );
-    const finalHostSha256 = directorySnapshotSha256(finalSnapshot);
-    await disposeDirectorySnapshot(finalSnapshot);
+    let finalHostSha256: string;
+    if (input.runtime.workspaceRestoreMatchedBaseline === true) {
+      finalHostSha256 = input.descriptor.baselineSha256;
+    } else {
+      const finalSnapshot =
+        await import("@paperclipai/adapter-utils/workspace-restore-merge").then(
+          ({ captureDirectorySnapshotOffThread: captureDirectorySnapshot }) =>
+            captureDirectorySnapshot(input.descriptor.binding.localCwd, {
+              exclude: input.runtime.workspaceSyncSnapshot?.baseline.exclude ?? [],
+              ignoredPaths: input.runtime.workspaceSyncSnapshot?.baseline.ignoredPaths,
+              diskBacked: true,
+            }),
+        );
+      finalHostSha256 = directorySnapshotSha256(finalSnapshot);
+      await disposeDirectorySnapshot(finalSnapshot);
+    }
     const stamp = finalizedWorkspaceStamp({
       descriptor: input.descriptor,
       hostSha256: finalHostSha256,

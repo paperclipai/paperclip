@@ -457,6 +457,23 @@ describe("sandbox managed runtime", () => {
     } finally { capture.mockRestore(); merge.mockRestore(); }
   });
 
+  it("records whether every workspace merge matched the baseline", async () => {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-match-")));
+    cleanupDirs.push(root);
+    for (const changed of [false, true]) {
+      const local = path.join(root, `local-${changed}`), remote = path.join(root, `remote-${changed}`);
+      await mkdir(local);
+      await writeFile(path.join(local, "file.txt"), "before");
+      const prepared = await prepareSandboxManagedRuntime({
+        ...sandboxRuntimeInput(sandboxSpec("match", remote), "test-adapter", makeFilesystemClient(), local),
+      });
+      expect(prepared.workspaceRestoreMatchedBaseline).toBe(false);
+      if (changed) await writeFile(path.join(remote, "file.txt"), "after");
+      await prepared.restoreWorkspace();
+      expect(prepared.workspaceRestoreMatchedBaseline).toBe(!changed);
+    }
+  }, 30_000);
+
   it.each(["host_current", "adopt_remote", "durable_seed"] as const)("stages and restores both project repositories with independent Git histories (%s)", async (mode) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-multi-repo-"));
     cleanupDirs.push(root);
