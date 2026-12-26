@@ -208,6 +208,41 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
     expect(await runStatus(runId)).toMatchObject({ status: "cancelled" });
   });
 
+  it("keeps the AI connection, router values and redaction history that the run saves while a wake merges into it", async () => {
+    const { companyId, agentId } = await insertAgent();
+    const { runId } = await insertUnresolvableOwnerRun(companyId, agentId);
+    const prepared = {
+      aiConnection: { connectionId: "connection-1", grantId: "grant-1", identity: "identity-1" },
+      aiRouterTaskKey: "router-task-1",
+      aiRouterSelection: { poolId: "pool-1", memberId: "member-1" },
+      paperclipSecretRedactions: [{ fingerprintSha256: "a".repeat(64), material: { scheme: "synthetic" } }],
+      paperclipOutputSecretRedactions: [{ fingerprintSha256: "b".repeat(64), material: { scheme: "synthetic" } }],
+    };
+    const update = db.update.bind(db);
+    let saved = false;
+    const merge = vi.spyOn(db, "update").mockImplementation(((table: unknown) => {
+      if (table !== heartbeatRuns || saved) return update(table as never);
+      saved = true;
+      return { set: (values: never) => ({ where: (filter: never) => ({ returning: () =>
+        update(heartbeatRuns).set({ contextSnapshot: prepared }).where(sql`${heartbeatRuns.id} = ${runId}`)
+          .then(() => update(heartbeatRuns).set(values).where(filter).returning()) }) }) };
+    }) as never);
+
+    try {
+      const merged = await heartbeat.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "second",
+        requestedByActorType: "system", requestedByActorId: "heartbeat_test",
+        contextSnapshot: { wakeReason: "second" },
+      });
+      expect(merged?.id).toBe(runId);
+    } finally { merge.mockRestore(); }
+
+    expect(saved).toBe(true);
+    const [run] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(sql`${heartbeatRuns.id} = ${runId}`);
+    expect(run?.contextSnapshot).toMatchObject({ wakeReason: "second", ...prepared });
+  });
+
   it("claims the agent's next queued run after a rejected one", async () => {
     const { companyId, agentId } = await insertAgent();
     const { runId: rejectedRunId } = await insertUnverifiableInterruptRun(companyId, agentId);
