@@ -27,12 +27,12 @@ type ExportResult = { yaml: string; valid: boolean; diagnostics: Diagnostic[]; n
 
 type IssueOrigin = { kind: "none" } | { kind: "workflow"; digest: string | null } | { kind: "step"; stepId: string | null; rootIssueId: string | null };
 
-const layout = "grid max-w-4xl gap-4 text-sm text-foreground";
-const editor = "min-h-80 w-full rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground";
-const button = "inline-flex h-8 items-center justify-center rounded-md border border-foreground/20 bg-foreground px-2.5 text-xs font-medium text-background transition-colors disabled:opacity-50";
+const layout = "grid max-w-4xl gap-4 text-label text-foreground";
+const editor = "min-h-80 w-full rounded-md border border-border bg-background p-2 font-mono text-label text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const button = "inline-flex h-8 items-center justify-center rounded-md border border-foreground/20 bg-foreground px-3 text-label font-label text-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
 const cell = "border-b border-border px-2 py-1 text-left align-top";
 const field = "grid gap-1";
-const fieldLabel = "font-medium";
+const fieldLabel = "font-label";
 
 const EXECUTOR_LABEL = { agent: "Paperclip agent", human: "Human", operator: "No executor (runs without a model)" };
 
@@ -52,7 +52,7 @@ function DiagnosticList({ diagnostics }: { diagnostics: Diagnostic[] }) {
 function StepTable({ steps }: { steps: PlannedStep[] }) {
   return (
     <table className="w-full border-collapse">
-      <caption className="pb-1 text-left font-medium">Tasks that the import creates</caption>
+      <caption className="pb-1 text-left font-label">Tasks that the import creates</caption>
       <thead>
         <tr>
           <th scope="col" className={cell}>Step</th>
@@ -106,7 +106,7 @@ export function AwpPage({ context }: PluginPageProps) {
   return (
     <div className={layout}>
       <div>
-        <h1 className="m-0 text-lg font-semibold">AWP Workflows</h1>
+        <h1 className="m-0 text-lg font-label">AWP Workflows</h1>
         <p className="m-0 mt-1 text-muted-foreground">
           Paste an Agentic Workflow Protocol manifest. Each step becomes a task. A step task is blocked by the tasks of the steps it depends on.
         </p>
