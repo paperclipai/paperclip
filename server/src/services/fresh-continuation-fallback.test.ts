@@ -302,7 +302,13 @@ suite("fresh-continuation fallback", () => {
       nextAction: "Automatic recovery stopped.", maxAttempts: 3,
       evidence: { runId: f.runId, coordinatorAttempt: 3, recoveryDisposition: "native_session_retry_exhausted" } });
     await deliver();
-    await continueHeldExecutions(db); await settleUnrecoverableExecutions(db); await deliver();
+    await continueHeldExecutions(db); await settleUnrecoverableExecutions(db);
+    // Repeated refusals back off; the settled hold lets delivery through, so
+    // readmit the deferred continuation the way an agent state change does.
+    await db.update(issueRecoveryActions)
+      .set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt' - 'continuationDeliveryAgentWaits'` })
+      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    await deliver();
     expect(await successors(f.runId)).toHaveLength(1);
   }, 60_000);
 
@@ -582,9 +588,10 @@ suite("fresh-continuation fallback", () => {
       await deliver();
       expect(await successors(f.runId)).toHaveLength(0);
       expect((await pendingRecord(f.issueId))!.evidence.continuationDelivery).toBe("pending");
-      // The limit clears: the next pass delivers it.
+      // The limit clears: the deferred retry passes once its deadline does.
       await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
       await occupySlot();
+      vi.setSystemTime(new Date(now.getTime() + 120_000));
       await deliver();
       expect(await successors(f.runId)).toHaveLength(1);
     } finally {
