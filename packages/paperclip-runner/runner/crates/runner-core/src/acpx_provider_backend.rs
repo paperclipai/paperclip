@@ -3054,7 +3054,10 @@ impl AcpxCommandExecutor {
                 LiveRequestSnapshot::Requests(live_requests) => break live_requests,
                 LiveRequestSnapshot::TurnChanged => {
                     saw_turn_change = true;
-                    if Instant::now() >= deadline || !self.retain_buffered_provider_events()? {
+                    if Instant::now() >= deadline
+                        || !self.retain_buffered_provider_events_within(Some(deadline))?
+                        || Instant::now() >= deadline
+                    {
                         return Err(DurableRunnerError::invalid(
                             "ACPX live request snapshot failed: ACPX request snapshot changed session or turn",
                         ));
@@ -3201,6 +3204,13 @@ impl AcpxCommandExecutor {
     }
 
     fn retain_buffered_provider_events(&mut self) -> Result<bool, DurableRunnerError> {
+        self.retain_buffered_provider_events_within(None)
+    }
+
+    fn retain_buffered_provider_events_within(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<bool, DurableRunnerError> {
         if self
             .session
             .as_ref()
@@ -3208,23 +3218,39 @@ impl AcpxCommandExecutor {
         {
             return Ok(false);
         }
-        if let Some(session) = self.session.as_mut() {
-            session.settle_park_observation().map_err(|error| {
-                DurableRunnerError::invalid(format!("ACPX observation settlement failed: {error}"))
-            })?;
-        }
-        let mut processed = false;
-        loop {
-            let count = self
-                .session
-                .as_ref()
-                .map_or(0, AcpxProviderSession::buffered_event_count);
-            if count == 0 {
-                return Ok(processed);
+        let previous_deadline = deadline.and_then(|deadline| {
+            self.session
+                .as_mut()
+                .map(|session| session.bound_requests_by(Some(deadline)))
+        });
+        let result = (|| {
+            if let Some(session) = self.session.as_mut() {
+                session.settle_park_observation().map_err(|error| {
+                    DurableRunnerError::invalid(format!(
+                        "ACPX observation settlement failed: {error}"
+                    ))
+                })?;
             }
-            self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
-            processed = true;
+            let mut processed = false;
+            loop {
+                let count = self
+                    .session
+                    .as_ref()
+                    .map_or(0, AcpxProviderSession::buffered_event_count);
+                if count == 0 {
+                    return Ok(processed);
+                }
+                self.poll_provider_events(count.min(MAX_EVENTS_PER_POLL), false)?;
+                processed = true;
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                    return Ok(processed);
+                }
+            }
+        })();
+        if let (Some(previous), Some(session)) = (previous_deadline, self.session.as_mut()) {
+            session.bound_requests_by(previous);
         }
+        result
     }
 
     /// Reads up to `count` provider outputs and saves their state once, before

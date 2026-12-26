@@ -493,8 +493,12 @@ impl AcpxSidecarTransport {
         }
     }
 
-    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) {
-        self.request_deadline = deadline;
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        std::mem::replace(&mut self.request_deadline, deadline)
+    }
+
+    pub(crate) fn request_deadline(&self) -> Option<Instant> {
+        self.request_deadline
     }
 
     pub fn process_id(&self) -> u32 {
@@ -832,7 +836,11 @@ impl AcpxSidecarTransport {
             return Ok(());
         };
         let command = GeneratedAcpxSidecarCommand::SessionSnapshot;
-        match self.receive_response(command, request_id, Instant::now() + self.request_timeout) {
+        let timeout_at = Instant::now() + self.request_timeout;
+        let deadline = self
+            .request_deadline
+            .map_or(timeout_at, |bound| bound.min(timeout_at));
+        match self.receive_response(command, request_id, deadline) {
             Ok(Some(_)) => Ok(()),
             result => {
                 self.poison();

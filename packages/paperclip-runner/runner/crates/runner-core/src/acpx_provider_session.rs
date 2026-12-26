@@ -694,6 +694,10 @@ impl AcpxProviderSession {
         self.catalog_revision
     }
 
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
+    }
+
     /// Session controls are independent of a prompt's receipt epoch.
     pub fn goal_control(
         &mut self,
@@ -709,6 +713,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }

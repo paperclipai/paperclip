@@ -762,3 +762,34 @@ fn a_live_request_snapshot_times_out_within_its_deadline_when_sidecar_stalls() {
     );
     executor.shutdown().unwrap();
 }
+
+#[test]
+fn a_live_request_snapshot_bounds_goal_reconciliation_after_a_turn_ends() {
+    let (fixture, _config, mut executor, _opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    fs::write(fixture.0.join("fault"), "slow-goal=10").unwrap();
+    let started = Instant::now();
+    let error = executor
+        .execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "live request snapshot goal reconciliation waited past its 5s limit: {elapsed:?}"
+    );
+    assert!(
+        error.to_string().contains("changed session or turn"),
+        "expected bounded turn-change error, got: {error}"
+    );
+    executor.shutdown().unwrap();
+}
