@@ -3974,6 +3974,11 @@ impl CodexProvider {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_process_shutdown_grace_for_test(&mut self, grace: std::time::Duration) {
+        self.process.set_shutdown_grace_for_test(grace);
+    }
+
     pub fn shutdown(&mut self) -> Result<(), LocalRunnerError> {
         self.shutdown_with_cursor_cloud_delivery(|_| Ok(false))
     }
