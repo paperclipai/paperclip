@@ -2,7 +2,7 @@ import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
-import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
+import { PluginWorkerStartOvertakenError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 /**
  * PluginWorkerManager — spawns and manages out-of-process plugin worker child
  * processes, routes JSON-RPC 2.0 calls over stdio, and handles lifecycle
@@ -1261,7 +1261,7 @@ export function createPluginWorkerHandle(
 
   // Shutdown coordination
   let intentionalStop = false;
-  let stopRequests = 0;
+  let lifecycleEpoch = 0;
   let stopInFlight: Promise<void> | null = null;
 
   const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
@@ -3569,6 +3569,7 @@ export function createPluginWorkerHandle(
       try {
         await startInternal(true);
       } catch (err) {
+        if (err instanceof PluginWorkerStartOvertakenError) return;
         log.error(
           { err: err instanceof Error ? err.message : String(err) },
           "restart after backoff failed",
@@ -3597,14 +3598,15 @@ export function createPluginWorkerHandle(
     }
   }
 
-  async function startInternal(isRestart = false, stopRequestsAtStart = stopRequests): Promise<void> {
+  async function startInternal(isRestart = false, expectedEpoch = lifecycleEpoch): Promise<void> {
     if (status === "running" || status === "starting") {
       throw new Error(`Worker for plugin "${pluginId}" is already ${status}`);
     }
-    if (stopRequests !== stopRequestsAtStart) {
-      throw new Error(`Worker for plugin "${pluginId}" was stopped before it could restart`);
+    if (lifecycleEpoch !== expectedEpoch) {
+      throw new PluginWorkerStartOvertakenError(`Worker for plugin "${pluginId}" was stopped before it could restart`);
     }
 
+    const epoch = ++lifecycleEpoch;
     intentionalStop = false;
     retirementPending = false;
     readOnlyRetirementPending = false;
@@ -3619,7 +3621,7 @@ export function createPluginWorkerHandle(
       try {
         const fresh = await options.loadStoredConfigs();
         preSpawnStoredConfigs = fresh.map((entry) => structuredClone(entry));
-        if (stopRequests === stopRequestsAtStart) {
+        if (lifecycleEpoch === epoch) {
           applyProactiveCompanyScopes(
             fresh
               .map((entry) => entry.companyId)
@@ -3632,7 +3634,7 @@ export function createPluginWorkerHandle(
           "worker restart could not refresh stored configs before spawn",
         );
       }
-      if (stopRequests !== stopRequestsAtStart) await abortStartForStop(null);
+      if (lifecycleEpoch !== epoch) await abandonOvertakenStart(null);
     }
 
     const child = spawnProcess();
@@ -3661,11 +3663,12 @@ export function createPluginWorkerHandle(
       }
       supportedMethods = result.supportedMethods ?? [];
     } catch (err) {
-      if (stopRequests !== stopRequestsAtStart) await abortStartForStop(child);
+      if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
       // Initialize failed — kill the process and propagate
       const msg = err instanceof Error ? err.message : String(err);
       log.error({ err: msg }, "worker initialize failed");
       await killProcess();
+      if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
       setStatus("crashed");
       throw new Error(`Worker initialize failed for "${pluginId}": ${msg}`, { cause: err });
     }
@@ -3683,7 +3686,7 @@ export function createPluginWorkerHandle(
           try {
             const fresh = await options.loadStoredConfigs();
             replayList = fresh.map((entry) => structuredClone(entry));
-            if (stopRequests === stopRequestsAtStart) {
+            if (lifecycleEpoch === epoch) {
               applyProactiveCompanyScopes(
                 fresh
                   .map((entry) => entry.companyId)
@@ -3699,7 +3702,7 @@ export function createPluginWorkerHandle(
               replayList = preSpawnStoredConfigs.map((entry) => structuredClone(entry));
             }
           }
-          if (stopRequests !== stopRequestsAtStart) await abortStartForStop(child);
+          if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
           if (replayList) {
             // Prune deleted company scopes from the accepted-config fallback
             // cache without pre-seeding unaccepted rows before configChanged
@@ -3719,7 +3722,7 @@ export function createPluginWorkerHandle(
         }
 
         for (const savedConfig of replayList) {
-          if (stopRequests !== stopRequestsAtStart) await abortStartForStop(child);
+          if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
           if (childProcess !== child) {
             const msg = "Worker exited during restart config replay";
             log.error({ pluginId }, msg);
@@ -3729,7 +3732,7 @@ export function createPluginWorkerHandle(
           try {
             await callInternal("configChanged", savedConfig, INITIALIZE_TIMEOUT_MS);
           } catch (configErr) {
-            if (stopRequests !== stopRequestsAtStart) await abortStartForStop(child);
+            if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
             if (childProcess !== child) {
               const msg = configErr instanceof Error ? configErr.message : String(configErr);
               log.error({ pluginId, err: msg }, "worker exited during restart config replay");
@@ -3762,7 +3765,7 @@ export function createPluginWorkerHandle(
       }
     }
 
-    if (stopRequests !== stopRequestsAtStart) await abortStartForStop(child);
+    if (lifecycleEpoch !== epoch) await abandonOvertakenStart(child);
 
     if (childProcess !== child) {
       const msg = "Worker exited before restart completed";
@@ -3778,15 +3781,15 @@ export function createPluginWorkerHandle(
     log.info({ pid: child.pid }, "worker process started and initialized");
   }
 
-  async function abortStartForStop(child: ChildProcess | null): Promise<never> {
+  async function abandonOvertakenStart(child: ChildProcess | null): Promise<never> {
     if (stopInFlight) await stopInFlight;
     if (childProcess === child) await killProcess();
-    log.info("worker start abandoned because a stop was requested while it was starting");
-    throw new Error(`Worker for plugin "${pluginId}" was stopped while starting`);
+    log.info("worker start abandoned because a later stop or start overtook it");
+    throw new PluginWorkerStartOvertakenError(`Worker for plugin "${pluginId}" was stopped or restarted while starting`);
   }
 
   function stopInternal(): Promise<void> {
-    stopRequests++;
+    lifecycleEpoch++;
     cancelPendingRestart();
 
     if (stopInFlight) return stopInFlight;
@@ -4289,9 +4292,9 @@ export function createPluginWorkerHandle(
 
     async restart() {
       const stopping = stopInternal();
-      const stopRequestsAfterOwnStop = stopRequests;
+      const epochAfterOwnStop = lifecycleEpoch;
       await stopping;
-      await startInternal(true, stopRequestsAfterOwnStop);
+      await startInternal(true, epochAfterOwnStop);
     },
     hasStartupWork() { return startupCalls.size > 0 || startupHostHandlers.size > 0 || startupRetirements.size > 0; },
     recoverStartupAcquisition(contextId: string, creationOperationId: string) {
@@ -4551,6 +4554,7 @@ export function createPluginWorkerManager(
   const stopRequests = new Map<string, number>();
   const noteStopRequest = (pluginId: string) => {
     stopRequests.set(pluginId, (stopRequests.get(pluginId) ?? 0) + 1);
+    startupLocks.delete(pluginId);
   };
   // The one shared, process-scoped aggregate route-slot controller. The manager
   // injects it into every worker handle, so the duplex route ceiling counts every
@@ -4633,7 +4637,7 @@ export function createPluginWorkerManager(
           if (workers.get(pluginId) === existing) workers.delete(pluginId);
           if ((stopRequests.get(pluginId) ?? 0) !== stopRequestsBefore) {
             log.info({ pluginId }, "worker replacement abandoned because a stop was requested while the previous handle was stopping");
-            throw new Error(`Worker for plugin "${pluginId}" was stopped before its replacement could start`);
+            throw new PluginWorkerStartOvertakenError(`Worker for plugin "${pluginId}" was stopped before its replacement could start`);
           }
           return spawnWorker(undefined);
         })();

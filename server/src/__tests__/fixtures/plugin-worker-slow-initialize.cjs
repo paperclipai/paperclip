@@ -15,7 +15,7 @@ rl.on("line", (line) => {
   if (method === "initialize") {
     config = (message.params && message.params.config) || {};
     setTimeout(() => {
-      send({ jsonrpc: "2.0", id: message.id, result: { ok: true, supportedMethods: config.extraSupportedMethods || [] } });
+      send({ jsonrpc: "2.0", id: message.id, result: { ok: config.initializeOk !== false, supportedMethods: config.extraSupportedMethods || [] } });
     }, Number(config.initializeDelayMs || 0));
     return;
   }
