@@ -75,6 +75,27 @@ byte-range responses retain their original representation. This reduces initial
 page downloads through bandwidth-limited HTTPS tunnels such as Tailscale Funnel.
 API responses and MCP transports keep their existing compression behavior.
 
+## Linux File Watcher Limit (`ENOSPC`)
+
+On Linux, `pnpm dev` can fail with `ENOSPC: System limit for number of file watchers reached` when the default per-user inotify limit is too low for the monorepo's workspace packages (for example adapters under `packages/adapters/*`). This is a kernel watch limit, not free disk space.
+
+Raise the limit (recommended):
+
+```sh
+sudo sysctl -w fs.inotify.max_user_watches=524288
+sudo sysctl -w fs.inotify.max_user_instances=512
+```
+
+Persist those values in `/etc/sysctl.d/99-paperclip-inotify.conf`, then run `sudo sysctl --system` so they survive reboots.
+
+Or opt into polling (slower HMR, no sudo needed):
+
+```sh
+PAPERCLIP_UI_USE_POLLING=1 pnpm dev
+```
+
+Chokidar's own `CHOKIDAR_USEPOLLING=true` environment variable is honored natively too.
+
 ## Running Behind a Reverse Proxy
 
 Use this when you reach your dev server through a proxy on another hostname,
