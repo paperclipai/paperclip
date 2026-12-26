@@ -284,6 +284,7 @@ import { chatRunMilestoneWork } from "./services/chat-run-milestone-work.js";
 import { heartbeatService } from "./services/heartbeat.js";
 import { registerInterruptedTurnChatRetry } from "./services/heartbeat/restart-interrupted-turn.js";
 import { pluginLifecycleManager } from "./services/plugin-lifecycle.js";
+import { runWithPluginReloadLock } from "./services/plugin-reload-lock.js";
 import { loadPluginAppCatalog, retirePluginAppConnections } from "./services/plugin-app-catalog.js";
 import { setPluginConnectorWorkers } from "./services/plugin-connector-runtime.js";
 import { completeLegacyPluginToolAccess } from "./services/plugin-connector-legacy-access.js";
@@ -468,7 +469,7 @@ export function createManagedBundledPluginWorkerRecovery(input: {
     const inFlight = inFlightStarts.get(plugin.id);
     if (inFlight) return inFlight;
 
-    const startPromise = (async () => {
+    const startPromise = runWithPluginReloadLock(input.workerManager, plugin.id, async () => {
       if (input.workerManager.getWorker(plugin.id)) {
         return input.workerManager.isRunning(plugin.id);
       }
@@ -500,7 +501,7 @@ export function createManagedBundledPluginWorkerRecovery(input: {
         await discardDeadRecoveryHandle(plugin);
         throw err;
       }
-    })();
+    });
 
     inFlightStarts.set(plugin.id, startPromise);
     try {

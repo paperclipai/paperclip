@@ -58,6 +58,8 @@ import type { DistributionPlugin } from "./distribution-plugin-catalog.js";
 import { resolveBundledCatalogRoot } from "./bundled-plugins.js";
 import { managedPluginWorkerEnvGrant } from "./managed-plugin-worker-env.js";
 import { createWorkScheduler } from "./work-scheduler.js";
+import { isPluginTeardownWaiting, runDetachedWithPluginReloadLock, runWithPluginReloadLock } from "./plugin-reload-lock.js";
+import { PluginWorkerStartOvertakenError } from "./plugin-worker-unavailable-error.js";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1224,17 +1226,48 @@ export function pluginLoader(
   let shuttingDown = false;
 
   function trackActivationRecovery(work: () => Promise<unknown>, label: string, pluginId: string) {
-    const running = work().catch((err: unknown) => {
+    const lockOwner = runtimeServices?.workerManager;
+    const tracked = async () => {
+      if (shuttingDown) return;
+      const running = work();
+      activeActivationRecoveries.add(running);
+      try { await running; } finally { activeActivationRecoveries.delete(running); }
+    };
+    const locked = lockOwner
+      ? () => runDetachedWithPluginReloadLock(lockOwner, pluginId, tracked, () => {
+        log.info({ pluginId },
+          "plugin-loader: activation-timeout recovery waiting for another reload of this plugin to finish");
+      })
+      : tracked;
+    void locked().catch((err: unknown) => {
       log.warn({ pluginId, err: err instanceof Error ? err.message : String(err) }, label);
     });
-    activeActivationRecoveries.add(running);
-    void running.finally(() => activeActivationRecoveries.delete(running));
   }
 
   async function stopActivationTimeoutRecovery() {
     shuttingDown = true;
     activationRetryScheduler.stop();
     while (activeActivationRecoveries.size > 0) await Promise.allSettled([...activeActivationRecoveries]);
+  }
+
+  function activateAtBoot(plugin: PluginRecord, workerManager: PluginWorkerManager): Promise<PluginLoadResult> {
+    return runWithPluginReloadLock(workerManager, plugin.id, async () => {
+      const current = (await registry.getById(plugin.id).catch((err: unknown) => {
+        log.warn({ pluginId: plugin.id, pluginKey: plugin.pluginKey, err: err instanceof Error ? err.message : String(err) },
+          "plugin-loader: could not re-read a plugin before its boot activation; using the listed row");
+        return plugin;
+      })) as PluginRecord | null;
+      const running = current?.status === "ready" && workerManager.isRunning(plugin.id);
+      if (current?.status === "ready" && !running) return activatePlugin(current);
+      log.info({ pluginId: plugin.id, pluginKey: plugin.pluginKey, status: current?.status ?? null, running },
+        "plugin-loader: skipping boot activation of a plugin that changed while it waited");
+      return {
+        plugin: current ?? plugin,
+        success: running,
+        ...(running ? {} : { error: `Plugin is '${current?.status ?? "removed"}', not 'ready'` }),
+        registered: { worker: running, eventSubscriptions: 0, jobs: 0, webhooks: 0, tools: 0 },
+      };
+    });
   }
 
   async function activateForRecovery(plugin: PluginRecord, activationTimeoutRetry: number) {
@@ -2107,7 +2140,7 @@ export function pluginLoader(
 
       // Load plugins in parallel
       const results = await Promise.allSettled(
-        pluginsToLoad.map((plugin) => activatePlugin(plugin))
+        pluginsToLoad.map((plugin) => activateAtBoot(plugin, runtimeServices.workerManager))
       );
 
       const loadResults = results.map((r, i) => {
@@ -2315,7 +2348,7 @@ export function pluginLoader(
 
     // 4. Stop the worker process
     try {
-      if (workerManager.isRunning(pluginId)) {
+      if (workerManager.getWorker(pluginId)) {
         await workerManager.stopWorker(pluginId);
       }
     } catch (err) {
@@ -2363,6 +2396,9 @@ export function pluginLoader(
         error: "No runtime services available",
         registered,
       };
+    }
+    if (shuttingDown) {
+      return { plugin, success: false, error: "Plugin loader is shutting down", registered };
     }
 
     const {
@@ -2485,6 +2521,9 @@ export function pluginLoader(
         workerOptions.execArgv = ["--import", DEV_TSX_LOADER_PATH];
       }
 
+      if (isPluginTeardownWaiting(workerManager, pluginId)) {
+        throw new PluginWorkerStartOvertakenError(`Plugin "${pluginKey}" is about to be disabled or unloaded`);
+      }
       await workerManager.startWorker(pluginId, workerOptions);
       registered.worker = true;
 
@@ -2637,6 +2676,12 @@ export function pluginLoader(
       return { plugin: activePlugin, success: true, registered };
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
+
+      if (err instanceof PluginWorkerStartOvertakenError || isPluginTeardownWaiting(workerManager, pluginId)) {
+        log.info({ pluginId, pluginKey, err: errorMessage },
+          "plugin-loader: plugin activation abandoned because a later stop or start overtook it");
+        return { plugin: activePlugin, success: false, error: errorMessage, registered };
+      }
 
       log.error(
         { pluginId, pluginKey, err: errorMessage },

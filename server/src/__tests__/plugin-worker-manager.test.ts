@@ -2783,3 +2783,425 @@ describe("plugin worker manager login pseudo-terminal pre-bind queue", () => {
     }
   });
 });
+
+describe("startWorker with a handle left mid-transition", () => {
+  const options = {
+    entrypointPath: DELAYED_WORKER_ENTRYPOINT,
+    manifest: TEST_MANIFEST,
+    config: {},
+    instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" },
+    apiVersion: 1,
+    hostHandlers: {},
+  };
+
+  it("replaces a handle that a bare restart left in starting", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      await manager.startWorker("test.plugin", options);
+      const stale = manager.getWorker("test.plugin")!;
+      const starting = new Promise<void>((resolve) => {
+        stale.on("status", ({ status }) => { if (status === "starting") resolve(); });
+      });
+      const restart = stale.restart().catch(() => undefined);
+      await starting;
+      expect(manager.getWorker("test.plugin")?.status).toBe("starting");
+
+      const replacement = await manager.startWorker("test.plugin", options);
+      await restart;
+
+      expect(replacement).not.toBe(stale);
+      expect(replacement.status).toBe("running");
+      expect(manager.getWorker("test.plugin")).toBe(replacement);
+      expect(stale.status === "stopped" || stale.status === "crashed").toBe(true);
+    } finally {
+      await manager.stopAll();
+    }
+  }, 20_000);
+
+  it("still refuses to start over a running worker", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      await manager.startWorker("test.plugin", options);
+      await expect(manager.startWorker("test.plugin", options)).rejects.toThrow(
+        'Worker already registered for plugin "test.plugin" (status: running)',
+      );
+    } finally {
+      await manager.stopAll();
+    }
+  }, 20_000);
+
+  const slowStopOptions = {
+    ...options,
+    entrypointPath: path.join(FIXTURES_DIR, "plugin-worker-slow-initialize.cjs"),
+    config: { shutdownDelayMs: 400 },
+  };
+
+  async function replacementInFlight(manager: ReturnType<typeof createPluginWorkerManager>) {
+    await manager.startWorker("test.plugin", slowStopOptions);
+    const stale = manager.getWorker("test.plugin")!;
+    const restart = stale.restart().then(() => "restarted", (error: Error) => error.message);
+    expect(stale.status).toBe("stopping");
+    const replacement = manager.startWorker("test.plugin", slowStopOptions)
+      .then(() => "replaced", (error: Error) => error.message);
+    return { stale, restart, replacement };
+  }
+
+  it("does not start the replacement when stopWorker arrives while the old handle stops", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      const { stale, restart, replacement } = await replacementInFlight(manager);
+
+      await manager.stopWorker("test.plugin");
+
+      expect(await replacement).toBe('Worker for plugin "test.plugin" was stopped before its replacement could start');
+      expect(await restart).toBe('Worker for plugin "test.plugin" was stopped before it could restart');
+      expect(stale.status).toBe("stopped");
+      expect(manager.getWorker("test.plugin")).toBeUndefined();
+      expect(manager.diagnostics()).toEqual([]);
+    } finally {
+      await manager.stopAll();
+    }
+  }, 20_000);
+
+  it("does not start the replacement when stopAll arrives while the old handle stops", async () => {
+    const manager = createPluginWorkerManager();
+    try {
+      const { stale, restart, replacement } = await replacementInFlight(manager);
+
+      await manager.stopAll();
+
+      expect(await replacement).toBe('Worker for plugin "test.plugin" was stopped before its replacement could start');
+      expect(await restart).toBe('Worker for plugin "test.plugin" was stopped before it could restart');
+      expect(stale.status).toBe("stopped");
+      expect(manager.getWorker("test.plugin")).toBeUndefined();
+      expect(manager.diagnostics()).toEqual([]);
+    } finally {
+      await manager.stopAll();
+    }
+  }, 20_000);
+});
+
+describe("a stop issued while a start is in flight", () => {
+  const SLOW_INITIALIZE_WORKER_ENTRYPOINT = path.join(FIXTURES_DIR, "plugin-worker-slow-initialize.cjs");
+
+  function slowHandle(config: { initializeDelayMs?: number; shutdownDelayMs?: number }, entrypointPath = SLOW_INITIALIZE_WORKER_ENTRYPOINT) {
+    return createPluginWorkerHandle("test.plugin", {
+      entrypointPath, manifest: TEST_MANIFEST, config,
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+    });
+  }
+
+  function isAlive(pid: number): boolean {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  }
+
+  function recordStatuses(handle: ReturnType<typeof slowHandle>) {
+    const statuses: string[] = [];
+    const ready = vi.fn();
+    handle.on("status", ({ status }) => { statuses.push(status); });
+    handle.on("ready", ready);
+    return { statuses, ready };
+  }
+
+  it("ends stopped, without becoming ready, when initialize completes during the stop", async () => {
+    const handle = slowHandle({ initializeDelayMs: 100, shutdownDelayMs: 400 });
+    const { statuses, ready } = recordStatuses(handle);
+    const start = handle.start().then(() => "started", (error: Error) => error.message);
+    const pid = handle.diagnostics().pid!;
+    expect(handle.status).toBe("starting");
+
+    await handle.stop();
+    const outcome = await start;
+
+    expect(statuses).toEqual(["starting", "stopping", "stopped"]);
+    expect(ready).not.toHaveBeenCalled();
+    expect(handle.status).toBe("stopped");
+    expect(isAlive(pid)).toBe(false);
+    expect(outcome).toBe('Worker for plugin "test.plugin" was stopped or restarted while starting');
+  }, 20_000);
+
+  it("ends stopped, not crashed, when the stop ends the process before initialize answers", async () => {
+    const handle = slowHandle({ initializeDelayMs: 2_000, shutdownDelayMs: 0 });
+    const { ready } = recordStatuses(handle);
+    const start = handle.start().then(() => "started", (error: Error) => error.message);
+    const pid = handle.diagnostics().pid!;
+
+    await handle.stop();
+    const outcome = await start;
+
+    expect(handle.status).toBe("stopped");
+    expect(ready).not.toHaveBeenCalled();
+    expect(isAlive(pid)).toBe(false);
+    expect(outcome).toBe('Worker for plugin "test.plugin" was stopped or restarted while starting');
+  }, 20_000);
+
+  it("does not let a restart spawn a new process after a stop issued during its stop phase", async () => {
+    const handle = slowHandle({}, DELAYED_WORKER_ENTRYPOINT);
+    await handle.start();
+    const firstPid = handle.diagnostics().pid!;
+    const { statuses } = recordStatuses(handle);
+
+    const restart = handle.restart().then(() => "restarted", (error: Error) => error.message);
+    expect(handle.status).toBe("stopping");
+    await handle.stop();
+    const outcome = await restart;
+
+    expect(handle.status).toBe("stopped");
+    expect(handle.diagnostics().pid).toBeNull();
+    expect(statuses).toEqual(["stopping", "stopped"]);
+    expect(isAlive(firstPid)).toBe(false);
+    expect(outcome).toBe('Worker for plugin "test.plugin" was stopped before it could restart');
+  }, 20_000);
+
+  const STOPPED_WHILE_STARTING = 'Worker for plugin "test.plugin" was stopped or restarted while starting';
+  type StoredConfigs = HostToWorkerMethods["configChanged"][0][];
+
+  function heldLoadHandle(entrypointPath = INVOCATION_SCOPE_WORKER_ENTRYPOINT, config: Record<string, unknown> = {}) {
+    const releaseLoad: Array<(rows: StoredConfigs) => void> = [];
+    const companiesGet = vi.fn(async () => ({ id: "company-1", name: "Co" }));
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath, manifest: TEST_MANIFEST, config: { ...config, extraSupportedMethods: ["configChanged"] },
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1,
+      hostHandlers: createHostClientHandlers({
+        pluginId: "test.plugin", capabilities: ["companies.read"],
+        services: { companies: { get: companiesGet } } as unknown as HostServices,
+      }),
+      loadStoredConfigs: () => new Promise<StoredConfigs>((resolve) => { releaseLoad.push(resolve); }),
+      crashRecovery: { minBackoffMs: 20 },
+    });
+    const restart = () => handle.restart().then(() => "restarted", (error: Error) => error.message);
+    const loadStarted = (count: number) =>
+      vi.waitFor(() => expect(releaseLoad).toHaveLength(count), { timeout: 5_000 });
+    return { handle, releaseLoad, companiesGet, restart, loadStarted };
+  }
+
+  describe.each([
+    { point: "before the spawn", heldLoad: 0 },
+    { point: "for the config replay", heldLoad: 1 },
+  ])("while a restart loads the stored configs $point", ({ heldLoad }) => {
+    async function restartHeldAtLoad() {
+      const held = heldLoadHandle();
+      await held.handle.start();
+      const overtaken = held.restart();
+      for (let load = 0; load < heldLoad; load += 1) {
+        await held.loadStarted(load + 1);
+        held.releaseLoad[load]!([]);
+      }
+      await held.loadStarted(heldLoad + 1);
+      expect(held.handle.status).toBe("starting");
+      return { ...held, overtaken, ...recordStatuses(held.handle) };
+    }
+
+    it("rejects the restart and ends stopped when a stop arrives", async () => {
+      const { handle, releaseLoad, overtaken, statuses, ready } = await restartHeldAtLoad();
+
+      handle.markConfigPersisted!();
+      await handle.stop();
+      releaseLoad[heldLoad]!([]);
+
+      expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+      expect(releaseLoad).toHaveLength(heldLoad + 1);
+      expect(statuses).toEqual(["stopping", "stopped"]);
+      expect(handle.diagnostics().pid).toBeNull();
+      expect(ready).not.toHaveBeenCalled();
+    }, 20_000);
+
+    it("leaves a newer restart in progress untouched", async () => {
+      const { handle, releaseLoad, restart, loadStarted, overtaken, statuses, ready } = await restartHeldAtLoad();
+      try {
+        const newer = restart();
+        await loadStarted(heldLoad + 2);
+
+        releaseLoad[heldLoad]!([]);
+
+        expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+        expect(handle.status).toBe("starting");
+        expect(handle.diagnostics().pid).toBeNull();
+
+        releaseLoad[heldLoad + 1]!([]);
+        await loadStarted(heldLoad + 3);
+        releaseLoad[heldLoad + 2]!([]);
+
+        expect(await newer).toBe("restarted");
+        expect(statuses).toEqual(["stopping", "stopped", "starting", "running"]);
+        expect(ready).toHaveBeenCalledOnce();
+      } finally {
+        await handle.stop();
+      }
+    }, 20_000);
+
+    it("does not apply the overtaken restart's company scopes to a newer worker", async () => {
+      const { handle, releaseLoad, companiesGet, restart, loadStarted, overtaken } = await restartHeldAtLoad();
+      try {
+        const newer = restart();
+        for (const load of [heldLoad + 1, heldLoad + 2]) {
+          await loadStarted(load + 1);
+          releaseLoad[load]!([]);
+        }
+        expect(await newer).toBe("restarted");
+        const { pid } = handle.diagnostics();
+
+        releaseLoad[heldLoad]!([{ companyId: "company-1", config: {} }]);
+
+        expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+        expect(handle.status).toBe("running");
+        expect(handle.diagnostics().pid).toBe(pid);
+        await expect(handle.call("getData", {
+          params: { mode: "omit", hostMethod: "companies.get", requestedCompanyId: "company-1" },
+        } as unknown as HostToWorkerMethods["getData"][0])).rejects.toMatchObject({
+          code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+        });
+        expect(companiesGet).not.toHaveBeenCalled();
+      } finally {
+        await handle.stop();
+      }
+    }, 20_000);
+  });
+
+  it("does not let a newer restart be marked stopped by the start it overtakes during initialize", async () => {
+    const { handle, releaseLoad, restart, loadStarted } = heldLoadHandle();
+    try {
+      const overtaken = handle.start().then(() => "started", (error: Error) => error.message);
+      const newer = restart();
+      await loadStarted(1);
+
+      expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+      expect(handle.status).toBe("starting");
+
+      releaseLoad[0]!([]);
+      await loadStarted(2);
+      releaseLoad[1]!([]);
+      expect(await newer).toBe("restarted");
+    } finally {
+      await handle.stop();
+    }
+  }, 20_000);
+
+  it("leaves the restart that follows a crash untouched when an older replay load ends", async () => {
+    const { handle, releaseLoad, companiesGet, restart, loadStarted } = heldLoadHandle();
+    try {
+      await handle.start();
+      const overtaken = restart();
+      await loadStarted(1);
+      releaseLoad[0]!([]);
+      await loadStarted(2);
+      const { statuses } = recordStatuses(handle);
+
+      process.kill(handle.diagnostics().pid!, "SIGKILL");
+      for (const load of [2, 3]) {
+        await loadStarted(load + 1);
+        releaseLoad[load]!([]);
+      }
+      await vi.waitFor(() => expect(handle.status).toBe("running"), { timeout: 5_000 });
+      releaseLoad[1]!([{ companyId: "company-1", config: {} }]);
+
+      expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+      expect(statuses).toEqual(["crashed", "backoff", "starting", "running"]);
+      await expect(handle.call("getData", {
+        params: { mode: "omit", hostMethod: "companies.get", requestedCompanyId: "company-1" },
+      } as unknown as HostToWorkerMethods["getData"][0])).rejects.toMatchObject({
+        code: PLUGIN_RPC_ERROR_CODES.INVOCATION_SCOPE_DENIED,
+      });
+      expect(companiesGet).not.toHaveBeenCalled();
+    } finally {
+      await handle.stop();
+    }
+  }, 20_000);
+
+  it("does not report a stop during a backoff restart as a failed restart", async () => {
+    const { handle, releaseLoad, loadStarted } = heldLoadHandle();
+    await handle.start();
+    process.kill(handle.diagnostics().pid!, "SIGKILL");
+    await loadStarted(1);
+    vi.mocked(logger.error).mockClear();
+    vi.mocked(logger.info).mockClear();
+
+    await handle.stop();
+    releaseLoad[0]!([]);
+
+    await vi.waitFor(() => expect(logger.info).toHaveBeenCalledWith(
+      "worker start abandoned because a later stop or start overtook it"));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(handle.status).toBe("stopped");
+  }, 20_000);
+
+  it("does not mark a start crashed when a stop arrives while its failed worker is being killed", async () => {
+    const handle = createPluginWorkerHandle("test.plugin", {
+      entrypointPath: SLOW_INITIALIZE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: { initializeOk: false },
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+    });
+    const { statuses } = recordStatuses(handle);
+    let stopping: Promise<void> | undefined;
+    vi.mocked(logger.error).mockImplementationOnce(() => { stopping = handle.stop(); });
+
+    await expect(handle.start()).rejects.toThrow(STOPPED_WHILE_STARTING);
+    await stopping;
+
+    expect(statuses).toEqual(["starting", "stopping", "stopped"]);
+  }, 20_000);
+
+  it.each(["stopWorker", "stopAll"] as const)("starts a new worker right after %s stops a start in flight", async (method) => {
+    const manager = createPluginWorkerManager();
+    const options = {
+      entrypointPath: SLOW_INITIALIZE_WORKER_ENTRYPOINT, manifest: TEST_MANIFEST, config: { initializeDelayMs: 200 },
+      instanceInfo: { instanceId: "instance-1", hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {},
+    };
+    try {
+      const doomed = manager.startWorker("test.plugin", options).then(() => "started", (error: Error) => error.message);
+      const stopping = method === "stopWorker" ? manager.stopWorker("test.plugin") : manager.stopAll();
+      const next = await manager.startWorker("test.plugin", options);
+
+      expect(await doomed).toBe(STOPPED_WHILE_STARTING);
+      await stopping;
+      expect(next.status).toBe("running");
+      expect(manager.getWorker("test.plugin")).toBe(next);
+    } finally {
+      await manager.stopAll();
+    }
+  }, 20_000);
+
+  it("replays no further config once a stop arrives", async () => {
+    const { handle, releaseLoad, restart, loadStarted } = heldLoadHandle(
+      SLOW_INITIALIZE_WORKER_ENTRYPOINT, { shutdownDelayMs: 400 });
+    await handle.start();
+    const overtaken = restart();
+    await loadStarted(1);
+    releaseLoad[0]!([]);
+    await loadStarted(2);
+    vi.mocked(logger.warn).mockClear();
+    releaseLoad[1]!([
+      { companyId: "company-1", config: { replyDelayMs: 100 } },
+      { companyId: "company-2", config: {} },
+    ]);
+    const received = () => vi.mocked(logger.warn).mock.calls
+      .map((call) => String(call[1])).filter((line) => line.includes("configChanged"));
+    await vi.waitFor(() => expect(received()).toEqual(["[plugin stderr] configChanged company-1"]));
+
+    await handle.stop();
+
+    expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+    expect(received()).toEqual(["[plugin stderr] configChanged company-1"]);
+  }, 20_000);
+
+  it("rejects a restart whose worker exits for a stop while it replays a config", async () => {
+    const { handle, releaseLoad, restart, loadStarted } = heldLoadHandle(DELAYED_WORKER_ENTRYPOINT);
+    await handle.start();
+    const overtaken = restart();
+    await loadStarted(1);
+    releaseLoad[0]!([]);
+    await loadStarted(2);
+    const { statuses } = recordStatuses(handle);
+    releaseLoad[1]!([
+      { companyId: "company-1", config: { delayMs: 10_000 } },
+      { companyId: "company-2", config: {} },
+    ]);
+    await vi.waitFor(() => expect(handle.diagnostics().pendingRequests).toBe(1));
+
+    await handle.stop();
+
+    expect(await overtaken).toBe(STOPPED_WHILE_STARTING);
+    expect(statuses).toEqual(["stopping", "stopped"]);
+    expect(handle.diagnostics().pid).toBeNull();
+  }, 20_000);
+});
