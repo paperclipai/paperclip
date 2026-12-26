@@ -7,6 +7,13 @@ import {
   type AiConnectionUsageOverage,
 } from "@paperclipai/shared";
 import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
+import { HttpError } from "../errors.js";
+import {
+  AntigravityUsageProbeError,
+  probeAntigravityConnectionUsage,
+  type AntigravityUsageProbeContext,
+  type AntigravityUsageRunner,
+} from "./antigravity-connection-usage.js";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -407,7 +414,11 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
 export async function probeAiConnectionUsage(
   metadata: AiConnectionMetadata,
   credential: string,
-  options: { request?: typeof fetch } = {},
+  options: {
+    request?: typeof fetch;
+    antigravityUsage?: AntigravityUsageRunner;
+    probeContext?: AntigravityUsageProbeContext;
+  } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
   const base = { ...metadata, checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
   if (!supportsAiConnectionUsage(metadata.provider, metadata.method, metadata.routing)) {
@@ -417,14 +428,25 @@ export async function probeAiConnectionUsage(
     const request = options.request ?? fetch;
     const observation = metadata.routing?.kind === "boundless"
       ? await boundless(credential, metadata.routing.region, request)
-      : metadata.provider === "google" || metadata.provider === "github"
-        ? (() => { throw new ProbeFailure("unsupported"); })()
-        : await probes[metadata.provider](credential, request);
+      : metadata.provider === "google"
+        ? await probeAntigravityConnectionUsage(credential, {
+            runUsage: options.antigravityUsage,
+            probeContext: options.probeContext,
+          })
+        : metadata.provider === "github"
+          ? (() => { throw new ProbeFailure("unsupported"); })()
+          : await probes[metadata.provider](credential, request);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };
   } catch (error) {
-    const errorCode = error instanceof ProbeFailure ? error.code : "provider_unavailable";
-    return { ...base, status: errorCode === "authentication_required" || errorCode === "permission_denied" ? "unavailable" : "error", errorCode, message: messages[errorCode] };
+    if (error instanceof HttpError) throw error;
+    const errorCode = error instanceof ProbeFailure || error instanceof AntigravityUsageProbeError ? error.code : "provider_unavailable";
+    const status = errorCode === "unsupported"
+      ? "unsupported"
+      : errorCode === "authentication_required" || errorCode === "permission_denied"
+        ? "unavailable"
+        : "error";
+    return { ...base, status, errorCode, message: messages[errorCode] };
   }
 }
