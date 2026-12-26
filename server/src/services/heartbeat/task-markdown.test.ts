@@ -175,6 +175,16 @@ describe("heartbeat task markdown rendering", () => {
     )).toBe(true);
   });
 
+  it("keeps a stage follow-up wake answer-only for the called agent", () => {
+    const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };
+    const markdown = buildPaperclipTaskMarkdown({ issue, executionStageFollowUp: true });
+    expect(markdown).toContain("Stage follow-up directive:");
+    expect(markdown).not.toContain("Use this task context as the current assignment.");
+    expect(markdown?.endsWith(
+      "This task belongs to the human approver in its current stage. Use this context only to answer the follow-up comment; it is not your assignment.",
+    )).toBe(true);
+  });
+
   it.each([
     { name: "planning mode with a provisional title", issue: { workMode: "planning", titleNeedsGeneration: true } },
     { name: "an accepted plan", issue: { workMode: "planning" }, extra: {

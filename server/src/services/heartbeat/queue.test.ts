@@ -1724,6 +1724,73 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await expectSavedMessages([...firstMessages, ...secondMessages]);
   });
 
+  it("defers a follow-up question behind another active run and preserves its stage identity", async () => {
+    const seeded = await fixture("running");
+    const [questionAgent] = await db.insert(agents).values({ companyId: seeded.company.id, name: "Follow-up agent",
+      role: "engineer", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null, assigneeUserId: "human-approver" })
+      .where(eq(issues.id, seeded.issue.id));
+    const [comment] = await db.insert(issueComments).values({ companyId: seeded.company.id, issueId: seeded.issue.id,
+      authorType: "user", authorUserId: "human-approver", body: "Question during approval" }).returning();
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(questionAgent);
+    deps.instanceSettings.getExperimental.mockResolvedValue({ enableIsolatedWorkspaces: false } as Awaited<ReturnType<HeartbeatQueueDependencies["instanceSettings"]["getExperimental"]>>);
+    const queue = createHeartbeatQueue(db, deps);
+    const run = await queue.enqueueWakeup(questionAgent.id, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: "human-approver",
+      payload: { issueId: seeded.issue.id, commentId: comment.id, mutation: "comment" },
+      contextSnapshot: { issueId: seeded.issue.id, taskId: seeded.issue.id, commentId: comment.id,
+        wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented",
+        executionStageFollowUpAgentId: questionAgent.id },
+    });
+    expect(run).toBeNull();
+    const [deferred] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, questionAgent.id));
+    expect(deferred).toMatchObject({
+      status: "deferred_issue_execution",
+      runId: null,
+      payload: {
+        issueId: seeded.issue.id,
+        _paperclipWakeContext: { executionStageFollowUpAgentId: questionAgent.id, wakeCommentIds: [comment.id] },
+      },
+    });
+  });
+
+  it.each([
+    { label: "execution-stage follow-up", marker: true, recovered: true },
+    { label: "ordinary comment", marker: false, recovered: false },
+  ])("recovers a deferred $label wake for a non-assignee only with the stage marker while a human remains assigned", async ({ marker, recovered }) => {
+    const seeded = await fixture("succeeded");
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", finishedAt: new Date() }).where(eq(heartbeatRuns.id, seeded.run.id));
+    const [questionAgent] = await db.insert(agents).values({ companyId: seeded.company.id, name: "Follow-up agent",
+      role: "engineer", status: "idle", adapterType: "process", adapterConfig: {} }).returning();
+    await db.update(issues).set({ status: "in_review", assigneeAgentId: null, assigneeUserId: "human-approver",
+      executionRunId: null, checkoutRunId: null }).where(eq(issues.id, seeded.issue.id));
+    const [comment] = await db.insert(issueComments).values({ companyId: seeded.company.id, issueId: seeded.issue.id,
+      authorType: "user", authorUserId: "human-approver", body: "Question during approval" }).returning();
+    const [pending] = await db.insert(agentWakeupRequests).values({
+      companyId: seeded.company.id, agentId: questionAgent.id,
+      source: "automation", triggerDetail: "system", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: "human-approver",
+      payload: {
+        issueId: seeded.issue.id, commentId: comment.id, mutation: "comment",
+        _paperclipWakeContext: {
+          issueId: seeded.issue.id, taskId: seeded.issue.id, commentId: comment.id, wakeCommentId: comment.id,
+          wakeReason: "issue_commented", source: "issue.comment", wakeCommentIds: [comment.id],
+          ...(marker ? { executionStageFollowUpAgentId: questionAgent.id } : {}),
+        },
+      },
+    }).returning();
+    const deps = callbacks(db), queue = createHeartbeatQueue(db, deps);
+    await queue.resumeQueuedRuns();
+    expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledTimes(recovered ? 1 : 0);
+    if (recovered) {
+      expect(deps.releaseIssueExecutionAndPromote.mock.calls[0]?.[0]).toMatchObject({ id: seeded.run.id });
+    }
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pending.id)))[0])
+      .toMatchObject({ status: "deferred_issue_execution", runId: null });
+  });
+
   // H1 bug C review: a queued run admission cancels for a board-owned budget
   // block records which budget stopped it, so Raise budget and resume can
   // continue it.

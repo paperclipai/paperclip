@@ -8,6 +8,7 @@ describe("shouldAutoCheckoutIssueForWake", () => {
     { issueAssigneeAgentId: "another-agent" }, { isDependencyReady: false },
     { issueStatus: "done" }, { issueStatus: "cancelled" }, { issueStatus: "in_review" },
     { contextSnapshot: {} }, { contextSnapshot: { wakeReason: "issue_comment_mentioned" } },
+    { contextSnapshot: { wakeReason: "issue_commented", executionStageFollowUpAgentId: "agent-1" } },
     { contextSnapshot: { wakeReason: "source_scoped_recovery_action" } },
     { contextSnapshot: { wakeReason: "execution_resumed" } },
     { contextSnapshot: { wakeReason: "context_compaction", contextCompactionRequestId: "req-1" } },

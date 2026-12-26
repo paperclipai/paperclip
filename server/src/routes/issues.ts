@@ -409,6 +409,7 @@ import {
 } from "../errors.js";
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { createRequestPromiseMemo } from "../lib/request-promise-memo.js";
+import { EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY } from "../lib/queued-comment-context.js";
 import {
   assertAuthenticated,
   assertBoard,
@@ -17230,6 +17231,16 @@ export function issueRoutes(
         throw unprocessable("Snapshot-guarded policy updates cannot change task status or ownership");
       }
       Object.assign(updateFields, transition.patch);
+      const followUpAgentId = transition.followUpAgentId ?? null;
+      const followUpExecutionState = followUpAgentId
+        ? parseIssueExecutionState(existing.executionState)
+        : null;
+      const effectiveExpectedExecutionStageId =
+        expectedExecutionStageId ?? followUpExecutionState?.currentStageId ?? undefined;
+      const effectiveExpectedExecutionStageAttemptId =
+        expectedExecutionStageId !== undefined
+          ? expectedExecutionStageAttemptId
+          : followUpExecutionState?.currentStageAttemptId ?? undefined;
       let deferredNativeStageApproval = false;
       if (nativeStageApproval === "defer_final_status") {
         // Only the final stage's approval is deferred. Anything else this
@@ -17535,6 +17546,26 @@ export function issueRoutes(
             assigneeUserId: nextAssigneeUserId,
           });
         }
+      }
+      if (followUpAgentId) {
+        await assertCanAssignTasks(req, existing.companyId, {
+          issueId: existing.id,
+          projectId: await resolveAssignmentProjectId({
+            companyId: existing.companyId,
+            projectId:
+              updateFields.projectId === undefined
+                ? existing.projectId
+                : (updateFields.projectId as string | null | undefined),
+            parentIssueId: (plannedParentId === undefined
+              ? existing.parentId
+              : plannedParentId) as string | null | undefined,
+          }),
+          parentIssueId: (plannedParentId === undefined
+            ? existing.parentId
+            : plannedParentId) as string | null | undefined,
+          assigneeAgentId: followUpAgentId,
+          assigneeUserId: null,
+        });
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
@@ -17870,8 +17901,8 @@ export function issueRoutes(
           expectedExecutionPolicy === undefined && req.body.executionPolicy !== undefined && req.actor.type !== "board"
             ? existing.executionPolicy ?? null
             : expectedExecutionPolicy,
-        expectedExecutionStageId,
-        expectedExecutionStageAttemptId,
+        expectedExecutionStageId: effectiveExpectedExecutionStageId,
+        expectedExecutionStageAttemptId: effectiveExpectedExecutionStageAttemptId,
         expectedStatusVersion,
         ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
@@ -19123,6 +19154,28 @@ export function issueRoutes(
 
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
+        } else if (followUpAgentId && comment && deferWakeForGoal !== true) {
+          addWakeup(followUpAgentId, {
+            source: "automation",
+            triggerDetail: "system",
+            reason: "issue_commented",
+            payload: {
+              issueId: issue.id,
+              commentId: comment.id,
+              mutation: "comment",
+            },
+            requestedByActorType: actor.actorType,
+            requestedByActorId: actor.actorId,
+            contextSnapshot: {
+              issueId: issue.id,
+              taskId: issue.id,
+              commentId: comment.id,
+              wakeCommentId: comment.id,
+              source: "issue.comment",
+              wakeReason: "issue_commented",
+              [EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY]: followUpAgentId,
+            },
+          });
         } else if (
           assigneeChanged &&
           issue.assigneeAgentId &&

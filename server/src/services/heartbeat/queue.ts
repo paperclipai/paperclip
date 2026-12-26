@@ -147,6 +147,7 @@ import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY,
   queuedCommentIdsFromWakePayload,
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
@@ -391,6 +392,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
       or(
         eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
         sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`,
+        sql`${agentWakeupRequests.payload} #>> ${`{_paperclipWakeContext,${EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY}}`} = ${agentWakeupRequests.agentId}::text`,
       ),
     ))
     .innerJoin(companies, and(eq(companies.id, issues.companyId), sql`${companies.status} = 'active'`))
@@ -3237,7 +3239,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
               sql`${issues.id} = ${WAKEUP_PAYLOAD_ISSUE_UUID_SQL}`,
               or(eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
-                sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`)))
+                sql`${agentWakeupRequests.payload} #>> '{_paperclipWakeContext,wakeReason}' = 'issue_comment_mentioned'`,
+                sql`${agentWakeupRequests.payload} #>> ${`{_paperclipWakeContext,${EXECUTION_STAGE_FOLLOW_UP_AGENT_ID_KEY}}`} = ${agentWakeupRequests.agentId}::text`)))
             .innerJoin(companies, and(eq(companies.id, issues.companyId), eq(companies.status, "active")))
             .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,

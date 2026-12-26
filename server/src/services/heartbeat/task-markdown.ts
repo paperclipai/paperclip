@@ -59,6 +59,8 @@ export function buildPaperclipTaskMarkdown(input: {
   } | null;
   // A pending question on another agent's issue that this agent was woken to answer.
   addressedInteraction?: { id: string } | null;
+  // A stage follow-up wake: this agent only answers the comment while the human approver keeps the task.
+  executionStageFollowUp?: boolean | null;
   planReview?: {
     status?: string | null;
     reason?: string | null;
@@ -169,6 +171,7 @@ export function buildPaperclipTaskMarkdown(input: {
   // The woken agent only answers a question on another agent's issue. Owner-work
   // directives (title, mode, plan, review, question handling) would conflict.
   const addressedInteraction = input.addressedInteraction ?? null;
+  const executionStageFollowUp = input.executionStageFollowUp === true;
 
   const lines = [
     "Paperclip task context:",
@@ -179,6 +182,13 @@ export function buildPaperclipTaskMarkdown(input: {
       "",
       "Addressed question directive:",
       `You were woken only to answer the question card ${quoteTaskScalar(addressedInteraction.id)}, which another agent addressed to you on this task. The task context below is reference material for that answer. Do not check out the task, change its status, set its title, edit its plan, or do its work.`,
+    );
+  }
+  if (executionStageFollowUp && !addressedInteraction) {
+    lines.push(
+      "",
+      "Stage follow-up directive:",
+      "You were woken only to answer the follow-up comment on this task while it waits for the human decision in the current approval stage. The task context below is reference material for that answer. Do not check out the task, change its status, set its title, edit its plan, or do its work.",
     );
   }
   const attachmentOmissions = (input.attachmentOmissions ?? []).filter(
@@ -260,7 +270,7 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
   };
-  if (issue && addressedInteraction) {
+  if (issue && (addressedInteraction || executionStageFollowUp)) {
     lines.push(
       `- Issue: ${quoteTaskScalar(issue.identifier || issue.id)}`,
       `- Title: ${quoteTaskScalar(issue.title)}`,
@@ -531,7 +541,9 @@ export function buildPaperclipTaskMarkdown(input: {
     "",
     addressedInteraction
       ? `This task belongs to another agent. Use this context only to answer the question card ${quoteTaskScalar(addressedInteraction.id)} addressed to you; it is not your assignment.`
-      : "Use this task context as the current assignment.",
+      : executionStageFollowUp
+        ? "This task belongs to the human approver in its current stage. Use this context only to answer the follow-up comment; it is not your assignment."
+        : "Use this task context as the current assignment.",
   );
   return lines.join("\n");
 }

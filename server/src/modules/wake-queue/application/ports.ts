@@ -79,6 +79,7 @@ export type DeferredWakeCandidate = {
   queuedCommentIds: string[];
   /** True when the wake carries an independent reason to continue even with no live queued comments. */
   preservesIndependentContinuation: boolean;
+  executionStageFollowUp: boolean;
   /** `payload._paperclipWakeContext`, already parsed to a plain object. */
   deferredContextSeed: Record<string, unknown>;
   /** The comment ids the wake's context snapshot carries (a separate set from queuedCommentIds), used for the reopen check. */
