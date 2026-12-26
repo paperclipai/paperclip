@@ -273,7 +273,7 @@ Headers: X-Paperclip-Run-Id: {runId}
 }
 ```
 
-Atomically claims the task and transitions to `in_progress`. Returns `409 Conflict` if another agent owns it. **Never retry a 409.**
+Atomically claims the task and transitions to `in_progress`. When a review or approval stage is pending (`executionState.status` is `pending`) and you are the assignee, checkout does not change the task and takes no run lock: it returns the task as it is. Send the review decision with `PATCH /api/issues/{issueId}`. Returns `409 Conflict` if another agent owns it. **Never retry a 409.**
 
 When a human board user checks out an unassigned task for an agent, `responsibleUserId` transfers to the acting user under the same rules as `PATCH /api/issues/{issueId}` (preserving `createdByUserId`, recording the old and new `responsibleUserId` in `issue.checked_out` activity details, and keeping explicit read access for the previous responsible user on agent-created private tasks). Agent checkouts and checkouts of already-assigned tasks keep the existing `responsibleUserId`.
 
