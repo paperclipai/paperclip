@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { gunzipSync } from "node:zlib";
-import { openOwnedFile, ownedDestination, ownedDirectory, readOwnedFile } from "./materialize-antigravity-distribution.mjs";
+import { openOwnedFile, ownedDestination, ownedDirectory, readBundledDeclaration, readOwnedFile } from "./materialize-antigravity-distribution.mjs";
 
 // Google's Antigravity CLI (`agy`): one signed Go executable in a versioned tar.gz.
 // It has no patch point, so integrity is the pinned archive plus the pinned
@@ -24,7 +24,7 @@ const invalidDeclaration = () => { throw new Error("Antigravity CLI distribution
 
 /** Only the checked-in declaration selects the download and the executable bytes. */
 export async function antigravityCliDistribution(platform = process.platform, architecture = process.arch) {
-  const manifest = JSON.parse((await readOwnedFile(MANIFEST_PATH, 64 * 1024)).toString("utf8"));
+  const manifest = JSON.parse((await readBundledDeclaration(MANIFEST_PATH, 64 * 1024)).toString("utf8"));
   if (manifest.schema !== "paperclip.antigravity_cli_distribution.v1" || manifest.route !== "antigravity-cli"
     || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+$/.test(manifest.version)
     || typeof manifest.build !== "string" || !manifest.build.startsWith(`${manifest.version}-`) || !/^\d+\.\d+\.\d+-\d+$/.test(manifest.build)

@@ -213,6 +213,22 @@ test("a private cached closure is rejected when another user could replace its p
   finally { await chmod(parent, 0o700); }
 });
 
+test("a group-writable package prefix still reads the pin declaration, while the runtime cache stays private", async t => {
+  // Homebrew installs global npm packages under a group-writable /opt/homebrew/lib.
+  const { api, provision, root, options } = await fixture(t);
+  await chmod(root, 0o775);
+  try {
+    const pin = await api.antigravityDistribution(options.platform, options.architecture);
+    assert.equal(pin.version, "1.5.19");
+    // The cache below that prefix is still refused.
+    await assert.rejects(provision(), /ancestor.*write|unsafe.*ancestor/);
+  } finally { await chmod(root, 0o700); }
+  await assert.rejects(api.readBundledDeclaration(join(root, "missing.json"), 64 * 1024), /ENOENT/);
+  await symlink(join(root, "antigravity-distributions.json"), join(root, "linked.json"));
+  await assert.rejects(api.readBundledDeclaration(join(root, "linked.json"), 64 * 1024), /ELOOP|EMLINK|symbolic/);
+  await assert.rejects(api.readBundledDeclaration(join(root, "antigravity-distributions.json"), 8), /size limit/);
+});
+
 test("canonical parent aliases keep a private owned installation valid", async t => {
   const { api, options, distribution, root } = await fixture(t);
   const home = join(root, "private-home");
