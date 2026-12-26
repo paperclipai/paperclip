@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import http from "node:http";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   agentApiKeys,
@@ -2740,6 +2740,15 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       routineTriggerEventBuffer: bufferTable,
     } = await import("@paperclipai/db");
 
+    // tickDeadlines flushes due triggers instance-wide, and this file shares one embedded
+    // database across tests (and across vitest retries of this test). Park every other
+    // company's pending trigger so leftovers from an earlier attempt cannot be flushed
+    // through this section's scripted dispatcher and skew the flushedTriggers counts.
+    await db
+      .update(triggersTable)
+      .set({ nextFlushAt: null })
+      .where(ne(triggersTable.companyId, companyId));
+
     const t0 = new Date(Date.now() + 1_000);
     const firstTick = await retryDeadlines.tickDeadlines(t0);
     expect(firstTick.flushedTriggers).toBe(0);
@@ -2852,7 +2861,22 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const [downAfterUnarchive] = await db.select().from(rrTable).where(eq(rrTable.id, rrDownId));
     expect(downAfterUnarchive?.cachedOutcome).toBe("unmet");
 
-    // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error
+    // 6. Wide acyclic fan-out (> 512 dependent attachments) settles cleanly without false cycle error.
+    // The bulk records live in their own database so later sections that scan openDbId
+    // (requirement rules, auto-attach, overviews) do not pay for 525 extra rows. Sections 9
+    // and 11 reuse bulkDbId when they need a collection large enough to exhaust a snapshot budget.
+    const bulkDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        name: "Bulk Fan-out Items",
+        singularName: "Bulk Fan-out Item",
+        path: "marketing/bulk-fanout-r16",
+        accessMode: "company_open",
+        columns: [],
+      })
+      .expect(201);
+    const bulkDbId = bulkDbRes.body.id as string;
     const fanoutTask = await issueService(db).create(companyId, {
       title: "Wide fan-out task",
       status: "todo",
@@ -2864,7 +2888,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .set("x-test-user-id", ownerUserId)
       .send({
         scope: "reusable",
-        ownerDatabaseId: openDbId,
+        ownerDatabaseId: bulkDbId,
         key: "wide_fanout_r16",
         title: "Wide fan-out check",
         kind: "state",
@@ -2877,7 +2901,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       .values(
         Array.from({ length: 525 }, (_, i) => ({
           companyId,
-          databaseId: openDbId,
+          databaseId: bulkDbId,
           title: `Bulk Item ${i}`,
           values: {},
           position: i + 10,
@@ -3095,7 +3119,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
       db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
       companyId,
       recId,
-      { kind: "database", databaseId: openDbId },
+      { kind: "database", databaseId: bulkDbId },
       snapCache,
     );
     expect(snapViews1.length).toBeGreaterThan(500);
@@ -3105,7 +3129,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         db as unknown as Parameters<typeof loadCollectionCanonicalViewsInTx>[0],
         companyId,
         recId,
-        { kind: "database", databaseId: openDbId },
+        { kind: "database", databaseId: bulkDbId },
         snapCache,
       ),
     ).rejects.toBeInstanceOf(CollectionBudgetDeferredError);
@@ -3254,7 +3278,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
         strength: "required",
         predicate: {
           kind: "collection",
-          source: { kind: "database", databaseId: openDbId },
+          source: { kind: "database", databaseId: bulkDbId },
           cel: "rows.size() >= 1",
         },
       })
