@@ -1943,24 +1943,32 @@ function StreamlinedIssuesList({
         controls={(
           <>
           {/* View mode toggle */}
-          <div className="flex items-center border border-border rounded-md overflow-hidden mr-1" role="group" aria-label="View mode">
+          <div
+            className="issues-view-mode-toggle mr-1"
+            role="group"
+            aria-label="View mode"
+            data-view-mode={viewState.viewMode}
+          >
+            <span className="issues-view-mode-toggle-indicator" aria-hidden="true" />
             <button
-              className={`flex h-8 w-8 items-center justify-center transition-colors ${viewState.viewMode === "list" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              className="issues-view-mode-toggle-button"
               onClick={() => updateView({ viewMode: "list" })}
               title="List view"
               aria-label="List view"
               aria-pressed={viewState.viewMode === "list"}
             >
-              <List className="h-3.5 w-3.5" />
+              <List className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
             <button
-              className={`flex h-8 w-8 items-center justify-center transition-colors ${viewState.viewMode === "board" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"}`}
+              type="button"
+              className="issues-view-mode-toggle-button"
               onClick={() => updateView({ viewMode: "board" })}
               title="Board view"
               aria-label="Board view"
               aria-pressed={viewState.viewMode === "board"}
             >
-              <SquareKanban className="h-3.5 w-3.5" />
+              <SquareKanban className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
 
