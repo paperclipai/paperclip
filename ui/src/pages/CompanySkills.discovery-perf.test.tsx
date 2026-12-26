@@ -390,7 +390,7 @@ describe("DiscoveryGrid progressive rendering", () => {
             <ProductionDiscoveryGrid
               tab="catalog"
               onTabChange={() => {}}
-              tabCounts={{ all: 120, installed: 0, catalog: 120, bundled: 0 }}
+              tabCounts={{ all: 120, installed: 0, catalog: 120, bundled: 0, review: 0 }}
               categories={[{ slug: "engineering", count: 60 }, { slug: "design", count: 60 }]}
               categoryTotal={cards.length}
               activeCategory={null}

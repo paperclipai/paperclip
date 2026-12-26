@@ -40,7 +40,7 @@ import type {
 } from "@paperclipai/shared";
 import { api } from "../api/client";
 import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
-import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
+import { ConnectedAppSkills, usePendingMcpSkillReviewCount } from "../components/skills/ConnectedAppSkills";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
@@ -590,7 +590,7 @@ function formatBytes(bytes: number) {
 // Skills Store discovery grid (PAP-10879)
 // ---------------------------------------------------------------------------
 
-export type DiscoveryTab = "installed" | "discover";
+export type DiscoveryTab = "installed" | "discover" | "review";
 
 export function resolveDiscoveryTab(tabParam: string | null): DiscoveryTab {
   return resolveSkillsDiscoveryView(tabParam);
@@ -772,6 +772,7 @@ export function buildDiscoveryCards(
 }
 
 function cardsForTab(cards: DiscoveryCard[], tab: DiscoveryTab): DiscoveryCard[] {
+  if (tab === "review") return [];
   return tab === "installed" ? cards.filter((card) => card.installed) : cards;
 }
 
@@ -4170,16 +4171,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const selectedCatalogRef = searchParams.get("catalog");
   const tabParam = searchParams.get("tab");
   const discoveryTab = resolveDiscoveryTab(tabParam ?? (viewParam === "catalog" ? "catalog" : null));
-  const legacyDiscoveryTab = (["all", "installed", "catalog", "bundled"] as const).includes(
-    tabParam as "all" | "installed" | "catalog" | "bundled",
+  const legacyDiscoveryTab = (["all", "installed", "catalog", "bundled", "review"] as const).includes(
+    tabParam as "all" | "installed" | "catalog" | "bundled" | "review",
   )
-    ? (tabParam as "all" | "installed" | "catalog" | "bundled")
+    ? (tabParam as "all" | "installed" | "catalog" | "bundled" | "review")
     : "installed";
   const effectiveDiscoveryTab: DiscoveryTab = collectionView === "authored" ? "installed" : streamlinedUiEnabled
     ? discoveryTab
-    : legacyDiscoveryTab === "installed"
-      ? "installed"
-      : "discover";
+    : legacyDiscoveryTab === "review"
+      ? "review"
+      : legacyDiscoveryTab === "installed"
+        ? "installed"
+        : "discover";
   const detailTab: SkillDetailTab = (["overview", "files", "versions", "agents"] as SkillDetailTab[]).includes(tabParam as SkillDetailTab)
     ? (tabParam as SkillDetailTab)
     : parsedRoute.hasExplicitFilePath || selectedPath !== "SKILL.md"
@@ -4239,7 +4242,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     });
   }
 
-  function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled") {
+  function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled" | "review") {
     startTransition(() => {
       setSearchParams((current) => {
         const params = new URLSearchParams(current);
@@ -4830,7 +4833,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogFileView = useQueryView(catalogFileQuery);
-  const discoveryNeedsCatalog = effectiveDiscoveryTab !== "installed";
+  const discoveryNeedsCatalog = effectiveDiscoveryTab === "discover";
+  const pendingReviewCount = usePendingMcpSkillReviewCount(selectedCompanyId);
   const activeSurface = resolveCompanySkillsSurface({
     isStudioNew,
     isDiscovery,
@@ -5717,20 +5721,49 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         <>
         {!streamlinedUiEnabled ? (
           <div className="px-4 pt-4">
-            <Tabs value={legacyDiscoveryTab} onValueChange={(value) => setLegacyDiscoveryTab(value as "all" | "installed" | "catalog" | "bundled")}>
+            <Tabs value={legacyDiscoveryTab} onValueChange={(value) => setLegacyDiscoveryTab(value as "all" | "installed" | "catalog" | "bundled" | "review")}>
               <TabsList variant="line" aria-label="Skills view">
                 <TabsTrigger value="all">All</TabsTrigger>
                 <TabsTrigger value="installed">Installed</TabsTrigger>
                 <TabsTrigger value="catalog">Catalog</TabsTrigger>
                 <TabsTrigger value="bundled">Bundled</TabsTrigger>
+                <TabsTrigger value="review">
+                  <span>Review</span>
+                  {pendingReviewCount > 0 ? (
+                    <Badge className="count-unread count-compact ml-1.5" data-skills-review-badge>
+                      {pendingReviewCount > 99 ? "99+" : pendingReviewCount}
+                    </Badge>
+                  ) : null}
+                </TabsTrigger>
               </TabsList>
             </Tabs>
           </div>
         ) : null}
-        {collectionView !== "authored" ? <ConnectedAppSkills companyId={selectedCompanyId} /> : null}
+        {effectiveDiscoveryTab === "review" ? (
+          <div className="flex min-h-(--sz-calc-30) md:h-(--sz-calc-33) md:min-h-0 md:overflow-hidden">
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+                <div className="w-full">
+                  <h1 className="text-lg font-semibold text-foreground">Skill reviews</h1>
+                  <p className="text-xs text-muted-foreground">
+                    Review and approve skills published by connected apps before agents can use them.
+                  </p>
+                </div>
+                {streamlinedUiEnabled ? (
+                  <div className="w-full">
+                    <SkillsNavigationTabs activeView="review" reviewCount={pendingReviewCount} />
+                  </div>
+                ) : null}
+              </div>
+              <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
+                <ConnectedAppSkills companyId={selectedCompanyId} />
+              </div>
+            </div>
+          </div>
+        ) : (
         <DiscoveryGrid
           collectionView={collectionView}
-          navigation={streamlinedUiEnabled ? <SkillsNavigationTabs activeView={collectionView ?? effectiveDiscoveryTab} /> : undefined}
+          navigation={streamlinedUiEnabled ? <SkillsNavigationTabs activeView={collectionView ?? effectiveDiscoveryTab} reviewCount={pendingReviewCount} /> : undefined}
           tab={effectiveDiscoveryTab}
           categories={discoveryCategoryCounts}
           categoryTotal={discoveryTabCards.length}
@@ -5823,6 +5856,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           folderNudgeStorageKey={showInstalledFolders ? `paperclip:skills-folder-nudge:${selectedCompanyId ?? "none"}` : undefined}
           showBrowseRails={browseRailsEnabled}
         />
+        )}
         </>
       ) : activeSurface.kind === "skill-detail" ? (
         <SkillDetailPage

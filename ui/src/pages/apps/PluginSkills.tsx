@@ -119,7 +119,13 @@ export function PluginSkills({
                 Approved
               </span>
             ) : (
-              <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => onNavigate("/skills")}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={() => onNavigate(skill.status === "pending_review" ? "/skills?tab=review" : "/skills")}
+              >
                 {skill.status === "pending_review" ? "Review" : "Open in Skills"}
               </Button>
             )}

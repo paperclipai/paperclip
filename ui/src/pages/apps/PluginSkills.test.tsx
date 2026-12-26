@@ -153,4 +153,45 @@ describe("PluginSkills", () => {
     expect(view.host.textContent).toContain("Added · choose agents");
     await view.unmount();
   });
+
+  it("navigates pending MCP skills directly to the Skills Review tab", async () => {
+    const onNavigate = vi.fn();
+    api.published.mockResolvedValue([
+      {
+        id: "mcp-1",
+        connectionId: "connection-1",
+        appName: "Linear",
+        name: "triage",
+        description: "Triage incoming issues.",
+        skillUri: "skill://triage/SKILL.md",
+        status: "pending_review",
+        statusReason: "new",
+        manifestDigest: `sha256:${"a".repeat(64)}`,
+        fileCount: 1,
+        totalBytes: 512,
+        requestedTools: [],
+        allowedToolsApproved: false,
+        nameCollision: false,
+        reviewedAt: null,
+        lastSeenAt: "2026-11-12T16:58:00.000Z",
+      },
+    ]);
+    const host = document.createElement("div");
+    document.body.append(host);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <PluginSkills companyId="company-1" slug="linear" name="Linear" connectionIds={["connection-1"]} onNavigate={onNavigate} />
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const reviewButton = [...host.querySelectorAll("button")].find((button) => button.textContent?.trim() === "Review");
+    expect(reviewButton).toBeDefined();
+    await act(async () => { reviewButton!.click(); });
+    expect(onNavigate).toHaveBeenCalledWith("/skills?tab=review");
+    await act(async () => root.unmount());
+  });
 });
