@@ -161,4 +161,68 @@ describe("plugin SQL firewall hardening", () => {
       validatePluginRuntimeExecute("SET LOCAL ROLE postgres", "plugin_test"),
     ).toThrow();
   });
+
+  it("rejects XML export function families, TABLE shorthand, inheritance, partition attach, LIKE, and cross-schema COMMENT ON", () => {
+    for (const query of [
+      "SELECT table_to_xml('public.issues', true, false, '')::text AS x",
+      "SELECT schema_to_xml('public', true, false, '')::text AS x",
+      "SELECT database_to_xml(true, false, '')::text AS x",
+      "SELECT query_to_xml_and_xmlschema('SELECT * FROM public.issues', true, false, '')",
+      "SELECT table_to_xmlschema('public.issues', true, false, '')",
+      "SELECT table_to_xml_and_xmlschema('public.issues', true, false, '')",
+      "SELECT schema_to_xmlschema('public', true, false, '')",
+      "SELECT schema_to_xml_and_xmlschema('public', true, false, '')",
+      "SELECT database_to_xmlschema(true, false, '')",
+      "SELECT database_to_xml_and_xmlschema(true, false, '')",
+      "SELECT cursor_to_xml('c'::refcursor, 10, true, false, '')",
+      "SELECT cursor_to_xmlschema('c'::refcursor, true, false, '')",
+      "SELECT pg_catalog.table_to_xml('public.issues', true, false, '')",
+      "SELECT \"table_to_xml\"('public.issues', true, false, '')",
+      "SELECT U&\"table_to_xml\"('public.issues', true, false, '')",
+      "SELECT dblink_connect('conn', 'dbname=postgres')",
+      "SELECT lo_open(1, 262144)",
+      "WITH x AS (TABLE public.issues) SELECT * FROM x",
+      "SELECT * FROM (TABLE public.issues) t",
+    ]) {
+      expect(() => validatePluginRuntimeQuery(query, "plugin_test"), query).toThrow();
+    }
+
+    // Normal LIKE column comparison remains allowed
+    expect(() =>
+      validatePluginRuntimeQuery(
+        "SELECT a.id FROM plugin_test.a a JOIN plugin_test.b b ON a.name LIKE b.pattern",
+        "plugin_test",
+      ),
+    ).not.toThrow();
+
+    for (const migration of [
+      "CREATE TABLE plugin_test.shadow () INHERITS (public.issues)",
+      "ALTER TABLE plugin_test.shadow INHERIT public.issues",
+      "ALTER TABLE plugin_test.shadow NO INHERIT public.issues",
+      "CREATE TABLE plugin_test.part PARTITION OF public.issues DEFAULT",
+      "ALTER TABLE plugin_test.parent ATTACH PARTITION public.issues DEFAULT",
+      "ALTER TABLE plugin_test.parent DETACH PARTITION public.issues",
+      "CREATE TABLE plugin_test.copy (LIKE public.issues)",
+      "CREATE TABLE plugin_test.copy (LIKE issues)",
+      "COMMENT ON TABLE public.issues IS 'tampered'",
+      "COMMENT ON COLUMN public.issues.title IS 'tampered'",
+      "COMMENT ON INDEX public.issues_pkey IS 'tampered'",
+      "COMMENT ON SCHEMA public IS 'tampered'",
+      "COMMENT ON DATABASE postgres IS 'tampered'",
+      "COMMENT ON TABLE issues IS 'unqualified'",
+      "COMMENT ON CONSTRAINT issues_pkey ON public.issues IS 'tampered'",
+    ]) {
+      expect(() => validatePluginMigrationStatement(migration, "plugin_test"), migration).toThrow();
+    }
+
+    // Namespace-scoped COMMENT ON remains allowed
+    for (const validMigration of [
+      "COMMENT ON TABLE plugin_test.rows IS 'plugin rows table'",
+      "COMMENT ON COLUMN plugin_test.rows.id IS 'primary key'",
+      "COMMENT ON INDEX plugin_test.rows_idx IS 'lookup index'",
+      "COMMENT ON CONSTRAINT rows_pkey ON plugin_test.rows IS 'primary key constraint'",
+    ]) {
+      expect(() => validatePluginMigrationStatement(validMigration, "plugin_test"), validMigration).not.toThrow();
+    }
+  });
 });
