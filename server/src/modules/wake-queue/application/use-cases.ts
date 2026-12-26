@@ -847,6 +847,7 @@ export type AdmitWakeBehindIssueExecutionInput = {
   issueExecutionAgentNameKey: string | null;
   activeExecutionRun: WakeAdmissionActiveExecutionRun;
   allowRunCoalescing?: boolean;
+  conversation?: boolean;
   durableReceipt?: DurableWakeAdmissionReceipt;
   reason?: string | null;
   /** Tracks which runs are still live in this process, for the zombie-run filter. */
@@ -924,9 +925,20 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       }));
     // A resolved card never merges with comments or another card.
     const interactionReceipt = Boolean(input.contextSnapshot.interactionId || input.payload?.interactionId);
+    const conversationBatch = input.conversation && !interactionReceipt && input.allowRunCoalescing !== false
+      ? await deps.reader.readConversationBatch({
+          companyId: input.companyId,
+          issueId: input.issueId,
+          commentId: input.wakeCommentId,
+          chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+          activeRunContext: input.activeExecutionRun.contextSnapshot,
+        })
+      : null;
+    const joinsActiveRun = input.conversation ? Boolean(conversationBatch?.joinsActiveRun) : input.allowRunCoalescing;
+    const joinsSavedWake = input.conversation ? Boolean(conversationBatch?.joinsSavedWake) : input.allowRunCoalescing !== false;
     const decision = decideWakeAdmission({
       allowRunCoalescing: wakeMustNotJoinActiveRun(input.activeExecutionRun.contextSnapshot, input.contextSnapshot, interactionReceipt)
-        ? false : input.allowRunCoalescing,
+        ? false : joinsActiveRun,
       sameDurableActor,
       isSameExecutionAgent,
       shouldDeferFollowupWake,
@@ -967,14 +979,15 @@ export function createAdmitWakeBehindIssueExecution(deps: {
     }
 
     const existingDeferred =
-      (interactionReceipt || input.allowRunCoalescing === false)
+      (interactionReceipt || !joinsSavedWake)
         ? null
         : await deps.reader.findExistingDeferredWake({
             companyId: input.companyId,
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
-            ...(input.durableReceipt
+            ...(input.conversation ? { conversation: true } : {}),
+            ...(input.durableReceipt || input.conversation
               ? {
                   durableActor: {
                     type: input.requestedByActorType,

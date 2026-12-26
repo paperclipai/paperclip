@@ -13,7 +13,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "./ru
 import { createHeartbeatQueue, DEFERRED_WAKE_CONTEXT_KEY, notifyOtherAgentsQueuedOnSettledIssue, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake, type HeartbeatQueueDependencies } from "./queue.js";
 import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
-import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { settleConversationTurn } from "../agent-conversations.js";
 import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
@@ -592,6 +592,34 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       .toEqual([running.id]);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(0);
     expect(f.deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  it("batches the messages that wait behind a busy conversation turn, on each side of a reset", async () => {
+    const f = await waitingConversationFixture();
+    f.deps.getSchedulingSuppression.mockReset().mockResolvedValue({ suppressed: false, reason: null });
+    const [running] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
+      issueId: f.issue.id, scopeKind: "issue", status: "running", startedAt: new Date(),
+      contextSnapshot: { issueId: f.issue.id } }).returning();
+    f.deps.activeRunExecutions.add(running!.id);
+    await db.update(issues).set({ conversationState: "active", status: "in_progress", executionRunId: running!.id,
+      executionLockedAt: new Date() }).where(eq(issues.id, f.issue.id));
+    const ids: Record<string, string> = {};
+    for (const body of ["old one", "old two", "/new", "fresh one", "fresh two"]) {
+      const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.user.id, body }).returning();
+      ids[body] = comment!.id;
+      await f.queue.enqueueWakeup(f.agent.id, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: f.user.id,
+        payload: { issueId: f.issue.id, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: f.issue.id, wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented" } });
+    }
+    const waiting = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.status, "deferred_issue_execution"))
+      .orderBy(agentWakeupRequests.requestedAt);
+    expect(waiting.map((wake) => queuedCommentIdsFromWakePayload(wake.payload))).toEqual([
+      [ids["old one"], ids["old two"]], [ids["/new"]], [ids["fresh one"], ids["fresh two"]],
+    ]);
+    const [untouched] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, running!.id));
+    expect(untouched!.contextSnapshot).toEqual({ issueId: f.issue.id });
   });
 
   it.each(["comment", "interaction", "ordinary task"] as const)("preserves admission for a current %s", async cause => {

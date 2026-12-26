@@ -61,11 +61,11 @@ describe.skipIf(!support.supported)("chat wake batches stay within one conversat
   });
 
   let messageClock = Date.now() - 600_000;
-  async function message(conversationId: string | null): Promise<string> {
+  async function message(conversationId: string | null, body?: string): Promise<string> {
     messageClock += 1_000;
     const at = new Date(messageClock);
     const [comment] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
-      authorType: "user", authorUserId: f.userId, body: `Message ${messageClock}`, createdAt: at, updatedAt: at }).returning();
+      authorType: "user", authorUserId: f.userId, body: body ?? `Message ${messageClock}`, createdAt: at, updatedAt: at }).returning();
     if (conversationId) {
       const deliveryId = randomUUID();
       await db.insert(chatDeliveries).values({ id: deliveryId, companyId: f.companyId, endpointId: f.endpointId,
@@ -88,7 +88,7 @@ describe.skipIf(!support.supported)("chat wake batches stay within one conversat
       commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] };
   }
 
-  async function admitWake(contextSnapshot: Record<string, unknown>, activeExecutionRun?: WakeAdmissionActiveExecutionRun) {
+  async function admitWake(contextSnapshot: Record<string, unknown>, activeExecutionRun?: WakeAdmissionActiveExecutionRun, conversation = false) {
     const commentId = contextSnapshot.wakeCommentId as string;
     const chat = contextSnapshot.source === "chat:slack";
     return db.transaction((tx) => createAdmitWakeBehindIssueExecution({
@@ -105,7 +105,7 @@ describe.skipIf(!support.supported)("chat wake batches stay within one conversat
       issueExecutionAgentNameKey: null,
       activeExecutionRun: activeExecutionRun ?? { id: f.runId, agentId: f.agentId, status: "running",
         contextSnapshot: { issueId: f.issueId, taskId: f.issueId }, wakeupRequestId: null },
-      allowRunCoalescing: true, liveRunExecutions: new Set([f.runId]), wakeCommentId: commentId,
+      allowRunCoalescing: true, conversation, liveRunExecutions: new Set([f.runId]), wakeCommentId: commentId,
       forceFreshSession: false, contextSnapshot, source: "assignment", triggerDetail: "system",
       reason: chat ? "External chat message received" : "issue_commented",
       payload: { issueId: f.issueId, mutation: chat ? "chat_message_received" : "comment", wakeCommentId: commentId },
@@ -258,6 +258,46 @@ describe.skipIf(!support.supported)("chat wake batches stay within one conversat
     expect(result.kind).toBe("coalesced");
     const [queuedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedRunId));
     expect(queuedRun!.contextSnapshot).toMatchObject({ wakeCommentIds: [earlier, reply], chatConversationId: f.conversationId });
+  });
+
+  describe("agent conversation messages", () => {
+    const say = async (body: string, activeExecutionRun?: WakeAdmissionActiveExecutionRun) => {
+      const id = await message(null, body);
+      await admitWake(commentContext(id), activeExecutionRun, true);
+      return id;
+    };
+
+    it("joins the messages that already wait, and never across a waiting reset", async () => {
+      const oldOne = await say("old one"), oldTwo = await say("old two"), reset = await say(" /new ");
+      const freshOne = await say("fresh one"), freshTwo = await say("fresh two");
+      expect((await deferredWakes()).map(wake => wake.commentIds)).toEqual([[oldOne, oldTwo], [reset], [freshOne, freshTwo]]);
+    });
+
+    it("keeps an agent's own comment out of the person's batch", async () => {
+      const question = await say("question");
+      const note = await message(null, "agent note");
+      await db.update(issueComments).set({ authorType: "agent", authorUserId: null, authorAgentId: f.agentId }).where(eq(issueComments.id, note));
+      await admitWake(commentContext(note), undefined, true);
+      expect((await deferredWakes()).map(wake => wake.commentIds)).toEqual([[question], [note]]);
+    });
+
+    it("joins a turn that has not started, but not one that takes a reset", async () => {
+      deferOnly = false;
+      for (const [body, joins] of [["first question", true], ["/new", false]] as const) {
+        const first = await message(null, body);
+        const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "assignment",
+          status: "queued", requestedByActorType: "user", requestedByActorId: f.userId, payload: { issueId: f.issueId } }).returning();
+        const contextSnapshot = commentContext(first);
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued",
+          invocationSource: "assignment", triggerDetail: "system", wakeupRequestId: wake!.id, contextSnapshot }).returning();
+        await db.update(agentWakeupRequests).set({ runId: run!.id }).where(eq(agentWakeupRequests.id, wake!.id));
+        await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, f.issueId));
+        const later = await say("one more thing", { id: run!.id, agentId: f.agentId, status: "queued", contextSnapshot, wakeupRequestId: wake!.id });
+        const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+        expect(after!.contextSnapshot!.wakeCommentIds).toEqual(joins ? [first, later] : [first]);
+        expect((await deferredWakes()).map(saved => saved.commentIds)).toEqual(joins ? [] : [[later]]);
+      }
+    });
   });
 
   function releaseIssue() {
