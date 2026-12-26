@@ -9,11 +9,9 @@ import type { OrgNode } from "../api/agents";
 import type { CompanyArtifactsResponse } from "../api/artifacts";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
 import { Agents } from "./Agents";
-import { Agents as ProductionAgents } from "./Agents.production";
 import { Artifacts } from "./Artifacts";
 import { GoalDetail } from "./GoalDetail";
 import { OrgChart } from "./OrgChart";
-import { OrgChart as ProductionOrgChart } from "./OrgChart.production";
 import { AgentChats } from "./AgentChats";
 
 type QueryStub<T> = {
@@ -429,7 +427,7 @@ describe("Core pages content readiness gates", () => {
     });
   });
 
-  it("Agents and Agents.production in org view wait for orgTree after agents settle", async () => {
+  it("Agents in org view waits for orgTree after agents settle", async () => {
     const agentsReq = createDeferred<Agent[]>();
     const orgReq = createDeferred<OrgNode[]>();
     state.listAgents.mockReturnValue(agentsReq.promise);
@@ -451,41 +449,13 @@ describe("Core pages content readiness gates", () => {
     await vi.waitFor(() => {
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
     });
-
-    queryClient.clear();
-    const prodAgentsReq = createDeferred<Agent[]>();
-    const prodOrgReq = createDeferred<OrgNode[]>();
-    state.listAgents.mockReturnValue(prodAgentsReq.promise);
-    state.getOrg.mockReturnValue(prodOrgReq.promise);
-
-    await renderPage(<ProductionAgents />);
-    await act(async () => {
-      prodAgentsReq.resolve([agentFixture]);
-      await prodAgentsReq.promise;
-    });
-    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
-
-    await act(async () => {
-      prodOrgReq.resolve(orgFixture);
-      await prodOrgReq.promise;
-    });
-    await vi.waitFor(() => {
-      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
-    });
   });
 
-  it("Agents and Agents.production render a retryable error and settle when orgTree fails in org view", async () => {
+  it("Agents renders a retryable error and settles when orgTree fails in org view", async () => {
     state.listAgents.mockResolvedValue([agentFixture]);
     state.getOrg.mockRejectedValue(new Error("org unavailable"));
 
     await renderPage(<Agents initialView="org" />);
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
-    });
-
-    queryClient.clear();
-    await renderPage(<ProductionAgents />);
     await vi.waitFor(() => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
@@ -598,41 +568,6 @@ describe("Core pages content readiness gates", () => {
       expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
     });
-  });
-
-  it("OrgChart.production gates standalone readiness and reuses companyAgentsQuery across a 45s window", async () => {
-    let now = 1_700_000_000_000;
-    vi.spyOn(Date, "now").mockImplementation(() => now);
-
-    const orgReq = createDeferred<OrgNode[]>();
-    state.getOrg.mockReturnValue(orgReq.promise);
-    state.listAgents.mockResolvedValue([agentFixture]);
-
-    await renderPage(<ProductionOrgChart />);
-    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
-
-    await act(async () => {
-      orgReq.resolve(orgFixture);
-      await orgReq.promise;
-    });
-    await vi.waitFor(() => {
-      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
-    });
-    expect(state.listAgents).toHaveBeenCalledTimes(1);
-    expect(state.listAgents).toHaveBeenCalledWith("company-1", expect.objectContaining({ signal: expect.any(AbortSignal) }));
-
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    now += 45_000;
-    await renderPage(<ProductionOrgChart />);
-    await vi.waitFor(() => {
-      expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
-    });
-    expect(state.listAgents).toHaveBeenCalledTimes(1);
-
-    state.selectedCompanyId = null;
-    await renderPage(<ProductionOrgChart />);
-    expect(readPageContentGates().contentCount).toBe(0);
   });
 
   it("AgentChats gates readiness across loading, settled data, terminal error, disabled chat, and missing company", async () => {

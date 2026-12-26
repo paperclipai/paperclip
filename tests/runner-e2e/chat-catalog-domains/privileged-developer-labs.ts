@@ -99,6 +99,6 @@ export const privilegedDeveloperLabCases = [
   }),
 ];
 for (const definition of privilegedDeveloperLabCases) definition.sourceFiles = [...definition.sourceFiles,
-  "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx"];
+  "../../ui/src/App.tsx", "../../ui/src/pages/DesignGuide.tsx", "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"];
 privilegedDeveloperLabCases[1]!.sourceFiles = [...privilegedDeveloperLabCases[1]!.sourceFiles,
   "chat-catalog-domains/privileged-dev-ui.ts", "../../ui/vite.config.ts"];

@@ -8,7 +8,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import { _resetPluginModuleLoader, registerPluginReactComponent } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
-import { SidebarAccountMenu as ProductionSidebarAccountMenu } from "./SidebarAccountMenu.production";
 
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
 const mockUseHiddenSettings = vi.hoisted(() => vi.fn());
@@ -170,7 +169,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     await act(async () => root.unmount());
   });
 
-  it("renders sidebarAccountMenuHeaderMeta with menuOpen in both menu variants", async () => {
+  it("renders sidebarAccountMenuHeaderMeta with menuOpen", async () => {
     registerPluginReactComponent(
       "paperclip-cloud.plugin-observability",
       "StagingCommitMeta",
@@ -211,7 +210,7 @@ describe("SidebarAccountMenu plugin slots", () => {
       return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
     });
 
-    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+    for (const MenuComponent of [SidebarAccountMenu]) {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       client.setQueryData(queryKeys.health, {
         status: "ok",
@@ -286,7 +285,7 @@ describe("SidebarAccountMenu plugin slots", () => {
         });
       }
 
-      for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+      for (const MenuComponent of [SidebarAccountMenu]) {
         consoleErrorSpy.mockClear();
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
         client.setQueryData(queryKeys.health, {
@@ -338,7 +337,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
     mockUseCanInviteCompanyMembers.mockImplementation((enabled?: boolean) => Boolean(enabled));
 
-    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+    for (const MenuComponent of [SidebarAccountMenu]) {
       mockUseCanInviteCompanyMembers.mockClear();
       mockUseHiddenSettings.mockReturnValue({
         hidden: new Set(["company.invites"]),

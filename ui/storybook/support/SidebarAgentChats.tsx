@@ -12,8 +12,8 @@ import { useRecentAgentChats } from "@/lib/recent-agent-chats";
 import { queryKeys } from "@/lib/queryKeys";
 import { useLocation, useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
-import { AgentChatSidebar } from "./AgentChatSidebar";
-import { AgentChatPicker } from "./AgentChatPicker";
+import { AgentChatSidebar } from "@/components/AgentChatSidebar";
+import { AgentChatPicker } from "@/components/AgentChatPicker";
 import { useSidebar } from "@/context/SidebarContext";
 
 export function SidebarAgentChats() {
