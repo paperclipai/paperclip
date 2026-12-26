@@ -1208,8 +1208,7 @@ export function TaskChatComposer({
     const submittedRefs = held === undefined ? attachedRefs : [];
     const submittedRunSettings = held === undefined ? runSettings : null;
     const submittedAssignee = pendingAssigneeRef.current;
-    if (held === undefined) sentModeGeneration.current = modeChoiceGeneration.current;
-    const submittedModeGeneration = sentModeGeneration.current;
+    const submittedModeGeneration = held === undefined ? modeChoiceGeneration.current : sentModeGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
     const planCommand = queuedEdit || conversationMode || !onWorkModeChange
       ? ({ kind: "none" } as const)
@@ -1349,6 +1348,7 @@ export function TaskChatComposer({
       else clearDraft(draftKey);
     }
     if (held === undefined) {
+      sentModeGeneration.current = submittedModeGeneration;
       sentAssignee.current = submittedAssignee;
       sentRunSettings.current = runSettings;
     }

@@ -721,6 +721,36 @@ beforeEach(() => {
     expect(selectedMode()).toBe(chosen);
   });
 
+  it("does not hold a message for another mode when send is pressed twice while one is saving", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onWorkModeChange = vi.fn();
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-twice" />);
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    pressKey("Tab", { shiftKey: true });
+    const chosen = container.querySelector('[data-testid="task-chat-composer-mode"]')!.getAttribute("data-pending-work-mode");
+    expect(chosen).not.toBe("standard");
+    typeText("Second");
+    for (let press = 0; press < 2; press += 1) {
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Second");
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onWorkModeChange.mock.calls).toEqual([[chosen]]);
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    settle[1]!();
+    await flushAsync();
+  });
+
   it("keeps waiting messages apart from a draft restored by undo", async () => {
     const settle: Array<() => void> = [];
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
