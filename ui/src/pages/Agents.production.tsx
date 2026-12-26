@@ -22,7 +22,7 @@ import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { relativeTime, cn, agentRouteRef, agentUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Bot, Plus, List, GitBranch } from "lucide-react";
-import { AGENT_ROLE_LABELS, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
+import { AGENT_ROLE_LABELS, isProviderApiPlacementAgent, type Agent, type Environment, type EnvironmentCapabilities } from "@paperclipai/shared";
 import { useAgentsPageQueries, useAgentsPageReadiness, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
@@ -66,6 +66,18 @@ const unavailableEnvironmentDescriptor: EnvironmentDescriptor = {
   label: "—",
   detail: "Environment unavailable",
   title: "Environment unavailable",
+};
+
+const microsoftFoundryEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Microsoft Foundry",
+  detail: "Provider-hosted",
+  title: "Microsoft Foundry - Provider-hosted",
+};
+
+const cursorCloudEnvironmentDescriptor: EnvironmentDescriptor = {
+  label: "Cursor Cloud",
+  detail: "Provider-hosted",
+  title: "Cursor Cloud - Provider-hosted",
 };
 
 // Agents in these states never appear in the agents list — `terminated` is
@@ -142,13 +154,18 @@ function describeMissingEnvironment(environmentId: string): EnvironmentDescripto
   };
 }
 
-function resolveAgentEnvironment(
+export function resolveAgentEnvironment(
   agent: Agent,
   environmentsById: Map<string, Environment>,
   instanceDefaultEnvironmentId: string | null,
   instanceDefaultEnvironmentStatus: InstanceDefaultEnvironmentStatus,
   capabilities?: EnvironmentCapabilities | null,
 ): EnvironmentDescriptor {
+  if (isProviderApiPlacementAgent(agent)) {
+    return agent.adapterConfig?.provider === "azure_foundry"
+      ? microsoftFoundryEnvironmentDescriptor
+      : cursorCloudEnvironmentDescriptor;
+  }
   if (agent.defaultEnvironmentId) {
     const environment = environmentsById.get(agent.defaultEnvironmentId);
     return environment

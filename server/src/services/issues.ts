@@ -133,6 +133,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -16317,6 +16318,46 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
         return redacted;
       });
+    },
+
+    tombstoneUndoneMessage: async (
+      input: {
+        companyId: string;
+        issueId: string;
+        messageId: string;
+        replyIds: string[];
+        joinedRunId: string | null;
+        undoneAt: Date;
+        userId: string;
+        runId?: string | null;
+      },
+      tx: DbTransaction,
+    ) => {
+      const { companyId, issueId, messageId, joinedRunId, undoneAt } = input;
+      await notifyExternalConversationSettlement(tx, { companyId, issueId });
+      await notifyChatInboundWakeNotices(tx, { companyId, issueId });
+      await tx.update(issueComments).set({
+        body: DELETED_ISSUE_COMMENT_BODY,
+        presentation: null,
+        metadata: null,
+        kvLabels: {},
+        schemaBlocks: [],
+        deletedAt: undoneAt,
+        deletedByType: "user",
+        deletedByAgentId: null,
+        deletedByUserId: input.userId,
+        deletedByRunId: input.runId ?? null,
+        undoneAt,
+        undoneRunId: sql`case when ${issueComments.id} = ${messageId}::uuid then ${joinedRunId}::uuid end`,
+        updatedAt: undoneAt,
+      }).where(and(
+        eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId),
+        inUuidArray(issueComments.id, [messageId, ...input.replyIds]),
+        isNull(issueComments.deletedAt),
+      ));
+      await tx.update(issues).set({ updatedAt: undoneAt })
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
     },
 
     addComment: async function addComment(

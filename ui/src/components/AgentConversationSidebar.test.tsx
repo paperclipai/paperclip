@@ -21,6 +21,16 @@ vi.mock("@/context/CompanyContext", () => ({
 if (typeof PointerEvent === "undefined") {
   (globalThis as { PointerEvent?: typeof MouseEvent }).PointerEvent = MouseEvent;
 }
+if (typeof ResizeObserver === "undefined") {
+  (globalThis as unknown as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.scrollIntoView) {
+  HTMLElement.prototype.scrollIntoView = () => {};
+}
 
 const makeAgent = (overrides: Partial<Agent> & { id: string; name: string }): Agent =>
   ({
@@ -293,5 +303,59 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toBe("Couldn't save pin preference.");
     expect(alert?.closest(".agent-contact-actions")).toBeNull();
+  });
+
+  it("renders the desktop topNavSwitcher with the 3D watching character, unread badge, and picker", () => {
+    const characterSpy = vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const onSelect = vi.fn();
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Second Helper", title: "Designer", urlKey: "second-helper" }),
+      ],
+      activeId: "agent-1",
+      unreadMessageCounts: new Map([
+        ["agent-1", 1],
+        ["agent-2", 4],
+      ]),
+      onSelect,
+    });
+
+    expect(container.querySelector('nav[aria-label="Agent conversations"]')).toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute("aria-label")).toBe("Switch agent. Currently Antigravity");
+    expect(trigger?.textContent).toContain("Antigravity");
+    expect(trigger?.textContent).toContain("Staff Engineer");
+    expect(trigger?.textContent).toContain("4");
+    expect(container.querySelector('[data-testid="top-nav-3d-character"]')?.textContent).toBe("Antigravity");
+    expect(characterSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        size: 40,
+        trackingScope: "page",
+        followCursor: true,
+      }),
+      undefined,
+    );
+
+    act(() => {
+      trigger!.click();
+    });
+
+    const secondOption = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Second Helper"),
+    ) as HTMLElement | undefined;
+    expect(secondOption).toBeTruthy();
+    act(() => {
+      secondOption!.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "agent-2", name: "Second Helper" }),
+      expect.any(AbortSignal),
+    );
   });
 });

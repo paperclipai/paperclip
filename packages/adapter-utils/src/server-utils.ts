@@ -4560,6 +4560,7 @@ export function normalizePaperclipRunnerAdapterConfig(
     if (rest.codexPermissionMode === PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES.codex.defaultMode) {
       delete rest.codexPermissionMode;
     }
+    rest.enablePaperclipMcp = rest.foundryProtocol !== "a2a";
     return normalizePaperclipOperationalSkillPreference(adapterType, { lifecycleMode: "per_turn", ...rest });
   }
   if (config.provider === "openai_dot" || config.provider === "muse" || config.provider === "cursor_cloud") {
