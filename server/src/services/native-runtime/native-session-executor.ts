@@ -17895,6 +17895,7 @@ async function executePaperclipNativeSessionAttempt(
         || error instanceof NativePermissionDeclinedError
         || error instanceof NativeCancellationPendingRecoveryError
         || error instanceof NativeFinalizationMissingError
+        || error instanceof NativeGovernedWaitSettlementPendingError
         || error.message === "native_finalization_missing: session returned no semantic result"
         || error.message === "Plugin Runner preparation cancelled"
         || error.message === "Plugin Runner startup cancelled"

@@ -18791,7 +18791,14 @@ describe("native session bounded recovery", () => {
     expect(updates.some(update => update.table === nativeRunFinalizations && update.values.failureCode === "native_retry_cancelled")).toBe(true);
     expect(state.upsertRecoveryAction).not.toHaveBeenCalled();
   });
-  it.each([["operator", "missing-result"], ["reassignment", "missing-result"], ["operator", "permission-declined"], ["reassignment", "permission-declined"]])("does not turn an acknowledged %s Stop before %s completion into a failure or a retry", async (source, failureKind) => {
+  it.each([
+    ["operator", "missing-result"],
+    ["reassignment", "missing-result"],
+    ["operator", "permission-declined"],
+    ["reassignment", "permission-declined"],
+    ["operator", "governed-wait-settlement-pending"],
+    ["reassignment", "governed-wait-settlement-pending"],
+  ])("does not turn an acknowledged %s Stop before %s completion into a failure or a retry", async (source, failureKind) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const stop: Record<string, unknown> = {};
     state.execute.mockReset().mockImplementationOnce(async () => {
@@ -18801,7 +18808,11 @@ describe("native session bounded recovery", () => {
         schema: "paperclip.native-cancellation.v1", ...execution.binding, scope: "run", reasonCode: "cancellation_run_only",
         dispatched: true, dispatchState: "acknowledged", intentAuditId: "intent", acknowledgementAuditId: "ack",
       } });
-      throw failureKind === "permission-declined" ? new NativePermissionDeclinedError() : new Error("native_finalization_missing: session returned no semantic result");
+      throw failureKind === "permission-declined"
+        ? new NativePermissionDeclinedError()
+        : failureKind === "governed-wait-settlement-pending"
+          ? new NativeGovernedWaitSettlementPendingError()
+          : new Error("native_finalization_missing: session returned no semantic result");
     });
     state.upsertRecoveryAction.mockClear();
     await expect(executePaperclipNativeSession({
