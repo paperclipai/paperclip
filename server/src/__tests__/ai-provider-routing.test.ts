@@ -202,6 +202,26 @@ describe("provider routing", () => {
     );
     expect(codex.codexConfig).toContain('wire_api = "responses"');
     expect(codex.codexConfig).not.toContain("fixture-secret");
+    expect(codex.env).toMatchObject({
+      PAPERCLIP_AI_PROVIDER_KEY: "fixture-secret",
+      PAPERCLIP_AI_PROVIDER_URL: "https://openrouter.ai/api/v1",
+      PAPERCLIP_AI_PROVIDER_OPENROUTER: "1",
+    });
+    const localNoAuth = managedProviderRouting(
+      aiProviderRoutingSchema.parse({
+        kind: "local",
+        protocol: "responses",
+        auth: "none",
+        baseUrl: "http://127.0.0.1:11434/v1",
+      }),
+      "codex_local",
+      "",
+      "qwen3-coder",
+    );
+    expect(localNoAuth.env).toMatchObject({
+      PAPERCLIP_AI_PROVIDER_URL: "http://127.0.0.1:11434/v1",
+      PAPERCLIP_AI_PROVIDER_AUTH: "none",
+    });
     const claude = managedProviderRouting(
       routing,
       "claude_local",

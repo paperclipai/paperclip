@@ -554,5 +554,140 @@ describe("CompanySkills readiness and mount signal deduplication", () => {
         catalogListViewKind: "ready",
       }),
     ).toBe(false);
+
+    const reviewSurface = resolveCompanySkillsSurface({
+      isStudioNew: false,
+      isDiscovery: true,
+      isReview: true,
+      activeView: "installed",
+      selectedSkillId: null,
+      selectedCatalogRef: null,
+    });
+    expect(reviewSurface).toEqual({ kind: "review" });
+    expect(
+      isCompanySkillsPageContentReady({
+        surface: reviewSurface,
+        studioForkFromId: null,
+        studioForkDetailViewKind: "loading",
+        detailQueryEnabled: false,
+        detailViewKind: "loading",
+        fileQueryEnabled: false,
+        hasActiveFile: false,
+        fileViewKind: "loading",
+        catalogDetailViewKind: "loading",
+        catalogFileQueryEnabled: false,
+        catalogFileViewKind: "loading",
+        discoveryNeedsCatalog: false,
+        skillsViewKind: "ready",
+        catalogListViewKind: "loading",
+        mcpSkillsViewKind: "loading",
+      }),
+    ).toBe(false);
+    expect(
+      isCompanySkillsPageContentReady({
+        surface: reviewSurface,
+        studioForkFromId: null,
+        studioForkDetailViewKind: "loading",
+        detailQueryEnabled: false,
+        detailViewKind: "loading",
+        fileQueryEnabled: false,
+        hasActiveFile: false,
+        fileViewKind: "loading",
+        catalogDetailViewKind: "loading",
+        catalogFileQueryEnabled: false,
+        catalogFileViewKind: "loading",
+        discoveryNeedsCatalog: false,
+        skillsViewKind: "loading",
+        catalogListViewKind: "loading",
+        mcpSkillsViewKind: "ready",
+      }),
+    ).toBe(true);
+    expect(
+      isCompanySkillsPageContentReady({
+        surface: reviewSurface,
+        studioForkFromId: null,
+        studioForkDetailViewKind: "loading",
+        detailQueryEnabled: false,
+        detailViewKind: "loading",
+        fileQueryEnabled: false,
+        hasActiveFile: false,
+        fileViewKind: "loading",
+        catalogDetailViewKind: "loading",
+        catalogFileQueryEnabled: false,
+        catalogFileViewKind: "loading",
+        discoveryNeedsCatalog: false,
+        skillsViewKind: "loading",
+        catalogListViewKind: "loading",
+        mcpSkillsViewKind: "error",
+      }),
+    ).toBe(true);
+  });
+
+  it("waits for /mcp-skills on ?tab=review even when installed skills are cached, and skips fetching the catalog", async () => {
+    let resolveMcpSkills!: (response: Response) => void;
+    const mcpSkillsPromise = new Promise<Response>((resolve) => {
+      resolveMcpSkills = resolve;
+    });
+    let catalogRequestCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string | URL | Request) => {
+        const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const url = new URL(rawUrl, "http://localhost");
+        if (url.pathname.endsWith("/mcp-skills")) return mcpSkillsPromise;
+        if (url.pathname.includes("/skills/catalog")) {
+          catalogRequestCount += 1;
+          return Promise.resolve(jsonResponse([]));
+        }
+        if (url.pathname.endsWith("/folders")) return Promise.resolve(jsonResponse({ folders: [], unfiledCount: 1, allCount: 1 }));
+        if (url.pathname.endsWith("/skills")) return Promise.resolve(jsonResponse([sampleSkill]));
+        return Promise.resolve(jsonResponse([]));
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    // Pre-populate installed skills cache to verify Review does not report ready early.
+    queryClient.setQueryData([...queryKeys.companySkills.list(COMPANY_ID), "list"], [sampleSkill]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/skills?tab=review"]}>
+            <TooltipProvider>
+              <Routes>
+                <Route path="/skills/*" element={<CompanySkills />} />
+              </Routes>
+            </TooltipProvider>
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    await flush();
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: false, enabled: true });
+    expect(catalogRequestCount).toBe(0);
+
+    await act(async () => {
+      resolveMcpSkills(jsonResponse({ skills: [] }));
+    });
+    await flush();
+
+    expect(mocks.pageContentReadyCalls.at(-1)).toEqual({ ready: true, enabled: true });
+    expect(catalogRequestCount).toBe(0);
+
+    // Positive control: navigating to Discover triggers the catalog request and increments the counter.
+    const discoverLink = [...container.querySelectorAll("a, button")].find(
+      (element) => element.textContent?.trim() === "Discover",
+    ) as HTMLElement | undefined;
+    expect(discoverLink).toBeDefined();
+    await act(async () => {
+      discoverLink!.click();
+    });
+    await flush();
+
+    expect(catalogRequestCount).toBeGreaterThan(0);
   });
 });

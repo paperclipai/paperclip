@@ -35,6 +35,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   runId: true,
   onBehalfOfUserId: true,
   authorizingUserId: true,
+  mcpMutationReceiptId: true,
   identityContextId: true,
   source: true,
 } satisfies Record<keyof Express.Request["actor"] | keyof AuthorizationActor, true>;
@@ -265,6 +266,7 @@ export function buildAttentionSummaryCacheKey(
         supportSession: Boolean(actorRecord.supportSession),
         onBehalfOfUserId: actorRecord.onBehalfOfUserId ?? null,
         authorizingUserId: actorRecord.authorizingUserId ?? null,
+        mcpMutationReceiptId: actorRecord.mcpMutationReceiptId ?? null,
         identityContextId: actorRecord.identityContextId ?? null,
         keyId: actorRecord.keyId ?? null,
         keyCompanyId: actorRecord.keyCompanyId ?? null,

@@ -1,6 +1,9 @@
 import type { issueComments } from "@paperclipai/db";
 
-type Comment = typeof issueComments.$inferSelect;
+type CommentWindowRow = Pick<
+  typeof issueComments.$inferSelect,
+  "createdByRunId" | "origin" | "authorUserId"
+>;
 
 const extra = 3;
 const taskSize = 4;
@@ -8,7 +11,7 @@ const conversationSize = 20;
 export const taskCommentLimit = taskSize + extra + 2 + 1;
 export const conversationCommentLimit = conversationSize + extra + 1;
 
-export function recentReplyWindow(rows: Comment[], conversation: boolean) {
+export function recentReplyWindow<T extends CommentWindowRow>(rows: T[], conversation: boolean): T[] {
   const size = conversation ? conversationSize : taskSize;
   let end = size;
   const edge = rows[size - 1];
