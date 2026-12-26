@@ -124,6 +124,7 @@ export function ProjectRepositorySearchList({
   available,
   selectedIds,
   state,
+  failedConnectionCount,
   onToggleRepo,
   onConnectGitHub,
   onRefresh,
@@ -134,6 +135,7 @@ export function ProjectRepositorySearchList({
   available: ProjectRepository[];
   selectedIds: Set<string>;
   state: RepoPickerState;
+  failedConnectionCount?: number;
   onToggleRepo: (repo: ProjectRepository) => void;
   onConnectGitHub: () => void;
   onRefresh: () => void;
@@ -242,6 +244,24 @@ export function ProjectRepositorySearchList({
           </Button>
         </div>
       </div>
+
+      {state === "ready" && (failedConnectionCount ?? 0) > 0 && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-destructive/5 px-3 py-2 text-xs text-destructive"
+        >
+          <span>Some GitHub connections could not load. Reconnect them in Apps or try again.</span>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={refreshing}
+            onClick={onRetry}
+          >
+            Try again
+          </Button>
+        </div>
+      )}
 
       <div
         ref={listScrollRef}

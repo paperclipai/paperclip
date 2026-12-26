@@ -177,10 +177,13 @@ export function ProjectContextSection({
         : [],
     [includeRepositories, project.workspaces],
   );
-  const savedDefaultId = includeRepositories
-    ? (project.workspaces ?? []).find((workspace) => workspace.isPrimary)?.metadata
-        ?.githubRepositoryId
+  const savedPrimaryWorkspace = includeRepositories
+    ? (project.workspaces ?? []).find((workspace) => workspace.isPrimary)
     : undefined;
+  const savedDefaultId = savedPrimaryWorkspace?.metadata?.githubRepositoryId;
+  const hasNonGithubPrimaryWorkspace = Boolean(
+    savedPrimaryWorkspace && typeof savedDefaultId !== "string",
+  );
 
   const [repoDraft, setRepoDraft] = useState<ProjectRepository[] | null>(null);
   const [defaultRepoDraft, setDefaultRepoDraft] = useState<string | null>(null);
@@ -207,7 +210,7 @@ export function ProjectContextSection({
     chosenDefaultId ??
     (typeof savedDefaultId === "string" && currentRepos.some((repo) => repo.id === savedDefaultId)
       ? savedDefaultId
-      : currentRepos.length > 1
+      : !hasNonGithubPrimaryWorkspace && currentRepos.length > 1
         ? currentRepos[0]?.id
         : undefined);
 
@@ -772,6 +775,7 @@ export function ProjectContextSection({
                 available={availableRepos}
                 selectedIds={selectedRepoIds}
                 state={repoState}
+                failedConnectionCount={repoView.data?.failedConnectionCount}
                 onToggleRepo={toggleRepository}
                 onConnectGitHub={() => {
                   setRepoPopoverOpen(false);
@@ -792,84 +796,99 @@ export function ProjectContextSection({
 
         {/* Unified Context items (repositories + legacy repos + files/folders + chats + artifacts) */}
         <div className="divide-y divide-border/70 border-t border-border/70">
-          {includeRepositories &&
-            currentRepos.map((repo) => {
-              const isDefault = effectiveDefaultRepoId === repo.id;
-              return (
-                <div key={repo.id} className="flex items-center gap-2.5 px-3.5 py-2.5">
-                  <GitBranch
-                    className="size-4 shrink-0 text-muted-foreground"
-                    aria-hidden="true"
-                  />
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span
-                      className="truncate text-sm font-medium text-foreground"
-                      title={repo.fullName}
-                    >
-                      {repo.fullName}
-                    </span>
-                    {repo.private && (
-                      <LockKeyhole
-                        className="size-3 shrink-0 text-muted-foreground"
-                        aria-label="Private repository"
-                      />
+          {includeRepositories && (currentRepos.length > 0 || legacyWorkspaces.length > 0) && (
+            <div
+              role="region"
+              aria-label="Repositories"
+              className="divide-y divide-border/70"
+            >
+              {currentRepos.map((repo) => {
+                const isDefault = effectiveDefaultRepoId === repo.id;
+                return (
+                  <div key={repo.id} className="flex items-center gap-2.5 px-3.5 py-2.5">
+                    <GitBranch
+                      className="size-4 shrink-0 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span
+                        className="truncate text-sm font-medium text-foreground"
+                        title={repo.fullName}
+                      >
+                        {repo.fullName}
+                      </span>
+                      {repo.private && (
+                        <LockKeyhole
+                          className="size-3 shrink-0 text-muted-foreground"
+                          aria-label="Private repository"
+                        />
+                      )}
+                    </div>
+
+                    {canEdit && (
+                      <>
+                        <Popover
+                          open={openRepoConfigId === repo.id}
+                          onOpenChange={(next) => setOpenRepoConfigId(next ? repo.id : null)}
+                        >
+                          <PopoverTrigger asChild>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon-xs"
+                              disabled={saveReposMutation.isPending}
+                              aria-label={`Configure ${repo.fullName}`}
+                              title="Configure repository"
+                            >
+                              <Settings2 className="size-3.5" />
+                            </Button>
+                          </PopoverTrigger>
+                          <PopoverContent align="end" className="w-72 p-3.5">
+                            <ProjectRepoConfigFields
+                              repo={repo}
+                              baseRef={currentRepoRefs[repo.id] ?? ""}
+                              isDefault={isDefault}
+                              canSetDefault={
+                                currentRepos.length > 1 || hasNonGithubPrimaryWorkspace
+                              }
+                              onChangeBaseRef={(branch) => {
+                                setRepoRefsDraft((prev) => ({
+                                  ...(prev ?? savedRepoRefs),
+                                  [repo.id]: branch,
+                                }));
+                                saveReposMutation.reset();
+                              }}
+                              onSetDefault={() => {
+                                setDefaultRepoDraft(repo.id);
+                                saveReposMutation.reset();
+                              }}
+                            />
+                          </PopoverContent>
+                        </Popover>
+
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          disabled={saveReposMutation.isPending}
+                          aria-label={`Remove ${repo.fullName}`}
+                          onClick={() => removeRepository(repo.id)}
+                        >
+                          <X className="size-3.5" />
+                        </Button>
+                      </>
                     )}
                   </div>
+                );
+              })}
 
-                  {canEdit && (
-                    <>
-                      <Popover
-                        open={openRepoConfigId === repo.id}
-                        onOpenChange={(next) => setOpenRepoConfigId(next ? repo.id : null)}
-                      >
-                        <PopoverTrigger asChild>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-xs"
-                            disabled={saveReposMutation.isPending}
-                            aria-label={`Configure ${repo.fullName}`}
-                            title="Configure repository"
-                          >
-                            <Settings2 className="size-3.5" />
-                          </Button>
-                        </PopoverTrigger>
-                        <PopoverContent align="end" className="w-72 p-3.5">
-                          <ProjectRepoConfigFields
-                            repo={repo}
-                            baseRef={currentRepoRefs[repo.id] ?? ""}
-                            isDefault={isDefault}
-                            canSetDefault={currentRepos.length > 1}
-                            onChangeBaseRef={(branch) => {
-                              setRepoRefsDraft((prev) => ({
-                                ...(prev ?? savedRepoRefs),
-                                [repo.id]: branch,
-                              }));
-                              saveReposMutation.reset();
-                            }}
-                            onSetDefault={() => {
-                              setDefaultRepoDraft(repo.id);
-                              saveReposMutation.reset();
-                            }}
-                          />
-                        </PopoverContent>
-                      </Popover>
-
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        disabled={saveReposMutation.isPending}
-                        aria-label={`Remove ${repo.fullName}`}
-                        onClick={() => removeRepository(repo.id)}
-                      >
-                        <X className="size-3.5" />
-                      </Button>
-                    </>
-                  )}
+              {legacyWorkspaces.map((workspace) => (
+                <div key={workspace.id} className="px-3.5 py-2.5">
+                  <LegacyProjectRepository workspace={workspace} projectRef={project.urlKey} />
                 </div>
-              );
-            })}
+              ))}
+            </div>
+          )}
 
           {includeRepositories && repoDirty && needsBackgroundAccess && (
             <div className="px-3.5 py-3">
@@ -898,13 +917,6 @@ export function ProjectContextSection({
               )}
             </div>
           )}
-
-          {includeRepositories &&
-            legacyWorkspaces.map((workspace) => (
-              <div key={workspace.id} className="px-3.5 py-2.5">
-                <LegacyProjectRepository workspace={workspace} projectRef={project.urlKey} />
-              </div>
-            ))}
 
           {contextLoading ? (
             <p role="status" className="px-3.5 py-3 text-xs text-muted-foreground">
@@ -1096,26 +1108,31 @@ export function ProjectContextSection({
                       >
                         {item.title}
                       </Link>
-                    ) : item.kind === "artifact" && item.href ? (
-                      /^https?:\/\//i.test(item.href) ? (
-                        <a
-                          href={item.href}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline"
-                          title={item.title}
-                        >
-                          {item.title}
-                        </a>
-                      ) : (
-                        <Link
-                          to={item.href}
-                          className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline"
-                          title={item.title}
-                        >
-                          {item.title}
-                        </Link>
-                      )
+                    ) : item.kind === "artifact" && (item.href?.trim() || item.issueId) ? (
+                      (() => {
+                        const artifactHref =
+                          item.href?.trim() ||
+                          `/issues/${encodeURIComponent(item.issueIdentifier ?? item.issueId!)}`;
+                        return /^https?:\/\//i.test(artifactHref) ? (
+                          <a
+                            href={artifactHref}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline"
+                            title={item.title}
+                          >
+                            {item.title}
+                          </a>
+                        ) : (
+                          <Link
+                            to={artifactHref}
+                            className="min-w-0 flex-1 truncate text-sm font-medium text-foreground hover:underline"
+                            title={item.title}
+                          >
+                            {item.title}
+                          </Link>
+                        );
+                      })()
                     ) : (
                       <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                         {item.title}
@@ -1181,6 +1198,30 @@ export function ProjectContextSection({
             </div>
           </div>
         )}
+
+        {includeRepositories &&
+          canEdit &&
+          !repoPopoverOpen &&
+          repoState === "ready" &&
+          (repoView.data?.failedConnectionCount ?? 0) > 0 && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-destructive/5 px-3.5 py-2 text-xs text-destructive"
+            >
+              <span>Some GitHub connections could not load. Reconnect them in Apps or try again.</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={repoView.isFetching}
+                onClick={() => {
+                  void repoView.retry();
+                }}
+              >
+                Try again
+              </Button>
+            </div>
+          )}
 
         {includeRepositories &&
           canEdit &&

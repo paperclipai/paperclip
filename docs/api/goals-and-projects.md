@@ -229,11 +229,11 @@ Authorization requirements:
   company access and read access to the project. Linked chat and artifact items
   are filtered per item using the caller's current issue read permissions, so
   restricted callers never observe items from unreadable issues.
-- Uploading draft files (`POST /api/companies/{companyId}/projects/context-uploads`)
+- Uploading draft files (`POST /api/companies/{companyId}/project-context/uploads`)
   and mutating project context (`POST /api/projects/{projectId}/context/files`,
   `POST /api/projects/{projectId}/context/links`,
   `DELETE /api/projects/{projectId}/context/{itemId}`,
-  `DELETE /api/projects/{projectId}/context/folders/{folderName}`) require
+  `DELETE /api/projects/{projectId}/context/folders?folder={folderName}`) require
   company access, project read access, and standard project mutation permission
   (non-standard trust agents receive `403`).
 - Draft uploaded assets are scoped to the uploader and can only be bound to a
@@ -243,7 +243,7 @@ Authorization requirements:
 ### Upload Draft Context File (Before Project Creation)
 
 ```text
-POST /api/companies/{companyId}/projects/context-uploads
+POST /api/companies/{companyId}/project-context/uploads
 Content-Type: multipart/form-data
 ```
 
@@ -314,14 +314,14 @@ Notes:
 
 ```text
 DELETE /api/projects/{projectId}/context/{itemId}
-DELETE /api/projects/{projectId}/context/folders/{folderName}
+DELETE /api/projects/{projectId}/context/folders?folder={folderName}
 ```
 
 - `DELETE .../context/{itemId}` removes a single file, chat, or artifact
   context entry (`404` if not found in the project).
-- `DELETE .../context/folders/{folderName}` deletes every uploaded file item in
-  the project whose `relativePath` starts with `{folderName}/` and returns
-  `{ folder, removed: true, deletedCount }`.
+- `DELETE .../context/folders?folder={folderName}` deletes every uploaded file
+  item in the project whose `relativePath` starts with `{folderName}/` and
+  returns `{ folder, removed: true, deletedCount }`.
 
 ### Picker Listing for Company Artifacts
 

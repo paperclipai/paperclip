@@ -1027,4 +1027,294 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       await harness.unmount();
     }
   });
+
+  it("leaves GitHub repositories unmarked when a legacy or local workspace is primary and exposes Repositories region", async () => {
+    const projectWithLegacyPrimary = {
+      ...projectFixture,
+      urlKey: "legacy-primary",
+      workspaces: [
+        {
+          id: "ws-legacy",
+          companyId: "company-1",
+          projectId: "proj-1",
+          name: "octocat/Hello-World",
+          repoUrl: "https://github.com/octocat/Hello-World",
+          isPrimary: true,
+          metadata: null,
+        },
+        {
+          id: "ws-gh-1",
+          companyId: "company-1",
+          projectId: "proj-1",
+          name: "paperclipai/paperclip",
+          repoUrl: "https://github.com/paperclipai/paperclip",
+          isPrimary: false,
+          metadata: { githubRepositoryId: "101", githubRepositoryPrivate: false },
+        },
+        {
+          id: "ws-gh-2",
+          companyId: "company-1",
+          projectId: "proj-1",
+          name: "paperclipai/docs",
+          repoUrl: "https://github.com/paperclipai/docs",
+          isPrimary: false,
+          metadata: { githubRepositoryId: "102", githubRepositoryPrivate: false },
+        },
+      ],
+    } as unknown as Project;
+
+    const harness = mountElement(
+      <ProjectContextSection project={projectWithLegacyPrimary} includeRepositories />,
+    );
+    try {
+      await harness.mount();
+
+      const repoRegion = document.querySelector('[role="region"][aria-label="Repositories"]');
+      expect(repoRegion).not.toBeNull();
+      expect(repoRegion?.textContent).toContain("octocat/Hello-World");
+      expect(repoRegion?.textContent).toContain("paperclipai/paperclip");
+
+      // Open config popover on the first GitHub repo: it must offer "Make default", not "Default"
+      const configFirstBtn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Configure paperclipai/paperclip"]',
+      )!;
+      await act(async () => configFirstBtn.click());
+      const makeDefaultBtn = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent === "Make default",
+      );
+      expect(makeDefaultBtn).toBeTruthy();
+
+      await act(async () => makeDefaultBtn!.click());
+      const saveBtn = [...document.querySelectorAll("button")].find(
+        (b) => b.textContent === "Save changes",
+      )!;
+      expect(saveBtn).toBeTruthy();
+      await act(async () => {
+        saveBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith(
+        "proj-1",
+        ["101", "102"],
+        undefined,
+        "101",
+        undefined,
+      );
+    } finally {
+      await harness.unmount();
+    }
+  });
+
+  it("shows a partial GitHub connection failure warning with retry when some connections fail", async () => {
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+      connectionCount: 2,
+      failedConnectionCount: 1,
+      repositories: [
+        {
+          id: "101",
+          fullName: "paperclipai/paperclip",
+          url: "https://github.com/paperclipai/paperclip",
+          private: false,
+          connections: ["GitHub"],
+        },
+      ],
+    });
+
+    const harness = mountElement(
+      <ProjectContextSection project={{ ...projectFixture, workspaces: [] } as Project} includeRepositories />,
+    );
+    try {
+      await harness.mount();
+      const alert = await vi.waitFor(() => {
+        const el = document.querySelector('[role="alert"]');
+        expect(el?.textContent).toContain("Some GitHub connections could not load");
+        return el!;
+      });
+      const retryBtn = [...alert.querySelectorAll("button")].find((b) => b.textContent === "Try again")!;
+      expect(retryBtn).toBeTruthy();
+      const callsBefore = vi.mocked(projectsApi.repositoryOptions).mock.calls.length;
+      await act(async () => {
+        retryBtn.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+      expect(vi.mocked(projectsApi.repositoryOptions).mock.calls.length).toBeGreaterThan(callsBefore);
+    } finally {
+      await harness.unmount();
+    }
+  });
+
+  it("renders navigable artifact links both for server-synthesized hrefs and missing-href fallback", async () => {
+    vi.mocked(projectsApi.listContextPage).mockResolvedValue({
+      items: [
+        {
+          id: "ctx-art-1",
+          companyId: "company-1",
+          projectId: "proj-1",
+          kind: "artifact",
+          title: "Runbook",
+          assetId: null,
+          relativePath: null,
+          contentType: null,
+          byteSize: null,
+          contentPath: null,
+          issueId: "issue-1",
+          issueIdentifier: "CTX-1",
+          issueScope: "board",
+          artifactSource: "document",
+          artifactSourceId: "doc-1",
+          mediaKind: "document",
+          href: "/issues/CTX-1#document-runbook",
+          metadata: { href: "/issues/CTX-1#document-runbook" },
+          createdByUserId: "user-1",
+          createdByAgentId: null,
+          createdAt: new Date("2026-12-26T10:00:00Z"),
+          updatedAt: new Date("2026-12-26T10:00:00Z"),
+        },
+        {
+          id: "ctx-art-2",
+          companyId: "company-1",
+          projectId: "proj-1",
+          kind: "artifact",
+          title: "Legacy Artifact Without Href",
+          assetId: null,
+          relativePath: null,
+          contentType: null,
+          byteSize: null,
+          contentPath: null,
+          issueId: "issue-2",
+          issueIdentifier: "CTX-2",
+          issueScope: "board",
+          artifactSource: "work_product",
+          artifactSourceId: "wp-2",
+          mediaKind: "link",
+          href: null,
+          metadata: null,
+          createdByUserId: "user-1",
+          createdByAgentId: null,
+          createdAt: new Date("2026-12-26T10:01:00Z"),
+          updatedAt: new Date("2026-12-26T10:01:00Z"),
+        },
+      ],
+      hasMore: false,
+      nextOffset: null,
+    });
+
+    const harness = mountElement(<ProjectContextSection project={projectFixture} />);
+    try {
+      await harness.mount();
+      const links = [...document.querySelectorAll<HTMLAnchorElement>("a")];
+      expect(links.find((a) => a.textContent === "Runbook")?.getAttribute("href")).toBe(
+        "/issues/CTX-1#document-runbook",
+      );
+      expect(
+        links.find((a) => a.textContent === "Legacy Artifact Without Href")?.getAttribute("href"),
+      ).toBe("/issues/CTX-2");
+    } finally {
+      await harness.unmount();
+    }
+  });
+
+  it("bounds repository suggestion and search work linearly for large company project and repository lists", async () => {
+    const projectCount = 80;
+    const repoCount = 120;
+    let workspaceScans = 0;
+
+    const largeCompanyProjects = Array.from({ length: projectCount }, (_, index) => {
+      const workspaces = [
+        {
+          id: `ws-${index}`,
+          companyId: "company-1",
+          projectId: `proj-${index}`,
+          name: `org/repo-${index}`,
+          repoUrl: `https://github.com/org/repo-${index}`,
+          isPrimary: true,
+          metadata: { githubRepositoryId: String(index + 1), githubRepositoryPrivate: false },
+        },
+      ];
+      return {
+        id: `proj-${index}`,
+        companyId: "company-1",
+        name: `Project ${index}`,
+        updatedAt: new Date(Date.UTC(2026, 11, 1) + index * 60_000).toISOString(),
+        get workspaces() {
+          workspaceScans += 1;
+          return workspaces;
+        },
+      } as unknown as Project;
+    });
+
+    const largeRepos = Array.from({ length: repoCount }, (_, index) => ({
+      id: String(index + 1),
+      fullName: `org/repo-${index}`,
+      url: `https://github.com/org/repo-${index}`,
+      private: index % 4 === 0,
+      connections: ["GitHub"],
+    }));
+
+    vi.mocked(projectsApi.list).mockResolvedValue(largeCompanyProjects);
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+      connectionCount: 1,
+      failedConnectionCount: 0,
+      repositories: largeRepos,
+    });
+
+    let matchWorkCount = 0;
+    const originalFuzzy = searchableSelect.fuzzyTextMatchesQuery;
+    const matchSpy = vi
+      .spyOn(searchableSelect, "fuzzyTextMatchesQuery")
+      .mockImplementation((text, query) => {
+        matchWorkCount += 1;
+        return originalFuzzy(text, query);
+      });
+
+    const harness = mountElement(
+      <ProjectContextSection project={{ ...projectFixture, workspaces: [] } as Project} includeRepositories />,
+    );
+    try {
+      await harness.mount();
+
+      // Suggestions render top 3 most-recent repos from company projects with a single memoized pass
+      await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("org/repo-79");
+        expect(document.body.textContent).toContain("org/repo-78");
+        expect(document.body.textContent).toContain("org/repo-77");
+      });
+      expect(workspaceScans).toBeLessThanOrEqual(projectCount * 2);
+      expect(matchWorkCount).toBe(0);
+
+      // Open "+" -> Add repository and type a search query
+      const addBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add project context"]')!;
+      await act(async () => {
+        addBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        addBtn.click();
+      });
+      const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+        el.textContent?.includes("Add repository"),
+      ) as HTMLElement;
+      await act(async () => {
+        addRepoItem.click();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+
+      const searchInput = await vi.waitFor(() => {
+        const el = document.querySelector<HTMLInputElement>('input[aria-label="Search all repositories"]');
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(
+          searchInput,
+          "repo-119",
+        );
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(matchWorkCount).toBe(repoCount);
+      expect(workspaceScans).toBeLessThanOrEqual(projectCount * 2);
+      expect(document.body.textContent).toContain("org/repo-119");
+    } finally {
+      matchSpy.mockRestore();
+      await harness.unmount();
+    }
+  });
 });

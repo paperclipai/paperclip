@@ -276,6 +276,34 @@ const support = await getEmbeddedPostgresTestSupport();
       `/issues/CTX-1#attachment-${issueAtt.id}`,
     );
 
+    // Omitting href on a document artifact also synthesizes a canonical navigable link
+    const [docNoHref] = await db
+      .insert(documents)
+      .values({
+        companyId,
+        title: "Runbook",
+        format: "markdown",
+        latestBody: "# Runbook",
+        latestRevisionNumber: 1,
+      })
+      .returning();
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: chatIssue.id,
+      documentId: docNoHref!.id,
+      key: "runbook",
+    });
+    const noHrefRes = await request(app)
+      .post(`/api/projects/${projectId}/context/links`)
+      .send({
+        artifacts: [{ source: "document", sourceId: docNoHref!.id, issueId: chatIssue.id }],
+      });
+    expect(noHrefRes.status).toBe(200);
+    const savedDocNoHref = (
+      noHrefRes.body as Array<{ artifactSource: string; artifactSourceId: string; href: string | null }>
+    ).find((item) => item.artifactSource === "document" && item.artifactSourceId === docNoHref!.id);
+    expect(savedDocNoHref?.href).toBe("/issues/CTX-1#document-runbook");
+
     // Once bound to an open project, company member bob can read the bound asset
     expect(
       await canActorReadAssetContent(db, { type: "board", userId: otherUserId, source: "session", companyIds: [companyId] }, draftAsset!),

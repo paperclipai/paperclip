@@ -127,7 +127,11 @@ function mapProjectContextRow(row: {
       typeof meta?.href === "string" && meta.href.trim().length > 0
         ? meta.href
         : item.kind === "artifact" && item.issueId
-          ? `/issues/${encodeURIComponent(row.issueIdentifier ?? item.issueId)}`
+          ? item.artifactSource === "attachment" && item.artifactSourceId
+            ? `/issues/${encodeURIComponent(row.issueIdentifier ?? item.issueId)}#attachment-${encodeURIComponent(item.artifactSourceId)}`
+            : item.artifactSource === "work_product" && item.artifactSourceId
+              ? `/issues/${encodeURIComponent(row.issueIdentifier ?? item.issueId)}#work-product-${encodeURIComponent(item.artifactSourceId)}`
+              : `/issues/${encodeURIComponent(row.issueIdentifier ?? item.issueId)}`
           : null,
     metadata: meta,
     createdByUserId: item.createdByUserId ?? null,

@@ -1040,6 +1040,7 @@ export function NewProjectForm({
                         available={availableRepos}
                         selectedIds={selectedRepoIds}
                         state={repoState}
+                        failedConnectionCount={repoView.data?.failedConnectionCount}
                         onToggleRepo={toggleRepository}
                         onConnectGitHub={() => {
                           setRepoPopoverOpen(false);
@@ -1328,6 +1329,30 @@ export function NewProjectForm({
                       </div>
                     </div>
                   )}
+
+                  {!repoPopoverOpen &&
+                    repoState === "ready" &&
+                    (repoView.data?.failedConnectionCount ?? 0) > 0 && (
+                      <div
+                        role="alert"
+                        className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-destructive/5 px-3.5 py-2 text-xs text-destructive"
+                      >
+                        <span>
+                          Some GitHub connections could not load. Reconnect them in Apps or try again.
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          disabled={repoView.isFetching}
+                          onClick={() => {
+                            void repoView.retry();
+                          }}
+                        >
+                          Try again
+                        </Button>
+                      </div>
+                    )}
 
                   {repoState === "disconnected" && repos.length === 0 && (
                     <div className="flex items-center justify-between gap-3 border-t border-border/70 px-3.5 py-2.5">
