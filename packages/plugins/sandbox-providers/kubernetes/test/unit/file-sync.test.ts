@@ -287,6 +287,35 @@ describe("kubernetes onEnvironmentSyncIn (native single-exec transfer)", () => {
     }
   });
 
+  it("re-extracts over a tree that holds a read-only directory", async () => {
+    const remoteDir = await makeTmp("k8s-sandbox-");
+    const host = await makeTmp("k8s-host-");
+    const src = path.join(host, "tree");
+    await fs.mkdir(path.join(src, "references"), { recursive: true });
+    await fs.writeFile(path.join(src, "references/a.md"), "x");
+    await fs.chmod(path.join(src, "references"), 0o555);
+    const target = path.join(remoteDir, "out");
+
+    const { exec } = makeRealExec();
+    const syncIn = () =>
+      performSyncIn({
+        exec,
+        remoteDir,
+        timeoutMs: 30_000,
+        operations: [{ operationId: "op", files: [{ sourcePath: src, targetPath: target, kind: "directory" }] }],
+      });
+    try {
+      await syncIn();
+      await syncIn();
+
+      expect(await fs.readFile(path.join(target, "references/a.md"), "utf-8")).toBe("x");
+      expect((await fs.stat(path.join(target, "references"))).mode & 0o777).toBe(0o555);
+    } finally {
+      await fs.chmod(path.join(src, "references"), 0o755);
+      await fs.chmod(path.join(target, "references"), 0o755).catch(() => {});
+    }
+  });
+
   it("preserves a symlink as a link when followSymlinks is falsy", async () => {
     const remoteDir = await makeTmp("k8s-sandbox-");
     const host = await makeTmp("k8s-host-");
