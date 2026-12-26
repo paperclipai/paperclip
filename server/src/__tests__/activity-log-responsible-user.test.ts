@@ -466,21 +466,28 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
   // agent run sent a burst of parallel runner API mutations. Each mutation's
   // runner authorization locks the run row and then the actor agent row
   // FOR UPDATE, so every retry of the route's activity insert met a new
-  // competitor in the same order and lost all of its attempts.
+  // competitor in the same order and lost all of its attempts. The batch case
+  // checks that an owned multi-row write collects every row's parents.
   it.each([
-    { label: "issue activity in its own transaction", entity: "issue" as const },
-    { label: "agent activity as one autocommit insert", entity: "agent" as const },
-  ])("keeps self-owned $label from losing every retry to repeated run-then-agent lockers", async ({ entity }) => {
+    { label: "issue activity in its own transaction", shape: "issue" as const },
+    { label: "agent.updated activity as one autocommit insert", shape: "agent.updated" as const },
+    { label: "agent.hire_created activity as one autocommit insert", shape: "agent.hire_created" as const },
+    { label: "batch whose rows have different agent and run parents", shape: "batch" as const },
+  ])("keeps self-owned $label from losing every retry to repeated run-then-agent lockers", async ({ shape }) => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
-    const targetAgentId = randomUUID();
+    const targetAgentId = randomUUID(), targetRunId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Burst", issuePrefix: `R${companyId.slice(0, 6)}` });
     await db.insert(agents).values([
       { id: agentId, companyId, name: "Hirer", adapterType: "process", status: "running", permissions: {} },
       { id: targetAgentId, companyId, name: "Report", adapterType: "process", status: "idle", permissions: {} },
     ]);
     await db.insert(issues).values({ id: issueId, companyId, title: "Hiring", status: "in_progress" });
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
-      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} });
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, status: "running",
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} },
+      { id: targetRunId, companyId, agentId: targetAgentId, status: "running",
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: {} },
+    ]);
 
     let writeSettled = false;
     let firstRunLocked!: () => void;
@@ -507,23 +514,38 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     })();
     await runLock;
 
-    const entityId = entity === "issue" ? issueId : targetAgentId;
+    const entityId = shape === "issue" ? issueId : targetAgentId;
+    const agentUpdated = activityInput({ companyId, actorId: agentId, agentId, runId, action: "agent.updated",
+      entityType: "agent", entityId, details: { changedTopLevelKeys: ["reportsTo"] } });
+    const hireCreated = activityInput({ companyId, actorId: agentId, agentId, runId, action: "agent.hire_created",
+      entityType: "agent", entityId, details: { name: "Report", requiresApproval: false, approvalId: null } });
+    const inputs = shape === "issue"
+      ? [activityInput({ companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId,
+        details: { commentId: "comment-1" } })]
+      : shape === "agent.updated"
+        ? [agentUpdated]
+        : shape === "agent.hire_created"
+          ? [hireCreated]
+          : [hireCreated, { ...agentUpdated, actorId: targetAgentId, agentId: targetAgentId, runId: targetRunId }];
     const publications: ActivityPublication[] = [];
-    const write = logActivity(db, activityInput(entity === "issue"
-      ? { companyId, actorId: agentId, agentId, runId, action: "issue.comment_added", entityId,
-        details: { commentId: "comment-1" } }
-      : { companyId, actorId: agentId, agentId, runId, action: "agent.updated", entityType: "agent", entityId,
-        details: { changedTopLevelKeys: ["reportsTo"] } }), publications);
+    const write = inputs.length === 1
+      ? logActivity(db, inputs[0]!, publications).then(saved => (saved ? [saved] : []))
+      : logActivitiesBatch(db, inputs, publications);
     const settled = write.then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
     const [competition] = await Promise.allSettled([competitors, settled]);
 
     expect(competition.status).toBe("fulfilled");
     expect(await settled).toBeNull();
     const saved = await write;
-    const rows = await db.select({ id: activityLog.id, runId: activityLog.runId })
+    const rows = await db.select({ id: activityLog.id, action: activityLog.action, runId: activityLog.runId })
       .from(activityLog).where(eq(activityLog.entityId, entityId));
-    expect(rows).toEqual([{ id: saved!.id, runId }]);
-    expect(publications).toHaveLength(1);
+    const byRun = (a: { runId: string | null }, b: { runId: string | null }) => (a.runId ?? "").localeCompare(b.runId ?? "");
+    expect(rows.map(({ action, runId }) => ({ action, runId })).sort(byRun))
+      .toEqual(inputs.map(({ action, runId }) => ({ action, runId })).sort(byRun));
+    expect(rows.map(row => row.id).sort()).toEqual(saved.map(row => row!.id).sort());
+    // Publications are added once per row, and only after the write commits.
+    expect(publications.map(publication => publication.payload.action).sort())
+      .toEqual(inputs.map(input => input.action).sort());
   }, 60_000);
 
   it("persists multi-row batches via logActivitiesBatch with redaction, attribution, and mcpEvents notifications", async () => {
