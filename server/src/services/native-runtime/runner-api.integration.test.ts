@@ -1809,14 +1809,14 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.agent",
         entityType: "agent", entityId: f.agentId, agentId: f.agentId });
       referenced();
-      await Promise.race([titleSettled, (async () => {
-        for (;;) {
-          const [blocked] = await server.db.execute<{ blocked: boolean }>(sql`select exists (select 1 from pg_stat_activity
-            where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0) as blocked`);
-          if (blocked?.blocked) return;
-          await new Promise(resolve => setTimeout(resolve, 20));
-        }
-      })()]);
+      let settled = false;
+      void titleSettled.then(() => { settled = true; });
+      while (!settled) {
+        const [blocked] = await server.db.execute<{ blocked: boolean }>(sql`select exists (select 1 from pg_stat_activity
+          where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0) as blocked`);
+        if (blocked?.blocked) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
       await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.run",
         entityType: "heartbeat_run", entityId: f.runId, agentId: f.agentId, runId: f.runId });
     });
