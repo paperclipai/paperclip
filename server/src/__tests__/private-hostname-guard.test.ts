@@ -5,8 +5,16 @@ import { privateHostnameGuard } from "../middleware/private-hostname-guard.js";
 
 const unknownHostname = "blocked-host.invalid";
 
-function createApp(opts: { enabled: boolean; allowedHostnames?: string[]; bindHost?: string }) {
+function createApp(opts: {
+  enabled: boolean;
+  allowedHostnames?: string[];
+  bindHost?: string;
+  trustProxy?: boolean | number | string | string[];
+}) {
   const app = express();
+  if (opts.trustProxy !== undefined) {
+    app.set("trust proxy", opts.trustProxy);
+  }
   app.use(
     privateHostnameGuard({
       enabled: opts.enabled,
@@ -136,5 +144,60 @@ describe("privateHostnameGuard", () => {
     expect(res.body?.error).not.toContain("evil");
     expect(res.body?.error).not.toContain("$(");
     expect(res.body?.error).not.toContain("marker");
+  });
+
+  it("ignores X-Forwarded-Host from untrusted direct clients", async () => {
+    const app = createApp({ enabled: true, allowedHostnames: ["allowed-host.internal"] });
+    const spoofLoopback = await request(app)
+      .get("/api/health")
+      .set("Host", `${unknownHostname}:3100`)
+      .set("X-Forwarded-Host", "localhost:3100");
+    expect(spoofLoopback.status).toBe(403);
+
+    const spoofAllowed = await request(app)
+      .get("/api/health")
+      .set("Host", `${unknownHostname}:3100`)
+      .set("X-Forwarded-Host", "allowed-host.internal");
+    expect(spoofAllowed.status).toBe(403);
+
+    // Trusting a non-matching proxy CIDR must still ignore X-Forwarded-Host from loopback
+    const wrongProxyApp = createApp({
+      enabled: true,
+      allowedHostnames: ["allowed-host.internal"],
+      trustProxy: ["10.0.0.1"],
+    });
+    const spoofWrongProxy = await request(wrongProxyApp)
+      .get("/api/health")
+      .set("Host", `${unknownHostname}:3100`)
+      .set("X-Forwarded-Host", "localhost:3100");
+    expect(spoofWrongProxy.status).toBe(403);
+  });
+
+  it("honors X-Forwarded-Host only when the immediate peer matches Express trust proxy", async () => {
+    const app = createApp({
+      enabled: true,
+      allowedHostnames: ["allowed-host.internal"],
+      trustProxy: "loopback",
+    });
+
+    const allowedViaProxy = await request(app)
+      .get("/api/health")
+      .set("Host", `${unknownHostname}:3100`)
+      .set("X-Forwarded-Host", "allowed-host.internal:443");
+    expect(allowedViaProxy.status).toBe(200);
+
+    const blockedViaProxy = await request(app)
+      .get("/api/health")
+      .set("Host", "localhost:3100")
+      .set("X-Forwarded-Host", `${unknownHostname}:443`);
+    expect(blockedViaProxy.status).toBe(403);
+  });
+
+  it("rejects Host headers containing URL userinfo smuggling", async () => {
+    const app = createApp({ enabled: true });
+    const res = await request(app)
+      .get("/api/health")
+      .set("Host", "evil.example@localhost:3100");
+    expect(res.status).toBe(403);
   });
 });
