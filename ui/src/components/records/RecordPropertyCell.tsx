@@ -729,7 +729,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
       ? rawValue
       : column.config?.includeTime
         ? formatDateTime(parsed)
-        : formatDate(parsed);
+        : formatDate(rawValue);
     displayNode = <span className="text-xs text-foreground">{formatted}</span>;
   } else if (column.kind === "user" || column.kind === "agent") {
     const labelMap = column.kind === "user" ? userLabels : agentLabels;
