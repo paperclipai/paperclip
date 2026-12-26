@@ -3775,6 +3775,43 @@ describe("TaskChatThread runtime transcript selection", () => {
       requestKind: "permission_approval", resolution: { action: "decline" } });
   });
 
+  it.each([["live", "unknown"], ["live", "final"], ["settled", "progress"], ["settled", "unknown"], ["settled", "final"]] as const)(
+    "keeps a %s %s message whole above the message that joined while it was written", (phase, channel) => {
+      const runId = `story-${phase}-${channel}`;
+      const live = phase === "live";
+      const story = { itemId: "story" };
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        ...(live
+          ? [{ ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit ", channel), ...story, delta: true },
+            { ...assistantEntry("2026-08-25T18:00:03.000Z", "the lamp.", channel), ...story, delta: true }]
+          : [{ ...assistantEntry("2026-08-25T18:00:03.000Z", "The keeper lit the lamp.", channel), ...story, startedTs: "2026-08-25T18:00:01.000Z" }]),
+        ...(live ? [] : [{ ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "final"), itemId: "reply" }]),
+      ]);
+      const comment = { companyId: "company-1", issueId: "issue-1", authorAgentId: null, authorUserId: null, presentation: null, metadata: null };
+      renderThread({
+        comments: [
+          { ...comment, id: "joined", authorType: "user", authorUserId: "user-1", body: "Name her Marisol.", runId: null,
+            consumedByRunId: runId, steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z"),
+            createdAt: new Date("2026-08-25T18:00:02.000Z"), updatedAt: new Date("2026-08-25T18:00:02.000Z") },
+          ...(live ? [] : [{ ...comment, id: "saved-reply", authorType: "agent" as const, authorAgentId: "agent-1", body: "Marisol it is.", runId,
+            createdAt: new Date("2026-08-25T18:00:05.000Z"), updatedAt: new Date("2026-08-25T18:00:05.000Z") }]),
+        ],
+        onAdd: async () => {},
+        ...(live
+          ? { issueStatus: "in_progress", activeRun: { id: runId, runtimeMode: "native", status: "running", invocationSource: "issue",
+            triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z", finishedAt: null, createdAt: "2026-08-25T18:00:00.000Z",
+            agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" } }
+          : { linkedRuns: [{ runId, runtimeMode: "native", status: "succeeded", agentId: "agent-1", agentName: "Runner",
+            adapterType: "paperclip_runner", createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:05.000Z", resultJson: { presentationDecision: {
+              schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "saved-reply" } } }] }),
+      });
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
+      if (!live) expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
+    });
+
   it("labels the live tail as a continuation after the steering bubble", () => {
     nativeTranscriptState.transcriptByRun.set("native-live-steered", [
       assistantEntry("2026-08-25T18:00:01.000Z", "Work before steering.", "progress"),

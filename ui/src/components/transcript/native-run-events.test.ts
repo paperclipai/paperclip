@@ -479,6 +479,17 @@ describe("nativeRunEventsToTranscript", () => {
     expect(transcript.filter(entry => entry.kind === "thinking").map(entry => "text" in entry ? entry.text : "").join("")).toBe("Thinking-");
   });
 
+  it("keeps the time a saved message started", () => {
+    const events = [
+      event(1, "item.delta", { itemId: "message-1", kind: "agentMessage", text: "Once " }),
+      event(5, "item.completed", { itemId: "message-1", kind: "agentMessage", channel: "progress", text: "Once upon." }),
+    ];
+    const live = nativeRunEventsToTranscript(events.slice(0, 1));
+    const saved = nativeRunEventsToTranscript(events);
+    expect(saved).toEqual([expect.objectContaining({ kind: "assistant", text: "Once upon.", startedTs: live[0]!.ts })]);
+    expect(saved[0]!.ts).not.toBe(live[0]!.ts);
+  });
+
   it("projects provider-neutral messages, tools, usage, and the final reply", () => {
     const transcript = nativeRunEventsToTranscript([
       event(6, "run.result.proposed", runResult("Done safely.")),

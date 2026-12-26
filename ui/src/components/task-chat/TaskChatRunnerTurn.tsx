@@ -342,15 +342,15 @@ export function TaskChatRunnerTurn({
   // always replaces a structured summary fallback, even when it is shorter;
   // within either class, displayed answer text remains monotonic.
   const finalRef = useRef<{
-    runId?: string | null;
+    turnId?: string;
     item?: TaskChatMessageItem;
     providerText?: boolean;
-  }>({ runId });
-  if (finalRef.current.runId !== runId) finalRef.current = { runId };
+  }>({ turnId });
+  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
   // A provider final can arrive before the accepted yielded result. Clear any
   // replay latch once the control plane establishes that this turn is waiting
   // for continuation; only an authored (non-wait) final is re-latched below.
-  if (yielded || awaitingContinuation) finalRef.current = { runId };
+  if (yielded || awaitingContinuation) finalRef.current = { turnId };
   if (
     observedFinal &&
     (!finalRef.current.item ||

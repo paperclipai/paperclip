@@ -370,6 +370,13 @@ describe("steeredTimelineMs", () => {
     expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
   });
 
+  it("keeps a message whole where the agent began to write it", () => {
+    const text = (second: number, itemId: string) => ({ kind: "assistant", ts: at(second), text: `${itemId}${second}`, delta: true, channel: "unknown", itemId }) as TranscriptEntry;
+    expect(split([text(2, "story"), text(6, "story"), text(7, "reply")], true)).toEqual([["assistant", "assistant"], ["assistant"]]);
+    const saved = { kind: "assistant", ts: at(6), startedTs: at(2), text: "story", channel: "progress", itemId: "story" } as TranscriptEntry;
+    expect(split([saved, text(7, "reply")], false)).toEqual([["assistant"], ["assistant"]]);
+  });
+
   it("leaves a finished or cut off tool where it ran", () => {
     expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
     expect(split([call], false)).toEqual([["tool_call"], []]);

@@ -58,16 +58,28 @@ export interface TranscriptTimeSegment {
   entries: TranscriptEntry[];
 }
 
+export function unclassifiedTextAsProgress(items: readonly TaskChatItem[]): TaskChatItem[] {
+  return items.map((item) => item.kind === "message" && (item.channel == null || item.channel === "unknown")
+    ? { ...item, channel: "progress" }
+    : item);
+}
+
 export function steeredTimelineMs(entries: readonly TranscriptEntry[], running: boolean): (entry: TranscriptEntry) => number {
   const entryMs = (entry: TranscriptEntry) => {
     const parsed = Date.parse(entry.ts);
     return Number.isFinite(parsed) ? parsed : 0;
   };
   const finishedMs = new Map<string, number>();
+  const messageMs = new Map<string, number>();
   for (const entry of entries) {
+    if (entry.kind === "assistant" && entry.itemId && !messageMs.has(entry.itemId)) {
+      const startedMs = entry.startedTs ? Date.parse(entry.startedTs) : NaN;
+      messageMs.set(entry.itemId, Number.isFinite(startedMs) ? startedMs : entryMs(entry));
+    }
     if (entry.kind === "tool_result" && !entry.delta) finishedMs.set(entry.toolUseId, entryMs(entry));
   }
   return (entry) => {
+    if (entry.kind === "assistant" && entry.itemId) return messageMs.get(entry.itemId) ?? entryMs(entry);
     if ((entry.kind !== "tool_call" && entry.kind !== "tool_result" && entry.kind !== "diff") || !entry.toolUseId) return entryMs(entry);
     return finishedMs.get(entry.toolUseId) ?? (running ? Number.MAX_SAFE_INTEGER : entryMs(entry));
   };

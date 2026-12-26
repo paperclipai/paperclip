@@ -96,6 +96,7 @@ import {
   settledRunChildren,
   splitTranscriptAtAnchors,
   steeredTimelineMs,
+  unclassifiedTextAsProgress,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
   reconcileSegmentRuntimeRequests,
@@ -2425,7 +2426,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const runtimeRequests = runtimeRequestSegmentContext(entries, {
         runId: source.id, agentName: meta?.agentName, running: false,
       });
-      const projectedSegments = segments.map((segment) => {
+      const projectedSegments = segments.map((segment, segmentIndex) => {
         const parsedTranscript = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems(segment.entries, {
           runId: source.id,
           agentName: meta?.agentName,
@@ -2443,7 +2444,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // still explains that run's answer, so take it before the filter.
           mcpStartupFailures: partitionRunHealthItems(parsed).failures,
           timelineItems: sourceIsPaperclipRunner
-            ? paperclipRunnerTimelineItems(visibleActivity)
+            ? paperclipRunnerTimelineItems(sourceHasPresentationComment && segmentIndex < segments.length - 1
+              ? unclassifiedTextAsProgress(visibleActivity) : visibleActivity)
             : visibleActivity,
         };
       });
@@ -2500,7 +2502,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             ? paperclipRunnerFinalResponse(parsed, yieldedOptions)
             : undefined;
         }
-        if (sourceHasPresentationComment) return undefined;
+        if (sourceHasPresentationComment) {
+          if (lastSegment) return undefined;
+          const earlier = paperclipRunnerFinalResponse(parsed, { runId: source.id, agentName: meta?.agentName, allowFallback: false });
+          return earlier && !sourcePresentationText?.includes(earlier.text.trim()) ? earlier : undefined;
+        }
         // A steering anchor may split acceptance from its terminal. Keep the
         // whole-run proof and render its answer exactly once.
         if (sourceAcceptedResponseWake) {
@@ -2636,11 +2642,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               : parsedTranscript;
           const runHealth = partitionRunHealthItems(
             isNativePaperclipRunnerRun(liveRun)
-              ? paperclipRunnerTimelineItems(parsed)
+              ? paperclipRunnerTimelineItems(unclassifiedTextAsProgress(parsed))
               : parsed,
           );
           const children = settledRunChildren(runHealth.rest);
-          if (children.length === 0 && runHealth.failures.length === 0) continue;
+          const finalResponse = isNativePaperclipRunnerRun(liveRun)
+            ? paperclipRunnerFinalResponse(parsed, { runId: liveRun.id, agentName: liveRun.agentName, allowFallback: false })
+            : undefined;
+          if (children.length === 0 && runHealth.failures.length === 0 && !finalResponse) continue;
           const turnId = `${liveRun.id}:turn:${segmentIndex}`;
           const segmentDurationMs =
             Number.isFinite(segment.startMs) && Number.isFinite(segment.endMs)
@@ -2680,6 +2689,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 isNativePaperclipRunnerRun(liveRun) && segmentIndex > 0,
               items: children,
               ...(runHealth.failures.length > 0 ? { mcpStartupFailures: runHealth.failures } : {}),
+              finalResponse,
               summary: buildTurnSummary(segment.entries, {
                 durationMs: segmentDurationMs,
               }),
