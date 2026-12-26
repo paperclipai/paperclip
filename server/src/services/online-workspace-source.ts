@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY } from "./git-workspace-paths.js";
 import { explainOnlineOrdinarySource, inspectImportedWorkspaceSourcePaths, physicalPath, requiresOnlineOrdinarySource, type WorkspaceSourceScope } from "./remote-workspace-migration-tree.js";
 import { workspaceSourceIdentities } from "./workspace-source-lock.js";
 import { WORKSPACE_SOURCE_KEY_LIMIT } from "./workspace-source-key-limit.js";
@@ -209,7 +210,7 @@ export async function explainOnlineWorkspaceSource(db: ReadDb, workspace: Worksp
   if (issueIds.length + projectIds.size > WORKSPACE_SOURCE_KEY_LIMIT) return unproven("source_keys_exceeded");
   const instance = await physicalPath(resolvePaperclipInstanceRoot());
   const gitSourceRoots = [...[...projectIds].map(id => path.join(instance, "projects", workspace.companyId, id)),
-    ...issueIds.flatMap(id => ["isolated-workspaces", "isolated-workspace-attempts", "isolated-repository-sources"].map(kind =>
+    ...issueIds.flatMap(id => ["isolated-workspaces", "isolated-workspace-attempts", COMPACT_SEED_DIRECTORY, "isolated-repository-sources"].map(kind =>
       path.join(instance, kind, workspace.companyId, id, ...(kind === "isolated-repository-sources" ? ["checkout"] : []))))].sort();
   const owned = (target: string) => gitSourceRoots.some(root => target === root || target.startsWith(root + path.sep));
   let after: string | undefined;

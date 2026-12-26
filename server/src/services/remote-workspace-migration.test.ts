@@ -36,7 +36,8 @@ import { captureGitWorkspaceContents, readManagedCheckoutContents } from "./git-
 import { isolatedRemoteSourcePath } from "./isolated-remote-workspace-source.js";
 import { verifiedGitCacheSource } from "./git-workspace-restoration.js";
 import { withIndependentWorkspaceSourceLocks, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
-import { inspectOnlineWorkspaceSource } from "./online-workspace-source.js";
+import { inspectOnlineWorkspaceSource, requiresOnlineWorkspaceSource } from "./online-workspace-source.js";
+import { COMPACT_SEED_DIRECTORY, compactSeedKey } from "./git-workspace-paths.js";
 import { tryLockNativeWorkspaceFinalization } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { readMigratedLegacyWorkspaceSource } from "./legacy-workspace-recovery-migration.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
@@ -45,7 +46,7 @@ import { WORKSPACE_FILES_UNAVAILABLE_MESSAGE } from "./workspace-files-unavailab
 
 const execute = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await execute("git", ["-C", cwd, ...args], { env: { ...process.env,
-  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_AUTHOR_NAME: "Migration", GIT_COMMITTER_NAME: "Migration",
+  GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : os.devNull, GIT_AUTHOR_NAME: "Migration", GIT_COMMITTER_NAME: "Migration",
   GIT_AUTHOR_EMAIL: "migration@example.test", GIT_COMMITTER_EMAIL: "migration@example.test" } })).stdout.trim();
 
 const url = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -1872,6 +1873,38 @@ describe.skipIf(!support.supported)("remote workspace migration", () => {
     await fs.writeFile(path.join(nested, "tracked.txt"), "unstaged\n");
     return { f, nested, head };
   }
+  it.each([false, true])("locks a compact seed workspace during migration (nested Git=%s)", async nested => {
+    const f = nested ? (await nestedGitWrapperFixture()).f : await seed();
+    vi.stubEnv("PAPERCLIP_HOME", await fs.realpath(root));
+    const attempt = path.join(resolvePaperclipInstanceRoot(), COMPACT_SEED_DIRECTORY, f.companyId, f.issueId, compactSeedKey(randomUUID())!);
+    const cwd = path.join(attempt, "workspace");
+    await fs.mkdir(attempt, { recursive: true });
+    await fs.rename(f.cwd, cwd);
+    await db.update(executionWorkspaces).set({ cwd, providerRef: cwd }).where(eq(executionWorkspaces.id, f.workspaceId));
+    const row = await workspace(f.workspaceId);
+    expect(await requiresOnlineWorkspaceSource(row)).toBe(true);
+    expect(await inspectOnlineWorkspaceSource(db, row)).toMatchObject({
+      kind: nested ? "git" : "ordinary", root: cwd, issueIds: [f.issueId], workspaceIds: [f.workspaceId],
+    });
+    const parent = { ...row, cwd: attempt, providerRef: attempt };
+    expect(await requiresOnlineWorkspaceSource(parent)).toBe(true);
+    expect(await inspectOnlineWorkspaceSource(db, parent)).toBeNull();
+    const wrongIssue = { ...row, sourceIssueId: randomUUID() };
+    expect(await requiresOnlineWorkspaceSource(wrongIssue)).toBe(true);
+    expect(await inspectOnlineWorkspaceSource(db, wrongIssue)).toBeNull();
+    let acquire!: () => void, release!: () => void;
+    const acquired = new Promise<void>(resolve => { acquire = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holder = withWorkspaceSourceLocks(db, { companyId: f.companyId, issueIds: [f.issueId] }, async () => { acquire(); await released; });
+    await acquired;
+    try {
+      await expect(migrateRemoteWorkspace({ db, storage, companyId: f.companyId, workspaceId: f.workspaceId, apply: true }))
+        .rejects.toThrow("workspace_source_busy");
+    } finally { release(); await holder; }
+    expect(await db.select().from(workspaceOperations)).toHaveLength(0);
+    expect(await db.select().from(executionWorkspaceSnapshots)).toHaveLength(0);
+  });
+
   it.each(["fresh", "resume", "nested-runtime", "host-repository"])("imports a nested Git wrapper and retains its pending journal on resume (%s)", async mode => {
     const relative = mode === "nested-runtime" ? ".review/.paperclip-runtime/repository" : ".review/repository";
     const { f, head } = await nestedGitWrapperFixture(relative);

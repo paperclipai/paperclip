@@ -7,6 +7,7 @@ import { setAgentCompanyLookup } from "@paperclipai/adapter-utils/server-git";
 import { isNetworkAddress } from "@paperclipai/adapter-utils/repository-settings";
 import { forbidden, unprocessable } from "../errors.js";
 import { resolveDefaultAgentWorkspaceDir, resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY, isCompactSeedKey } from "./git-workspace-paths.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 
 export const MANAGED_SANDBOX_HOST_FOLDER_MESSAGE =
@@ -177,6 +178,14 @@ export async function canonicalRelativeWithin(candidate: string, root: string): 
   return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative) ? relative : null;
 }
 
+async function compactSeedTask(folder: string, companyId: string): Promise<string | null> {
+  const relative = await canonicalRelativeWithin(folder, resolvePaperclipInstanceRoot());
+  if (!relative) return null;
+  const [kind, company, issue, key, workspace] = relative.split(path.sep);
+  return kind === COMPACT_SEED_DIRECTORY && company === companyId && issue && key
+    && isCompactSeedKey(key) && workspace === "workspace" ? issue : null;
+}
+
 export async function permittedHostFolder(
   folder: string | null,
   owner: { companyId: string; agentId?: string | null },
@@ -186,7 +195,7 @@ export async function permittedHostFolder(
   for (const kind of MANAGED_COMPANY_FOLDERS) {
     if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, owner.companyId))) return folder;
   }
-  return null;
+  return await compactSeedTask(folder, owner.companyId) ? folder : null;
 }
 
 export async function isHostedTaskFolder(
@@ -197,7 +206,7 @@ export async function isHostedTaskFolder(
   for (const kind of ["isolated-workspaces", "isolated-workspace-attempts"]) {
     if (await canonicalRelativeWithin(folder, path.join(resolvePaperclipInstanceRoot(), kind, task.companyId, task.issueId)) !== null) return true;
   }
-  return false;
+  return (await compactSeedTask(folder, task.companyId)) === task.issueId;
 }
 
 export async function permittedWorkingFolderConfig(
