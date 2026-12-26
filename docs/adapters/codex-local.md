@@ -14,6 +14,15 @@ The `codex_local` adapter runs OpenAI's Codex CLI locally. It supports session p
   `auth.json`, not directly from the process environment — for a self-managed
   external `CODEX_HOME`, write `auth.json` there directly instead)
 
+## OpenAI subscription sign-in on Windows
+
+On native Windows, Paperclip starts `codex.exe login --device-auth` directly.
+Paperclip first looks for its bundled Codex package. If that package is
+missing, it checks the server's PATH for a native `codex.exe` or a global
+npm installation of `@openai/codex`. This login flow does not require Python or WSL.
+Select **OpenAI Subscription**, open the OpenAI sign-in page, and enter
+the one-time code shown in Paperclip.
+
 ## Configuration Fields
 
 For models with a verified minimum CLI version, the environment test checks
