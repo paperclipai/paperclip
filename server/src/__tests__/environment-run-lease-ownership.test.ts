@@ -9,6 +9,7 @@ import {
   createDb,
   environmentLeases,
   environments,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
@@ -25,13 +26,22 @@ import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../services/environment-lease-
 import { nextEnvironmentCleanupAt } from "../services/environment-cleanup-state.js";
 import { settleEnvironmentRunLease } from "../services/environment-run-lease-settlement.js";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.js";
-import { environmentService } from "../services/environments.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { environmentService, toEnvironmentLease } from "../services/environments.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
 import {
   createOwnershipReportState,
   runOwnershipReconciliationPass,
   settleOwnableKind,
 } from "../services/recovery/ownership-invariant-report.js";
+
+const sshHost = vi.hoisted(() => ({
+  stopVerified: vi.fn<typeof import("@paperclipai/adapter-utils/ssh").stopAndVerifySshRun>(async () => true),
+}));
+vi.mock("@paperclipai/adapter-utils/ssh", async importOriginal => ({
+  ...(await importOriginal<typeof import("@paperclipai/adapter-utils/ssh")>()),
+  stopAndVerifySshRun: sshHost.stopVerified,
+}));
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -195,6 +205,93 @@ suite("environment_run_lease_active on the shared ownership path", () => {
     await db.delete(heartbeatRuns);
     await db.delete(completionContracts);
     await db.delete(issues).where(eq(issues.id, issueId));
+  });
+
+  const sshConfig = { host: "dev.example", port: 22, username: "dev", remoteWorkspacePath: "/home/dev/work" };
+
+  async function sshEnvironment() {
+    const id = randomUUID();
+    await db.insert(environments).values({ id, name: "Dev host", driver: "ssh", status: "active", config: sshConfig });
+    return id;
+  }
+
+  async function sshLease(environmentId: string, runId: string) {
+    const id = randomUUID();
+    await db.insert(environmentLeases).values({ id, companyId, heartbeatRunId: runId, status: "active",
+      leasePolicy: "ephemeral", environmentId, provider: "ssh",
+      providerLeaseId: "ssh://dev@dev.example:22/home/dev/work",
+      metadata: { driver: "ssh", host: sshConfig.host, port: sshConfig.port, username: sshConfig.username,
+        [ENVIRONMENT_LEASE_CONTROLLER_KEY]: await deadHolder() } });
+    return id;
+  }
+
+  async function dropSshEnvironment(environmentId: string) {
+    await db.delete(heartbeatRunEvents);
+    await db.delete(environmentLeases);
+    await db.delete(environments).where(eq(environments.id, environmentId));
+  }
+
+  it("releases a stopped SSH run's lease while other runs use the same remote folder", async () => {
+    const environmentId = await sshEnvironment();
+    try {
+      const stopped = await run("running");
+      const stillRunning = await run("running");
+      const stoppedLease = await sshLease(environmentId, stopped);
+      const stillRunningLease = await sshLease(environmentId, stillRunning);
+      const heartbeat = heartbeatService(db);
+
+      await heartbeat.cancelRun(stopped, "Stopped by a board operator");
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+      expect((await row(stoppedLease)).status).toBe("pending_cleanup");
+      expect((await row(stillRunningLease)).status).toBe("active");
+
+      const expectReleasedBySweep = async (id: string, runId: string) => {
+        sshHost.stopVerified.mockClear();
+        await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+        const released = await row(id);
+        expect(released).toMatchObject({ status: "expired", cleanupStatus: "success" });
+        expect(released.releasedAt).not.toBeNull();
+        expect(released.metadata?.remoteExecutionTermination).toMatchObject({ state: "stopped" });
+        expect(sshHost.stopVerified.mock.calls.map(([, stoppedRunId]) => stoppedRunId)).toEqual([runId]);
+      };
+
+      await expectReleasedBySweep(stoppedLease, stopped);
+      expect((await row(stillRunningLease)).status).toBe("active");
+
+      await heartbeat.cancelRun(stillRunning, "Stopped by a board operator");
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+      expect((await row(stillRunningLease)).status).toBe("pending_cleanup");
+      await expectReleasedBySweep(stillRunningLease, stillRunning);
+    } finally {
+      await dropSshEnvironment(environmentId);
+    }
+  });
+
+  it("keeps a dead SSH run's lease in pending_cleanup while the host does not confirm the stop", async () => {
+    const environmentId = await sshEnvironment();
+    try {
+      const runId = await run("running");
+      const leaseId = await sshLease(environmentId, runId);
+      const heartbeat = heartbeatService(db);
+      await heartbeat.cancelRun(runId, "Stopped by a board operator");
+      await runOwnershipReconciliationPass(db, { state: createOwnershipReportState() });
+      const pending = await row(leaseId);
+      expect(pending.status).toBe("pending_cleanup");
+      sshHost.stopVerified.mockResolvedValue(false);
+      const runtime = environmentRuntimeService(db);
+      await expect(runtime.retryPendingSandboxTeardown({ environment: null, lease: toEnvironmentLease(pending) }))
+        .rejects.toThrow("SSH lease cleanup needs the lease's environment to reach the host.");
+      const environment = await environmentService(db).getById(environmentId);
+      await expect(runtime.retryPendingSandboxTeardown({ environment, lease: toEnvironmentLease(pending) }))
+        .rejects.toThrow("The SSH host did not confirm that the run's processes stopped.");
+      await heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
+      const kept = await row(leaseId);
+      expect(kept.status).toBe("pending_cleanup");
+      expect(kept.cleanupStatus).not.toBe("success");
+    } finally {
+      sshHost.stopVerified.mockResolvedValue(true);
+      await dropSshEnvironment(environmentId);
+    }
   });
 
   it("keeps a lease while its run is active, whatever its holder", async () => {
