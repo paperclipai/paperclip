@@ -358,4 +358,46 @@ describe("AgentConversationSidebar row kebab menu", () => {
       expect.any(AbortSignal),
     );
   });
+
+  it("exposes the pin action and orders pinned agents first in topNavSwitcher", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const onPinClick = vi.fn();
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Second Helper", title: "Designer", urlKey: "second-helper" }),
+      ],
+      activeId: "agent-1",
+      pinnedAgentIds: ["agent-2"],
+      pinError: "Couldn't save pin preference.",
+      renderAgentAction: (agent) => (
+        <button type="button" aria-label={`Pin ${agent.name}`} onClick={() => onPinClick(agent.id)}>
+          Pin
+        </button>
+      ),
+    });
+
+    const pinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Antigravity"]');
+    expect(pinButton).not.toBeNull();
+    act(() => {
+      pinButton!.click();
+    });
+    expect(onPinClick).toHaveBeenCalledWith("agent-1");
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe("Couldn't save pin preference.");
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options[0]?.textContent).toContain("Second Helper");
+    expect(options[1]?.textContent).toContain("Antigravity");
+  });
 });
