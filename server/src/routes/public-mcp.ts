@@ -6,7 +6,7 @@ import { mcpDiscoveryDocuments } from "../services/public-mcp/discovery.js";
 import express, { Router, type ErrorRequestHandler, type RequestHandler } from "express";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { type PublicMcpEvents } from "../services/public-mcp/events.js";
 import type { PublicMcpToolExtension } from "../services/public-mcp/dot-runner.js";
@@ -185,24 +185,31 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
         return { isError: true, content: [{ type: "text", text: message }] };
       }
     };
-    const modern = req.headers["mcp-protocol-version"] === "2026-07-28"
-      || req.body?.params?._meta?.["io.modelcontextprotocol/protocolVersion"] === "2026-07-28"
-      || req.body?.method === "server/discover" || String(req.body?.method).startsWith("events/");
+    const protocolHeader = req.headers["mcp-protocol-version"];
+    const protocolMeta = req.body?.params?._meta?.["io.modelcontextprotocol/protocolVersion"];
+    const eventsMethod = String(req.body?.method).startsWith("events/");
+    const initializedEvents = eventsMethod && protocolMeta === undefined
+      && (protocolHeader === undefined || SUPPORTED_PROTOCOL_VERSIONS.includes(String(protocolHeader)));
+    const modern = protocolHeader === "2026-07-28" || protocolMeta === "2026-07-28"
+      || req.body?.method === "server/discover" || eventsMethod;
     if (modern) {
+      if (initializedEvents && req.body.params === undefined) req.body.params = {};
       const envelope = z.object({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number().int()]), method: z.string(), params: z.record(z.string(), z.unknown()) }).safeParse(req.body);
-      const fail = (code: number, message: string, data?: unknown) => res.status(code === -32601 ? 404 : code === -32603 ? 500 : 400)
+      const fail = (code: number, message: string, data?: unknown) => res.status(initializedEvents ? 200 : code === -32601 ? 404 : code === -32603 ? 500 : 400)
         .json({ jsonrpc: "2.0", id: envelope.success ? envelope.data.id : null, error: { code, message, ...(data ? { data } : {}) } });
       if (!envelope.success) { fail(-32600, "Invalid MCP request."); return; }
       const { method, params } = envelope.data;
       const meta = params._meta as Record<string, unknown> | undefined;
-      if (!meta || typeof meta["io.modelcontextprotocol/protocolVersion"] !== "string"
-        || !meta["io.modelcontextprotocol/clientCapabilities"] || typeof meta["io.modelcontextprotocol/clientCapabilities"] !== "object"
-        || Array.isArray(meta["io.modelcontextprotocol/clientCapabilities"])) { fail(-32602, "Required per-request MCP metadata is missing."); return; }
-      const decodeHeader = (value: unknown) => typeof value === "string" && /^=\?base64\?.*\?=$/.test(value)
-        ? Buffer.from(value.slice(9, -2), "base64").toString("utf8") : value;
-      if (req.headers["mcp-protocol-version"] !== meta["io.modelcontextprotocol/protocolVersion"] || req.headers["mcp-method"] !== method
-        || (method === "tools/call" && decodeHeader(req.headers["mcp-name"]) !== params.name)) { fail(-32020, "MCP headers must match the request body."); return; }
-      if (meta["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28") { fail(-32022, "Unsupported protocol version.", { supportedVersions: ["2026-07-28"] }); return; }
+      if (!initializedEvents) {
+        if (!meta || typeof meta["io.modelcontextprotocol/protocolVersion"] !== "string"
+          || !meta["io.modelcontextprotocol/clientCapabilities"] || typeof meta["io.modelcontextprotocol/clientCapabilities"] !== "object"
+          || Array.isArray(meta["io.modelcontextprotocol/clientCapabilities"])) { fail(-32602, "Required per-request MCP metadata is missing."); return; }
+        const decodeHeader = (value: unknown) => typeof value === "string" && /^=\?base64\?.*\?=$/.test(value)
+          ? Buffer.from(value.slice(9, -2), "base64").toString("utf8") : value;
+        if (req.headers["mcp-protocol-version"] !== meta["io.modelcontextprotocol/protocolVersion"] || req.headers["mcp-method"] !== method
+          || (method === "tools/call" && decodeHeader(req.headers["mcp-name"]) !== params.name)) { fail(-32020, "MCP headers must match the request body."); return; }
+        if (meta["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28") { fail(-32022, "Unsupported protocol version.", { supportedVersions: ["2026-07-28"] }); return; }
+      }
       if (!req.is("application/json")) { fail(-32600, "Use application/json."); return; }
       try {
         let result: Record<string, unknown>;
@@ -218,7 +225,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
             if (!events) { fail(-32601, "Events are unavailable."); return; }
             // The broker supplies its original access proof only for hosted subscriptions.
             // It is validated against the selected verified issuer before being retained encrypted.
-            const rawAuthority=meta["ai.paperclip/cloudAuthority"],authority = cloudEventAuthoritySchema.safeParse(rawAuthority);
+            const rawAuthority=meta?.["ai.paperclip/cloudAuthority"],authority = cloudEventAuthoritySchema.safeParse(rawAuthority);
             if(rawAuthority!==undefined&&!authority.success)throw new McpEventError(-32602,"Invalid hosted subscription authority.");
             result = await events.subscribe(principal!, params, authority.success ? authority.data : undefined); break;
           }
@@ -227,6 +234,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
             result = await events.unsubscribe(principal!, params); break;
           default: fail(-32601, "Method not found."); return;
         }
+        if (initializedEvents) { res.json({ jsonrpc: "2.0", id: envelope.data.id, result }); return; }
         res.json({ jsonrpc: "2.0", id: envelope.data.id, result: { ...result, resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": { name: "paperclip", version: "0.1.0" } } } });
       } catch (error) {
         if (error instanceof McpEventError) fail(error.code, error.message, error.reason ? { reason: error.reason } : undefined);
@@ -235,7 +243,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
       }
       return;
     }
-    const server = new Server({ name: "paperclip", version: "0.1.0" }, { capabilities: { tools: {} } });
+    const server = new Server({ name: "paperclip", version: "0.1.0" }, { capabilities: { tools: {}, ...(events ? { events: {} } : {}) } });
     server.setRequestHandler(ListToolsRequestSchema, listTools);
     server.setRequestHandler(CallToolRequestSchema, callTool);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

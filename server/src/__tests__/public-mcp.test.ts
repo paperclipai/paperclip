@@ -1644,6 +1644,29 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     expect((await rpc("events/unsubscribe", { ...f.input, delivery: { mode: "webhook", url: f.input.delivery.url } })).body.result.resultType).toBe("complete");
   });
 
+  it.each(["2025-11-25", "2025-03-26"])("accepts events from a client that negotiated %s through initialize", async (version) => {
+    const f = await eventFixture();
+    const app = express(); app.use(express.json());
+    app.use(publicMcpIngressRoutes(oauth, createPublicMcpExecutor(db, oauth, f.dispatch), f.service));
+    const rpc = (method: string, params?: Record<string, unknown>, headers: Record<string, string> = {}) => request(app).post("/mcp/paperclip")
+      .set({ Authorization: `Bearer ${f.tokens.access_token}`, Accept: "application/json, text/event-stream", "MCP-Protocol-Version": version, ...headers })
+      .send({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) });
+    const initialized = await rpc("initialize", { protocolVersion: version, capabilities: {}, clientInfo: { name: "test", version: "1" } });
+    expect(initialized.body.result).toMatchObject({ protocolVersion: version, capabilities: { tools: {}, events: {} } });
+    expect((await rpc("events/list")).body.result.events.map((e: { name: string }) => e.name)).toEqual(publicMcpEventDefinitions.map(e => e.name));
+    const subscribed = await rpc("events/subscribe", f.input);
+    expect(subscribed.status).toBe(200); expect(subscribed.body.result.id).toMatch(/^sub_/);
+    expect(f.received.map(r => r.body.type)).toEqual(["verification"]);
+    const unsubscribed = await rpc("events/unsubscribe", { ...f.input, delivery: { mode: "webhook", url: f.input.delivery.url } });
+    expect(unsubscribed.status).toBe(200); expect(unsubscribed.body.error).toBeUndefined();
+    const invalid = await rpc("events/list", { cursor: "unknown" });
+    expect(invalid.status).toBe(200); expect(invalid.body.error.code).toBe(-32602);
+    expect((await rpc("events/subscribe", f.input, { Authorization: "Bearer invalid" })).status).toBe(401);
+    expect((await rpc("events/list", undefined, { "MCP-Protocol-Version": "2099-01-01" })).status).toBe(400);
+    const mixed = await rpc("events/list", { _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } });
+    expect(mixed.body.error.code).toBe(-32020);
+  });
+
   it("persists verified subscriptions, deduplicates refresh and delivers signed filtered events after restart", async () => {
     const f = await eventFixture();
     const first = await f.service.subscribe(f.principal, f.input);

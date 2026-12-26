@@ -373,7 +373,9 @@ legacy MCP. It advertises `events` through `server/discover` and implements
 `events/list`, `events/subscribe`, and `events/unsubscribe`. MCP 2.0 requests
 include matching `MCP-Protocol-Version`/`Mcp-Method` headers, per-request version
 and client-capability metadata, and `Mcp-Name` for tool calls. Existing
-initialize-based direct clients receive the same expanded tool catalog. The central
+initialize-based direct clients receive the same expanded tool catalog. They
+also receive `events` in the `initialize` capabilities and can call the three
+events methods without the MCP 2.0 headers or metadata. The central
 directory broker keeps its original ten-tool connection.
 
 | Event | Required filters | Payload |
