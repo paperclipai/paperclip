@@ -132,6 +132,13 @@ export function isNativeRunnerOwnershipHeld(run: {
   );
 }
 
+export const NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE =
+  "native_execution_owner_stopped_for_cancellation";
+
+export function nativeStoppedOwnerHoldRelease() {
+  return { errorCode: NATIVE_OWNERSHIP_RELEASED_FOR_CANCELLATION_ERROR_CODE } as const;
+}
+
 /** Null-safe database counterpart, evaluated atomically by claims and writes. */
 export function nativeRunnerOwnershipNotHeldCondition() {
   return sql`not coalesce(
