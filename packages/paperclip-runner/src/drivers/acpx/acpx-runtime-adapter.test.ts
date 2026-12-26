@@ -849,6 +849,44 @@ describe("Codex ACPX runtime adapter", () => {
     await port.close({ reason: "test finished" });
   });
 
+  it("steers a running Claude turn without preempting it and accepts only an injected message", async () => {
+    const pending = pendingExtensionTurn("turn-1");
+    const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async (_input: unknown): Promise<unknown> => ({ outcome: "injected" })) });
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "claude" };
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(),
+      createRuntime: (value) => { created = value; return runtime as never; },
+    });
+    const turn = port.startTurn({ text: "Initial", requestId: "turn-1" });
+    // The stock wrapper advertises steering too, but its steer aborts the generation.
+    initializeOverWire(created, { agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } }, _meta: { steering: { supported: true } } });
+    expect(port.steeringCapability!()).toBeNull();
+    await expect(port.steerActiveTurn!("Update", "turn-1")).rejects.toThrow("supported active turn");
+    initializeOverWire(created, { agentCapabilities: { _meta: { paperclipClaude: { version: 1, steering: true } } } });
+    expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: false });
+    await port.steerActiveTurn!("Update", "turn-1");
+    expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual([{
+      handle: HANDLE, method: "_session/steering", sessionMode: "persistent",
+      params: { sessionId: "backend-1", prompt: [{ type: "text", text: "Update" }],
+        _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } },
+    }]);
+    // Claude Code would run this as its own command and drop the session.
+    await port.steerActiveTurn!("/clear", "turn-1");
+    expect(runtime.requestExtension).toHaveBeenLastCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }] }) }));
+    await expect(port.queueFollowUp!("Later", "turn-1")).rejects.toThrow("supported active turn");
+    for (const outcome of ["promptRequired", "startedNewTurn", "failed"]) {
+      runtime.requestExtension.mockResolvedValueOnce({ outcome });
+      await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toThrow("not acknowledged");
+    }
+    expect(runtime.startTurn).toHaveBeenCalledTimes(1);
+    pending.settle(); await turn.result;
+    await port.close({ reason: "test finished" });
+  });
+
   it("keeps the agent's goal capability with its saved capabilities and restores it without reconnecting", async () => {
     const goal = { version: 1, controlMethod: "_session/goal", actions: ["set", "pause", "resume", "clear"] };
     const saved: AcpSessionRecord[] = [];

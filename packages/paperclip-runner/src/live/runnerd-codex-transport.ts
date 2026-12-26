@@ -124,6 +124,7 @@ import {
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -4594,7 +4595,7 @@ export function unwrapToolResponse(response: Record<string, unknown>, preserveEn
   };
 }
 
-/** Only a live, admitted Pi ACP session can enable native turn controls. */
+/** Only a live session of an agent admitted for a control can enable it. */
 export function parseAcpxTurnControlCapabilities(
   value: unknown,
   agent: unknown,
@@ -4609,7 +4610,8 @@ export function parseAcpxTurnControlCapabilities(
     || typeof controls.steering !== "boolean" || typeof controls.queuedFollowUp !== "boolean") {
     throw new Error("ACPX turn control capabilities are malformed");
   }
-  if (agent !== "pi" && (controls.steering || controls.queuedFollowUp)) {
+  if ((controls.steering && !GENERATED_ACPX_STEERING_AGENTS.includes(String(agent)))
+    || (controls.queuedFollowUp && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(String(agent)))) {
     throw new Error("ACPX profile cannot advertise these turn controls");
   }
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };

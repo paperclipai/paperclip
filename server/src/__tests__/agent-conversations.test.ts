@@ -859,7 +859,7 @@ import {
       if (!scenario.ordinary) expect(after.conversationSessionGeneration).toBe(scenario.generation);
     });
 
-    it.each(["answered", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
+    it.each(["answered", "steered-answer", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
       const chat = await create();
       const svc = issueService(db);
       const first = await svc.addComment(chat.id, "Which color?", { userId: "local-board" });
@@ -874,8 +874,12 @@ import {
           await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, failed.id));
         }
       }
+      const opener = scenario === "steered-answer"
+        ? await svc.addComment(chat.id, "Think about Europe.", { userId: "local-board" }) : null;
       const newer = await svc.addComment(chat.id, "What is the capital of France?", { userId: "local-board" });
-      const replyRun = await runFor(chat.id, newer.id, { conversationSessionGeneration: 0 });
+      const replyRun = await runFor(chat.id, (opener ?? newer).id, { conversationSessionGeneration: 0 });
+      if (opener) await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+        [newer.id]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, replyRun.id));
       if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
       await db.update(heartbeatRuns).set({ status: scenario === "failed" ? "failed" : "succeeded",
         ...(scenario === "stale-session" ? { contextSnapshot: { ...replyRun.contextSnapshot, conversationSessionGeneration: 99 } } : {}) }).where(eq(heartbeatRuns.id, replyRun.id));
@@ -884,7 +888,7 @@ import {
       const prepared = await prepareConversationTurn(db, answerRun);
       const preparedContext: Record<string, unknown> = prepared.context;
       expect(preparedContext.wakeCommentId).toBe(first.id);
-      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "new-message"].includes(scenario) ? newer.id : first.id);
+      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "new-message"].includes(scenario) ? newer.id : first.id);
       // A retry reuses the frozen boundary, even if another message has arrived.
       if (scenario === "new-message") await svc.addComment(chat.id, "New instructions while you answer", { userId: "local-board" });
       const retry = await prepareConversationTurn(db, { ...answerRun, contextSnapshot: prepared.context });
@@ -893,11 +897,11 @@ import {
       await svc.addComment(chat.id, "You chose Blue.", { agentId, runId: answerRun.id });
       expect(await settleConversationTurn(db, { ...answerRun, status: "succeeded", contextSnapshot: prepared.context })).toBe(true);
       const [settled] = await db.select().from(issues).where(eq(issues.id, chat.id));
-      expect(settled.conversationState).toBe(scenario === "answered" ? "waiting" : "active");
+      expect(settled.conversationState).toBe(["answered", "steered-answer"].includes(scenario) ? "waiting" : "active");
       expect(retryContext.conversationReplayThroughCommentId).toBe(preparedContext.conversationReplayThroughCommentId);
       const replay = await conversationReplay(db, companyId, chat.id, first.id,
         preparedContext.conversationReplayThroughCommentId as string);
-      if (["answered", "new-message"].includes(scenario)) {
+      if (["answered", "steered-answer", "new-message"].includes(scenario)) {
         expect(replay).toContain("What is the capital of France?");
         expect(replay).toContain("Paris.");
       } else {

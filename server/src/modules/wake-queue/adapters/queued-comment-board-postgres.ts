@@ -2,6 +2,7 @@ import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { assertQueuedCommentInteractionDelivery, recheckQueuedCommentInteractionDelivery } from "../../../services/agent-interaction-delivery.js";
+import { isConversationReset } from "../../../services/agent-conversations.js";
 import {
   deliverSteeredMessage,
   getSteerableSessionDisposition,
@@ -217,14 +218,13 @@ export async function readBoardQueuedComments(input: {
       : queueState?.state === "deferred"
         ? activeRun?.runtimeMode != null
         : false;
-  // Skip the agents lookup when there is no live queue, the thread is a
-  // conversation (steering is always unsupported), or the run already carries
-  // a persisted runtimeMode that determines the protocol without an agent read.
+  // Skip the agents lookup when there is no live queue, or the run already
+  // carries a persisted runtimeMode that determines the protocol without an
+  // agent read.
   const assignedAgent =
     input.issue.assigneeAgentId &&
     queueState !== null &&
     comments.length > 0 &&
-    !input.issue.conversationAgentId &&
     !hasPersistedRuntimeMode
       ? await input.executor
           .select({ adapterType: agents.adapterType })
@@ -246,8 +246,11 @@ export async function readBoardQueuedComments(input: {
     queuedCommentCount: comments.length,
   });
   const steeringDisposition: IssueQueuedCommentQueue["steeringDisposition"] =
-    input.issue.conversationAgentId ? "unsupported" : steering.kind !== "probe"
+    steering.kind !== "probe"
       ? steering.kind
+      // A reset ends this session, so it always waits for the turn boundary.
+      : input.issue.conversationAgentId && comments.some((comment) => isConversationReset(comment.body))
+      ? "unsupported"
       : input.steeringDisposition
         ?? (await getSteerableSessionDisposition(input.executor as Db, {
           executor: input.executor,
@@ -286,6 +289,30 @@ export async function readBoardQueuedComments(input: {
     if (firstTurnCommentIds.length > 0) queue.firstTurnCommentIds = firstTurnCommentIds;
   }
   return queue;
+}
+
+/**
+ * A chat keeps one wake per message, in order. Only the oldest waiting message
+ * may join the running turn, so a message sent after `/new` never reaches the
+ * session that `/new` ends, and a later message never passes an earlier one.
+ */
+async function assertConversationSteeringAllowed(
+  tx: IssueQueueTx,
+  issue: IssueRow,
+  wake: IssueQueueWake,
+  run: IssueQueueRun,
+) {
+  const next = await findQueuedCommentWake(tx, issue);
+  if (next?.wake.id !== wake.id) {
+    throw new QueuedCommentMutationError("queued_comment_stale_queue", "An earlier message in this chat is still waiting");
+  }
+  if (parseObject(run.contextSnapshot).conversationSessionGeneration !== issue.conversationSessionGeneration) {
+    throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets an earlier chat session");
+  }
+  const comments = await queueCommentsForWake(tx, issue.id, wake, null);
+  if (comments.some((comment) => isConversationReset(comment.body))) {
+    throw new QueuedCommentMutationError("steering_unsupported", "A new session starts after the current turn");
+  }
 }
 
 type BoardQueueTarget = Pick<SteerQueuedCommentInput, "actor" | "issue" | "queueId"> & {
@@ -453,9 +480,12 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             const { queue } = await readLockedBoardQueue({ ...input, tx, issue }, wake, run);
             return queue;
           },
-          assertDeliveryAllowed: () => assertQueuedCommentInteractionDelivery(tx, {
-            companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
-          }),
+          async assertDeliveryAllowed() {
+            if (issue.conversationAgentId) await assertConversationSteeringAllowed(tx, issue, wake!, run!);
+            await assertQueuedCommentInteractionDelivery(tx, {
+              companyId, issueId: issue.id, agentId: run!.agentId, commentId, lock: true,
+            });
+          },
           deliver: (message, identity) => deliverSteeredMessage(db, {
             executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
           }),
@@ -482,6 +512,12 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
               nextWake = updated ?? wake;
             }
             await tx.update(heartbeatRuns).set({
+              // This chat turn now also answers the steered message. Settlement
+              // reads the boundary, and a retry in a fresh session replays through it.
+              ...(issue.conversationAgentId && !queuedInteractionId(wake.payload) ? { contextSnapshot: {
+                ...parseObject(acknowledgedRun.contextSnapshot),
+                conversationReplyBoundaryCommentId: commentId, conversationReplayThroughCommentId: commentId,
+              } } : {}),
               resultJson: {
                 ...result,
                 queuedSteeringAcknowledgements: {

@@ -6372,24 +6372,17 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     expect(occurrenceCount(queuedComment.body)).toBe(1);
   });
 
-  it("automatically delivers an in-conversation follow-up when steering becomes available", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2099-01-01T00:00:00Z"));
-    try {
-      const onSteerQueuedComment = vi.fn(async () => {});
-      const props = { conversationMode: true, comments: [queuedComment], onAdd: async () => {}, onSteerQueuedComment,
-        onEditQueuedComment: async () => {}, queuedCommentQueue: queue };
-      render(<TaskChatThread {...props} queuedCommentQueue={{ ...queue, steeringDisposition: "temporarily_unavailable" }} />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-      expect(onSteerQueuedComment).not.toHaveBeenCalled();
-      render(<TaskChatThread {...props} />);
-      expect(container.querySelector('[data-testid="task-chat-human-bubble"]')?.textContent).toBe(queuedComment.body);
-      expect(occurrenceCount(queuedComment.body)).toBe(1);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-      expect(onSteerQueuedComment).toHaveBeenCalledExactlyOnceWith(queuedComment.id, queue.revision);
-    } finally {
-      vi.useRealTimers();
-    }
+  it("reports the queued message open in the editor, so it is not delivered unsaved", async () => {
+    const onQueuedCommentEditingChange = vi.fn();
+    const props = { comments: [queuedComment], onAdd: async () => {}, onEditQueuedComment: async () => {},
+      onQueuedCommentEditingChange, queuedCommentQueue: queue };
+    render(<TaskChatThread {...props} />);
+    expect(onQueuedCommentEditingChange).toHaveBeenLastCalledWith(null);
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Queued message actions"]')!;
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes("Edit message"))!;
+    await act(async () => { edit.click(); });
+    expect(onQueuedCommentEditingChange).toHaveBeenLastCalledWith(queuedComment.id);
   });
 
   it("hides queued actions while paused and restores the queue after resume", () => {
@@ -6476,9 +6469,8 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     let rejectDelivery!: (error: Error) => void;
     const delivery = new Promise<void>((_, reject) => { rejectDelivery = reject; });
     const actionQueue = { ...queue, protocol: action === "interrupt" ? "legacy" as const : queue.protocol };
-    // Exercises the explicit Steer button, so automatic steering is off here.
     const props = { comments: [queuedComment], onAdd: async () => {}, queuedCommentQueue: actionQueue,
-      onSteerQueuedComment: () => delivery, onInterruptQueued: () => delivery, queuedMessageAutoSteerDelayMs: null };
+      onSteerQueuedComment: () => delivery, onInterruptQueued: () => delivery };
     render(<TaskChatThread {...props} />);
     await act(async () => {
       container.querySelector<HTMLButtonElement>(`[data-testid="task-chat-queued-${action}-queued-prp-1"]`)!.click();

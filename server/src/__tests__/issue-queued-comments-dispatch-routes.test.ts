@@ -29,6 +29,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { settleConversationTurn } from "../services/agent-conversations.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -581,6 +582,92 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
       targetRunId: seeded.runId,
       turnId: "turn-1",
       duplicate: false,
+    });
+  });
+
+  describe("agent chats", () => {
+    /** A chat keeps one wake per message; the run answers an earlier one. */
+    async function seedChat(bodies: [string, string] = ["First queued message", "Second queued message"]) {
+      const seeded = await seedQueue();
+      const { companyId, agentId, issueId, runId, wakeId, commentIds } = seeded;
+      await seedDispatchIdentity(seeded);
+      const openingId = randomUUID();
+      const secondWakeId = randomUUID();
+      await db.insert(issueComments).values({ id: openingId, companyId, issueId, authorType: "user",
+        authorUserId: "queue-owner", body: "Start the work", createdAt: new Date("2026-08-22T15:00:00.000Z") });
+      for (const [index, body] of bodies.entries()) {
+        await db.update(issueComments).set({ body }).where(eq(issueComments.id, commentIds[index]!));
+      }
+      const wakePayload = (commentId: string) => ({ issueId, commentId,
+        _paperclipWakeContext: { commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+      await db.update(agentWakeupRequests).set({ payload: wakePayload(commentIds[0]!),
+        requestedAt: new Date("2026-08-22T15:01:00.000Z") }).where(eq(agentWakeupRequests.id, wakeId));
+      await db.insert(agentWakeupRequests).values({ id: secondWakeId, companyId, agentId, source: "issue_comment",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "queue-owner",
+        requestedAt: new Date("2026-08-22T15:02:00.000Z"), payload: wakePayload(commentIds[1]!) });
+      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: "queue-owner",
+        conversationState: "active", originKind: "agent_conversation", originId: `agent:${agentId}:user:queue-owner`,
+      }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, commentId: openingId, wakeCommentId: openingId,
+        conversationSessionGeneration: 0, conversationReplyBoundaryCommentId: openingId,
+        conversationReplayThroughCommentId: openingId } }).where(eq(heartbeatRuns.id, runId));
+      const client = app(companyId);
+      const read = async () => (await request(client).get(`/api/issues/${issueId}/queued-comments`).expect(200)).body;
+      const steer = (index: 0 | 1, queueId: string, revision: string, actor = client) => request(actor)
+        .post(`/api/issues/${issueId}/queued-comments/${commentIds[index]}/steer`)
+        .send({ queueId, targetRunId: runId, revision });
+      const run = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+      const finish = async () => {
+        await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+          createdByRunId: runId, body: "Both done." });
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+        expect(await settleConversationTurn(db, await run())).toBe(true);
+        return (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      };
+      return { ...seeded, openingId, secondWakeId, read, steer, run, finish };
+    }
+
+    it("steers each message into the running turn, which then answers all of them", async () => {
+      const chat = await seedChat();
+      steerNativeSessionMock.mockResolvedValueOnce({ turnId: "turn-1" }).mockResolvedValueOnce({ turnId: "turn-1" });
+      const first = await chat.read();
+      expect(first).toMatchObject({ queueId: chat.wakeId, protocol: "paperclip_runner_v1",
+        entries: [{ comment: { id: chat.commentIds[0] } }] });
+      await chat.steer(0, first.queueId, first.revision).expect(200);
+      // A retry in a fresh session must replay the steered message too.
+      expect((await chat.run()).contextSnapshot).toMatchObject({ wakeCommentId: chat.openingId,
+        conversationReplyBoundaryCommentId: chat.commentIds[0], conversationReplayThroughCommentId: chat.commentIds[0] });
+      const second = await chat.read();
+      expect(second).toMatchObject({ queueId: chat.secondWakeId, entries: [{ comment: { id: chat.commentIds[1] } }] });
+      await chat.steer(1, second.queueId, second.revision).expect(200);
+      expect((await chat.read()).entries).toEqual([]);
+      expect(await chat.finish()).toMatchObject({ status: "in_review", conversationState: "waiting" });
+    });
+
+    it("still owes a turn to a message that was not steered", async () => {
+      const chat = await seedChat();
+      steerNativeSessionMock.mockResolvedValueOnce({ turnId: "turn-1" });
+      const first = await chat.read();
+      await chat.steer(0, first.queueId, first.revision).expect(200);
+      expect(await chat.finish()).toMatchObject({ status: "in_progress", conversationState: "active" });
+    });
+
+    it.each(["reset", "after reset", "older session", "another user"] as const)("does not steer: %s", async (scenario) => {
+      const chat = await seedChat(scenario === "reset" || scenario === "after reset" ? ["/new", "A fresh idea"] : undefined);
+      const calls = steerNativeSessionMock.mock.calls.length;
+      const queue = await chat.read();
+      if (scenario === "older session") {
+        await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, chat.issueId));
+      }
+      const index = scenario === "after reset" ? 1 : 0;
+      const response = await chat.steer(index, index ? chat.secondWakeId : queue.queueId, queue.revision,
+        scenario === "another user" ? app(chat.companyId, "other-operator") : undefined);
+      expect([403, 404, 409], JSON.stringify(response.body)).toContain(response.status);
+      if (scenario === "reset") expect(queue.steeringDisposition).toBe("unsupported");
+      expect(steerNativeSessionMock.mock.calls).toHaveLength(calls);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, chat.wakeId)))[0])
+        .toMatchObject({ status: "deferred_issue_execution" });
+      expect((await chat.run()).contextSnapshot).toMatchObject({ conversationReplyBoundaryCommentId: chat.openingId });
     });
   });
 

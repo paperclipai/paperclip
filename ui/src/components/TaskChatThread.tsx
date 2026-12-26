@@ -200,7 +200,6 @@ export function loadTaskChatQueuedMessages(): Promise<TaskChatQueuedMessagesComp
 const LazyTaskChatQueuedMessages = lazy(() =>
   loadTaskChatQueuedMessages().then((Component) => ({ default: Component })),
 );
-import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { useSidebar } from "@/context/SidebarContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
 import { useDismissedTaskQuestions } from "@/hooks/useDismissedTaskQuestions";
@@ -798,7 +797,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     onEditQueuedComment,
     onReorderQueuedComments,
     onSteerQueuedComment,
-    queuedMessageAutoSteerDelayMs = QUEUED_MESSAGE_AUTO_STEER_DELAY_MS,
+    onQueuedCommentEditingChange,
     onDiscardQueuedComment,
     blockedBy = EMPTY_BLOCKED_BY,
     blockerAttention,
@@ -956,6 +955,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     stale?: boolean;
   } | null>(null);
 
+  // A message open in the editor must not join the running turn unsaved.
+  const editingQueuedCommentId = queuedEdit?.commentId ?? null;
+  useEffect(() => {
+    onQueuedCommentEditingChange?.(editingQueuedCommentId);
+  }, [editingQueuedCommentId, onQueuedCommentEditingChange]);
   const beginQueuedEdit = useCallback(
     (commentId: string) => {
       const entry = queuedMessageQueue?.entries.find(
@@ -4005,8 +4009,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         userLabelMap={userLabelMap}
         userProfileMap={userProfileMap}
         onEdit={beginQueuedEdit}
-        editingCommentId={queuedEdit?.commentId ?? null}
-        autoSteerDelayMs={queuedMessageAutoSteerDelayMs}
         onReorder={async (orderedCommentIds, revision) => {
           if (!onReorderQueuedComments)
             throw new Error("Queue reordering is unavailable.");
