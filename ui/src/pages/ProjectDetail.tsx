@@ -4,15 +4,13 @@ import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { PROJECT_COLORS, PROJECT_ICON_NAMES, isUuidLike, type BudgetPolicySummary, type ExecutionWorkspace, type ExecutionWorkspaceSummary, type Issue, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
-import { companyAgentsQuery } from "@/lib/company-agents-query";
-import { heartbeatsApi } from "../api/heartbeats";
 import { assetsApi } from "../api/assets";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
@@ -24,8 +22,7 @@ import { InlineEditor } from "../components/InlineEditor";
 import { StatusBadge } from "../components/StatusBadge";
 import { ProjectTile } from "../components/ProjectTile";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
-import { TaskCollection } from "../components/TaskCollection";
-import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
+import { ProjectIssuesList, ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { PageTabBar } from "../components/PageTabBar";
@@ -34,12 +31,10 @@ import { MembershipAction } from "../components/MembershipAction";
 import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
 import { StarToggle } from "../components/StarToggle";
 import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
-import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
 import { PROJECT_ISSUES_STALE_TIME_MS, projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
 import { PROJECT_ICONS } from "../lib/project-icons";
-import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { Button } from "@/components/ui/button";
 import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Input } from "@/components/ui/input";
@@ -54,7 +49,6 @@ import {
   useResourceMembershipMutation,
   useResourceMemberships,
 } from "../hooks/useResourceMemberships";
-import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 /* ── Top-level tab types ── */
@@ -214,148 +208,6 @@ function hasIntrinsicWorkspaceTab(project: Project | null | undefined): boolean 
     project?.workspaces?.some(
       (w) => w.isPrimary || Boolean(w.runtimeConfig?.workspaceRuntime) || (w.runtimeServices?.length ?? 0) > 0,
     ),
-  );
-}
-
-/* ── List (issues) tab content ── */
-
-function useProjectCollectionSupport(companyId: string) {
-  const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: !!companyId });
-  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId), enabled: !!companyId });
-  const liveRunsQueryKey = queryKeys.liveRuns(companyId);
-  const sharedLiveRuns = useSharedPollingQuery({
-    companyId, resourceKey: "live-runs", queryKey: liveRunsQueryKey, enabled: !!companyId, refetchInterval: false, leaderOnly: true,
-  });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
-    queryKey: liveRunsQueryKey, queryFn: () => heartbeatsApi.liveRunsForCompany(companyId),
-    enabled: sharedLiveRuns.enabled, refetchInterval: sharedLiveRuns.refetchInterval,
-  });
-  usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
-  return { agents, projects, liveRuns };
-}
-
-function ProjectIssuesList({
-  projectId,
-  projectName,
-  companyId,
-  issuesQuery,
-}: {
-  projectId: string;
-  projectName?: string;
-  companyId: string;
-  issuesQuery: UseQueryResult<Issue[]>;
-}) {
-  const location = useLocation();
-  const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { data: issues } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
-  const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const updateIssue = useUpdateIssueMutation({
-    companyId,
-    invalidateKeys: [queryKeys.issues.listByProject(companyId, projectId), queryKeys.issues.list(companyId)],
-  });
-  const issueLinkState = useMemo(
-    () =>
-      projectName
-        ? createIssueDetailLocationState(projectName, `${location.pathname}${location.search}`, "issues")
-        : undefined,
-    [location.pathname, location.search, projectName],
-  );
-  if (issuesView.kind === "error") {
-    return (
-      <QueryErrorState
-        error={issuesView.error}
-        action="load project tasks"
-        onRetry={issuesView.retry}
-        retrying={issuesView.isFetching}
-      />
-    );
-  }
-  const searchFilters = useMemo(() => ({ projectId }), [projectId]);
-  return (
-    <TaskCollection
-      companyId={companyId}
-      issues={issues ?? []}
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      projectId={projectId}
-      collectionKey="project-issues"
-      viewStateKey="paperclip:project-issues-view"
-      ariaLabel={projectName ? `${projectName} tasks` : "Project tasks"}
-      issueLinkState={issueLinkState}
-      searchFilters={searchFilters}
-      searchWithinLoadedIssues={false}
-      enableAgentCreatedVisibilityFilter
-      emptyMessage="No tasks in this project"
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-    />
-  );
-}
-
-function ProjectPluginOperationsList({
-  projectId,
-  projectName,
-  companyId,
-  pluginKey,
-  issuesQuery,
-}: {
-  projectId: string;
-  projectName?: string;
-  companyId: string;
-  pluginKey: string;
-  issuesQuery: UseQueryResult<Issue[]>;
-}) {
-  const location = useLocation();
-  const originKindPrefix = `plugin:${pluginKey}`;
-  const { agents, projects, liveRuns } = useProjectCollectionSupport(companyId);
-  const { data: issues } = issuesQuery;
-  const issuesView = useQueryView(issuesQuery);
-  const liveIssueIds = useMemo(() => collectLiveIssueIds(liveRuns, issues), [issues, liveRuns]);
-  const updateIssue = useUpdateIssueMutation({
-    companyId,
-    invalidateKeys: [
-      queryKeys.issues.listPluginOperationsByProject(companyId, projectId, originKindPrefix),
-      queryKeys.issues.listByProject(companyId, projectId),
-      queryKeys.issues.list(companyId),
-    ],
-  });
-  const issueLinkState = useMemo(
-    () =>
-      projectName
-        ? createIssueDetailLocationState(projectName, `${location.pathname}${location.search}`, "issues")
-        : undefined,
-    [location.pathname, location.search, projectName],
-  );
-  if (issuesView.kind === "error") {
-    return (
-      <QueryErrorState
-        error={issuesView.error}
-        action="load project tasks"
-        onRetry={issuesView.retry}
-        retrying={issuesView.isFetching}
-      />
-    );
-  }
-  const searchFilters = useMemo(() => ({ projectId, originKindPrefix }), [projectId, originKindPrefix]);
-  return (
-    <TaskCollection
-      companyId={companyId}
-      issues={issues ?? []}
-      isLoading={issuesView.kind === "loading" || issuesView.kind === "reconnecting"}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      projectId={projectId}
-      collectionKey={`project-plugin-operations:${pluginKey}`}
-      ariaLabel={projectName ? `${projectName} plugin operations` : "Plugin operations"}
-      issueLinkState={issueLinkState}
-      searchFilters={searchFilters}
-      searchWithinLoadedIssues={false}
-      emptyMessage="No plugin operation tasks yet."
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-    />
   );
 }
 

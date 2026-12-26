@@ -301,7 +301,7 @@ export function TaskCollection({
     enabled: !!companyId,
   });
 
-  const effectiveIssues = serverSearchEnabled && serverSearchQuery.data ? serverSearchQuery.data : issues;
+  const effectiveIssues = serverSearchEnabled ? (serverSearchQuery.data ?? []) : issues;
   const items = useMemo(
     () =>
       buildTaskListItems({
@@ -412,6 +412,12 @@ export function TaskCollection({
 
   const listVisibleItems = hierarchyContextItems?.visibleItems ?? collection.visibleItems;
   const listAllItems = hierarchyContextItems?.allItems ?? collection.companyItems;
+  const mergedParentIds = useMemo(
+    () => new Set(listAllItems.flatMap((item) => (item.issue.parentId ? [item.issue.parentId] : []))),
+    [listAllItems],
+  );
+  const allExpanded = ![...mergedParentIds].some((id) => collection.collapsedIds.has(id));
+  const toggleExpanded = () => collection.setCollapsedIds(allExpanded ? mergedParentIds : new Set());
 
   const getArchiveAction = useTaskArchiveAction(companyId, userId);
 
@@ -455,7 +461,25 @@ export function TaskCollection({
     [liveIssueIds],
   );
   const shouldHideProjectFilter = hideProjectFilter ?? Boolean(projectId);
-  const collectionLoading = Boolean(isLoading || (serverSearchEnabled && serverSearchQuery.isLoading));
+  const serverSearchError = serverSearchEnabled && serverSearchQuery.isError
+    ? (serverSearchQuery.error instanceof Error ? serverSearchQuery.error : new Error("Search failed"))
+    : null;
+  const effectiveError = error ?? serverSearchError;
+  const effectiveOnRetry = error
+    ? onRetry
+    : serverSearchError
+      ? () => void serverSearchQuery.refetch()
+      : onRetry;
+  const effectiveRetrying = error
+    ? retrying
+    : serverSearchError
+      ? serverSearchQuery.isFetching
+      : retrying;
+  const collectionLoading = Boolean(
+    isLoading
+    || (serverSearchEnabled && serverSearchQuery.isLoading)
+    || (hierarchyEnabled && hierarchy.isLoading),
+  );
 
   return (
     <FlyoutAppearanceProvider>
@@ -471,8 +495,8 @@ export function TaskCollection({
             onQueryChange={collection.setQuery}
             layout={collection.layout}
             onLayoutChange={collection.setLayout}
-            allExpanded={collection.allExpanded}
-            onToggleExpanded={collection.toggleExpanded}
+            allExpanded={allExpanded}
+            onToggleExpanded={toggleExpanded}
             onNewTask={handleNewTask}
             newTaskLabel={newTaskLabel}
             filters={{
@@ -489,11 +513,11 @@ export function TaskCollection({
               creators: collection.creators,
             }}
           />
-          {error ? (
+          {effectiveError ? (
             <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
-              <span>{error instanceof Error ? error.message : "Could not load tasks"}</span>
-              {onRetry ? (
-                <Button variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
+              <span>{effectiveError instanceof Error ? effectiveError.message : "Could not load tasks"}</span>
+              {effectiveOnRetry ? (
+                <Button variant="outline" size="sm" disabled={effectiveRetrying} onClick={effectiveOnRetry}>
                   Retry
                 </Button>
               ) : null}
@@ -511,7 +535,7 @@ export function TaskCollection({
             <p role="status" className="text-sm text-muted-foreground">
               Loading tasks…
             </p>
-          ) : !error ? (
+          ) : !effectiveError ? (
             <>
               <div hidden={collection.layout !== "list"} className="design-task-list-panel">
                 {collection.matchingItems.length ? (

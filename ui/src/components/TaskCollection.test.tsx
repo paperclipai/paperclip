@@ -268,6 +268,7 @@ describe("TaskCollection", () => {
         onUpdateIssue={vi.fn()}
       />,
     );
+    await flush();
 
     expect(container.textContent).toContain("Human created task");
     expect(container.textContent).not.toContain("Agent created task");
@@ -317,6 +318,49 @@ describe("TaskCollection", () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(container.textContent).toContain("Matched via comment text");
+  });
+
+  it("surfaces server-search errors with retry instead of showing unrelated loaded tasks", async () => {
+    mocks.listCompact
+      .mockRejectedValueOnce(new Error("Search service unavailable"))
+      .mockResolvedValueOnce([
+        makeIssue({ id: "recovered-hit", identifier: "PAP-100", title: "Recovered search match" }),
+      ]);
+
+    render(
+      <TaskCollection
+        companyId={COMPANY_ID}
+        projectId={PROJECT_ID}
+        collectionKey="project-issues"
+        searchFilters={{ projectId: PROJECT_ID }}
+        searchWithinLoadedIssues={false}
+        issues={[makeIssue({ title: "Unrelated loaded task" })]}
+        onUpdateIssue={vi.fn()}
+      />,
+    );
+
+    const searchInput = container.querySelector<HTMLInputElement>('input[aria-label="Search tasks"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      setter?.call(searchInput, "Outage");
+      searchInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+    await flush();
+
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Search service unavailable");
+    expect(container.textContent).not.toContain("Unrelated loaded task");
+
+    const retryButton = Array.from(container.querySelectorAll("button")).find((button) => button.textContent === "Retry");
+    expect(retryButton).toBeDefined();
+    await act(async () => {
+      retryButton!.click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Recovered search match");
   });
 
   it("renders error state with retry action", () => {
@@ -396,6 +440,16 @@ describe("TaskCollection", () => {
     // Deterministic work bound: no N+1 listCompact fan-out and cached directory is not refetched.
     expect(listCompactCalls).toBeLessThanOrEqual(4);
     expect(mocks.listUserDirectory).toHaveBeenCalledTimes(0);
+
+    // Collapse all must collapse parents whose children came from hierarchy.issues.
+    const collapseAllButton = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse all tasks"]');
+    expect(collapseAllButton).not.toBeNull();
+    await act(async () => {
+      collapseAllButton!.click();
+    });
+    await flush();
+    expect(container.textContent).not.toContain("Agent child fetched via bounded hierarchy");
+    expect(listCompactCalls).toBeLessThanOrEqual(6);
 
     // Switch to board view: renders the 150 board-visible tasks and forwards liveIssueIds.
     const boardButton = container.querySelector<HTMLButtonElement>('button[aria-label="Board view"]');
