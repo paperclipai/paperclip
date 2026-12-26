@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -356,5 +356,203 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
 
     expect(created.originKind).toBe("manual");
     expect(created.originRunId).toBe(runId);
+  });
+
+  describe("child creation via /issues/:id/children", () => {
+    it("replays the existing child for the same idempotency key", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Stage slice A", idempotencyKey: "comment-1:slice-a" })
+        .expect(201);
+      const replay = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Stage slice A (retry)", idempotencyKey: "comment-1:slice-a" })
+        .expect(200);
+
+      expect(replay.body).toMatchObject({
+        id: first.body.id,
+        title: "Stage slice A",
+        deduplicated: true,
+        deduplicationReason: "idempotency_key",
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(1);
+      expect(
+        await db.select().from(activityLog).where(eq(activityLog.action, "issue.child_created")),
+      ).toHaveLength(1);
+    });
+
+    it("creates a new child when the idempotency key is past the retention window", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+      const oldChildId = randomUUID();
+      const idempotencyKey = "comment-4:expired-slice";
+      await db.insert(issues).values({
+        id: oldChildId,
+        companyId,
+        parentId: parent.id,
+        title: "Expired child target",
+        status: "todo",
+        priority: "medium",
+      });
+      await db.insert(issueCreateIdempotencyKeys).values({
+        companyId,
+        idempotencyKey,
+        issueId: oldChildId,
+        createdAt: new Date(
+          Date.now() - (ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS + 1) * 24 * 60 * 60 * 1000,
+        ),
+      });
+
+      const recreated = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Expired child creates new work", idempotencyKey })
+        .expect(201);
+
+      expect(recreated.body.id).not.toBe(oldChildId);
+      expect(recreated.body.deduplicated).toBeUndefined();
+      const rows = await db.select().from(issueCreateIdempotencyKeys);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ companyId, idempotencyKey, issueId: recreated.body.id });
+
+      const replay = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Expired child creates new work (retry)", idempotencyKey })
+        .expect(200);
+      expect(replay.body).toMatchObject({
+        id: recreated.body.id,
+        deduplicated: true,
+        deduplicationReason: "idempotency_key",
+      });
+    });
+
+    it("returns a recent open sibling with the same normalized title", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Build   the programme" })
+        .expect(201);
+      const duplicate = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: " build the PROGRAMME " })
+        .expect(200);
+
+      expect(duplicate.body).toMatchObject({
+        id: first.body.id,
+        deduplicated: true,
+        deduplicationReason: "recent_open_title",
+      });
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(1);
+    });
+
+    it("creates a second child when allowDuplicate is true", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+
+      const first = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Repeatable check" })
+        .expect(201);
+      const second = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Repeatable check", allowDuplicate: true })
+        .expect(201);
+
+      expect(second.body.id).not.toBe(first.body.id);
+      expect(second.body.deduplicated).toBeUndefined();
+    });
+
+    it("rejects the same idempotency key under a different parent", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const otherParent = await seedParent(companyId);
+      const app = createApp();
+
+      await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Keyed slice", idempotencyKey: "comment-2:slice-b" })
+        .expect(201);
+      const conflict = await request(app)
+        .post(`/api/issues/${otherParent.id}/children`)
+        .send({ title: "Keyed slice", idempotencyKey: "comment-2:slice-b" })
+        .expect(409);
+
+      expect(conflict.body.error).toContain("belongs to another parent issue");
+      expect(await db.select().from(issues).where(eq(issues.parentId, otherParent.id))).toHaveLength(0);
+    });
+
+    it("rejects the same idempotency key under a different parent when both creates race past the early lookup", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const otherParent = await seedParent(companyId);
+      const app = createApp();
+      const idempotencyKey = "comment-3:slice-c";
+      const guardKey = `issue-create:idempotency:${companyId}:${idempotencyKey}`;
+
+      // Hold the key lock so both requests pass the early key lookup and
+      // queue before either one can claim the key.
+      let releaseLock!: () => void;
+      const lockReleased = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let lockHeld!: () => void;
+      const lockAcquired = new Promise<void>((resolve) => {
+        lockHeld = resolve;
+      });
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${guardKey}, 0))`);
+        lockHeld();
+        await lockReleased;
+      });
+      await lockAcquired;
+
+      const settled = Promise.allSettled([
+        request(app)
+          .post(`/api/issues/${parent.id}/children`)
+          .send({ title: "Raced slice", idempotencyKey }),
+        request(app)
+          .post(`/api/issues/${otherParent.id}/children`)
+          .send({ title: "Raced slice", idempotencyKey }),
+        holder,
+      ]);
+      try {
+        // One request waits on the key lock, the other on a lock that the
+        // first one holds; both are already past the early key lookup.
+        await vi.waitFor(async () => {
+          const [{ waiting }] = await db.execute<{ waiting: number }>(sql`
+            select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+          `);
+          expect(waiting).toBe(2);
+        }, { timeout: 10_000, interval: 25 });
+      } finally {
+        // Settle the requests and the lock holder even when the wait fails, so
+        // nothing outlives the test and the wait's error stays the reported one.
+        releaseLock();
+        await settled;
+      }
+      const [first, second, held] = await settled;
+      const results = [first, second].map((outcome) => {
+        if (outcome.status === "rejected") throw outcome.reason;
+        return outcome.value;
+      });
+      expect(held.status).toBe("fulfilled");
+
+      expect(results.map((response) => response.status).sort()).toEqual([201, 409]);
+      const created = results.find((response) => response.status === 201)!;
+      const rejected = results.find((response) => response.status === 409)!;
+      expect(rejected.body.error).toContain("belongs to another parent issue");
+      expect(await db.select().from(issues).where(eq(issues.title, "Raced slice"))).toEqual([
+        expect.objectContaining({ id: created.body.id }),
+      ]);
+    });
   });
 });

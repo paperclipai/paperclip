@@ -2481,15 +2481,27 @@ const ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS = new Set([
   "actorUserId",
   "executionWorkspaceInheritanceMode",
   "skipExecutionWorkspaceInheritance",
+  "assertCanReuseIssue",
 ]);
+
+function assertReusedChildBelongsToParent(
+  existing: Pick<typeof issues.$inferSelect, "parentId" | "privacyParentIssueId">,
+  parentId: string,
+) {
+  // A placed child keeps the requester as its privacy parent.
+  if (existing.parentId !== parentId && existing.privacyParentIssueId !== parentId) {
+    throw conflict("Child creation idempotency key belongs to another parent issue");
+  }
+}
 
 function normalizeAcceptedPlanDecompositionFingerprintChild(
   child: IssueChildCreateInput,
 ) {
   return Object.fromEntries(
     Object.entries(child).filter(
-      ([key]) =>
-        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key),
+      ([key, value]) =>
+        !ACCEPTED_PLAN_DECOMPOSITION_FINGERPRINT_CHILD_METADATA_KEYS.has(key) &&
+        !(key === "allowDuplicate" && value === false),
     ),
   );
 }
@@ -11687,6 +11699,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
       const idempotencyKey = data.idempotencyKey?.trim();
       if (idempotencyKey) {
+        // Match the company create path: keys past the retention window no
+        // longer replay, so an expired key falls through and creates new work.
+        const idempotencyKeyRetentionCutoff = new Date(
+          Date.now() - ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS,
+        );
         const existingChild = await childDb
           .select({ issue: issues })
           .from(issueCreateIdempotencyKeys)
@@ -11695,17 +11712,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             and(
               eq(issueCreateIdempotencyKeys.companyId, parent.companyId),
               eq(issueCreateIdempotencyKeys.idempotencyKey, idempotencyKey),
+              gte(issueCreateIdempotencyKeys.createdAt, idempotencyKeyRetentionCutoff),
             ),
           )
           .limit(1)
           .then((rows) => rows[0]?.issue ?? null);
         if (existingChild) {
-          // A placed child keeps the requester as its privacy parent.
-          if (existingChild.parentId !== parent.id && existingChild.privacyParentIssueId !== parent.id) {
-            throw conflict(
-              "Child creation idempotency key belongs to another parent issue",
-            );
-          }
+          assertReusedChildBelongsToParent(existingChild, parent.id);
           await data.assertCanReuseIssue?.(existingChild);
           assertQualityReviewPolicyReuse(data.executionPolicy, existingChild.executionPolicy);
           data.onDeduplicated?.("idempotency_key");
@@ -11847,6 +11860,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           : {}),
         createdByAgentId: issueData.createdByAgentId ?? actorAgentId,
         parentId: parent.id,
+        // A concurrent create can claim the key after the lookup above, so
+        // repeat the parent check on the reuse path that runs after the lock.
+        assertCanReuseIssue: async (existing) => {
+          assertReusedChildBelongsToParent(existing, parent.id);
+          await issueData.assertCanReuseIssue?.(existing);
+        },
         projectId: childProjectId,
         projectWorkspaceId:
           detachIncompatibleInheritedProjectWorkspace
@@ -12052,13 +12071,29 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 for update`,
           );
 
-          const claim = await tx
-            .select()
+          // Read the open children with the claim so remapping blockers below
+          // needs no extra query per child.
+          const openChildren = tx
+            .select({ ids: sql`coalesce(jsonb_agg(${issues.id}), '[]'::jsonb)` })
+            .from(issues)
+            .where(and(
+              sql`${issues.id} = any(array(
+                select value::uuid
+                from jsonb_array_elements_text(${issuePlanDecompositions.childIssueIds})
+              ))`,
+              notInArray(issues.status, ["done", "cancelled"]),
+            ));
+          const claimRow = await tx
+            .select({
+              claim: issuePlanDecompositions,
+              openChildIssueIds: sql<string[]>`${openChildren}`,
+            })
             .from(issuePlanDecompositions)
             .where(eq(issuePlanDecompositions.id, currentClaim.id))
             .then((rows) => rows[0] ?? null);
-          if (!claim)
+          if (!claimRow)
             throw notFound("Accepted-plan decomposition claim not found");
+          const { claim } = claimRow;
           if (claim.requestFingerprint !== requestFingerprint) {
             throw conflict(
               "Accepted-plan decomposition already exists for this revision with a different child set",
@@ -12122,11 +12157,41 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             );
           }
 
+          const actualIdByRequestedId = new Map<string, string>();
+          existingChildIssueIds.forEach((actualId, index) => {
+            const requestedId = data.children[index]?.id;
+            if (requestedId && requestedId !== actualId) {
+              actualIdByRequestedId.set(requestedId, actualId);
+            }
+          });
+          let blockerPatch: Partial<IssueChildCreateInput> = {};
+          const requestedBlockers = nextChildInput.blockedByIssueIds;
+          if (
+            actualIdByRequestedId.size > 0 &&
+            requestedBlockers?.some((id) => actualIdByRequestedId.has(id))
+          ) {
+            const openChildIds = new Set(claimRow.openChildIssueIds);
+            const blockedByIssueIds = [...new Set(requestedBlockers.flatMap((id) => {
+              const actualId = actualIdByRequestedId.get(id);
+              if (!actualId) return [id];
+              return openChildIds.has(actualId) ? [actualId] : [];
+            }))];
+            blockerPatch = {
+              blockedByIssueIds,
+              ...(blockedByIssueIds.length === 0 &&
+              nextChildInput.status === "blocked" &&
+              !nextChildInput.unblockDescriptor
+                ? { status: "todo" as const }
+                : {}),
+            };
+          }
+
           let childReused = false;
           const createdChild = await issueService(
             tx as unknown as Db,
           ).createChild(sourceIssue.id, {
             ...nextChildInput,
+            ...blockerPatch,
             onDeduplicated: reason => {
               childReused = true;
               nextChildInput.onDeduplicated?.(reason);

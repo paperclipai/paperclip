@@ -29,6 +29,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { companyRoutes } from "../routes/companies.js";
 import { buildOpenApiSpec } from "../routes/openapi.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { registerTimelineReceiptBoundaryCases } from "./helpers/work-timeline-receipt-cases.js";
 import { normalizeTimelineWindow, workTimelineService } from "../services/work-timeline.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
@@ -44,11 +45,13 @@ if (!embeddedPostgresSupport.supported) {
 
 describeEmbeddedPostgres("work timeline aggregation", () => {
   let db!: ReturnType<typeof createDb>;
+  let meter!: ReturnType<typeof meterDatabaseStatements>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-work-timeline-");
     db = createDb(tempDb.connectionString);
+    meter = meterDatabaseStatements(db, tempDb.connectionString);
   }, 20_000);
 
   afterEach(async () => {
@@ -70,6 +73,7 @@ describeEmbeddedPostgres("work timeline aggregation", () => {
   });
 
   afterAll(async () => {
+    meter?.uninstall();
     await tempDb?.cleanup();
   });
 
@@ -983,6 +987,6 @@ describeEmbeddedPostgres("work timeline aggregation", () => {
     expect(await db.select().from(heartbeatRuns)).toEqual([]);
   });
 
-  registerTimelineReceiptBoundaryCases({ getDb: () => db, seedBase, createApp });
+  registerTimelineReceiptBoundaryCases({ getDb: () => db, getMeter: () => meter, seedBase, createApp });
 
 });
