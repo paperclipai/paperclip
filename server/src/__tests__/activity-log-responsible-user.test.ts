@@ -539,7 +539,8 @@ describeEmbeddedPostgres("logActivity responsible-user stamping", () => {
     const saved = await write;
     const rows = await db.select({ id: activityLog.id, action: activityLog.action, runId: activityLog.runId })
       .from(activityLog).where(eq(activityLog.entityId, entityId));
-    const byRun = (a: { runId: string | null }, b: { runId: string | null }) => (a.runId ?? "").localeCompare(b.runId ?? "");
+    type RunKeyed = { runId?: string | null };
+    const byRun = (a: RunKeyed, b: RunKeyed) => (a.runId ?? "").localeCompare(b.runId ?? "");
     expect(rows.map(({ action, runId }) => ({ action, runId })).sort(byRun))
       .toEqual(inputs.map(({ action, runId }) => ({ action, runId })).sort(byRun));
     expect(rows.map(row => row.id).sort()).toEqual(saved.map(row => row!.id).sort());
