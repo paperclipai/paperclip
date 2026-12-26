@@ -82,15 +82,15 @@ export interface AuditFeedProps {
   onModeChange?: (mode: AuditFeedMode) => void;
 }
 
-function toStartIso(value: string): string | undefined {
+export function toStartIso(value: string): string | undefined {
   if (!value) return undefined;
-  const date = new Date(`${value}T00:00:00.000Z`);
+  const date = new Date(`${value}T00:00:00`);
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-function toEndIso(value: string): string | undefined {
+export function toEndIso(value: string): string | undefined {
   if (!value) return undefined;
-  const date = new Date(`${value}T23:59:59.999Z`);
+  const date = new Date(`${value}T23:59:59.999`);
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
