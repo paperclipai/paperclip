@@ -7,6 +7,7 @@ import {
   liveSteeringPlacements,
   messageCanJoinLiveTurn,
   nextLiveSteeringEntry,
+  steeredMessageAnchorAt,
   steeringErrorIsRetryable,
 } from "./live-steering";
 
@@ -95,6 +96,13 @@ describe("live steering", () => {
     const input = { queue: queueOf([comment("a", 1), comment("b", 2, { body: "/new" })]), comments: [later],
       locallyQueuedRunIds: new Map([["c", RUN]]) };
     expect(placed(input)).toEqual(["a"]);
+  });
+
+  it("keeps a live message where it was sent, and a queued one where the agent took it", () => {
+    const sent = "2026-01-01T12:00:00.000Z";
+    expect(steeredMessageAnchorAt("2026-01-01T12:00:08.000Z", sent)).toBe(sent);
+    expect(steeredMessageAnchorAt("2026-01-01T12:05:00.000Z", new Date(sent))).toBe("2026-01-01T12:05:00.000Z");
+    expect(steeredMessageAnchorAt("2026-01-01T12:05:00.000Z", null)).toBe("2026-01-01T12:05:00.000Z");
   });
 
   it("retries only errors that prove the message was not delivered", () => {

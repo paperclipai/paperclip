@@ -197,6 +197,7 @@ import {
   CONVERSATION_LIVE_STEERING_GRACE_MS,
   LIVE_STEERING_GRACE_MS,
   liveSteeringPlacements,
+  steeredMessageAnchorAt,
   type LivePlacement,
 } from "../lib/live-steering";
 import { useLiveSteeringDelivery, useLiveSteeringState } from "../hooks/useLiveSteering";
@@ -2136,9 +2137,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     // Same-turn steering has a durable PRP acknowledgement and a matching
-    // activity fact keyed by commentId/targetRunId. Its acknowledgement time,
-    // not the comment submission time, is the causal conversation slot. Use
-    // only the first acknowledgement; an idempotent replay emits a diagnostic
+    // activity fact keyed by commentId/targetRunId. A message that joined the
+    // turn right away keeps its submission slot; one that waited in the queue
+    // takes the acknowledgement time, its causal conversation slot. Use only the first acknowledgement; an idempotent replay emits a diagnostic
     // activity row with duplicate=true but must not move the message later.
     const steeringEvents = resolvedActivity
       .filter((evt) => evt.action === "issue.queued_comment_steered")
@@ -2147,6 +2148,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
       );
     const steeringSequenceByRunId = new Map<string, number>();
+    const sentAtByCommentId = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
     for (const evt of steeringEvents) {
       const details = evt.details ?? {};
       if (details["duplicate"] === true) continue;
@@ -2157,12 +2159,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ? details["targetRunId"]
           : null;
       if (!commentId || !targetRunId) continue;
-      const anchorAt =
-        evt.createdAt instanceof Date
-          ? evt.createdAt.toISOString()
-          : evt.createdAt;
+      if (!Number.isFinite(new Date(evt.createdAt).getTime())) continue;
+      const anchorAt = steeredMessageAnchorAt(evt.createdAt, sentAtByCommentId.get(commentId));
       const anchorMs = new Date(anchorAt).getTime();
-      if (!Number.isFinite(anchorMs)) continue;
       const sequence = steeringSequenceByRunId.get(targetRunId) ?? 0;
       steeringSequenceByRunId.set(targetRunId, sequence + 1);
       inputPlacementByCommentId.set(commentId, {
@@ -2179,9 +2178,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // their submission time in the conversation, not in the queue.
     const firstTurnRunId = authoritativeQueuedCommentQueue?.targetRunId ?? null;
     if (firstTurnRunId) {
-      const createdAtById = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
       authoritativeQueuedCommentQueue?.firstTurnCommentIds?.forEach((commentId, sequence) => {
-        const createdAt = createdAtById.get(commentId);
+        const createdAt = sentAtByCommentId.get(commentId);
         if (inputPlacementByCommentId.has(commentId) || !createdAt) return;
         const anchorAt = new Date(createdAt).toISOString();
         inputPlacementByCommentId.set(commentId, {

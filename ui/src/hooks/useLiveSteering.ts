@@ -18,7 +18,7 @@ export function useLiveSteeringState(issueId: string, queue: IssueQueuedCommentQ
   const [graceExpired, setGraceExpired] = useState(false);
   const waitingOn = queue?.entries.length && queue.steeringDisposition === "temporarily_unavailable"
     ? `${queue.queueId}:${queue.targetRunId}` : null;
-  useEffect(() => setFailedKeys(new Set()), [issueId]);
+  useEffect(() => setFailedKeys((current) => current.size ? new Set() : current), [issueId]);
   useEffect(() => {
     setGraceExpired(false);
     if (!waitingOn) return;

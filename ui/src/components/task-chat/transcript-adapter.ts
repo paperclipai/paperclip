@@ -73,7 +73,8 @@ export function steeredTimelineMs(entries: readonly TranscriptEntry[], running: 
     if (entry.kind === "tool_result" && !entry.delta) finishedMs.set(entry.toolUseId, entryMs(entry));
   }
   return (entry) => {
-    if ((entry.kind !== "tool_call" && entry.kind !== "tool_result") || !entry.toolUseId) return entryMs(entry);
+    // An edit's patch carries its tool's id and moves with it.
+    if ((entry.kind !== "tool_call" && entry.kind !== "tool_result" && entry.kind !== "diff") || !entry.toolUseId) return entryMs(entry);
     return finishedMs.get(entry.toolUseId) ?? (running ? Number.MAX_SAFE_INTEGER : entryMs(entry));
   };
 }

@@ -132,3 +132,15 @@ export function steeringErrorIsRetryable(error: unknown): boolean {
   const code = body?.code ?? body?.details?.code;
   return typeof code === "string" && RETRYABLE_STEERING_ERRORS.has(code);
 }
+
+/**
+ * Where an acknowledged message sits in the conversation. One that joined the
+ * turn soon after it was sent stays where its author saw it; one that waited in
+ * the queue sits where the agent took it.
+ */
+export function steeredMessageAnchorAt(acknowledgedAt: Date | string, sentAt: Date | string | null | undefined): string {
+  const acknowledged = new Date(acknowledgedAt);
+  const sent = sentAt ? new Date(sentAt) : acknowledged;
+  const waitedMs = acknowledged.getTime() - sent.getTime();
+  return (waitedMs >= 0 && waitedMs <= CONVERSATION_LIVE_STEERING_GRACE_MS ? sent : acknowledged).toISOString();
+}

@@ -362,6 +362,13 @@ describe("steeredTimelineMs", () => {
     expect(split([call, result(6)], false)).toEqual([[], ["tool_call", "tool_result"]]);
   });
 
+  it("moves an edit's patch with its tool", () => {
+    const patch = { kind: "diff", ts: at(2), changeType: "add", text: "+line", toolUseId: "tool-1" } as TranscriptEntry;
+    expect(split([call, patch], true)).toEqual([[], ["tool_call", "diff"]]);
+    expect(split([call, patch, result(6)], false)).toEqual([[], ["tool_call", "diff", "tool_result"]]);
+    expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
+  });
+
   it("leaves a finished or cut off tool where it ran", () => {
     expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
     expect(split([call], false)).toEqual([["tool_call"], []]);
