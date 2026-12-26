@@ -503,7 +503,7 @@ import {
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
-import { anyLocalProcessRunning, localProcessDescendants } from "./native-workspace-owner-stop-proof.js";
+import { localProcessDescendants, runningLocalProcesses, type LocalProcess } from "./native-workspace-owner-stop-proof.js";
 import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
@@ -1420,6 +1420,7 @@ const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const LOCAL_WARM_IDLE_SESSION_LIMIT = 8;
 const ABANDONED_LOCAL_RUNNER_EXIT_MS = 3_000;
+const abandonedLocalRunnerChildren = new Map<string, LocalProcess[]>();
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
 
 export function describeWarmCloseFailure(error: unknown): string {
@@ -7338,8 +7339,9 @@ function retirementReasonName(kind: keyof typeof RETIREMENT_REASON_NAMES, value:
  * outlived its killed controller can only retry a connection nobody accepts, so
  * with `stopAbandonedLocalRunner` this stops it first, once every other proof
  * holds and its PID, start time, group and process space match the record. Its
- * provider processes can sit in their own groups and exit later, so it lists
- * them before the stop and waits until they are gone too.
+ * child processes can sit in their own groups and exit later. They are listed
+ * before the stop, get the same time to exit, and are then killed as the Runner
+ * would have done. The owner stays unfinished while any of them still runs.
  */
 async function inspectFinishedPerTurnRunnerdOwner(input: {
   db: Db;
@@ -7472,31 +7474,40 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
       .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
         inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES])))
       .orderBy(desc(heartbeatRunEvents.id)).limit(100);
-    return proveNativeLocalRunnerStopped({
+    const proof = await proveNativeLocalRunnerStopped({
       processPid: receipt?.processPid ?? run.processPid,
       processGroupId: receipt?.processGroupId ?? run.processGroupId,
       processStartedAt: receipt ? null : run.processStartedAt,
       runnerStopRecorded: receipt !== null,
       providerProcesses: nativeProviderProcessIdentities(record(profile.sessionCheckpoint), providerEvents),
     });
+    return proof.stopped && await abandonedLocalRunnerChildRuns(run.id)
+      ? { stopped: false, reason: "provider_process_alive" } : proof;
   };
   if (localRunner) {
     let runnerStopped = await proveLocalRunnerStopped();
     const { processPid, processGroupId, processHostHash } = prior.run;
     if (!runnerStopped.stopped && runnerStopped.reason === "runner_process_alive" && input.stopAbandonedLocalRunner
       && !provenFinishedHere && processPid && processGroupId === processPid && processHostHash === currentProcessSpaceHash()) {
-      const providers = await localProcessDescendants(processPid).catch(() => []);
+      const children = await localProcessDescendants(processPid).catch(() => null);
+      if (!children) return refuse("provider_process_identity_unverifiable");
+      abandonedLocalRunnerChildren.set(identity.runId!, children);
       await terminateLocalService({ pid: processPid, processGroupId }).catch(() => undefined);
-      const proveAllStopped = async (): Promise<NativeLocalRunnerStopProof> => {
-        const proof = await proveLocalRunnerStopped();
-        return proof.stopped && await anyLocalProcessRunning(providers).catch(() => true)
-          ? { stopped: false, reason: "provider_process_alive" } : proof;
+      const waitUntilStopped = async () => {
+        const deadline = Date.now() + ABANDONED_LOCAL_RUNNER_EXIT_MS;
+        runnerStopped = await proveLocalRunnerStopped();
+        while (!runnerStopped.stopped && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+          runnerStopped = await proveLocalRunnerStopped();
+        }
       };
-      const deadline = Date.now() + ABANDONED_LOCAL_RUNNER_EXIT_MS;
-      runnerStopped = await proveAllStopped();
-      while (!runnerStopped.stopped && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 50));
-        runnerStopped = await proveAllStopped();
+      await waitUntilStopped();
+      const surviving = await runningLocalProcesses(children).catch(() => []);
+      if (surviving.length > 0) {
+        for (const child of surviving) {
+          try { process.kill(child.pid, "SIGKILL"); } catch { continue; }
+        }
+        await waitUntilStopped();
       }
     }
     if (!runnerStopped.stopped) return refuse(runnerStopped.reason);
@@ -8635,8 +8646,10 @@ async function recoverQuiescentRunnerdState(input: {
       const priorProcessGone = () => localProcessDefinitelyGone(priorProcess?.processPid)
         && localProcessDefinitelyGone(priorProcess?.processGroupId, true);
       if (!priorProcessGone() && root === input.scoped) {
-        await inspectFinishedPerTurnRunnerdOwner({ ...input, root, identity, stopAbandonedLocalRunner: true }).catch(() => null);
+        const stopped = await inspectFinishedPerTurnRunnerdOwner({ ...input, root, identity, stopAbandonedLocalRunner: true }).catch(() => null);
+        if (!stopped?.finished) continue;
       }
+      if (await abandonedLocalRunnerChildRuns(identity.runId)) continue;
       if (!priorProcessGone()) continue;
       // Provider processes are normally inside the runner group. Check any
       // independently recorded child identities too, including detached ones.
@@ -8740,6 +8753,14 @@ async function recoverQuiescentRunnerdState(input: {
     "stdout",
     `[paperclip-runner] Automatically recovered settled session from run ${candidate.runId}; preserving the existing provider thread.\n`,
   );
+}
+
+async function abandonedLocalRunnerChildRuns(runId: string): Promise<boolean> {
+  const children = abandonedLocalRunnerChildren.get(runId);
+  if (!children) return false;
+  if ((await runningLocalProcesses(children).catch(() => children)).length > 0) return true;
+  abandonedLocalRunnerChildren.delete(runId);
+  return false;
 }
 
 function localProcessDefinitelyGone(value: unknown, group = false): boolean {

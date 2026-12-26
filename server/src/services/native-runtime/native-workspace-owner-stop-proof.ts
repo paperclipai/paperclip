@@ -68,7 +68,7 @@ export type LocalWorkspaceOwnerStop =
   | { status: "pending"; reason: "controller_live" | "group_members_live" }
   | { status: "unsupported"; reason: string };
 
-type ProcessRow = { pid: number; ppid: number; pgid: number; startedAt: number };
+type ProcessRow = { pid: number; ppid: number; pgid: number; startedAt: number; exited?: boolean };
 
 let currentGroup: Promise<number | null> | undefined;
 /** This controller's process group, recorded so a successor can find orphans. */
@@ -91,37 +91,46 @@ function run(command: string, args: string[]) {
 
 async function listProcesses(): Promise<ProcessRow[]> {
   const rows: ProcessRow[] = [];
-  for (const line of (await run("ps", ["-A", "-o", "pid=,ppid=,pgid=,lstart="])).split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
+  for (const line of (await run("ps", ["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="])).split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (!match) continue;
-    const startedAt = Date.parse(match[4]);
+    const startedAt = Date.parse(match[5]);
     // An unparseable start time cannot exclude a process from the group check.
     rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]),
-      startedAt: Number.isFinite(startedAt) ? startedAt : Number.POSITIVE_INFINITY });
+      startedAt: Number.isFinite(startedAt) ? startedAt : Number.POSITIVE_INFINITY, exited: match[4]!.startsWith("Z") });
   }
   if (!rows.some(row => row.pid === process.pid)) throw new Error("process_table_incomplete");
   return rows;
 }
 
-export async function localProcessDescendants(pid: number): Promise<number[]> {
+export type LocalProcess = Pick<ProcessRow, "pid" | "startedAt">;
+
+export async function localProcessDescendants(pid: number): Promise<LocalProcess[]> {
   const rows = await listProcesses();
-  const family = new Set([pid]);
+  const family = new Map<number, LocalProcess>();
   for (let grew = true; grew;) {
     grew = false;
-    for (const row of rows) if (!family.has(row.pid) && family.has(row.ppid)) { family.add(row.pid); grew = true; }
+    for (const { pid: child, ppid, startedAt } of rows) {
+      if (child !== pid && !family.has(child) && (ppid === pid || family.has(ppid))) {
+        family.set(child, { pid: child, startedAt });
+        grew = true;
+      }
+    }
   }
-  family.delete(pid);
-  return [...family];
+  return [...family.values()];
 }
 
-export async function anyLocalProcessRunning(pids: readonly number[]): Promise<boolean> {
-  const present = pids.filter(pid => {
+export async function runningLocalProcesses(known: readonly LocalProcess[]): Promise<LocalProcess[]> {
+  const present = known.filter(({ pid }) => {
     try { process.kill(pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   });
-  if (present.length === 0) return false;
-  const states = (await run("ps", ["-A", "-o", "pid=,stat="])).split("\n").map(line => line.trim().split(/\s+/));
-  return states.some(([pid, state]) => present.includes(Number(pid)) && !state?.startsWith("Z"));
+  if (present.length === 0) return [];
+  const rows = new Map((await listProcesses()).map(row => [row.pid, row]));
+  return present.filter(({ pid, startedAt }) => {
+    const row = rows.get(pid);
+    return row && !row.exited && row.startedAt === startedAt;
+  });
 }
 
 function groupAbsent(pgid: number): boolean {
