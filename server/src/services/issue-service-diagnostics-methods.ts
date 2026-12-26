@@ -103,6 +103,11 @@ type Ctx = {
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS: any;
   createIssueDependencyReadiness: (issueId: string) => IssueDependencyReadiness;
   db: Db;
+  list: (
+    companyId: string,
+    filters: { status: string; readCondition?: SQL<boolean> },
+    options: { rows: "blocker_attention_roots" },
+  ) => Promise<IssueBlockerAttentionRoot[]>;
   listIssueDependencyReadinessMap: (dbOrTx: any, companyId: string, issueIds: string[], lockSources?: boolean) => Promise<Map<string, IssueDependencyReadiness>>;
   options: any;
   wakeDiagnosticActivityTargetsIssue: (...args: any[]) => any;
@@ -110,12 +115,7 @@ type Ctx = {
 } & Record<string, any>;
 
 export function createIssueDiagnosticsServiceMethods(ctx: Ctx) {
-  const { ALL_ISSUE_STATUSES, ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS, ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE, ISSUE_SUBTREE_DIAGNOSTICS_MAX_BLOCKERS_PER_NODE, ISSUE_SUBTREE_DIAGNOSTICS_MAX_DEPTH, ISSUE_SUBTREE_DIAGNOSTICS_MAX_NODES, ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE, ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS, ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS, ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS, ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS, createIssueDependencyReadiness, db, listIssueDependencyReadinessMap, options, wakeDiagnosticActivityTargetsIssue, wakeRequestTargetsIssue } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
+  const { ALL_ISSUE_STATUSES, ISSUE_BLOCKER_DIAGNOSTICS_MAX_BLOCKERS, ISSUE_SUBTREE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS_PER_NODE, ISSUE_SUBTREE_DIAGNOSTICS_MAX_BLOCKERS_PER_NODE, ISSUE_SUBTREE_DIAGNOSTICS_MAX_DEPTH, ISSUE_SUBTREE_DIAGNOSTICS_MAX_NODES, ISSUE_SUBTREE_DIAGNOSTICS_MAX_WAKE_REQUESTS_PER_NODE, ISSUE_WAKE_DIAGNOSTICS_ACTIVITY_ACTIONS, ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS, ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS, ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS, createIssueDependencyReadiness, db, list, listIssueDependencyReadinessMap, options, wakeDiagnosticActivityTargetsIssue, wakeRequestTargetsIssue } = ctx;
   return {
     getBlockerDiagnostics: async (
       issueId: string,
@@ -686,8 +686,7 @@ export function createIssueDiagnosticsServiceMethods(ctx: Ctx) {
       companyId: string,
       filters: { status: string; readCondition?: SQL<boolean> },
     ): Promise<IssueBlockerAttentionRoot[]> => {
-      const roots: unknown = await service.list(companyId, filters, { rows: "blocker_attention_roots" });
-      return roots as IssueBlockerAttentionRoot[];
+      return list(companyId, filters, { rows: "blocker_attention_roots" });
     },
 
     listReviewAttention: async (

@@ -44,11 +44,6 @@ type Ctx = {
 
 export function createIssueCheckoutServiceMethods(ctx: Ctx) {
   const { TERMINAL_HEARTBEAT_RUN_STATUSES, adoptStaleCheckoutRun, adoptUnownedCheckoutRun, clearCheckoutRunIfTerminal, clearExecutionRunIfTerminal, clearStaleRunLocksIfTerminal, db, isTreeHoldInteractionCheckoutAllowed, listIssueDependencyReadinessMap, listUnresolvedBlockerDetails, options, rethrowMissingCheckoutRun, sameRunLock, treeControlSvc, withIssueLabels } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     remove: (id: string, actorAgentId?: string | null) =>
       db.transaction(async (tx) => {

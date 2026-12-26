@@ -38,11 +38,6 @@ type Ctx = {
 
 export function createIssueReleaseServiceMethods(ctx: Ctx) {
   const { db, executeIssuePostCommitActions, isTerminalOrMissingHeartbeatRun, options, sameRunLock, withIssueLabels } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     release: async (
       id: string,

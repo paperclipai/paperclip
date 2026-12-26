@@ -23,11 +23,6 @@ type Ctx = {
 
 export function createIssueAttachmentServiceMethods(ctx: Ctx) {
   const { MAX_CHAT_PRESENTATION_ATTACHMENTS, db, isExplicitExternalAgentComment, listSelectedChatPresentationAttachments, options, resolveChatOriginPublicationBindings } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
 
     createAttachment: async (input: {

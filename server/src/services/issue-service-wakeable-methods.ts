@@ -27,11 +27,6 @@ type Ctx = {
 
 export function createIssueWakeableServiceMethods(ctx: Ctx) {
   const { MAX_CHILD_COMPLETION_SUMMARIES, createIssueDependencyReadiness, db, listIssueDependencyReadinessMap, truncateInlineSummary } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     listWakeableBlockedDependents: async (blockerIssueId: string) => {
       const blockerIssue = await db

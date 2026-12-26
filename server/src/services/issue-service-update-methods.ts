@@ -117,11 +117,6 @@ type Ctx = {
 
 export function createIssueUpdateServiceMethods(ctx: Ctx) {
   const { applyStatusSideEffects, archiveInbox, assertAssignableUser, assertExecutionTaskParent, assertExplicitPinnedWorktreeIssueRunnable, assertParentInCompany, assertTransition, assertValidExecutionWorkspace, assertValidProjectWorkspace, baseIssueUpdateOptions, buildReusedExecutionWorkspaceConfigPatchFromIssueSettings, db, executeIssuePostCommitActions, getIssueRelationSummaryMap, getProjectDefaultGoalId, instanceSettings, labelMapForIssues, listIssueDependencyReadinessMap, listUnresolvedBlockerDetails, listUnresolvedBlockerIssueIds, options, syncBlockedByIssueIds, syncIssueLabels, syncLegacyIssueLabelsFromKv, withIssueLabels } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     update: async (
       id: string,

@@ -86,11 +86,6 @@ type Ctx = {
 
 export function createIssueChildCreateServiceMethods(ctx: Ctx) {
   const { MAX_CHILD_ISSUES_CREATED_BY_HELPER, appendAcceptanceCriteriaToDescription, assertExecutionTaskParent, db, instanceSettings, issueService, syncBlockedByIssueIds, withIssueLabels, withIssueRelationSummaries } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     createChild: async (parentIssueId: string, data: IssueChildCreateInput) => db.transaction(async childTx => {
       const childDb = childTx as unknown as Db;

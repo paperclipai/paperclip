@@ -64,11 +64,6 @@ type Ctx = {
 
 export function createIssueCommentServiceMethods(ctx: Ctx) {
   const { CANONICAL_UUID_PATTERN, DELETED_ISSUE_COMMENT_BODY, MAX_CHAT_PRESENTATION_ATTACHMENTS, MAX_ISSUE_COMMENT_PAGE_LIMIT, assertIssueCommentAuthorTypeAllowed, db, enrichIssueComments, instanceSettings, isExplicitExternalAgentComment, listSelectedChatPresentationAttachments, lockIssueForCommentMutation, options, readStringFromRecord, resolveChatOriginPublicationBindings, resolveCommentCreatedByRun, resolveCommentResponsibleUserId, withAgentCommentAuthorizationMetadata } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     listComments: async (
       issueId: string,

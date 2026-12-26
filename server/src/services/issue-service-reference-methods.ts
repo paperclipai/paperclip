@@ -19,11 +19,6 @@ type Ctx = {
 
 export function createIssueReferenceServiceMethods(ctx: Ctx) {
   const { db, issueParentIdStatement, issueStalledDependenciesQuery } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     findMentionedAgents: async (companyId: string, body: string) => {
       const explicitAgentMentionIds = extractAgentMentionIds(body);

@@ -88,11 +88,6 @@ type Ctx = {
 
 export function createIssueInboxLookupServiceMethods(ctx: Ctx) {
   const { activeInboxArchiveFields, archiveInbox, db, getBaseIssueByIdentifier, getBaseIssueByUuid, getCurrentScheduledRetryForIssue, getIssueByIdentifier, getIssueByUuid, getIssueReadAccessContextByIdentifier, getIssueReadAccessContextByUuid, getIssueRelationSummaryMap, getIssueRunPresenceContextByRef, getIssuesByRefsInCompany, inboxArchiveRowsForIssues, latestIssueActivityAt, nonPluginOperationIssueCondition, parseStatusFilter, unreadForUserCondition, withIssueLabels } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     countUnreadTouchedByUser: async (
       companyId: string,

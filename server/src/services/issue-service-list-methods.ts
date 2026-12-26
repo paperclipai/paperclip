@@ -184,11 +184,6 @@ type Ctx = {
 
 export function createIssueListServiceMethods(ctx: Ctx) {
   const { assembleIssueListRows, db, decodeDatabaseTextPreview, externalConversationStateMapForIssueIds, inboxArchiveRowsForIssues, inboxVisibleForUserCondition, issueCanonicalLastActivityAtExpr, issueListOrderBy, labelAndCatalogForIssues, loadIssueLabelData, mineParticipationIssueIds, nonPluginOperationIssueCondition, options, originKindPrefixCondition, parseStatusFilter, participatedByAgentCondition, shouldIncludePluginOperationIssues, unreadForUserCondition, untimedIssueListPhase } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     listNativeSearchBatch: async (companyId: string, filters: {
       readCondition: SQL<boolean>;

@@ -107,11 +107,6 @@ type Ctx = {
 
 export function createIssueCreateServiceMethods(ctx: Ctx) {
   const { ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE, ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS, assertAssignableUser, assertExecutionTaskParent, assertExplicitPinnedWorktreeIssueRunnable, assertParentInCompany, assertValidExecutionWorkspace, assertValidProjectWorkspace, db, getProjectDefaultGoalId, getWorkspaceInheritanceIssue, instanceSettings, normalizeCreateIssueTitle, provisionalTitleFromDescription, resolveResponsibleUserIdForIssueCreate, syncBlockedByIssueIds, syncIssueLabels, withIssueLabels, withIssueRelationSummaries } = ctx;
-  const service: any = new Proxy({}, { get: (_target, prop) => {
-    const target: any = ctx.getService();
-    const value = target[prop];
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
   return {
     create: async (
       companyId: string,
