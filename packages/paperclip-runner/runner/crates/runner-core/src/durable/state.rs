@@ -1740,7 +1740,7 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "thoughttokens"
             | "totaltokens"
     ) {
-        return !value.is_number();
+        return !value.is_number() && !value.is_null();
     }
     let credential_name = [
         "value",
