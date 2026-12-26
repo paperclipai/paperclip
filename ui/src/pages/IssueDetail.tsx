@@ -7742,6 +7742,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           ...(docTarget?.revisionId ? { revisionId: docTarget.revisionId } : {}),
           ...(docTarget?.revisionNumber != null ? { revisionNumber: docTarget.revisionNumber } : {}),
           ...(documentIssueId ? { documentIssueId } : {}),
+          ...(docTarget?.threadId ? { threadId: docTarget.threadId } : {}),
+          ...(docTarget?.commentId ? { commentId: docTarget.commentId } : {}),
         });
         return;
       }

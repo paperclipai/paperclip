@@ -16,6 +16,8 @@ export type RightTaskSubView =
       revisionId?: string;
       revisionNumber?: number;
       documentIssueId?: string;
+      threadId?: string;
+      commentId?: string;
     }
   | { kind: "attachment"; attachmentId: string; label: string }
   | { kind: "record"; recordId: string; label: string }

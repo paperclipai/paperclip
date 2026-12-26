@@ -38,10 +38,25 @@ vi.mock("@/components/IssueProperties", () => ({
 }));
 const childRouterLinkClickSpy = vi.fn();
 
-function PlanStub({ issue, isolateUrl }: { issue: Issue; isolateUrl?: boolean }) {
+function PlanStub({
+  issue,
+  isolateUrl,
+  locationHash,
+  annotationLinkPathname,
+}: {
+  issue: Issue;
+  isolateUrl?: boolean;
+  locationHash?: string;
+  annotationLinkPathname?: string;
+}) {
   const fileViewer = useFileViewer();
   return (
-    <div data-testid="mock-plan" data-isolate-url={String(Boolean(isolateUrl))}>
+    <div
+      data-testid="mock-plan"
+      data-isolate-url={String(Boolean(isolateUrl))}
+      data-location-hash={locationHash ?? ""}
+      data-annotation-link-pathname={annotationLinkPathname ?? ""}
+    >
       Plan for {issue.identifier}
       <a
         href="#document-spec"
@@ -52,6 +67,15 @@ function PlanStub({ issue, isolateUrl }: { issue: Issue; isolateUrl?: boolean })
         }}
       >
         Nested spec link
+      </a>
+      <a
+        href="#document-spec&thread=thread-42&comment=comment-7"
+        onClick={(event) => {
+          event.preventDefault();
+          childRouterLinkClickSpy();
+        }}
+      >
+        Nested spec annotation link
       </a>
       <button
         type="button"
@@ -64,7 +88,12 @@ function PlanStub({ issue, isolateUrl }: { issue: Issue; isolateUrl?: boolean })
 }
 
 vi.mock("@/components/issue-properties/IssuePropertiesPlansTab", () => ({
-  IssuePropertiesPlansTab: (props: { issue: Issue; isolateUrl?: boolean }) => <PlanStub {...props} />,
+  IssuePropertiesPlansTab: (props: {
+    issue: Issue;
+    isolateUrl?: boolean;
+    locationHash?: string;
+    annotationLinkPathname?: string;
+  }) => <PlanStub {...props} />,
 }));
 vi.mock("@/components/issue-properties/IssuePropertiesArtifactsTab", () => ({
   IssuePropertiesArtifactsTab: ({
@@ -87,12 +116,21 @@ vi.mock("./TaskDocumentPanel", () => ({
     documentKey,
     issueId,
     isolateUrl,
+    locationHash,
+    annotationLinkPathname,
   }: {
     documentKey: string;
     issueId: string;
     isolateUrl?: boolean;
+    locationHash?: string;
+    annotationLinkPathname?: string;
   }) => (
-    <div data-testid="mock-document" data-isolate-url={String(Boolean(isolateUrl))}>
+    <div
+      data-testid="mock-document"
+      data-isolate-url={String(Boolean(isolateUrl))}
+      data-location-hash={locationHash ?? ""}
+      data-annotation-link-pathname={annotationLinkPathname ?? ""}
+    >
       Document {documentKey} on {issueId}
     </div>
   ),
@@ -203,6 +241,33 @@ vi.mock("@/pages/IssueDetail", () => ({
           onClick={() => embeddedPanel?.onOpenPanelView({ kind: "issue-document", documentKey: "plan", label: "Plan" })}
         >
           Click plan card
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            embeddedPanel?.onOpenPanelView({
+              kind: "issue-document",
+              documentKey: "plan",
+              label: "Plan",
+              threadId: "thread-plan",
+              commentId: "comment-plan",
+            })
+          }
+        >
+          Click plan annotation card
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            embeddedPanel?.onOpenPanelView({
+              kind: "issue-document",
+              documentKey: "spec",
+              label: "External spec",
+              documentIssueId: "PAP-999",
+            })
+          }
+        >
+          Click cross-task doc card
         </button>
         <button
           type="button"
@@ -427,5 +492,48 @@ describe("RightTaskPanel", () => {
     const hideRootBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Hide PAP-302")!;
     await act(async () => hideRootBtn.click());
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries linked discussion thread/comment targets and passes the document's owning task pathname for copied annotation links", async () => {
+    await renderPanel();
+
+    // Opening Plan with a thread/comment target forwards the local annotation hash and the right-panel task route
+    const planAnnotationBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Click plan annotation card",
+    )!;
+    await act(async () => planAnnotationBtn.click());
+    const planEl = container.querySelector('[data-testid="mock-plan"]');
+    expect(planEl?.getAttribute("data-isolate-url")).toBe("true");
+    expect(planEl?.getAttribute("data-location-hash")).toBe("#document-plan&thread=thread-plan&comment=comment-plan");
+    expect(planEl?.getAttribute("data-annotation-link-pathname")).toBe("/PAP/issues/PAP-302");
+
+    // Clicking a nested annotation link inside Plan carries threadId + commentId into TaskDocumentPanel
+    childRouterLinkClickSpy.mockClear();
+    const nestedAnnotationLink = container.querySelector<HTMLAnchorElement>(
+      '[data-testid="mock-plan"] a[href="#document-spec&thread=thread-42&comment=comment-7"]',
+    )!;
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      nestedAnnotationLink.dispatchEvent(clickEvent);
+    });
+    expect(clickEvent.defaultPrevented).toBe(true);
+    expect(childRouterLinkClickSpy).not.toHaveBeenCalled();
+    const docEl = container.querySelector('[data-testid="mock-document"]');
+    expect(docEl?.getAttribute("data-location-hash")).toBe("#document-spec&thread=thread-42&comment=comment-7");
+    expect(docEl?.getAttribute("data-annotation-link-pathname")).toBe("/PAP/issues/PAP-302");
+    expect(window.location.hash).toBe("");
+
+    // Opening a document owned by another task passes that owning task's route to the annotation link helper
+    const rootCrumb = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="right-task-breadcrumb"] button')].find(
+      (b) => b.textContent === "PAP-302",
+    )!;
+    await act(async () => rootCrumb.click());
+    const crossTaskDocBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === "Click cross-task doc card",
+    )!;
+    await act(async () => crossTaskDocBtn.click());
+    expect(container.querySelector('[data-testid="mock-document"]')?.getAttribute("data-annotation-link-pathname")).toBe(
+      "/PAP/issues/PAP-999",
+    );
   });
 });

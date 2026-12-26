@@ -37,12 +37,12 @@ import { TaskRecordPanelContext } from "@/context/TaskRecordPanelContext";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useIssueArtifactUploads } from "@/hooks/useIssueArtifactUploads";
 import { taskPluginPanelId } from "@/hooks/useTaskPluginPanels";
-import { applyCompanyPrefix } from "@/lib/company-routes";
-import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
+import { applyCompanyPrefix, extractCompanyPrefixFromPath } from "@/lib/company-routes";
+import { buildDocumentAnnotationHash, parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { resolveIssueDocumentDeepLink, sameIssueDocumentHash } from "@/lib/issue-document-deep-link";
 import { createIssueDetailPath, withIssueDetailHeaderSeed } from "@/lib/issueDetailBreadcrumb";
-import { Link } from "@/lib/router";
+import { Link, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
@@ -307,19 +307,22 @@ export function RightTaskPanel({
   );
 
   const companyContext = useOptionalCompany();
+  const location = useLocation();
   const topEntry = stack[stack.length - 1]!;
   const activeOwner = activeRightTaskOwner(stack);
   const activeTaskCtx = contextsByTaskRef.get(activeOwner.taskRef) ?? null;
   const activeTaskIssue = activeTaskCtx?.issue ?? null;
   const openTaskPathId = activeTaskIssue?.identifier ?? activeTaskIssue?.id ?? activeOwner.taskRef;
   const activeTaskCompanyPrefix = useMemo(() => {
-    if (!companyContext) return null;
-    if (activeTaskIssue?.companyId) {
-      const match = companyContext.companies.find((company) => company.id === activeTaskIssue.companyId);
-      if (match?.issuePrefix) return match.issuePrefix;
+    if (companyContext) {
+      if (activeTaskIssue?.companyId) {
+        const match = companyContext.companies.find((company) => company.id === activeTaskIssue.companyId);
+        if (match?.issuePrefix) return match.issuePrefix;
+      }
+      if (companyContext.selectedCompany?.issuePrefix) return companyContext.selectedCompany.issuePrefix;
     }
-    return companyContext.selectedCompany?.issuePrefix ?? null;
-  }, [activeTaskIssue?.companyId, companyContext]);
+    return extractCompanyPrefixFromPath(location.pathname);
+  }, [activeTaskIssue?.companyId, companyContext, location.pathname]);
 
   const subViewFileViewerHandler = useMemo<EmbeddedFileViewerHandler>(
     () => ({
@@ -414,6 +417,8 @@ export function RightTaskPanel({
         ...(docTarget?.revisionId ? { revisionId: docTarget.revisionId } : {}),
         ...(docTarget?.revisionNumber != null ? { revisionNumber: docTarget.revisionNumber } : {}),
         ...(documentIssueId ? { documentIssueId } : {}),
+        ...(docTarget?.threadId ? { threadId: docTarget.threadId } : {}),
+        ...(docTarget?.commentId ? { commentId: docTarget.commentId } : {}),
       });
     },
     [activeOwner.taskRef, activeTaskCompanyPrefix, activeTaskIssue, pushView, topEntry.view],
@@ -556,6 +561,20 @@ export function RightTaskPanel({
         />
       );
     } else if (view.kind === "issue-document") {
+      const localLocationHash = view.threadId
+        ? buildDocumentAnnotationHash({
+            documentKey: view.documentKey,
+            threadId: view.threadId,
+            commentId: view.commentId ?? null,
+            ...(view.revisionId ? { revisionId: view.revisionId } : {}),
+            ...(view.revisionNumber != null ? { revisionNumber: view.revisionNumber } : {}),
+            ...(view.documentIssueId ? { documentIssueId: view.documentIssueId } : {}),
+          })
+        : "";
+      const docOwnerRef = view.documentIssueId
+        ? (resolvedIssuesByRef.get(view.documentIssueId)?.identifier ?? view.documentIssueId)
+        : openTaskPathId;
+      const annotationLinkPathname = applyCompanyPrefix(createIssueDetailPath(docOwnerRef), activeTaskCompanyPrefix);
       subViewNode =
         view.documentKey === "plan" &&
         !view.revisionId &&
@@ -566,6 +585,8 @@ export function RightTaskPanel({
             agentMap={activeTaskCtx.documentEditor.agentMap}
             userProfileMap={activeTaskCtx.documentEditor.userProfileMap}
             isolateUrl
+            locationHash={localLocationHash}
+            annotationLinkPathname={annotationLinkPathname}
           />
         ) : (
           <TaskDocumentPanel
@@ -580,6 +601,8 @@ export function RightTaskPanel({
             agentMap={activeTaskCtx.documentEditor.agentMap}
             userProfileMap={activeTaskCtx.documentEditor.userProfileMap}
             isolateUrl
+            locationHash={localLocationHash}
+            annotationLinkPathname={annotationLinkPathname}
           />
         );
     } else if (view.kind === "attachment") {
