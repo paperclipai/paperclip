@@ -199,8 +199,15 @@ export function ComposerRunSettingsPicker({
     : catalogIds;
   const choices = composerEfforts(agent, model, knownEffortModels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
-  const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
-  const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : "Default";
+  const agentSettings = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType);
+  const keepsAgentEffort = agent?.adapterType !== "paperclip_runner" || !selected.model || selected.model === agentSettings.model;
+  const defaultEffort = keepsAgentEffort && agentSettings.effort && choices.includes(agentSettings.effort) ? agentSettings.effort : null;
+  const shownEffort = effort ?? defaultEffort;
+  const effortIndex = shownEffort ? choices.indexOf(shownEffort) + 1 : 0;
+  const effortMin = defaultEffort ? 1 : 0;
+  const effortFill = choices.length > effortMin ? (effortIndex - effortMin) / (choices.length - effortMin) * 100 : 100;
+  const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort
+    : defaultEffort ? `${EFFORT_LABELS[defaultEffort] ?? defaultEffort} (agent default)` : "Default";
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
   const restoredEffort = preferredEffort && choices.includes(preferredEffort) ? preferredEffort : null;
@@ -387,13 +394,13 @@ export function ComposerRunSettingsPicker({
           <label htmlFor="composer-run-effort" data-testid="selected-effort" className="composer-run-settings-accent min-w-0 flex-1 text-center text-sm font-medium">{effortLabel}</label>
           <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>
         </div>
-        <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={agent?.adapterType === "pi_local" ? "Thinking" : "Effort"} aria-valuetext={effortLabel}
+        <input id="composer-run-effort" type="range" min={effortMin} max={choices.length} step={1} value={effortIndex} aria-label={agent?.adapterType === "pi_local" ? "Thinking" : "Effort"} aria-valuetext={effortLabel}
           onChange={(event) => {
             const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
             rememberComposerEffort(companyId, nextEffort);
             saveSelection({ ...selected, effort: nextEffort }, model);
           }}
-          className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties} />
+          className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortFill}%` } as CSSProperties} />
       </div> : null}
     </> : agent ? <div className="mt-3 rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground" data-testid="model-unavailable">{unavailableModelReason(agent)}</div> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">
