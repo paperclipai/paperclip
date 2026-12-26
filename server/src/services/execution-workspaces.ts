@@ -113,7 +113,9 @@ import {
   normalizeIssueExecutionPolicy,
   parseIssueExecutionState,
 } from "./issue-execution-policy.js";
-import { buildExecutionWorkspaceAdapterConfig, resolveEffectiveWorkspaceStrategyType, parseProjectExecutionWorkspacePolicy, gateProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings, resolveExecutionWorkspaceMode, parseIssueAssigneeAdapterOverrides, applyDefaultIsolatedExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
+import { buildExecutionWorkspaceAdapterConfig, defaultIssueExecutionWorkspaceSettingsForProject, resolveEffectiveWorkspaceStrategyType, parseProjectExecutionWorkspacePolicy, gateProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings, resolveExecutionWorkspaceMode, parseIssueAssigneeAdapterOverrides, applyDefaultIsolatedExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
+import { resolveConfiguredProjectDefaultWorkspaceId } from "./project-default-workspace.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { logActivity } from "./activity-log.js";
 import {
@@ -1863,6 +1865,357 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     };
   }
 
+  async function reconcileProjectWorkspacesForProjectMoveBatch(
+    input: {
+      companyId: string;
+      tasks: ReadonlyArray<typeof issues.$inferSelect>;
+      nextProjectId: string;
+      nextProjectExecutionWorkspacePolicy: unknown;
+      isolatedWorkspacesEnabled: boolean;
+      enableIsolatedWorkspacesByDefault: boolean;
+    },
+    tx: DbTransaction,
+  ): Promise<
+    Map<
+      string,
+      {
+        projectWorkspaceId: string | null;
+        workspaceSelection: TaskWorkspaceIntent | null;
+        executionWorkspaceSettings: Record<string, unknown> | null;
+        workspaceBindingRevision: number;
+      }
+    >
+  > {
+    const updates = new Map<
+      string,
+      {
+        projectWorkspaceId: string | null;
+        workspaceSelection: TaskWorkspaceIntent | null;
+        executionWorkspaceSettings: Record<string, unknown> | null;
+        workspaceBindingRevision: number;
+      }
+    >();
+    if (input.tasks.length === 0) return updates;
+
+    const selectedProjectWorkspaceIds = [...new Set(
+      input.tasks
+        .map((task) =>
+          task.executionWorkspaceId == null &&
+          task.workspacePendingSelection == null &&
+          task.workspaceSelection?.source === "project" &&
+          task.workspaceSelection.selection.kind === "configured_source"
+            ? task.workspaceSelection.selection.projectWorkspaceId
+            : null,
+        )
+        .filter((id): id is string => Boolean(id)),
+    )];
+
+    const [nextDefaultWorkspaceId, selectedSourceRows] = await Promise.all([
+      resolveConfiguredProjectDefaultWorkspaceId(tx, {
+        companyId: input.companyId,
+        projectId: input.nextProjectId,
+      }),
+      selectedProjectWorkspaceIds.length > 0
+        ? tx
+            .select({ id: projectWorkspaces.id, projectId: projectWorkspaces.projectId })
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.companyId, input.companyId),
+                inUuidArray(projectWorkspaces.id, selectedProjectWorkspaceIds),
+              ),
+            )
+        : Promise.resolve([] as Array<{ id: string; projectId: string }>),
+    ]);
+
+    const sourceProjectByWorkspaceId = new Map(
+      selectedSourceRows.map((row) => [row.id, row.projectId]),
+    );
+
+    const staleTasks = input.tasks.filter((task) => {
+      if (task.executionWorkspaceId != null || task.workspacePendingSelection != null) {
+        return false;
+      }
+      const intent = task.workspaceSelection;
+      if (intent != null) {
+        if (intent.source !== "project" || intent.selection.kind !== "configured_source") {
+          return false;
+        }
+        return (sourceProjectByWorkspaceId.get(intent.selection.projectWorkspaceId) ?? null) !== input.nextProjectId;
+      }
+      if (!task.projectWorkspaceId) {
+        const mode =
+          typeof task.executionWorkspaceSettings === "object" &&
+          task.executionWorkspaceSettings !== null &&
+          !Array.isArray(task.executionWorkspaceSettings)
+            ? (task.executionWorkspaceSettings as { mode?: unknown }).mode
+            : null;
+        if (mode === "agent_default") return false;
+        return nextDefaultWorkspaceId !== null;
+      }
+      return false;
+    });
+
+    if (staleTasks.length === 0) return updates;
+
+    const staleIssueIds = staleTasks.map((task) => task.id);
+    const executionRunIds = [...new Set(
+      staleTasks
+        .map((task) => task.executionRunId)
+        .filter((id): id is string => Boolean(id)),
+    )];
+    const assigneeAgentIds = [...new Set(
+      staleTasks
+        .map((task) => task.assigneeAgentId)
+        .filter((id): id is string => Boolean(id)),
+    )];
+
+    const [activeRunRows, finalizationRows, defaultSourceRow, assigneeAgentRows] = await Promise.all([
+      tx
+        .select({
+          id: heartbeatRuns.id,
+          issueId: heartbeatRuns.issueId,
+          nativeIssueId: heartbeatRuns.nativeIssueId,
+          contextIssueId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, input.companyId),
+            inArray(heartbeatRuns.status, ["queued", "running"]),
+            or(
+              inUuidArray(heartbeatRuns.issueId, staleIssueIds),
+              inUuidArray(heartbeatRuns.nativeIssueId, staleIssueIds),
+              sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ANY(${sql.param(staleIssueIds)}::text[])`,
+              ...(executionRunIds.length > 0 ? [inUuidArray(heartbeatRuns.id, executionRunIds)] : []),
+            ),
+          ),
+        ),
+      tx
+        .select({
+          issueId: nativeRunFinalizations.issueId,
+          runId: nativeRunFinalizations.runId,
+          leaseOwner: nativeRunFinalizations.leaseOwner,
+          phase: nativeRunFinalizations.phase,
+          runStatus: heartbeatRuns.status,
+        })
+        .from(nativeRunFinalizations)
+        .innerJoin(
+          heartbeatRuns,
+          and(
+            eq(heartbeatRuns.companyId, nativeRunFinalizations.companyId),
+            eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+          ),
+        )
+        .where(
+          and(
+            eq(nativeRunFinalizations.companyId, input.companyId),
+            inUuidArray(nativeRunFinalizations.issueId, staleIssueIds),
+          ),
+        ),
+      nextDefaultWorkspaceId && input.isolatedWorkspacesEnabled
+        ? tx
+            .select({ repoUrl: projectWorkspaces.repoUrl })
+            .from(projectWorkspaces)
+            .where(
+              and(
+                eq(projectWorkspaces.companyId, input.companyId),
+                eq(projectWorkspaces.id, nextDefaultWorkspaceId),
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+      nextDefaultWorkspaceId && input.isolatedWorkspacesEnabled && assigneeAgentIds.length > 0
+        ? tx
+            .select({
+              id: agents.id,
+              adapterConfig: agents.adapterConfig,
+              permissions: agents.permissions,
+            })
+            .from(agents)
+            .where(
+              and(
+                eq(agents.companyId, input.companyId),
+                inUuidArray(agents.id, assigneeAgentIds),
+              ),
+            )
+        : Promise.resolve([] as Array<{ id: string; adapterConfig: unknown; permissions: unknown }>),
+    ]);
+
+    const heldIssueIds = new Set<string>();
+    const activeRunIdSet = new Set(activeRunRows.map((row) => row.id));
+    for (const row of activeRunRows) {
+      if (row.issueId) heldIssueIds.add(row.issueId);
+      if (row.nativeIssueId) heldIssueIds.add(row.nativeIssueId);
+      if (row.contextIssueId) heldIssueIds.add(row.contextIssueId);
+    }
+    for (const task of staleTasks) {
+      if (task.executionRunId && activeRunIdSet.has(task.executionRunId)) {
+        heldIssueIds.add(task.id);
+      }
+    }
+    const finalizationRunIdsToCheck: string[] = [];
+    const issueIdByFinalizationRunId = new Map<string, string>();
+    for (const row of finalizationRows) {
+      if (
+        row.leaseOwner ||
+        !["succeeded", "interrupted", "failed", "cancelled", "timed_out"].includes(row.runStatus) ||
+        !["committed", "terminal_failure"].includes(row.phase)
+      ) {
+        heldIssueIds.add(row.issueId);
+      } else {
+        finalizationRunIdsToCheck.push(row.runId);
+        issueIdByFinalizationRunId.set(row.runId, row.issueId);
+      }
+    }
+    if (finalizationRunIdsToCheck.length > 0) {
+      const [pendingLeases, activeOps] = await Promise.all([
+        tx
+          .select({ heartbeatRunId: environmentLeases.heartbeatRunId })
+          .from(environmentLeases)
+          .where(
+            and(
+              eq(environmentLeases.companyId, input.companyId),
+              inUuidArray(environmentLeases.heartbeatRunId, finalizationRunIdsToCheck),
+              or(
+                and(
+                  isNull(environmentLeases.releasedAt),
+                  sql`not coalesce(${environmentLeases.status} = 'retained'
+                    and ${environmentLeases.leasePolicy} = 'reuse_by_environment'
+                    and ${environmentLeases.cleanupStatus} = 'success', false)`,
+                ),
+                eq(environmentLeases.status, "pending_cleanup"),
+                eq(environmentLeases.cleanupStatus, "failed"),
+                sql`${environmentLeases.metadata} ? 'nativeWorkspaceExportResume'`,
+              ),
+            ),
+          ),
+        tx
+          .select({ heartbeatRunId: workspaceOperations.heartbeatRunId })
+          .from(workspaceOperations)
+          .where(
+            and(
+              eq(workspaceOperations.companyId, input.companyId),
+              inUuidArray(workspaceOperations.heartbeatRunId, finalizationRunIdsToCheck),
+              eq(workspaceOperations.status, "running"),
+            ),
+          ),
+      ]);
+      for (const lease of pendingLeases) {
+        if (lease.heartbeatRunId) {
+          const heldId = issueIdByFinalizationRunId.get(lease.heartbeatRunId);
+          if (heldId) heldIssueIds.add(heldId);
+        }
+      }
+      for (const op of activeOps) {
+        if (op.heartbeatRunId) {
+          const heldId = issueIdByFinalizationRunId.get(op.heartbeatRunId);
+          if (heldId) heldIssueIds.add(heldId);
+        }
+      }
+    }
+
+    const parsedProjectPolicy = parseProjectExecutionWorkspacePolicy(
+      input.nextProjectExecutionWorkspacePolicy,
+    );
+    const defaultSettings = defaultIssueExecutionWorkspaceSettingsForProject(
+      gateProjectExecutionWorkspacePolicy(parsedProjectPolicy, input.isolatedWorkspacesEnabled),
+    ) as Record<string, unknown> | null;
+
+    const effectivePolicy =
+      nextDefaultWorkspaceId && input.isolatedWorkspacesEnabled
+        ? await effectiveProjectWorkspacePolicy(
+            tx,
+            input.companyId,
+            input.nextProjectExecutionWorkspacePolicy,
+            Boolean(defaultSourceRow?.repoUrl),
+          )
+        : null;
+    const effectiveGatedPolicy = effectivePolicy
+      ? applyDefaultIsolatedExecutionWorkspacePolicy({
+          projectPolicy: gateProjectExecutionWorkspacePolicy(
+            effectivePolicy,
+            input.isolatedWorkspacesEnabled || Boolean(effectivePolicy?.storageProviderPluginId),
+          ),
+          defaultIsolatedWorkspacesEnabled:
+            input.isolatedWorkspacesEnabled && input.enableIsolatedWorkspacesByDefault,
+          hasProjectWorkspace: true,
+        })
+      : null;
+    const agentsById = new Map(assigneeAgentRows.map((row) => [row.id, row]));
+
+    for (const task of staleTasks) {
+      if (heldIssueIds.has(task.id)) continue;
+      const initializingSource = task.projectWorkspaceId == null && task.workspaceSelection == null;
+      const executionWorkspaceSettings =
+        initializingSource && task.executionWorkspaceSettings != null
+          ? (task.executionWorkspaceSettings as Record<string, unknown>)
+          : defaultSettings;
+
+      let workspaceSelection: TaskWorkspaceIntent | null = null;
+      if (nextDefaultWorkspaceId && input.isolatedWorkspacesEnabled && effectiveGatedPolicy) {
+        const agent = task.assigneeAgentId ? agentsById.get(task.assigneeAgentId) : undefined;
+        const overrides = task.assigneeAgentId
+          ? parseIssueAssigneeAdapterOverrides(task.assigneeAdapterOverrides)
+          : null;
+        const trust = resolveCoreTrustPreset({
+          companyId: input.companyId,
+          agent,
+          project: {
+            companyId: input.companyId,
+            executionWorkspacePolicy: input.nextProjectExecutionWorkspacePolicy,
+          },
+          workspaceSourceProject: {
+            companyId: input.companyId,
+            executionWorkspacePolicy: input.nextProjectExecutionWorkspacePolicy,
+          },
+          issue: { companyId: input.companyId, executionPolicy: task.executionPolicy },
+        });
+        if (trust.kind !== "denied") {
+          const issueSettings = parseIssueExecutionWorkspaceSettings(executionWorkspaceSettings);
+          const resolvedMode = resolveExecutionWorkspaceMode({
+            projectPolicy: effectiveGatedPolicy,
+            issueSettings,
+            legacyUseProjectWorkspace: overrides?.useProjectWorkspace ?? null,
+          });
+          const mode =
+            trust.kind === "low_trust_review" && resolvedMode === "shared_workspace"
+              ? "isolated_workspace"
+              : resolvedMode;
+          const config = buildExecutionWorkspaceAdapterConfig({
+            agentConfig: parseObject(agent?.adapterConfig),
+            projectPolicy: effectiveGatedPolicy,
+            issueSettings,
+            mode,
+            legacyUseProjectWorkspace: overrides?.useProjectWorkspace ?? null,
+            adapterConfigOverrides: overrides?.adapterConfig,
+          });
+          if (resolveEffectiveWorkspaceStrategyType(mode, config) === "git_worktree") {
+            workspaceSelection = {
+              version: 1,
+              source: "project",
+              selection: {
+                kind: "configured_source",
+                projectWorkspaceId: nextDefaultWorkspaceId,
+                mode: "managed_isolated",
+              },
+            };
+          }
+        }
+      }
+
+      updates.set(task.id, {
+        projectWorkspaceId: nextDefaultWorkspaceId,
+        workspaceSelection,
+        executionWorkspaceSettings,
+        workspaceBindingRevision: task.workspaceBindingRevision + 1,
+      });
+    }
+
+    return updates;
+  }
+
   async function reconcileStaleProjectWorkspaceAtAdmission(input: { companyId: string; issueId: string; runId: string }) {
     const [candidate] = await db.select({
       projectId: issues.projectId,
@@ -3056,7 +3409,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assertTaskRepositoryPublicationAllowed: executionWorkspaceRepositoryService(db).assertPublicationAllowed,
     prepareConfiguredRepositoryCopy: executionWorkspaceRepositoryService(db).prepareConfiguredRepositoryCopy,
     assertTaskRepositoryRecoveryBinding: executionWorkspaceRepositoryService(db).assertRecoveryBinding,
-    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, inspectReadAuthorizedTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
+    resolveSourceWorkspaceStrategy, validateSelection, validateStoredSelectionForRun, inspectTaskWorkspace, inspectReadAuthorizedTaskWorkspace, selectTaskWorkspace, applyPendingTaskWorkspaceSelection, releaseAncestorWorkspaceBindingAtAdmission, reconcileProjectWorkspaceForProjectMove, reconcileProjectWorkspacesForProjectMoveBatch, reconcileStaleProjectWorkspaceAtAdmission, hasPendingTaskWorkspaceRecovery: (input: { companyId: string; issueId: string; excludeRunId?: string }, tx?: DbTransaction) => hasPendingTaskWorkspaceRecovery((tx ?? db) as DbTransaction, input), bindTaskWorkspace, prepareTaskWorkspaceUpdate, assertTaskWorkspaceUpdateAccess,
     listOverview: async (
       companyId: string,
       filters: WorkspaceOverviewQuery,

@@ -13,6 +13,7 @@ import {
   documents,
   goals,
   heartbeatRuns,
+  issueAccessGrants,
   issueAttachments,
   issueDocuments,
   issues,
@@ -1160,5 +1161,179 @@ const support = await getEmbeddedPostgresTestSupport();
         ),
       );
     expect(skippedMoveActivities).toHaveLength(0);
+  });
+
+  it("batches multi-task project assignment in constant SQL statements while preserving goals, privacy cascade, grants, and activity", async () => {
+    const [batchGoal] = await db
+      .insert(goals)
+      .values({
+        companyId,
+        title: "Batched Context Goal",
+        status: "active",
+        level: "team",
+      })
+      .returning();
+
+    const makePrivateProject = async (name: string) => {
+      const [proj] = await db
+        .insert(projects)
+        .values({
+          companyId,
+          name,
+          status: "in_progress",
+          goalId: batchGoal.id,
+          visibility: "private",
+          privacyOwnerUserId: userId,
+        })
+        .returning();
+      return proj!;
+    };
+
+    const seedBoardTasks = async (count: number, startNumber: number) => {
+      const inserted = await db
+        .insert(issues)
+        .values(
+          Array.from({ length: count }, (_, index) => ({
+            companyId,
+            title: `Batched Task ${startNumber + index}`,
+            status: "todo" as const,
+            priority: "medium" as const,
+            scope: "board" as const,
+            visibility: "open" as const,
+            assigneeUserId: otherUserId,
+            issueNumber: startNumber + index,
+            identifier: `CTX-${startNumber + index}`,
+          })),
+        )
+        .returning();
+      // Add one open child subtask per root task so descendant privacy cascade is also exercised at scale.
+      const children = await db
+        .insert(issues)
+        .values(
+          inserted.map((parent, index) => ({
+            companyId,
+            parentId: parent.id,
+            title: `Batched Child ${startNumber + index}`,
+            status: "todo" as const,
+            priority: "medium" as const,
+            scope: "board" as const,
+            visibility: "open" as const,
+            assigneeUserId: otherUserId,
+            issueNumber: startNumber + count + index,
+            identifier: `CTX-${startNumber + count + index}`,
+          })),
+        )
+        .returning();
+      return { roots: inserted, children };
+    };
+
+    const [smallProject, largeProject] = await Promise.all([
+      makePrivateProject("Small Batched Task Project"),
+      makePrivateProject("Large Batched Task Project"),
+    ]);
+    const smallBatch = await seedBoardTasks(2, 1100);
+    const largeBatch = await seedBoardTasks(16, 1200);
+
+    const actor = {
+      type: "board" as const,
+      userId,
+      companyIds: [companyId],
+      source: "session" as const,
+      isInstanceAdmin: false,
+    };
+
+    const meteredDb = createDb(temp!.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, temp!.connectionString);
+    try {
+      const measureAttach = async (projectId: string, issueIds: string[]) => {
+        const before = meter.read();
+        await meteredDb.transaction(async (tx) => {
+          await attachProjectContextInTransaction(tx as unknown as ReturnType<typeof createDb>, {
+            companyId,
+            projectId,
+            actor,
+            createdByUserId: userId,
+            createdByAgentId: null,
+            actorInfo: { actorType: "user", actorId: userId, agentId: null, runId: null },
+            context: { chatIssueIds: issueIds },
+          });
+        });
+        const after = meter.read();
+        return {
+          statements: after.statements - before.statements,
+          waits: after.waits - before.waits,
+        };
+      };
+
+      const small = await measureAttach(
+        smallProject.id,
+        smallBatch.roots.map((r) => r.id),
+      );
+      const large = await measureAttach(
+        largeProject.id,
+        largeBatch.roots.map((r) => r.id),
+      );
+
+      // Constant statement and wait count whether attaching 2 or 16 tasks (zero N+1 loops).
+      expect(large.statements).toBe(small.statements);
+      expect(large.waits).toBe(small.waits);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
+
+    // Verify every task in the 16-task batch inherited projectId, goalId, private visibility,
+    // descendant privacy cascade, assignment access grants, and issue.updated activity logs.
+    const movedRoots = await db
+      .select({
+        id: issues.id,
+        projectId: issues.projectId,
+        goalId: issues.goalId,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+      })
+      .from(issues)
+      .where(eq(issues.projectId, largeProject.id));
+    expect(movedRoots).toHaveLength(16);
+    for (const root of movedRoots) {
+      expect(root.goalId).toBe(batchGoal.id);
+      expect(root.visibility).toBe("private");
+      expect(root.privacyRootIssueId).toBe(root.id);
+    }
+
+    const childIds = largeBatch.children.map((c) => c.id);
+    const cascadedChildren = await db
+      .select({
+        id: issues.id,
+        parentId: issues.parentId,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+      })
+      .from(issues)
+      .where(sql`${issues.id} = ANY(${sql.param(childIds)}::uuid[])`);
+    expect(cascadedChildren).toHaveLength(16);
+    for (const child of cascadedChildren) {
+      expect(child.visibility).toBe("private");
+      expect(child.privacyRootIssueId).toBe(child.parentId);
+    }
+
+    const allLargeIssueIds = [...largeBatch.roots.map((r) => r.id), ...childIds];
+    const grants = await db
+      .select({ issueId: issueAccessGrants.issueId, subjectId: issueAccessGrants.subjectId })
+      .from(issueAccessGrants)
+      .where(sql`${issueAccessGrants.issueId} = ANY(${sql.param(allLargeIssueIds)}::uuid[])`);
+    expect(grants).toHaveLength(32);
+
+    const movedActivities = await db
+      .select({ entityId: activityLog.entityId })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, companyId),
+          eq(activityLog.action, "issue.updated"),
+          sql`${activityLog.entityId} = ANY(${sql.param(largeBatch.roots.map((r) => r.id))}::text[])`,
+        ),
+      );
+    expect(movedActivities).toHaveLength(16);
   });
 });

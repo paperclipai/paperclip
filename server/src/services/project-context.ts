@@ -16,7 +16,7 @@ import type {
 } from "@paperclipai/shared";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
 import { forbidden, unprocessable } from "../errors.js";
-import { persistActivity, type ActivityPublication } from "./activity-log.js";
+import type { ActivityPublication } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { issueService } from "./issues.js";
 
@@ -502,79 +502,41 @@ export async function attachProjectContextInTransaction(
     }
 
     if (movableBoardIssueIds.length > 0) {
-      const updateDecisions = await Promise.all(
-        movableBoardIssueIds.map(async (issueId) => {
+      const updateDecisions = await access.decideIssueActions(
+        actor,
+        "issue:mutate",
+        movableBoardIssueIds.map((issueId) => {
           const issue = issuesById.get(issueId)!;
           return {
+            type: "issue" as const,
+            companyId,
             issueId,
-            allowed: (
-              await access.decide({
-                actor,
-                action: "issue:mutate",
-                resource: {
-                  type: "issue",
-                  companyId,
-                  issueId,
-                  status: issue.status,
-                  assigneeAgentId: issue.assigneeAgentId,
-                  assigneeUserId: issue.assigneeUserId,
-                },
-              })
-            ).allowed,
+            status: issue.status,
+            assigneeAgentId: issue.assigneeAgentId,
+            assigneeUserId: issue.assigneeUserId,
           };
         }),
       );
-      const allowedMoveIds = updateDecisions.filter((d) => d.allowed).map((d) => d.issueId);
-      const resolvedActorType = actorInfo?.actorType ?? (createdByAgentId ? "agent" : "user");
-      const resolvedActorId =
-        actorInfo?.actorId ?? createdByUserId ?? createdByAgentId ?? "system";
-      const resolvedAgentId = actorInfo?.agentId ?? createdByAgentId ?? null;
-      const resolvedRunId = actorInfo?.runId ?? null;
-      const resolvedAgentApiKeyId = actorInfo?.agentApiKeyId ?? null;
-
-      for (const issueId of allowedMoveIds) {
-        const previous = issuesById.get(issueId)!;
-        const updated = await issuesSvc.update(
-          issueId,
+      const allowedMoveIds = movableBoardIssueIds.filter((_, index) => updateDecisions[index]?.allowed);
+      if (allowedMoveIds.length > 0) {
+        await issuesSvc.assignUnassignedBoardIssuesToProject(
           {
+            companyId,
             projectId,
-            companyGuard: companyId,
-            actorUserId: createdByUserId,
-            actorAgentId: createdByAgentId,
-            actorRunId: resolvedRunId,
-            beforeLockedUpdate: async (_innerTx, lockedIssue) => {
-              if (lockedIssue.projectId !== null) {
-                return "skip";
-              }
+            issueIds: allowedMoveIds,
+            actor: {
+              actorType: actorInfo?.actorType ?? (createdByAgentId ? "agent" : "user"),
+              actorId: actorInfo?.actorId ?? createdByUserId ?? createdByAgentId ?? "system",
+              userId: createdByUserId,
+              agentId: actorInfo?.agentId ?? createdByAgentId ?? null,
+              runId: actorInfo?.runId ?? null,
+              agentApiKeyId: actorInfo?.agentApiKeyId ?? null,
             },
+            activitySource: "project_context_attach",
           },
           tx,
           postCommitActivityPublications,
         );
-        if (updated && updated.projectId === projectId) {
-          const activity = await persistActivity(tx, {
-            companyId,
-            actorType: resolvedActorType,
-            actorId: resolvedActorId,
-            agentId: resolvedAgentId,
-            runId: resolvedRunId,
-            agentApiKeyId: resolvedAgentApiKeyId,
-            action: "issue.updated",
-            entityType: "issue",
-            entityId: updated.id,
-            details: {
-              projectId: updated.projectId,
-              ...(updated.goalId !== previous.goalId ? { goalId: updated.goalId } : {}),
-              identifier: updated.identifier,
-              source: "project_context_attach",
-              _previous: {
-                projectId: previous.projectId,
-                ...(updated.goalId !== previous.goalId ? { goalId: previous.goalId } : {}),
-              },
-            },
-          });
-          postCommitActivityPublications?.push(activity.publication);
-        }
       }
     }
   }
