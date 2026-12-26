@@ -115,7 +115,7 @@ import { findTemporaryRepositoryError } from "../repository-busy-error.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { activityLog, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork, writeExecutionControl } from "../execution-control-notifications.js";
@@ -132,6 +132,8 @@ import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCand
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
+import { connectionIntentService } from "../connection-intents.js";
+import { isProviderAccessActionRequired } from "../ai-auth-failure.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -679,6 +681,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     failedProcessRunCancellations,
     pluginWorkerManager,
   } = dependencies;
+
+  async function awaitsAuthenticationFailureConfirmation(run: Run) {
+    if (!isProviderAccessActionRequired(run)) return false;
+    const [observed] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.companyId, run.companyId), eq(activityLog.runId, run.id),
+      eq(activityLog.action, "ai_connection.authentication_failure_observed"),
+    )).limit(1);
+    return Boolean(observed);
+  }
 
   async function completeRun(input: CompleteHeartbeatRunInput) {
     const { run, agent, issueId, issueRef, signal, output, session, readFailureReportSecrets, adapterResult, sessionCodec, taskSessionForRun, sessionCompaction,
@@ -1323,6 +1334,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               retryReason: MAX_TURN_CONTINUATION_RETRY_REASON,
               policy,
             },
+          });
+        }
+      } else if (outcome === "failed" && await awaitsAuthenticationFailureConfirmation(livenessRun)) {
+        const retry = parseObject(parseObject(livenessRun.resultJson).executionRecovery).providerWorkStarted === true
+          ? null
+          : await scheduleBoundedRetryForRun(livenessRun, agent, { maxAttempts: 1, confirmAuthenticationFailure: true });
+        autoRetryScheduled = retry?.outcome === "scheduled";
+        if (!autoRetryScheduled) {
+          await connectionIntentService(db).requestForRunAuthFailure(livenessRun.id, { latchThreshold: 1 }).catch(error => {
+            logger.warn({ err: error, runId: livenessRun.id }, "Could not attach provider authentication repair without a follow-up run");
           });
         }
       } else if (

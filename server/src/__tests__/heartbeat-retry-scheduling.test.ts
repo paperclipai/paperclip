@@ -288,6 +288,21 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId))).toHaveLength(0);
   });
 
+  it("schedules one follow-up for a below-threshold sign-in failure only when asked to confirm it", async () => {
+    const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
+    const now = new Date("2026-04-20T12:00:00.000Z");
+    await seedRetryFixture({ runId, companyId, agentId, now, errorCode: "claude_auth_required", adapterType: "claude_local" });
+    expect(await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0 }))
+      .toMatchObject({ outcome: "not_scheduled", reason: expect.stringContaining("Sign in") });
+    const followUp = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0, maxAttempts: 1, confirmAuthenticationFailure: true });
+    expect(followUp).toMatchObject({ outcome: "scheduled" });
+    if (followUp.outcome !== "scheduled" || !followUp.run) throw new Error("Expected one follow-up run");
+    await db.update(heartbeatRuns).set({ status: "failed", errorCode: "claude_auth_required", finishedAt: now })
+      .where(eq(heartbeatRuns.id, followUp.run.id));
+    expect(await heartbeat.scheduleBoundedRetry(followUp.run.id, { now, random: () => 0, maxAttempts: 1, confirmAuthenticationFailure: true }))
+      .toMatchObject({ outcome: "retry_exhausted" });
+  });
+
   it("still retries a runner that exited for another reason", async () => {
     const runId = randomUUID(), companyId = randomUUID(), agentId = randomUUID();
     const now = new Date("2026-04-20T12:00:00.000Z");
@@ -2378,6 +2393,45 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     expect(scheduled).toMatchObject({ outcome: "scheduled" });
     if (scheduled.outcome !== "scheduled") return;
     expect(scheduled.dueAt.toISOString()).toBe("2026-04-22T16:00:00.000Z");
+  });
+
+  it("retries a Claude edge rejection on the bounded transient lane with jittered backoff and Retry-After", async () => {
+    const now = new Date("2026-07-24T13:00:00.000Z");
+    const plain = { runId: randomUUID(), companyId: randomUUID(), agentId: randomUUID() };
+    await seedRetryFixture({ ...plain, now, errorCode: "claude_edge_rejected", errorFamily: "transient_upstream", adapterType: "claude_local" });
+    const low = await heartbeat.scheduleBoundedRetry(plain.runId, { now, random: () => 0 });
+    expect(low).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: 2 });
+    if (low.outcome !== "scheduled") return;
+    expect(low.dueAt.getTime() - now.getTime()).toBe(24_000);
+    await cleanupRetryFixture();
+
+    const hinted = { runId: randomUUID(), companyId: randomUUID(), agentId: randomUUID() };
+    const retryAfter = new Date(now.getTime() + 120_000);
+    await seedRetryFixture({ ...hinted, now, errorCode: "claude_edge_rejected", errorFamily: "transient_upstream",
+      adapterType: "claude_local", retryNotBefore: retryAfter.toISOString() });
+    const later = await heartbeat.scheduleBoundedRetry(hinted.runId, { now, random: () => 1 });
+    expect(later.outcome).toBe("scheduled");
+    if (later.outcome !== "scheduled") return;
+    expect(later.dueAt.getTime()).toBe(retryAfter.getTime());
+    await cleanupRetryFixture();
+
+    const spent = { runId: randomUUID(), companyId: randomUUID(), agentId: randomUUID() };
+    await seedRetryFixture({ ...spent, now, errorCode: "claude_edge_rejected", errorFamily: "transient_upstream",
+      adapterType: "claude_local", scheduledRetryAttempt: 2 });
+    expect(await heartbeat.scheduleBoundedRetry(spent.runId, { now, random: () => 0.5 })).toMatchObject({ outcome: "retry_exhausted" });
+    await cleanupRetryFixture();
+  });
+
+  it("does not automatically replay a Claude edge rejection after provider work started", async () => {
+    const now = new Date("2026-07-24T13:00:00.000Z");
+    const ids = { runId: randomUUID(), companyId: randomUUID(), agentId: randomUUID() };
+    await seedRetryFixture({ ...ids, now, errorCode: "claude_edge_rejected", adapterType: "claude_local",
+      resultJson: { errorFamily: "transient_upstream", executionRecovery: { kind: "provider", providerWorkStarted: true } } });
+
+    const scheduled = await heartbeat.scheduleBoundedRetry(ids.runId, { now, random: () => 0.5 });
+
+    expect(scheduled).toMatchObject({ outcome: "not_scheduled", errorCode: "legacy_execution_requires_reconciliation" });
+    await cleanupRetryFixture();
   });
 
   describe("run-dispatch module transactions", () => {
