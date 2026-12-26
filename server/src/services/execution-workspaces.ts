@@ -1831,6 +1831,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     assigneeAdapterOverrides?: unknown;
     executionPolicy?: unknown;
     isolatedWorkspacesEnabled: boolean;
+    excludeRunId?: string | null;
   }, tx: DbTransaction) {
     const stale = await isProjectDerivedWorkspaceBindingStale(tx, {
       companyId: input.companyId,
@@ -1838,10 +1839,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       previousProjectId: input.task.projectId,
     });
     if (!stale) return {};
+    const excludeRunId = input.excludeRunId ?? undefined;
     const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
-      companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId,
+      companyId: input.companyId, issueId: input.task.id, executionRunId: input.task.executionRunId, excludeRunId,
     });
-    if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id })) return {};
+    if (holder || await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.task.id, excludeRunId })) return {};
     const initializingSource =
       input.task.projectWorkspaceId == null && input.task.workspaceSelection == null;
     const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
@@ -1974,7 +1976,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   }
 
   async function prepareTaskWorkspaceUpdate(input: {
-    companyId: string; issueId: string; patch: TaskWorkspaceBindingPatch;
+    companyId: string; issueId: string; patch: TaskWorkspaceBindingPatch; excludeRunId?: string | null;
   }, tx: DbTransaction) {
     const [task] = await measureRunPhase("workspace.row_lock", () => tx.select().from(issues).where(and(
       eq(issues.id, input.issueId), eq(issues.companyId, input.companyId),
@@ -1986,10 +1988,11 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         task.executionWorkspaceId && input.patch.executionWorkspaceId !== null) {
       throw conflict("Task already has bound files; schedule a workspace selection or explicitly clear its binding when changing the source");
     }
+    const excludeRunId = input.excludeRunId ?? undefined;
     const holder = await hasActiveTaskWorkspaceRunHolder(tx, {
-      companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId,
+      companyId: input.companyId, issueId: input.issueId, executionRunId: task.executionRunId, excludeRunId,
     });
-    const unsettled = await hasPendingTaskWorkspaceRecovery(tx, input);
+    const unsettled = await hasPendingTaskWorkspaceRecovery(tx, { companyId: input.companyId, issueId: input.issueId, excludeRunId });
     if (holder || unsettled) throw conflict("Task run still owns its workspace; schedule a workspace selection for the next admission");
     const [selectedWorkspace] = input.patch.executionWorkspaceId
       ? await tx.select({ projectWorkspaceId: executionWorkspaces.projectWorkspaceId }).from(executionWorkspaces).where(and(
