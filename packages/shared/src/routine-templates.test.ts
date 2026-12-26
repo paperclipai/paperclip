@@ -17,6 +17,7 @@ import {
 import {
   acceptRoutineTemplateOfferSchema,
   createRoutineTemplateOfferSchema,
+  createRoutineTemplateSchema,
   declineRoutineTemplateOfferSchema,
   installRoutineTemplateSchema,
   recommendRoutineTemplatePayloadSchema,
@@ -285,6 +286,39 @@ describe("routine template shared contracts", () => {
     ).toBe(false);
     expect(
       recommendRoutineTemplatePayloadSchema.safeParse({ ...payload, version: 2 }).success,
+    ).toBe(false);
+  });
+
+  it("rejects setup field keys containing characters unsupported by placeholder rendering", () => {
+    const base = {
+      name: "Custom check",
+      tagline: "Runs a custom check.",
+      instructions: "Check {{repo.name}} and {{repo-branch}}.",
+      defaultSchedule: { frequency: "daily" as const, hour: 9, minute: 0 },
+    };
+
+    expect(
+      createRoutineTemplateSchema.safeParse({
+        ...base,
+        setupFields: [
+          { key: "repo.name", label: "Repo name", required: true },
+          { key: "repo-branch", label: "Branch" },
+        ],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      createRoutineTemplateSchema.safeParse({
+        ...base,
+        setupFields: [{ key: "repo:name", label: "Repo name", required: true }],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      createRoutineTemplateSchema.safeParse({
+        ...base,
+        setupFields: [{ key: "repo name", label: "Repo name" }],
+      }).success,
     ).toBe(false);
   });
 });

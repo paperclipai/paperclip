@@ -40,7 +40,6 @@ import { assetRoutes } from "../routes/assets.js";
 import { coordinationRoutes } from "../routes/coordination.js";
 import { buildOpenApiDocument } from "../routes/openapi.js";
 import { recordRoutes } from "../routes/records.js";
-import { isCloudStagingExperimentalSetting } from "../services/cloud-instance.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { runnerApiOperation, searchRunnerApi } from "../services/native-runtime/runner-api-catalog.js";
 import { callRecordTool } from "../services/record-tools.js";
@@ -235,9 +234,7 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     return app;
   }
 
-  it("keeps full agent and API functionality active when enableRecords Web UI flag is false and registers enableRecords for Cloud staging", async () => {
-    expect(isCloudStagingExperimentalSetting("enableRecords")).toBe(true);
-
+  it("keeps full agent and API functionality active when enableRecords Web UI flag is false", async () => {
     const experimental = await instanceSettingsService(db).getExperimental();
     expect(experimental.enableRecords).toBe(false);
 

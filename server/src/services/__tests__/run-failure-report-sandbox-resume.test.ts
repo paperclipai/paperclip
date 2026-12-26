@@ -8,8 +8,9 @@ import {
 
 const mockCaptureRunFailure = vi.hoisted(() => vi.fn());
 
-vi.mock("../../sentry.js", () => ({
-  captureRunFailure: mockCaptureRunFailure,
+vi.mock("../../error-reporter.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../error-reporter.js")>(),
+  reportServerRunFailure: mockCaptureRunFailure,
 }));
 
 import {

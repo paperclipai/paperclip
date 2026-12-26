@@ -5,7 +5,7 @@ import { ZodError } from "zod";
 import { HttpError } from "../errors.js";
 import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
-import { captureException } from "../sentry.js";
+import { reportServerError } from "../error-reporter.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
 import { logger } from "./logger.js";
 import {
@@ -106,13 +106,13 @@ function sanitizeSecretSensitiveResponse(
 }
 
 /** Report a server-side crash to every error sink. */
-function reportCrash(error: Error, req: Request, reportToSentry = true): void {
+function reportCrash(error: Error, req: Request, reportToErrorReporter = true): void {
   const tc = getTelemetryClient();
   if (tc) trackErrorHandlerCrash(tc, { errorCode: error.name });
-  if (reportToSentry) {
+  if (reportToErrorReporter) {
     if (req.actor?.type === "agent" && req.actor.runId && req.actor.companyId && req.actor.agentId) {
-      captureException(error, { runId: req.actor.runId, companyId: req.actor.companyId, agentId: req.actor.agentId });
-    } else captureException(error);
+      reportServerError(error, { runId: req.actor.runId, companyId: req.actor.companyId, agentId: req.actor.agentId });
+    } else reportServerError(error);
   }
 }
 

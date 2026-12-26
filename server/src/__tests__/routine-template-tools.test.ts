@@ -230,6 +230,56 @@ describe("routine template native tools", () => {
     expect(result).not.toHaveProperty("rawMarkdown");
   });
 
+  it("create_routine_template posts a custom directory template and returns directory href", async () => {
+    const api = fakeApi({
+      [`POST /companies/${COMPANY}/routine-templates`]: templateDetail({
+        key: "company/weekly-release-digest",
+        slug: "weekly-release-digest",
+        name: "Weekly Release Digest",
+        tagline: "Summarizes merged PRs every Friday.",
+        category: "engineering",
+        icon: "file-text",
+        defaultSchedule: { frequency: "weekly", dayOfWeek: "friday", hour: 9, minute: 0 },
+        defaultCadenceLabel: "Every Friday at 9:00 AM",
+        creator: { kind: "agent", id: AGENT, name: "Engineer", avatarUrl: null, icon: "code" },
+      }),
+    });
+
+    const result = await callRoutineTool(
+      {
+        ...base,
+        name: "create_routine_template",
+        arguments: {
+          name: "Weekly Release Digest",
+          tagline: "Summarizes merged PRs every Friday.",
+          instructions: "Review merged PRs from the past week.",
+          category: "engineering",
+          icon: "file-text",
+          defaultSchedule: { frequency: "weekly", dayOfWeek: "friday", hour: 9, minute: 0 },
+        },
+      },
+      api.fetcher,
+    );
+
+    expect(api.calls[0]).toMatchObject({
+      method: "POST",
+      path: `/companies/${COMPANY}/routine-templates`,
+      headers: { "x-paperclip-run-id": RUN },
+      body: expect.objectContaining({
+        name: "Weekly Release Digest",
+        tagline: "Summarizes merged PRs every Friday.",
+        instructions: "Review merged PRs from the past week.",
+      }),
+    });
+    expect(result).toMatchObject({
+      key: "company/weekly-release-digest",
+      slug: "weekly-release-digest",
+      name: "Weekly Release Digest",
+      creator: { kind: "agent", id: AGENT, name: "Engineer" },
+      href: "/PAP/routines/directory?template=weekly-release-digest",
+    });
+  });
+
   it("recommend_routine_template posts to active issue by default, supports taskId override, and forwards X-Paperclip-Run-Id", async () => {
     const offerResponse = {
       interaction: {

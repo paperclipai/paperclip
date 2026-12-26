@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type APIResponse } from "@playwright/test";
+import { expect, test, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
 
 import { idle, json, send, setup } from "./agent-chat.shared";
 
@@ -255,6 +255,13 @@ test("failed project creation has no success card or partial state", async ({
   }
 });
 
+async function attachTextFile(page: Page, name: string, content: string) {
+  await page.getByRole("button", { name: "Add to composer", exact: true }).click();
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByTestId("composer-add-file").click();
+  await (await chooser).setFiles({ name, mimeType: "text/plain", buffer: Buffer.from(content) });
+}
+
 test("first upload creates the chat without invoking its agent; shared attachments persist", async ({
   page,
   request,
@@ -262,14 +269,7 @@ test("first upload creates the chat without invoking its agent; shared attachmen
   const f = await setup(request);
   try {
     await page.goto(f.route);
-    await page
-      .locator('input[type="file"]')
-      .last()
-      .setInputFiles({
-        name: "chat-notes.txt",
-        mimeType: "text/plain",
-        buffer: Buffer.from("Attachment acceptance content"),
-      });
+    await attachTextFile(page, "chat-notes.txt", "Attachment acceptance content");
     await expect(
       page.getByTestId("task-chat-composer-attachments"),
     ).toContainText("chat-notes.txt");
@@ -318,11 +318,7 @@ test("shows the full failed attachment message in narrow Chat", async ({ page, r
         : route.continue(),
     );
     await page.goto(f.route);
-    await page.locator('input[type="file"]').last().setInputFiles({
-      name: "oversize.txt",
-      mimeType: "text/plain",
-      buffer: Buffer.from("oversize placeholder"),
-    });
+    await attachTextFile(page, "oversize.txt", "oversize placeholder");
 
     const error = page.getByTestId("task-chat-composer-attachments")
       .getByText("Attachment is larger than the 1 GB limit", { exact: true });

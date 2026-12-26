@@ -151,6 +151,41 @@ const mockProjects: Project[] = [
     status: "in_progress",
     leadAgentId: null,
     targetDate: null,
+    color: "var(--chart-1)",
+    icon: "rocket",
+    env: null,
+    pauseReason: null,
+    pausedAt: null,
+    executionWorkspacePolicy: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "",
+      effectiveLocalFolder: "",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(4_500),
+  },
+  {
+    id: "proj-beta",
+    companyId: COMPANY_ID,
+    urlKey: "beta",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Beta Project",
+    description: null,
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
     color: null,
     icon: null,
     env: null,
@@ -172,7 +207,7 @@ const mockProjects: Project[] = [
     primaryWorkspace: null,
     archivedAt: null,
     createdAt: new Date(1_000),
-    updatedAt: new Date(4_500),
+    updatedAt: new Date(4_000),
   },
 ];
 
@@ -537,6 +572,55 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent.querySelectorAll("a")).toHaveLength(1);
     expect(moreContent.querySelector('a[href="/PAP/settings"]')).toBeTruthy();
     expect(moreContent.querySelectorAll('[role="separator"]')).toHaveLength(0);
+  });
+
+  it("renders pinned and recent projects as direct links to their tasks page with a backgroundless project-colored icon", () => {
+    seedPins([
+      `project:${COMPANY_ID}:proj-alpha`,
+      `project:${COMPANY_ID}:proj-beta`,
+    ]);
+
+    renderSidebar("/PAP/issues");
+
+    const alphaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(alphaLink).toBeTruthy();
+    expect(alphaLink?.textContent).toContain("Alpha Project");
+    expect(
+      Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Alpha Project") || button.textContent?.includes("Beta Project"),
+      ),
+    ).toBeUndefined();
+
+    const alphaIconSlot = alphaLink!.querySelector<HTMLElement>('[data-slot="sidebar-nav-icon"]');
+    const alphaSvg = alphaIconSlot?.querySelector<SVGSVGElement>("svg.lucide-rocket");
+    expect(alphaSvg).toBeTruthy();
+    expect(alphaSvg?.parentElement).toBe(alphaIconSlot);
+    expect(alphaSvg?.style.color).toBe("var(--chart-1)");
+    expect(alphaSvg?.style.backgroundColor).toBe("");
+    expect(alphaIconSlot?.style.backgroundColor).toBe("");
+
+    const betaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]');
+    expect(betaLink).toBeTruthy();
+    expect(betaLink?.textContent).toContain("Beta Project");
+    const betaSvg = betaLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-folder');
+    expect(betaSvg).toBeTruthy();
+    expect(betaSvg?.style.color).toBe("");
+    expect(betaSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("renders unpinned recent projects as direct links to their tasks page without expanding tasks in the sidebar", () => {
+    renderSidebar("/PAP/projects/alpha");
+
+    const recentsRegion = container.querySelector('[role="region"][aria-label="Recents"]')!;
+    const recentProjectLink = recentsRegion.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(recentProjectLink).toBeTruthy();
+    expect(recentProjectLink?.textContent).toContain("Alpha Project");
+    expect(recentsRegion.querySelector('button[aria-expanded]')).toBeNull();
+
+    const recentSvg = recentProjectLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-rocket');
+    expect(recentSvg).toBeTruthy();
+    expect(recentSvg?.style.color).toBe("var(--chart-1)");
+    expect(recentSvg?.style.backgroundColor).toBe("");
   });
 
   it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {

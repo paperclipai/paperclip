@@ -1,3 +1,4 @@
+import { runUndoneFrom } from "./message-undo.js";
 import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
@@ -291,6 +292,7 @@ export async function loadLatestInterruptionRuns(
       setupFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         and ${rjCol("setupCommandFailure")} is null
         then ${heartbeatRuns.retryOfRunId} else ${selectedRunId} end`,
+      undone: sql<boolean>`case when ${needsResultJson} then coalesce(${runUndoneFrom()} <= ${heartbeatRuns.createdAt}, false) else false end`,
       agentBlockerHandoff: sql<boolean>`${agentBlockerDecision.runId} is not null`,
       liveOwnerStopRequired: sql<boolean>`${liveOwnerStop.id} is not null`,
       redactionRegistry: sql<unknown>`case when ${needsResultJson}

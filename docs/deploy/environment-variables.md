@@ -27,6 +27,7 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_RUNNER_REMOTE_CODEX_NPM_SPEC` | (unset) | Optional pinned npm package spec (for example, `@openai/codex@0.177.4`) installed inside each fresh remote lease when its Codex harness is not baked into the sandbox image. Mutually exclusive with `PAPERCLIP_RUNNER_REMOTE_CODEX_PATH`; Paperclip verifies the installed executable before starting `runnerd`. |
 | `PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH` | `/opt/paperclip-runner/provider-pack` in Docker; otherwise unset | Host-local path to the immutable provider pack built by `pnpm --filter @paperclipai/paperclip-runner build:provider-pack`. Stamped standard Docker images include the pack; downstream compositions and the `cloud` target inherit it. Unstamped local Docker builds skip pack generation. The pack includes its target-built Node 24.11+ runtime, locked production dependencies, OpenCode proxy/executable, and ACPX sidecar. Remote OpenCode and ACPX fail closed without it. A preinstalled pack is accepted only when its complete digested manifest matches this build-owned pack; otherwise Paperclip stages this pack into the sandbox. |
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
+| `PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS` | (unset) | Comma-separated experimental feature keys to expose even when `instance.experimental` or `instance.experimental.*` is hidden, and whose `false` defaults in `PAPERCLIP_MANAGED_CONFIG` remain editable by instance admins. |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
@@ -118,10 +119,12 @@ Daytona snapshot for future leases.
   every company-import route with `403 settings_operator_managed`. On
   cloud-managed instances import is floored unconditionally with
   `403 cloud_managed`, independent of this variable.
-- A single tab of the Secrets page: `company.secrets.vaults` (Provider
-  vaults) and `company.secrets.proposals` (Proposals) — the tab disappears
-  while the rest of the page stays up. UI-visibility only; the secret
-  provider-config and proposal APIs stay live for agents and integrations.
+- A single tab or section of a company settings page: `company.secrets.vaults`
+  (Provider vaults) and `company.secrets.proposals` (Proposals) are UI-visibility
+  only so the secret provider-config and proposal APIs stay live for agents and
+  integrations. `company.connections.fastResponses` hides the Fast response
+  configuration section and Costs tab and floors the company fast-response
+  configuration endpoints with `403 settings_operator_managed`.
 
 - `workspaces.isolation` hides project execution-workspace policy, task and
   routine workspace selectors, pipeline workspace overrides, isolated re-issue
