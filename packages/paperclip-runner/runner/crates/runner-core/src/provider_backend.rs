@@ -3630,6 +3630,7 @@ impl CodexCommandExecutor {
                         | "shell_environment_policy.ignore_default_excludes"
                         | "shell_environment_policy.include_only"
                         | "shell_environment_policy.set"
+                        | "allow_login_shell"
                 ) {
                     index += 2;
                     continue;
@@ -7294,6 +7295,45 @@ mod tests {
             CodexCommandExecutor::stable_launch_args(&before),
             CodexCommandExecutor::stable_launch_args(&unsafe_args)
         );
+    }
+
+    #[test]
+    fn login_shell_setting_carries_saved_launches_forward() {
+        let launch = |extra: &[&str]| -> Vec<String> {
+            let mut args = vec![
+                "-c",
+                "default_permissions=\"paperclip-runner-workspace-only\"",
+            ];
+            args.extend_from_slice(extra);
+            args.push("app-server");
+            args.into_iter().map(str::to_owned).collect()
+        };
+        let current = launch(&["-c", "allow_login_shell=false"]);
+        let mut saved = opencode_result_state();
+        saved.config.provider = "codex".to_owned();
+        saved.config.driver = "codex_app_server".to_owned();
+        saved.config.command = PathBuf::from("must-not-start-during-attachment");
+        saved.config.model = None;
+        saved.config.args = launch(&[]);
+        saved.active_provider_turn_id = None;
+        saved.provider_process_generation = 1;
+        saved.lifecycle = "prepared".to_owned();
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-provider-login-shell-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let mut executor = CodexCommandExecutor::new(&directory);
+        executor.state = Some(saved.clone());
+        let attached = executor.attach_run(&json!({
+            "provider": saved.config.clone(),
+            "runtimeLaunchArgs": current.clone(),
+        }));
+        fs::remove_dir_all(directory).unwrap();
+        attached.expect("a thread saved before the login shell setting must resume");
+        let rebound = executor.state.as_ref().unwrap();
+        assert_eq!(rebound.config.args, current);
+        assert_eq!(rebound.thread_id.as_deref(), Some("thread-1"));
     }
 
     #[test]
