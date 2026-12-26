@@ -2193,7 +2193,7 @@ const cloudTrialInferenceStatusSchema = z.object({
   limitUsdCents: z.number().int(),
   spentUsdCents: z.number().int(),
   remainingUsdCents: z.number().int(),
-  defaultModel: z.string(),
+  defaultModel: z.string().nullable(),
   migrationTargetModels: z
     .array(
       z.object({
@@ -5312,6 +5312,16 @@ registry.registerPath({
   summary: "Delete an issue comment",
   request: { params: z.object({ id: z.string(), commentId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/comments/{commentId}/undo",
+  tags: ["issues"],
+  summary: "Undo your last message",
+  description: "Board users only. Removes the caller's last message and the agent replies to it from the conversation, and returns the message text and attachments so they can be sent again. Files, tasks and other changes the agent made are not reverted. Returns 409 with code undo_run_active and the runIds to cancel while an agent is still working on the task. Each undo is recorded in the activity log as issue.message_undone.",
+  request: { params: z.object({ id: z.string(), commentId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({

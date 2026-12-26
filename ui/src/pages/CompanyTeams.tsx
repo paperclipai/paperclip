@@ -180,11 +180,22 @@ export function CompanyTeams() {
     const lowTrustAgentCount = members.filter(
       (m) => m.principalType === "agent" && m.trustLevel === "low_trust_review",
     ).length;
+    const standardTrustAgentCount = agentCount - lowTrustAgentCount;
+    const agentTrustPosture =
+      standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+        ? "empty"
+        : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+          ? "mixed"
+          : lowTrustAgentCount > 0
+            ? "low_trust"
+            : "standard";
     return {
       ...raw,
       humanCount,
       agentCount,
+      standardTrustAgentCount,
       lowTrustAgentCount,
+      agentTrustPosture,
       isLowTrustPod: lowTrustAgentCount > 0,
       members,
     };
@@ -324,7 +335,7 @@ export function CompanyTeams() {
 
     if (selectedTeamView.kind === "loading") {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <p className="text-sm text-muted-foreground">Loading team…</p>
         </div>
@@ -333,7 +344,7 @@ export function CompanyTeams() {
 
     if (isForbidden && isCompanyAdmin && !isBreakGlassActive) {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-card p-5">
             <div className="space-y-1">
@@ -376,7 +387,7 @@ export function CompanyTeams() {
 
     if (selectedTeamView.kind === "error" || !enrichedTeamDetail) {
       return (
-        <div className="mx-auto max-w-3xl space-y-4 py-4">
+        <div className="min-w-0 max-w-6xl space-y-4 py-4">
           <BackToTeamsLink />
           <QueryErrorState
             size="page"
@@ -413,7 +424,7 @@ export function CompanyTeams() {
       : null;
 
     return (
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className="min-w-0 max-w-6xl space-y-4">
         <div>
           <BackToTeamsLink />
         </div>
@@ -477,6 +488,9 @@ export function CompanyTeams() {
               <AlertDialogDescription>
                 This hides the team from pickers while preserving audit history and existing
                 security boundaries.
+                {enrichedTeamDetail.lowTrustAgentCount > 0
+                  ? " Archiving pauses team-scoped access for low-trust agents on this team until they are moved to another active team or given an explicit boundary."
+                  : ""}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter className="sm:justify-between">
@@ -500,7 +514,7 @@ export function CompanyTeams() {
 
   if (teamsView.kind === "loading") {
     return (
-      <div className="mx-auto max-w-3xl py-6 text-sm text-muted-foreground">
+      <div className="min-w-0 max-w-6xl py-6 text-sm text-muted-foreground">
         Loading teams…
       </div>
     );
@@ -508,7 +522,7 @@ export function CompanyTeams() {
 
   if (teamsView.kind === "error") {
     return (
-      <div className="mx-auto max-w-3xl py-6">
+      <div className="min-w-0 max-w-6xl py-6">
         <QueryErrorState
           size="page"
           error={teamsQuery.error}

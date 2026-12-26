@@ -145,6 +145,8 @@ import {
 import { createRunPreparationTiming } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
+import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
+export { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
 import { agents } from "@paperclipai/db";
@@ -11321,19 +11323,21 @@ function needsCoreGitHubAccess(input: Pick<Parameters<typeof executePaperclipNat
   return Boolean(input.managedGitHub && !(target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask));
 }
 
-function pluginTaskConfiguredEnvironment(environment: NodeJS.ProcessEnv | undefined): Record<string, string> {
-  return Object.fromEntries(Object.entries(configuredEnvironment(environment)).flatMap(([key, value]) =>
-    key !== CONFIGURED_ENVIRONMENT_KEYS && typeof value === "string" ? [[key, value]] : []));
-}
-
 function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0]): string | undefined {
   const environment = input.runnerEnvironment;
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
   const providerCredentials = PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS.flatMap(key => environment?.[key] ? [[key, environment[key]]] : []);
+  const routingEnvironment = input.execution.provider.kind === "codex" && environment?.PAPERCLIP_AI_PROVIDER_URL?.trim()
+    ? Object.fromEntries(
+        (["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_AUTH", "PAPERCLIP_AI_PROVIDER_OPENROUTER"] as const)
+          .flatMap(key => environment[key]?.trim() ? [[key, environment[key]!.trim()]] : []),
+      )
+    : undefined;
   return nativeSha256({
     schema,
     environment: configuredEnvironment(environment),
+    ...(routingEnvironment ? { routingEnvironment } : {}),
     providerCredentials: createHmac("sha256", `${schema}:${nativeSessionScopeKey(input.execution)}`)
       .update(canonicalNativeJson(providerCredentials)).digest("hex"),
     managedAiCredentialIdentity: input.managedAiCredentialIdentity ?? null,
@@ -16182,7 +16186,12 @@ async function executePaperclipNativeSessionAttempt(
         entry.closeOnReleaseReason !== undefined ||
         (entry.pluginTaskId !== undefined && pluginTaskDescription?.configuredEnvironmentVersion === 1
           && pluginTaskSessionOwners.get(entry.session)?.configuredEnvironmentDelivered() === false
-          && Object.keys(pluginTaskConfiguredEnvironment(input.runnerEnvironment)).length > 0);
+          && Object.keys(
+            pluginTaskConfiguredEnvironment(
+              input.runnerEnvironment,
+              input.execution.provider.kind === "acpx" ? input.execution.provider.agent : input.execution.provider.kind,
+            ),
+          ).length > 0);
       let liveAppsIncompatible = false;
       if (!syncPreDescribeIncompatible && !syncPostDescribeIncompatible && usesLiveApps(input.execution)) {
         if (toolCatalogStartup.mode === "deferred" || !previousWarmApps?.reservedDefinitions) {
@@ -16597,7 +16606,10 @@ async function executePaperclipNativeSessionAttempt(
               hasWriteback: Boolean(input.managedAiCredentialWriteback),
               hasGoogleWriteback: Boolean(input.managedAiCredentialWriteback?.google),
               projectIds: remoteTarget.runnerTaskProjectIds ?? [],
-              configuredEnvironment: pluginTaskConfiguredEnvironment(input.runnerEnvironment),
+              configuredEnvironment: pluginTaskConfiguredEnvironment(
+                input.runnerEnvironment,
+                input.execution.provider.kind === "acpx" ? input.execution.provider.agent : input.execution.provider.kind,
+              ),
               geminiApiKeyPresent:
                 input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity"
                   ? Boolean(input.runnerEnvironment?.GEMINI_API_KEY?.trim())
@@ -22678,7 +22690,14 @@ async function createRunnerdBackendWithinSessionClaim(
           credentials.accountIdentity!, input.managedAiCredentialWriteback!,
           credentials.credential?.type === "auth-file" ? credentials.credential.provider : undefined));
     }
-    const taskConfiguredEnvironment = pluginTaskConfiguredEnvironment(input.runnerEnvironment);
+    const taskConfiguredEnvironment = pluginTaskConfiguredEnvironment(input.runnerEnvironment, harness);
+    if (
+      harness === "codex"
+      && Boolean(input.runnerEnvironment?.PAPERCLIP_AI_PROVIDER_URL?.trim())
+      && description.configuredEnvironmentVersion !== 1
+    ) {
+      throw new Error("Update the environment plugin to support configured environment v1 for routed Codex connections.");
+    }
     if (description.configuredEnvironmentVersion !== 1 && Object.keys(taskConfiguredEnvironment).length > 0) {
       await input.onLog?.("stderr", `[paperclip] The environment plugin does not support configured environment variables. These variables were not set: ${
         Object.keys(taskConfiguredEnvironment).sort().join(", ")}. Update the plugin to deliver them.\n`);

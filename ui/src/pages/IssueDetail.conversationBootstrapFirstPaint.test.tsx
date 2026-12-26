@@ -346,7 +346,6 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
         return json({
           session: { id: "s1", userId: USER_ID },
           user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-          sentryDsn: null,
         });
       }
       if (pathname === "/api/cli-auth/me") {
@@ -412,7 +411,6 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",
@@ -521,7 +519,6 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",
@@ -592,7 +589,6 @@ describe("TaskDetailSurface conversationMode hard-load bootstrap first paint and
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.access.currentBoardAccess, {
       source: "session",

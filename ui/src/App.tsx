@@ -13,7 +13,6 @@ import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
-import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
 import {
@@ -210,10 +209,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           )}
         />
       </Route>
-      <Route element={<CloudManagedPageGate />}>
-        <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
-          <Route path="company/import" element={<CompanyImport />} />
-        </Route>
+      <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
+        <Route path="company/import" element={<CompanyImport />} />
       </Route>
       <Route element={<HiddenSettingsPageGate pageKey="company.secrets" />}>
         <Route path="company/settings/secrets" element={<Secrets />} />

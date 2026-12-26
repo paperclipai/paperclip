@@ -68,7 +68,7 @@ export function TeamsSettingsPage({
   };
 
   return (
-    <div className={cn("mx-auto flex w-full max-w-3xl flex-col gap-5", className)}>
+    <div className={cn("flex min-w-0 w-full max-w-6xl flex-col gap-5", className)}>
       <div className="flex items-center justify-between gap-4">
         <h1 className="text-section font-semibold tracking-title text-foreground">Teams</h1>
         {canCreateTeam && !isReadOnlyDowngraded && (
@@ -148,11 +148,22 @@ export function TeamsSettingsPage({
                             aria-label="Private"
                           />
                         )}
-                        {team.isLowTrustPod && (
-                          <Badge variant="outline" className="text-[11px] text-warning border-warning/30 bg-warning-surface">
+                        {team.agentTrustPosture === "mixed" ? (
+                          <Badge
+                            variant="outline"
+                            className="border-destructive/40 bg-destructive/10 text-xs text-destructive"
+                          >
+                            Mixed trust
+                          </Badge>
+                        ) : (team.agentTrustPosture === "low_trust" ||
+                            (!team.agentTrustPosture && team.isLowTrustPod)) ? (
+                          <Badge
+                            variant="outline"
+                            className="border-warning/30 bg-warning-surface text-xs text-warning"
+                          >
                             Low-trust
                           </Badge>
-                        )}
+                        ) : null}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">

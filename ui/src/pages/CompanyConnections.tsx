@@ -5,18 +5,17 @@ import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { DecisionModelSettingsSection } from "../components/decision-models/DecisionModelSettings";
 import { FastResponseSettingsSection } from "../components/fast-responses/FastResponseSettings";
-import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { PromptInjectionPreventionSettingsSection } from "../components/prompt-injection-prevention/PromptInjectionPreventionSettings";
 
 export function CompanyConnections() {
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const cloudInstance = useCloudInstance();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const showFastResponseSettings =
-    cloudInstance?.managed !== true &&
-    !hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
+  const showFastResponseSettings = !hidesCompanySection(
+    hiddenSettings,
+    "company.connections.fastResponses",
+  );
 
   useEffect(() => {
     setBreadcrumbs([

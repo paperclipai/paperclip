@@ -10,6 +10,8 @@ import {
 } from "./oauthHandoff";
 
 const SESSION = "cloud_session_abcdefghijklmnop";
+const HANDOFF_PATH = "/_plugins/connectors/oauth/handoff";
+const REAUTH_PATH = "/_plugins/connectors/oauth/reauth";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -17,23 +19,15 @@ afterEach(() => {
 });
 
 describe("Paperclip Cloud OAuth handoff", () => {
-  it("uses the legacy same-origin endpoint when custom paths are omitted", async () => {
-    const request = vi.fn(async () => Response.json({
-      authorizationUrl: "https://provider.example.test/authorize?state=one",
-    }));
+  it("fails closed without making a request when handoffPath is omitted", async () => {
+    const request = vi.fn();
 
-    const target = await prepareOAuthNavigation({
+    await expect(prepareOAuthNavigation({
       authorizationUrl: "https://my.example.test/connections/confirm?session=legacy",
       handoff: { kind: "paperclip_cloud", session: SESSION },
-    }, { request: request as typeof fetch });
+    }, { request: request as typeof fetch })).rejects.toMatchObject({ code: "invalid_handoff" });
 
-    expect(request).toHaveBeenCalledWith("/cloud/connections/handoff", expect.objectContaining({
-      method: "POST",
-      credentials: "include",
-      body: JSON.stringify({ session: SESSION }),
-    }));
-    expect(target).toMatchObject({ kind: "authorization", host: "provider.example.test" });
-    expect(target.url).not.toContain("/connections/confirm");
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("uses validated server-provided same-origin handoff and reauthentication paths", async () => {
@@ -46,12 +40,12 @@ describe("Paperclip Cloud OAuth handoff", () => {
       handoff: {
         kind: "paperclip_cloud",
         session: SESSION,
-        handoffPath: "/_plugins/connectors/oauth/handoff",
-        reauthPath: "/_plugins/connectors/oauth/reauth",
+        handoffPath: HANDOFF_PATH,
+        reauthPath: REAUTH_PATH,
       },
     }, { request: request as typeof fetch });
 
-    expect(request).toHaveBeenCalledWith("/_plugins/connectors/oauth/handoff", expect.objectContaining({
+    expect(request).toHaveBeenCalledWith(HANDOFF_PATH, expect.objectContaining({
       method: "POST",
       credentials: "include",
       body: JSON.stringify({ session: SESSION }),
@@ -60,7 +54,7 @@ describe("Paperclip Cloud OAuth handoff", () => {
 
     request.mockResolvedValueOnce(Response.json({
       error: "RECENT_LOGIN_REQUIRED",
-      reauthenticationUrl: `${window.location.origin}/_plugins/connectors/oauth/reauth?session=${SESSION}`,
+      reauthenticationUrl: `${window.location.origin}${REAUTH_PATH}?session=${SESSION}`,
     }, { status: 401 }));
 
     await expect(prepareOAuthNavigation({
@@ -68,15 +62,15 @@ describe("Paperclip Cloud OAuth handoff", () => {
       handoff: {
         kind: "paperclip_cloud",
         session: SESSION,
-        handoffPath: "/_plugins/connectors/oauth/handoff",
-        reauthPath: "/_plugins/connectors/oauth/reauth",
+        handoffPath: HANDOFF_PATH,
+        reauthPath: REAUTH_PATH,
       },
     }, { request: request as typeof fetch })).resolves.toMatchObject({
       kind: "reauthentication",
-      url: `${window.location.origin}/_plugins/connectors/oauth/reauth?session=${SESSION}`,
+      url: `${window.location.origin}${REAUTH_PATH}?session=${SESSION}`,
     });
 
-    // When a custom reauthPath is configured, the legacy reauth path is rejected.
+    // Legacy /cloud/connections/reauth path is rejected when it does not match the explicit reauthPath.
     request.mockResolvedValueOnce(Response.json({
       error: "RECENT_LOGIN_REQUIRED",
       reauthenticationUrl: `${window.location.origin}/cloud/connections/reauth?session=${SESSION}`,
@@ -87,8 +81,8 @@ describe("Paperclip Cloud OAuth handoff", () => {
       handoff: {
         kind: "paperclip_cloud",
         session: SESSION,
-        handoffPath: "/_plugins/connectors/oauth/handoff",
-        reauthPath: "/_plugins/connectors/oauth/reauth",
+        handoffPath: HANDOFF_PATH,
+        reauthPath: REAUTH_PATH,
       },
     }, { request: request as typeof fetch })).rejects.toMatchObject({ code: "forbidden" });
   });
@@ -127,6 +121,7 @@ describe("Paperclip Cloud OAuth handoff", () => {
         handoff: {
           kind: "paperclip_cloud",
           session: SESSION,
+          handoffPath: HANDOFF_PATH,
           reauthPath: invalidPath,
         },
       }, { request: request as typeof fetch })).rejects.toMatchObject({ code: "invalid_handoff" });
@@ -141,14 +136,14 @@ describe("Paperclip Cloud OAuth handoff", () => {
 
     await prepareOAuthNavigation({
       authorizationUrl: "https://my.example.test/connections/confirm",
-      handoff: { kind: "paperclip_cloud", session: SESSION },
+      handoff: { kind: "paperclip_cloud", session: SESSION, handoffPath: HANDOFF_PATH },
     }, { request });
 
     expect(request).toHaveBeenCalledTimes(2);
     expect(request.mock.calls[0]?.[1]?.body).toBe(request.mock.calls[1]?.[1]?.body);
   });
 
-  it("accepts only the fixed same-origin reauthentication route", async () => {
+  it("fails closed on RECENT_LOGIN_REQUIRED when reauthPath is omitted or host mismatches", async () => {
     const request = vi.fn(async () => Response.json({
       error: "RECENT_LOGIN_REQUIRED",
       reauthenticationUrl: `${window.location.origin}/cloud/connections/reauth?session=${SESSION}`,
@@ -156,16 +151,21 @@ describe("Paperclip Cloud OAuth handoff", () => {
 
     await expect(prepareOAuthNavigation({
       authorizationUrl: "https://my.example.test/connections/confirm",
-      handoff: { kind: "paperclip_cloud", session: SESSION },
-    }, { request: request as typeof fetch })).resolves.toMatchObject({ kind: "reauthentication" });
+      handoff: { kind: "paperclip_cloud", session: SESSION, handoffPath: HANDOFF_PATH },
+    }, { request: request as typeof fetch })).rejects.toMatchObject({ code: "forbidden" });
 
     request.mockResolvedValueOnce(Response.json({
       error: "RECENT_LOGIN_REQUIRED",
-      reauthenticationUrl: `https://evil.example/cloud/connections/reauth?session=${SESSION}`,
+      reauthenticationUrl: `https://evil.example${REAUTH_PATH}?session=${SESSION}`,
     }, { status: 401 }));
     await expect(prepareOAuthNavigation({
       authorizationUrl: "https://my.example.test/connections/confirm",
-      handoff: { kind: "paperclip_cloud", session: SESSION },
+      handoff: {
+        kind: "paperclip_cloud",
+        session: SESSION,
+        handoffPath: HANDOFF_PATH,
+        reauthPath: REAUTH_PATH,
+      },
     }, { request: request as typeof fetch })).rejects.toMatchObject({ code: "forbidden" });
   });
 
@@ -173,28 +173,33 @@ describe("Paperclip Cloud OAuth handoff", () => {
     const request = vi.fn();
     await expect(prepareOAuthNavigation({
       authorizationUrl: "https://provider.example.test/authorize",
-      handoff: { kind: "paperclip_cloud", session: "bad session" },
+      handoff: { kind: "paperclip_cloud", session: "bad session", handoffPath: HANDOFF_PATH },
     }, { request: request as typeof fetch })).rejects.toBeInstanceOf(OAuthHandoffError);
     expect(request).not.toHaveBeenCalled();
   });
 
-  it("keeps the opaque handoff and optional custom paths in per-tab storage for reauthentication resume", () => {
-    savePendingCloudHandoff(SESSION);
-    expect(readPendingCloudHandoff()).toEqual({ kind: "paperclip_cloud", session: SESSION });
-    clearPendingCloudHandoff();
+  it("requires explicit handoffPath in per-tab storage and clears stale legacy entries", () => {
+    expect(() => savePendingCloudHandoff({ kind: "paperclip_cloud", session: SESSION })).toThrow(OAuthHandoffError);
+
+    // Stale pre-upgrade entry without handoffPath fails closed and is cleared on read
+    window.sessionStorage.setItem(
+      "paperclip.cloud-oauth-handoff.v1",
+      JSON.stringify({ version: 1, session: SESSION, savedAt: Date.now() }),
+    );
     expect(readPendingCloudHandoff()).toBeNull();
+    expect(window.sessionStorage.getItem("paperclip.cloud-oauth-handoff.v1")).toBeNull();
 
     savePendingCloudHandoff({
       kind: "paperclip_cloud",
       session: SESSION,
-      handoffPath: "/_plugins/connectors/oauth/handoff",
-      reauthPath: "/_plugins/connectors/oauth/reauth",
+      handoffPath: HANDOFF_PATH,
+      reauthPath: REAUTH_PATH,
     });
     expect(readPendingCloudHandoff()).toEqual({
       kind: "paperclip_cloud",
       session: SESSION,
-      handoffPath: "/_plugins/connectors/oauth/handoff",
-      reauthPath: "/_plugins/connectors/oauth/reauth",
+      handoffPath: HANDOFF_PATH,
+      reauthPath: REAUTH_PATH,
     });
     clearPendingCloudHandoff();
     expect(readPendingCloudHandoff()).toBeNull();

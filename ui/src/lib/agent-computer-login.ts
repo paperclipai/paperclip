@@ -1,13 +1,16 @@
 import { useEffect, useState } from "react";
-import type { Agent } from "@paperclipai/shared";
+import { isProviderApiPlacementAgent, type Agent } from "@paperclipai/shared";
 
-type LoginComputerAgent = Pick<Agent, "id" | "adapterType" | "defaultEnvironmentId" | "lifecycleState" | "status">;
+type LoginComputerAgent = Pick<Agent, "id" | "adapterType" | "defaultEnvironmentId" | "lifecycleState" | "status"> & {
+  adapterConfig?: unknown;
+};
 
 function savedForEnvironment(
   agent: Omit<LoginComputerAgent, "id">,
   environmentId: string | null,
   instanceDefaultEnvironmentId: string | null,
 ): boolean {
+  if (isProviderApiPlacementAgent(agent)) return false;
   return Boolean(environmentId) && agent.adapterType === "paperclip_runner"
     && (agent.defaultEnvironmentId ?? instanceDefaultEnvironmentId) === environmentId;
 }

@@ -113,7 +113,7 @@ export function RecordLinkedTasksSection({
         <span className="truncate">Tasks</span>
       </div>
 
-      <div className="w-full min-w-0 space-y-1 py-0.5 sm:flex-1">
+      <div className="w-full min-w-0 space-y-1 sm:flex-1">
         {linkedTasks.length > 0 ? (
           <ul className="space-y-0.5">
             {linkedTasks.map((task) => {
@@ -173,7 +173,7 @@ export function RecordLinkedTasksSection({
         ) : adding ? (
           <form
             onSubmit={handleSubmit}
-            className="flex flex-wrap items-center gap-1.5 px-1 pt-0.5"
+            className="flex flex-wrap items-center gap-1.5"
           >
             <Input
               value={taskRef}
@@ -228,7 +228,7 @@ export function RecordLinkedTasksSection({
             type="button"
             disabled={pending}
             onClick={() => setAdding(true)}
-            className="inline-flex min-h-6 items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
           >
             <Plus className="size-3" />
             <span>Link task</span>
@@ -497,7 +497,7 @@ export function RecordDetailContent({
                   aria-label="Edit record title"
                   autoFocus
                   className={cn(
-                    "px-1.5",
+                    "px-1.5 py-0.5",
                     mode === "page" ? "h-10" : "h-9",
                     detailTitleClassName(mode, { input: true }),
                   )}
@@ -509,7 +509,8 @@ export function RecordDetailContent({
                   type="button"
                   onClick={() => setEditingTitle(true)}
                   className={cn(
-                    "block w-full rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    "block w-full rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    mode === "page" ? "min-h-10" : "min-h-9",
                     detailTitleClassName(mode),
                   )}
                 >
@@ -587,7 +588,7 @@ export function RecordDetailContent({
               </span>
             </div>
 
-            <div className="w-full min-w-0 py-0.5 sm:flex-1">
+            <div className="w-full min-w-0 sm:flex-1">
               <RecordPropertyCell
                 record={record}
                 column={col}
