@@ -358,4 +358,103 @@ describe("AgentConversationSidebar row kebab menu", () => {
       expect.any(AbortSignal),
     );
   });
+
+  it("exposes the pin action and orders pinned agents first in topNavSwitcher", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const onPinClick = vi.fn();
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Second Helper", title: "Designer", urlKey: "second-helper" }),
+      ],
+      activeId: "agent-1",
+      pinnedAgentIds: ["agent-2"],
+      pinError: "Couldn't save pin preference.",
+      renderAgentAction: (agent) => (
+        <button type="button" aria-label={`Pin ${agent.name}`} onClick={() => onPinClick(agent.id)}>
+          Pin
+        </button>
+      ),
+    });
+
+    const pinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Antigravity"]');
+    expect(pinButton).not.toBeNull();
+    act(() => {
+      pinButton!.click();
+    });
+    expect(onPinClick).toHaveBeenCalledWith("agent-1");
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toBe("Couldn't save pin preference.");
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options[0]?.textContent).toContain("Second Helper");
+    expect(options[1]?.textContent).toContain("Antigravity");
+  });
+
+  it("orders pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const agentCount = 300;
+    const pinnedCount = 30;
+    let idReads = 0;
+    const maxLinearIdReads = agentCount * 12;
+    const agents = Array.from({ length: agentCount }, (_, index) => {
+      const id = `agent-${index}`;
+      const base = makeAgent({
+        id,
+        name: `Agent ${String(index).padStart(3, "0")}`,
+        title: "Engineer",
+        urlKey: `agent-${index}`,
+      });
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "id") {
+            idReads += 1;
+            if (idReads > maxLinearIdReads) {
+              throw new Error(`Exceeded linear work budget (${idReads} > ${maxLinearIdReads} id reads)`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+    const pinnedAgentIds = Array.from(
+      { length: pinnedCount },
+      (_, index) => `agent-${agentCount - 1 - index * 5}`,
+    );
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents,
+      activeId: "agent-0",
+      pinnedAgentIds,
+    });
+
+    expect(idReads).toBeLessThanOrEqual(agentCount * 6);
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    expect(idReads).toBeLessThanOrEqual(maxLinearIdReads);
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.length).toBe(agentCount);
+    expect(options[0]?.textContent).toContain("Agent 299");
+    expect(options[1]?.textContent).toContain("Agent 294");
+    expect(options[pinnedCount - 1]?.textContent).toContain(`Agent ${agentCount - 1 - (pinnedCount - 1) * 5}`);
+    expect(options[pinnedCount]?.textContent).toContain("Agent 000");
+  });
 });

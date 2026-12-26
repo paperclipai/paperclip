@@ -179,7 +179,17 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       </span>
     </Button>
   ) : undefined;
-  const picker = <AgentChatPicker agents={compact || isSwitcher ? activeAgents : activeAvailableAgents} open={pickerOpen} onOpenChange={setPickerOpen}
+  const pickerAgents = useMemo(() => {
+    const base = compact || isSwitcher ? activeAgents : activeAvailableAgents;
+    if (!pinnedAgentIds.length) return base;
+    const byId = new Map(base.map((agent) => [agent.id, agent]));
+    const pinned = pinnedAgentIds.flatMap((id) => {
+      const agent = byId.get(id);
+      return agent ? [agent] : [];
+    });
+    return [...pinned, ...base.filter((agent) => !pinnedIds.has(agent.id))];
+  }, [activeAgents, activeAvailableAgents, compact, isSwitcher, pinnedAgentIds, pinnedIds]);
+  const picker = <AgentChatPicker agents={pickerAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
     existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
@@ -200,6 +210,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
     return (
       <div className="flex min-w-0 items-center gap-1" data-experimental-dec-chat-nav="true">
         {picker}
+        {activeAgent ? renderAgentAction?.(activeAgent) : null}
         {activeAgent && configureHref && tasksHref ? (
           <DropdownMenu
             open={openMenuAgentId === activeAgent.id}
@@ -232,6 +243,11 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+        ) : null}
+        {pinError ? (
+          <span role="alert" className="text-xs text-destructive">
+            {pinError}
+          </span>
         ) : null}
         {historyError && onRetryHistory ? (
           <Button variant="outline" size="sm" onClick={onRetryHistory} className="shrink-0">
