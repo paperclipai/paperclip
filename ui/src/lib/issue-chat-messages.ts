@@ -588,6 +588,7 @@ function createCommentMessage(args: {
     authorName,
     authorType: effectiveCommentAuthorType(comment),
     authorAgentId,
+    storedAuthorAgentId: comment.authorAgentId ?? null,
     authorUserId: comment.authorUserId,
     actorProfile: comment.actorProfile ?? null,
     kvLabels: comment.kvLabels ?? null,

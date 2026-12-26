@@ -42,6 +42,7 @@ import {
   UpdateDocumentAnnotationThread,
 } from "@paperclipai/shared";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { detachOtherAuthorsAnnotationComments } from "./document-annotation-linked-comments.js";
 
 const ANNOTATION_QUESTION_WAKE_WINDOW_MS = 10 * 60 * 1000;
 const ANNOTATION_QUESTION_WAKE_MAX_PER_WINDOW = 3;
@@ -694,16 +695,7 @@ export function documentAnnotationService(db: Db) {
       dbOrTx: any = db,
     ) => {
       const runCleanup = async (tx: any) => {
-        const linkedComments: Array<Pick<DocumentAnnotationComment, "id" | "threadId">> = await tx
-          .select({
-            id: documentAnnotationComments.id,
-            threadId: documentAnnotationComments.threadId,
-          })
-          .from(documentAnnotationComments)
-          .where(and(
-            eq(documentAnnotationComments.issueId, issueId),
-            eq(documentAnnotationComments.issueCommentId, issueCommentId),
-          ));
+        const linkedComments = await detachOtherAuthorsAnnotationComments(tx, issueId, issueCommentId);
         if (linkedComments.length === 0) {
           return { deletedCommentIds: [], resolvedThreadIds: [] };
         }
