@@ -33,10 +33,20 @@ const person = z.object({
   type: z.string().optional(),
 });
 
-function stripInlineCodeSpans(text: string): string {
+const escapablePunctuation = /[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]/;
+
+function stripInlineCodeSpansInParagraph(text: string): string {
   let out = "";
   let i = 0;
   while (i < text.length) {
+    // A backslash escapes ASCII punctuation, so \` is literal, not a delimiter.
+    // (Escapes do not apply inside code spans, so the close scan below must
+    // not skip them.)
+    if (text[i] === "\\" && i + 1 < text.length && escapablePunctuation.test(text[i + 1])) {
+      out += text[i] + text[i + 1];
+      i += 2;
+      continue;
+    }
     if (text[i] !== "`") {
       out += text[i];
       i += 1;
@@ -64,6 +74,16 @@ function stripInlineCodeSpans(text: string): string {
     }
   }
   return out;
+}
+
+// Code spans cannot cross a paragraph boundary, so each paragraph is scanned
+// on its own; a stray backtick in one paragraph must not swallow a real
+// mention in another.
+function stripInlineCodeSpans(text: string): string {
+  return text
+    .split(/\n[ \t]*\n/)
+    .map(stripInlineCodeSpansInParagraph)
+    .join("\n\n");
 }
 
 function leadingWhitespaceColumns(leading: string): number {
@@ -121,6 +141,9 @@ function stripGitHubCommentCodeSpans(body: string): string {
       indentedCode = false;
     }
     if (logical.trim() === "") {
+      // Keep paragraph boundaries for the inline scan: code spans cannot
+      // cross them, so backticks in separate paragraphs must not pair.
+      kept.push("");
       blankContext = true;
       continue;
     }
@@ -130,11 +153,15 @@ function stripGitHubCommentCodeSpans(body: string): string {
     // indented and keeps the list open.
     if (blankContext && listIndent !== null && indent < listIndent) listIndent = null;
     const run = logical.match(/^[ \t]*(`{3,}|~{3,})/);
+    // A backtick fence's info string cannot contain backticks, so a line like
+    // "```foo`bar" is prose, not a fence opener.
+    const validFenceOpener =
+      run !== null && !(run[1][0] === "`" && logical.includes("`", run[0].length));
     if (indented && blankContext && indent >= (listIndent ?? 0) + 4) {
       indentedCode = true;
       continue;
     }
-    if (run && (!indented || (listIndent !== null && indent >= listIndent && indent < listIndent + 4))) {
+    if (run && validFenceOpener && (!indented || (listIndent !== null && indent >= listIndent && indent < listIndent + 4))) {
       fenceChar = run[1][0];
       fenceLen = run[1].length;
       fenceListIndent = listIndent !== null && indent >= listIndent ? listIndent : null;
