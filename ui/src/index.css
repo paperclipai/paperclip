@@ -5600,6 +5600,7 @@ html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); 
   grid-row: 1;
   padding-inline-start: calc(var(--task-row-depth) * var(--task-row-indent-step));
 }
+.task-row-refreshed[data-status-hidden="true"] [data-slot="task-row-status-slot"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-content"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-leading"] { flex: 1; }
 .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"]:empty { display: none; }
@@ -7586,6 +7587,88 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   :is(.paperclip-task-list-toolbar, .mobile-task-toolbar) [data-slot="collection-toolbar-context"] button {
     width: auto;
     padding-inline: var(--collection-toolbar-padding);
+  }
+}
+
+/* Mobile task list rows match the Tasks (Inbox) compact layout below Tailwind's
+   sm breakpoint: flush leading status glyph, single-line title + relative time,
+   no column header, no extra detail columns, and no horizontal scrolling. */
+@media (width < 40rem) {
+  .coordinator-task-list .design-task-list-panel {
+    margin-inline: calc(var(--spacing) * -2);
+  }
+  .task-list-viewport::before,
+  .task-list-viewport::after {
+    display: none;
+  }
+  .task-list-columns-scroll {
+    overflow-x: visible;
+  }
+  .task-list-columns-content {
+    min-width: 0;
+  }
+  .task-list-column-header,
+  .task-list-header-controls {
+    display: none;
+  }
+  .task-list-viewport .task-row-group {
+    border-block: 0;
+  }
+  .task-row-refreshed[data-columns="all"] {
+    display: flex;
+    align-items: center;
+    padding-inline: calc(var(--spacing) * 2);
+    border-radius: var(--task-row-radius);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading"] {
+    flex: 0 0 auto;
+    align-items: center;
+    padding-top: 0;
+    gap: var(--spacing);
+  }
+  .task-row-refreshed[data-columns="all"][data-status-hidden="true"] [data-slot="task-row-status-slot"] {
+    display: contents;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading-control"]:empty {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-guide"] {
+    width: calc(var(--spacing) * 3);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-connector"] {
+    left: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-content"] {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 0%;
+    padding-inline-start: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title-cluster"] {
+    align-items: center;
+    gap: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title"] {
+    width: auto;
+    flex: 1 1 0%;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-mobile-meta"] {
+    font-size: var(--text-xs);
+    line-height: var(--text-xs--line-height);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"] {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
+    position: static;
+    transform: none;
+    flex-shrink: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] [data-task-archive] {
+    max-width: none;
+    padding-inline: 0;
+    margin-inline-start: 0;
+    opacity: 1;
   }
 }
 
