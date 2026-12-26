@@ -912,6 +912,150 @@ describeEmbeddedPostgres("companySkillService.list", () => {
     expect(refreshedSkill?.updatedAt.toISOString()).toBe(preservedUpdatedAt.toISOString());
   });
 
+  it("advances an untouched bundled head when the shipped files change", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Bundled reseed",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    const versionsOf = (skillId: string) => db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.companySkillId, skillId));
+
+    await svc.syncBundledSkills(companyId);
+    const seeded = await svc.list(companyId);
+    const bundled = seeded.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
+    if (!bundled?.currentVersionId) throw new Error("Expected seeded bundled skill");
+
+    const [seededHead] = await db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.id, bundled.currentVersionId));
+    if (!seededHead) throw new Error("Expected seeded head version");
+    const seededCount = (await versionsOf(bundled.id)).length;
+
+    await svc.syncBundledSkills(companyId);
+    expect(await versionsOf(bundled.id)).toHaveLength(seededCount);
+
+    await db.update(companySkillVersions)
+      .set({ packageSnapshotId: null, packageFileMap: null, fileInventory: [
+        { path: "SKILL.md", kind: "skill", content: "---\nname: paperclip\ndescription: stale\n---\n# Stale\n" },
+      ] })
+      .where(eq(companySkillVersions.id, seededHead.id));
+
+    await svc.syncBundledSkills(companyId);
+
+    const skill = await db.select().from(companySkills).where(eq(companySkills.id, bundled.id)).then(rows => rows[0]);
+    const versions = await versionsOf(bundled.id);
+    expect(versions).toHaveLength(seededCount + 1);
+    expect(skill?.currentVersionId).not.toBe(seededHead.id);
+    const advanced = versions.find(version => version.id === skill?.currentVersionId);
+    expect(advanced?.revisionNumber).toBe(Math.max(...versions.map(version => version.revisionNumber)));
+    expect(advanced?.packageSnapshotId).toBe(seededHead.packageSnapshotId);
+    if (!seededHead.packageSnapshotId) {
+      expect(advanced?.fileInventory).toEqual(seededHead.fileInventory);
+    }
+
+    await svc.syncBundledSkills(companyId);
+    expect(await versionsOf(bundled.id)).toHaveLength(seededCount + 1);
+  });
+
+  it("keeps a bundled head a user or release chose and does not roll back to older shipped content", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Bundled head protection",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await svc.syncBundledSkills(companyId);
+    const seeded = await svc.list(companyId);
+    const bundled = seeded.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
+    if (!bundled?.currentVersionId) throw new Error("Expected seeded bundled skill");
+    const versionsOf = () => db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.companySkillId, bundled.id));
+    const staleInventory = [
+      { path: "SKILL.md", kind: "skill" as const, content: "---\nname: paperclip\ndescription: other\n---\n# Other\n" },
+    ];
+    const shipped = await db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.id, bundled.currentVersionId)).then(rows => rows[0]);
+    if (!shipped) throw new Error("Expected seeded head version");
+    const seededCount = (await versionsOf()).length;
+
+    await db.update(companySkillVersions)
+      .set({ authorUserId: "user-1", packageSnapshotId: null, packageFileMap: null, fileInventory: staleInventory })
+      .where(eq(companySkillVersions.id, shipped.id));
+    await svc.syncBundledSkills(companyId);
+    expect(await versionsOf()).toHaveLength(seededCount);
+
+    await db.update(companySkillVersions)
+      .set({ authorUserId: null, releaseId: "bundled-1" })
+      .where(eq(companySkillVersions.id, shipped.id));
+    await svc.syncBundledSkills(companyId);
+    expect(await versionsOf()).toHaveLength(seededCount);
+
+    await db.update(companySkillVersions)
+      .set({ releaseId: null, packageSnapshotId: shipped.packageSnapshotId,
+        packageFileMap: shipped.packageFileMap, fileInventory: shipped.fileInventory })
+      .where(eq(companySkillVersions.id, shipped.id));
+    const [newerHead] = await db.insert(companySkillVersions).values({
+      companyId, companySkillId: bundled.id,
+      revisionNumber: Math.max(...(await versionsOf()).map(version => version.revisionNumber)) + 1,
+      fileInventory: staleInventory,
+    }).returning();
+    await db.update(companySkills).set({ currentVersionId: newerHead!.id })
+      .where(eq(companySkills.id, bundled.id));
+    await svc.syncBundledSkills(companyId);
+    const kept = await db.select().from(companySkills).where(eq(companySkills.id, bundled.id)).then(rows => rows[0]);
+    expect(kept?.currentVersionId).toBe(newerHead!.id);
+    expect(await versionsOf()).toHaveLength(seededCount + 1);
+
+    await db.update(companySkills).set({ currentVersionId: shipped.id })
+      .where(eq(companySkills.id, bundled.id));
+    await svc.syncBundledSkills(companyId);
+    expect((await db.select().from(companySkills).where(eq(companySkills.id, bundled.id)))[0]?.currentVersionId)
+      .toBe(shipped.id);
+    expect(await versionsOf()).toHaveLength(seededCount + 1);
+  });
+
+  it("clears a stale removed marker when the bundle returns while keeping a protected head", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Removed bundled return",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await svc.syncBundledSkills(companyId);
+    const seeded = await svc.list(companyId);
+    const bundled = seeded.find((skill) => skill.key === "paperclipai/paperclip/paperclip");
+    if (!bundled?.currentVersionId) throw new Error("Expected seeded bundled skill");
+    const versionsOf = () => db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.companySkillId, bundled.id));
+    const [shipped] = await db.select().from(companySkillVersions)
+      .where(eq(companySkillVersions.id, bundled.currentVersionId));
+    if (!shipped) throw new Error("Expected seeded head version");
+    const seededCount = (await versionsOf()).length;
+    const userInventory = [
+      { path: "SKILL.md", kind: "skill" as const, content: "---\nname: paperclip\ndescription: user maintained\n---\n# User maintained\n" },
+    ];
+
+    await db.update(companySkillVersions)
+      .set({ authorUserId: "user-1", packageSnapshotId: null, packageFileMap: null, fileInventory: userInventory })
+      .where(eq(companySkillVersions.id, shipped.id));
+    await db.update(companySkills)
+      .set({ metadata: sql`${companySkills.metadata} || '{"skillSourceState":"removed"}'::jsonb` })
+      .where(eq(companySkills.id, bundled.id));
+
+    await svc.syncBundledSkills(companyId);
+
+    const kept = await db.select().from(companySkills).where(eq(companySkills.id, bundled.id)).then(rows => rows[0]);
+    expect(kept?.currentVersionId).toBe(shipped.id);
+    expect(await versionsOf()).toHaveLength(seededCount);
+    expect(kept?.metadata?.skillSourceState).not.toBe("removed");
+  });
+
   it("makes the onboarding skill resolvable and available to agent runtimes", async () => {
     const companyId = randomUUID();
     await db.insert(companies).values({
