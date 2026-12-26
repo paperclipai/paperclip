@@ -23,7 +23,8 @@ import type { AgentInstructionCandidate, AgentInstructionsBundle } from "@paperc
 import { InstructionHistory } from "../components/InstructionHistory";
 import { SleepingZs } from "../components/onboarding/SleepingZs";
 import { AgentCharacter } from "../components/AgentCharacter";
-import { characterStateForAgent } from "@paperclipai/shared";
+import { AgentColorPicker } from "../components/AgentColorPicker";
+import { characterStateForAgent, resolveAgentAppearance } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
 import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
@@ -672,10 +673,10 @@ export function AgentDetail() {
       }
     },
   });
-  const saveHeaderField = async (patch: { name?: string; title?: string | null }) => {
+  const saveHeaderField = async (field: "name" | "title" | "color", patch: Partial<Pick<AgentDetailRecord, "name" | "title" | "appearance">>) => {
     if (!agent) return;
     if (configDirty || configSaving) {
-      setActionError(`Save or discard your unsaved changes before you change the ${patch.name === undefined ? "title" : "name"}.`);
+      setActionError(`Save or discard your unsaved changes before you change the ${field}.`);
       return;
     }
     setActionError(null);
@@ -988,6 +989,13 @@ export function AgentDetail() {
   const characterState = sleeping ? "sleepy" : characterStateForAgent(currentAgent.status);
   const showPausePill = (previewPause || !currentAgent.lifecycleError)
     && (pauseState === "pausing" || pauseState === "paused" || pauseState === "resuming");
+  const appearance = resolveAgentAppearance(agent.appearance, agent.id);
+  const headerCharacter = (
+    <span role="img" aria-label={`${agent.name} avatar`} className="relative block shrink-0">
+      <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
+      {sleeping && !appearance.customAvatarAssetId && <SleepingZs />}
+    </span>
+  );
 
   return (
     <div className={cn("agent-settings-content mx-auto max-w-5xl space-y-8", `agent-settings-${activeView}`, showConfigActionBar && "agent-settings-with-save-bar")}>
@@ -1057,10 +1065,21 @@ export function AgentDetail() {
       ) : null}
       {/* Header */}
       <header className="agent-character-header flex items-center gap-2">
-        <div role="img" aria-label={`${agent.name} avatar`} className="relative shrink-0">
-          <AgentCharacter agent={agent} state={characterState === "rest" ? "idle" : characterState} size={128} className="agent-header-character" transitionStates trackingScope="page" followCursor />
-          {sleeping && !agent.appearance?.customAvatarAssetId && <SleepingZs />}
-        </div>
+        {appearance.customAvatarAssetId ? headerCharacter : (
+          <AgentColorPicker
+            value={appearance.paletteId}
+            onChange={(paletteId) => void saveHeaderField("color", { appearance: { ...appearance, paletteId } })}
+          >
+            <button
+              type="button"
+              aria-label="Change color"
+              title="Change color"
+              className="shrink-0 cursor-pointer rounded-lg transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+            >
+              {headerCharacter}
+            </button>
+          </AgentColorPicker>
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 items-center gap-2">
             <InlineEditor
@@ -1069,7 +1088,7 @@ export function AgentDetail() {
               fitContent
               placeholder="Agent name"
               className="min-w-0 truncate text-2xl font-semibold leading-8 text-foreground"
-              onSave={(name) => saveHeaderField({ name })}
+              onSave={(name) => saveHeaderField("name", { name })}
             />
             <PrimaryAgentCrownButton agent={agent} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
@@ -1101,7 +1120,7 @@ export function AgentDetail() {
               nullable
               placeholder={roleLabels[agent.role] ?? agent.role}
               className="agent-header-custom-title min-w-0 truncate text-sm leading-5 text-muted-foreground"
-              onSave={(title) => saveHeaderField({ title: title || null })}
+              onSave={(title) => saveHeaderField("title", { title: title || null })}
             />
           </div>
           <AgentLifecycleStatus
