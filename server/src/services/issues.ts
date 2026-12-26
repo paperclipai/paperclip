@@ -2225,6 +2225,7 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   watchdog?: { agentId: string; instructions?: string | null } | null;
   watchdogActorRunId?: string | null;
   actorRunId?: string | null;
+  latchCreatorRun?: boolean;
   actorResponsibleUserId?: string | null;
   trustExplicitResponsibleUserId?: boolean;
   idempotencyKey?: string | null;
@@ -2348,6 +2349,8 @@ export const TERMINAL_HEARTBEAT_RUN_STATUSES = new Set([
   "cancelled",
   "timed_out",
 ]);
+/** Issue statuses that end the lifecycle; no execution claim may live on them. */
+export const ISSUE_TERMINAL_STATUSES = new Set(["done", "cancelled"]);
 const ISSUE_LIST_DESCRIPTION_MAX_CHARS = 1200;
 const ISSUE_LIST_DESCRIPTION_MAX_BYTES = ISSUE_LIST_DESCRIPTION_MAX_CHARS * 4;
 
@@ -9552,6 +9555,156 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     });
   }
 
+  async function adoptCreatorCheckoutLatch(input: {
+    issueId: string;
+    companyId: string;
+    actorAgentId: string;
+    actorRunId: string;
+    holderRunId: string;
+    expectedStatuses: string[];
+    blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+  }) {
+    return db.transaction(async (tx) => {
+      const lockedIssue = await tx
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
+        .from(issues)
+        .where(eq(issues.id, input.issueId))
+        .for("no key update")
+        .then((rows) => rows[0] ?? null);
+      if (
+        !lockedIssue
+        || lockedIssue.companyId !== input.companyId
+        || lockedIssue.assigneeAgentId !== input.actorAgentId
+        || lockedIssue.checkoutRunId !== input.holderRunId
+        || ISSUE_TERMINAL_STATUSES.has(lockedIssue.status)
+      ) {
+        return null;
+      }
+
+      await Promise.all([
+        tx.execute(
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.holderRunId} for no key update`,
+        ),
+        tx.execute(
+          sql`select ${heartbeatRuns.id} from ${heartbeatRuns} where ${heartbeatRuns.id} = ${input.actorRunId} for no key update`,
+        ),
+      ]);
+      const [holderRun, actorRun] = await Promise.all([
+        tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.holderRunId)).then((rows) => rows[0] ?? null),
+        tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.actorRunId)).then((rows) => rows[0] ?? null),
+      ]);
+      if (!holderRun || holderRun.companyId !== input.companyId || holderRun.agentId !== input.actorAgentId) {
+        return null;
+      }
+      if (!actorRun || actorRun.companyId !== input.companyId
+        || actorRun.agentId !== input.actorAgentId
+        || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status)) {
+        return null;
+      }
+      if (
+        isExplicitContinuationRetryClaim(lockedIssue, holderRun)
+        || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+          companyId: lockedIssue.companyId,
+          runId: input.holderRunId,
+          issueId: input.issueId,
+        }))
+      ) {
+        return null;
+      }
+      if (lockedIssue.executionRunId && lockedIssue.executionRunId !== input.holderRunId) {
+        const executionRun = await tx.select().from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, lockedIssue.executionRunId)).for("no key update")
+          .then((rows) => rows[0] ?? null);
+        if (
+          isExplicitContinuationRetryClaim(lockedIssue, executionRun)
+          || (await nativeManualAdmissionHoldsExecution(tx as unknown as Db, {
+            companyId: lockedIssue.companyId,
+            runId: lockedIssue.executionRunId,
+            issueId: input.issueId,
+          }))
+        ) {
+          return null;
+        }
+      }
+      const snapshot = actorRun.contextSnapshot
+        && typeof actorRun.contextSnapshot === "object"
+        && !Array.isArray(actorRun.contextSnapshot)
+        ? actorRun.contextSnapshot as Record<string, unknown>
+        : null;
+      const snapshotIssueId = typeof snapshot?.issueId === "string" && snapshot.issueId.trim().length > 0
+        ? snapshot.issueId.trim()
+        : null;
+      const boundReference = actorRun.nativeIssueId ?? actorRun.issueId ?? snapshotIssueId;
+      if (!boundReference) return null;
+      const boundCondition = isUuidLike(boundReference)
+        ? eq(issues.id, boundReference)
+        : eq(issues.identifier, boundReference);
+      const [boundIssue] = await tx
+        .select({ id: issues.id })
+        .from(issues)
+        .where(and(boundCondition, eq(issues.companyId, input.companyId)))
+        .limit(1);
+      if (!boundIssue || boundIssue.id !== input.issueId) return null;
+
+      const now = new Date();
+      const adopted = await tx
+        .update(issues)
+        .set({
+          checkoutRunId: input.actorRunId,
+          executionRunId: input.actorRunId,
+          executionLockedAt: now,
+          status: "in_progress",
+          updatedAt: now,
+          ...(lockedIssue.status !== "in_progress" ? { startedAt: now } : {}),
+          ...(input.expectedStatuses.includes("blocked") ? {
+            unblockDescriptor: sql`case when ${issues.status} = 'blocked' then null else ${issues.unblockDescriptor} end`,
+            blockedTransitionAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedTransitionAt} end`,
+            blockedOwnerNotifiedAt: sql`case when ${issues.status} = 'blocked' then null else ${issues.blockedOwnerNotifiedAt} end`,
+          } : {}),
+        })
+        .where(and(
+          eq(issues.id, input.issueId),
+          eq(issues.companyId, input.companyId),
+          inArray(issues.status, input.expectedStatuses),
+          eq(issues.assigneeAgentId, input.actorAgentId),
+          eq(issues.checkoutRunId, input.holderRunId),
+          input.blockedState ? or(
+            ne(issues.status, "blocked"),
+            and(
+              eq(issues.lastStatusDecisionId, input.blockedState.lastStatusDecisionId),
+              eq(issues.statusVersion, input.blockedState.statusVersion),
+            ),
+          ) : undefined,
+        ))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+      if (!adopted) return null;
+      await logActivity(tx as unknown as Db, {
+        companyId: input.companyId,
+        actorType: "agent",
+        actorId: input.actorAgentId,
+        agentId: input.actorAgentId,
+        runId: input.actorRunId,
+        action: "issue.checkout_lock_adopted",
+        entityType: "issue",
+        entityId: input.issueId,
+        details: {
+          previousCheckoutRunId: input.holderRunId,
+          checkoutRunId: input.actorRunId,
+          reason: "assignment_claim",
+        },
+      });
+      return adopted;
+    });
+  }
+
   const heartbeatRunLockSummaryColumns = {
     id: heartbeatRuns.id,
     companyId: heartbeatRuns.companyId,
@@ -13129,6 +13282,24 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         if (values.status === "cancelled") {
           values.cancelledAt = new Date();
         }
+        if (
+          data.latchCreatorRun
+          && actorRunId
+          && !ISSUE_TERMINAL_STATUSES.has(values.status ?? "backlog")
+          && (await instanceSettings.getExperimental({ db: tx })).enableCreateLatchOwnership
+        ) {
+          const [creatorRun] = await tx
+            .select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId })
+            .from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
+            .limit(1);
+          if (
+            creatorRun
+            && (values.assigneeAgentId == null || values.assigneeAgentId === creatorRun.agentId)
+          ) {
+            values.checkoutRunId = actorRunId;
+          }
+        }
         Object.assign(
           values,
           buildInitialIssueMonitorFields({
@@ -15020,6 +15191,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
         actorUserId?: string | null;
+        actorRunIdVerified?: boolean;
         companyId?: string;
         includeLabels?: boolean;
       } = {},
@@ -15173,7 +15345,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
               ) : undefined,
-              or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
+              or(
+                and(
+                  isNull(issues.assigneeAgentId),
+                  options.actorRunIdVerified && checkoutRunId
+                    ? or(
+                        isNull(issues.checkoutRunId),
+                        eq(issues.checkoutRunId, checkoutRunId),
+                      )
+                    : isNull(issues.checkoutRunId),
+                ),
+                sameRunAssigneeCondition,
+              ),
               executionLockCondition,
             ),
           )
@@ -15267,6 +15450,28 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }).catch((error: unknown) => rethrowMissingCheckoutRun(error, checkoutRunId));
         if (adopted) {
           return formatCheckedOutIssue(adopted);
+        }
+      }
+
+      if (
+        checkoutRunId
+        && current.assigneeAgentId === agentId
+        && current.checkoutRunId
+        && current.checkoutRunId !== checkoutRunId
+        && !ISSUE_TERMINAL_STATUSES.has(current.status)
+        && (await instanceSettings.getExperimental({ db })).enableCreateLatchOwnership
+      ) {
+        const claimAdopted = await adoptCreatorCheckoutLatch({
+          issueId: id,
+          companyId,
+          actorAgentId: agentId,
+          actorRunId: checkoutRunId,
+          holderRunId: current.checkoutRunId,
+          expectedStatuses,
+          blockedState: options.blockedState,
+        });
+        if (claimAdopted) {
+          return formatCheckedOutIssue(claimAdopted);
         }
       }
 

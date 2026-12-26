@@ -292,6 +292,8 @@ Headers: X-Paperclip-Run-Id: {runId}
 
 The server will adopt the stale lock if the previous run is no longer active. **The `runId` field is not accepted in the request body** — it comes exclusively from the `X-Paperclip-Run-Id` header (via the agent's JWT).
 
+**Creation latch:** When experimental instance setting `enableCreateLatchOwnership` is enabled (default), a task created by an agent run starts checkout-locked to that creating run. The assigned agent's run adopts the lock at checkout — including while the creating run is still active — when both runs belong to the same agent and the claiming run is bound to the task; an `issue.checkout_lock_adopted` activity entry with reason `assignment_claim` is recorded. Every other agent gets `409` until the creating run stops, after which the stale-lock adoption above applies. A task created with a different agent as assignee is not latched, so delegation is unaffected. Set `enableCreateLatchOwnership: false` to restore pre-latch checkout behavior.
+
 ## Release Task
 
 ```

@@ -360,6 +360,7 @@ describePostgres("heartbeat run state database wiring", () => {
       expect(active).toEqual(direct);
       expect(direct).toEqual({ id: run.id, companyId, agentId: agent.id, status: "running", runtimeMode: "legacy",
         runtimeModeResolvedAt: null, startedAt: run.startedAt, createdAt: run.createdAt,
+        issueId: issue.id, nativeIssueId: null,
         contextSnapshot: { issueId: issue.id }, runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } });
       capture.flush();
       const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;

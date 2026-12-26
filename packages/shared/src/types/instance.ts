@@ -173,6 +173,7 @@ export interface InstanceExperimentalSettings {
    * runs actually execute inside the preview. Ignored outside a worktree.
    */
   enableWorktreeRunExecution: boolean;
+  enableCreateLatchOwnership: boolean;
   /** @deprecated Compatibility key only. Interactive decision views are always enabled. */
   enableInteractiveDecisionViews: boolean;
   /**

@@ -312,6 +312,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Interactive decision views graduated from Experimental; ignore historical off values.
       enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableCreateLatchOwnership: parsed.data.enableCreateLatchOwnership ?? true,
       enableTeams: parsed.data.enableTeams ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
@@ -376,6 +377,10 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: true,
     enableCodeMode: false,
+    enableCreateLatchOwnership: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enableCreateLatchOwnership" in raw && raw.enableCreateLatchOwnership === false
+    ),
     enableTeams: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,

@@ -420,6 +420,12 @@ export function getActorInfo(req: Request): (
   };
 }
 
+export function creatorRunLatchEligible(actor: ReturnType<typeof getActorInfo>): boolean {
+  return actor.actorType === "agent"
+    && actor.actorSource === "agent_jwt"
+    && actor.runId != null;
+}
+
 /**
  * The actor-scoped fields of a secret-binding context, keyed to a caller-supplied
  * consumer identity. Structurally matches `SecretConsumerContext` in
