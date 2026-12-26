@@ -7662,6 +7662,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
     position: static;
     transform: none;
+    translate: none;
     flex-shrink: 0;
   }
   .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] [data-task-archive] {
