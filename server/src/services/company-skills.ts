@@ -6293,6 +6293,29 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         out.push(existing);
         continue;
       }
+      const bundledVersions = existing?.currentVersionId && incomingKind === "paperclip_bundled"
+        ? await database.select({
+          id: companySkillVersions.id,
+          revisionNumber: companySkillVersions.revisionNumber,
+          releaseId: companySkillVersions.releaseId,
+          authorAgentId: companySkillVersions.authorAgentId,
+          authorUserId: companySkillVersions.authorUserId,
+          packageSnapshotId: companySkillVersions.packageSnapshotId,
+        }).from(companySkillVersions).where(and(
+          eq(companySkillVersions.companyId, companyId),
+          eq(companySkillVersions.companySkillId, existing.id),
+        ))
+        : null;
+      if (bundledVersions && existing) {
+        const head = bundledVersions.find(version => version.id === existing.currentVersionId);
+        const newestShippedRevision = Math.max(0, ...bundledVersions.filter(version => version.releaseId === null)
+          .map(version => version.revisionNumber));
+        if (!head || head.releaseId !== null || head.authorUserId || head.authorAgentId
+          || head.revisionNumber < newestShippedRevision) {
+          out.push(existing);
+          continue;
+        }
+      }
       if (
         existing
         && existingMeta.sourceKind === "paperclip_bundled"
@@ -6371,6 +6394,22 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
         // Plugin installation already holds a transaction on the caller's pool.
         database: database === packageDb ? undefined : database,
       });
+      if (bundledVersions) {
+        let contentExists = candidate.packageSnapshotId !== null
+          && bundledVersions.some(version => version.packageSnapshotId === candidate.packageSnapshotId);
+        if (!contentExists && bundledVersions.some(version => version.packageSnapshotId === null)) {
+          const [stored] = await database.select({ id: companySkillVersions.id })
+            .from(companySkillVersions).where(and(
+              eq(companySkillVersions.companySkillId, existing!.id),
+              sql`${companySkillVersions.fileInventory} = ${JSON.stringify(candidate.files)}::jsonb`,
+            )).limit(1);
+          contentExists = Boolean(stored);
+        }
+        if (contentExists) {
+          out.push(existing!);
+          continue;
+        }
+      }
       const publish = (database: DbOrTransaction, base: CompanySkill | null) => {
         const content = database === db ? publisher : publisherFor(database);
         return content.install(base, candidate, values, linked || base?.sourceType === "local_path" ? {
