@@ -7,6 +7,7 @@ import { deliveredQueuedCommentIds, recordedSwarmRequestSql } from "./queued-com
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 
 /**
  * Work-intent outbox (durable ownership plan, section E; invariant 4).
@@ -81,16 +82,33 @@ export async function promoteDeferredWorkIntents(tx: object, input: {
   await notifyDeferredExecutionEligibility(tx, { companyId: input.companyId });
   if (!scope) await notifyIssueRecovery(tx, { companyId: input.companyId, everyTask: liftsHold });
   if (input.issueId) await notifyDeferredWakesForIssue(tx, { companyId: input.companyId, issueId: input.issueId });
-  const db = tx as Pick<Db, "update">;
-  await db.update(agentWakeupRequests).set({
-    updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
-  }).where(and(
+  const db = tx as Pick<Db, "select" | "transaction">;
+  const eligible = and(
     eq(agentWakeupRequests.companyId, input.companyId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
     sql`${agentWakeupRequests.updatedAt} > now() - ${DEFERRED_RETRY_BACKOFF}`,
     input.issueId ? sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}` : undefined,
-  ));
+  );
+  const promote = async (id?: string) => {
+    try {
+      await db.transaction(async savepoint => {
+        const unheld = savepoint.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+          .where(and(eligible, id ? eq(agentWakeupRequests.id, id) : undefined))
+          .for("no key update", { skipLocked: true });
+        await savepoint.update(agentWakeupRequests).set({
+          updatedAt: sql`least(${agentWakeupRequests.updatedAt}, now() - ${DEFERRED_RETRY_BACKOFF})`,
+        }).where(inArray(agentWakeupRequests.id, unheld));
+      });
+      return true;
+    } catch (error) {
+      if (postgresErrorCode(error) === "40001") return false;
+      throw error;
+    }
+  };
+  if (await promote()) return;
+  const candidates = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(eligible);
+  for (const candidate of candidates) await promote(candidate.id);
 }
 
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
