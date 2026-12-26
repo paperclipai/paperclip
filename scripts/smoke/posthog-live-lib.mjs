@@ -90,15 +90,16 @@ export function preflightPosthogLive(environment = process.env, options = {}) {
   if (!email.includes("@")) {
     throw new PosthogLivePreflightError("invalid_email");
   }
-  const companyPrefix = typeof options.companyPrefix === "string" && options.companyPrefix.trim()
+  const rawCompanyPrefix = typeof options.companyPrefix === "string" && options.companyPrefix.trim()
     ? options.companyPrefix.trim()
     : requiredValue(environment, "PAPERCLIP_SMOKE_COMPANY_PREFIX");
-  if (!companyPrefix) {
+  if (!rawCompanyPrefix) {
     throw new PosthogLivePreflightError("missing_company_prefix");
   }
-  if (!/^[A-Za-z0-9_-]+$/.test(companyPrefix)) {
+  if (!/^[A-Za-z0-9_-]+$/.test(rawCompanyPrefix)) {
     throw new PosthogLivePreflightError("invalid_company_prefix");
   }
+  const companyPrefix = rawCompanyPrefix.toUpperCase();
   const agentName = typeof options.agentName === "string" && options.agentName.trim()
     ? options.agentName.trim()
     : requiredValue(environment, "PAPERCLIP_SMOKE_AGENT_NAME");

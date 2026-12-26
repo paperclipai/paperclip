@@ -110,10 +110,15 @@ test("arguments and preflight require explicit company prefix and agent name wit
   );
   const fromFlags = preflightNotionGenericLive(
     { ...COMPLETE_ENV, PAPERCLIP_SMOKE_COMPANY_PREFIX: "", PAPERCLIP_SMOKE_AGENT_NAME: "" },
-    { companyPrefix: "DEMO", agentName: "DemoAgent" },
+    { companyPrefix: "demo", agentName: "DemoAgent" },
   );
   assert.equal(fromFlags.companyPrefix, "DEMO");
   assert.equal(fromFlags.agentName, "DemoAgent");
+  const fromLowercaseEnv = preflightNotionGenericLive({
+    ...COMPLETE_ENV,
+    PAPERCLIP_SMOKE_COMPANY_PREFIX: "acme",
+  });
+  assert.equal(fromLowercaseEnv.companyPrefix, "ACME");
 });
 
 test("health and binding metadata pass before browser loading, without fetching the value", async () => {

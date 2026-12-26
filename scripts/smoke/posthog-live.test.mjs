@@ -138,10 +138,15 @@ test("preflight requires explicit company prefix and agent name via env or CLI f
   );
   const fromFlags = preflightPosthogLive(
     { ...COMPLETE_ENV, PAPERCLIP_SMOKE_COMPANY_PREFIX: "", PAPERCLIP_SMOKE_AGENT_NAME: "" },
-    { companyPrefix: "DEMO", agentName: "DemoAgent" },
+    { companyPrefix: "demo", agentName: "DemoAgent" },
   );
   assert.equal(fromFlags.companyPrefix, "DEMO");
   assert.equal(fromFlags.agentName, "DemoAgent");
+  const fromLowercaseEnv = preflightPosthogLive({
+    ...COMPLETE_ENV,
+    PAPERCLIP_SMOKE_COMPANY_PREFIX: "acme",
+  });
+  assert.equal(fromLowercaseEnv.companyPrefix, "ACME");
 });
 
 test("browser loading happens only after binding and health preflight", async () => {

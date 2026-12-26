@@ -359,7 +359,9 @@ async function runSmoke({ config, chromium }) {
 
     activeCheckpoint = "A.company-selection";
     const companies = await apiJson(context.request, config, "GET", "/api/companies", undefined, "A.company-selection");
-    const company = asArray(companies, "companies").find((candidate) => candidate.issuePrefix === config.companyPrefix);
+    const company = asArray(companies, "companies").find(
+      (candidate) => String(candidate.issuePrefix ?? "").toUpperCase() === config.companyPrefix,
+    );
     if (!company) fail("A.company-selection", "target_company_missing");
     companyId = company.id;
     activeCheckpoint = "A.agent-selection";

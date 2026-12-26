@@ -404,7 +404,9 @@ async function runSmoke({ config, chromium }) {
 
     activeCheckpoint = "A.company-selection";
     const companiesResponse = await apiJson(context.request, config.baseUrl, "GET", "/api/companies", undefined, "A.company-selection");
-    const company = asArray(companiesResponse, "companies").find((candidate) => candidate.issuePrefix === config.companyPrefix);
+    const company = asArray(companiesResponse, "companies").find(
+      (candidate) => String(candidate.issuePrefix ?? "").toUpperCase() === config.companyPrefix,
+    );
     if (!company) fail("A.company-selection", "target_company_missing");
     companyId = company.id;
 
