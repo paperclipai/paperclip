@@ -16,6 +16,17 @@ import { probePluginRunnerEnvironment } from "./native-runtime/plugin-runner-pro
 
 const TRANSPORT_KEYS = ["PATH", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"];
 
+const LOCAL_CAUSES = [
+  { pattern: /^paperclip_runner_binary_missing:/, code: "antigravity_runner_binary_missing", classification: "runner_binary_missing",
+    log: "Antigravity runtime check could not find the Paperclip runner binary",
+    message: "Paperclip could not find its native runner binary, so it could not check Google Antigravity.",
+    hint: "The instance operator needs to build @paperclipai/paperclip-runner or set PAPERCLIP_RUNNER_BINARY." },
+  { pattern: /^Google Antigravity requires a selected managed Google account or Google API key\.$/, code: "antigravity_connection_missing", classification: "connection_missing",
+    log: "Antigravity runtime check has no selected Google connection",
+    message: "No Google account or API key is selected for this Antigravity agent.",
+    hint: "Connect a Google account and choose it for this agent, or set GEMINI_API_KEY in the agent environment." },
+] as const;
+
 const asRecord = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 
 /** Project only closed Rust admission categories from the private authenticated
@@ -23,6 +34,13 @@ const asRecord = (value: unknown): Record<string, unknown> | null => value && ty
  */
 export function antigravityConnectionProbeFailure(companyId: string, error: unknown): AdapterEnvironmentTestResult {
   if (error instanceof NativeEnvironmentProbeCleanupError) throw error;
+  const local = error instanceof Error ? LOCAL_CAUSES.find(cause => cause.pattern.test(error.message)) : undefined;
+  if (local) {
+    const errorClass = ["Error", "TypeError", "RangeError", "AggregateError"].includes((error as Error).name) ? (error as Error).name : "Error";
+    logger.warn({ companyId, code: local.code, errorClass, commandCode: "unclassified", classification: local.classification }, local.log);
+    return { adapterType: "paperclip_runner", status: "fail", testedAt: new Date().toISOString(),
+      checks: [{ code: local.code, level: "error", message: local.message, hint: local.hint }] };
+  }
   const command = asRecord(asRecord(error)?.runnerCommandResult);
   const result = command?.commandType === "session.open" && command.status === "failed" ? asRecord(command.result) : null;
   const admission = result?.code === "command_execution_failed" && typeof result.message === "string" && result.message.length <= 2_048
