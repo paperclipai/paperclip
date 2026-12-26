@@ -28,6 +28,24 @@ const write = {
       "A UUID, such as 9c0dc094-41b6-4d84-a2f1-1df331774489. Do not use a descriptive string or a register_deliverable key. Reuse this UUID only for the same operation.",
     ),
 };
+// Display-only Block Kit blocks; Slack validates each block's own fields.
+// 40,000 characters matches Slack's message truncation limit.
+const blocks = z
+  .array(
+    z.looseObject({
+      type: z.enum(["table", "header", "section", "divider", "context", "rich_text", "markdown"]),
+      // A section accessory may be a button, menu or picker; only an image is display-only.
+      accessory: z.looseObject({ type: z.literal("image") }).optional(),
+    }),
+  )
+  .min(1)
+  .max(50)
+  .refine((value) => JSON.stringify(value).length <= 40_000, {
+    message: "Blocks must serialize to at most 40,000 characters",
+  })
+  .describe(
+    "Optional Slack Block Kit blocks for rich layout, such as a native table. Display blocks only; interactive and input blocks are not supported.",
+  );
 const file = z.string().regex(/^F[A-Z0-9]+$/);
 const document = {
   channel,
@@ -200,8 +218,8 @@ export const SLACK_TOOLS = [
     "chat.postMessage",
     ["chat:write"],
     "write",
-    "Send an explicitly requested message or thread reply as the bot in an allowed destination. Paperclip delivers the normal final reply to the current chat automatically; do not post a second copy here. Preserve the same idempotency key and arguments on retries; inspect slack_delivery for queued or uncertain operations.",
-    { channel, text, thread_ts: timestamp.optional(), ...write },
+    "Send an explicitly requested message or thread reply as the bot in an allowed destination. Paperclip delivers the normal final reply to the current chat automatically; do not post a second copy here. Preserve the same idempotency key and arguments on retries; inspect slack_delivery for queued or uncertain operations. Use blocks for rich layout such as native tables; text is then the notification fallback summary.",
+    { channel, text, thread_ts: timestamp.optional(), blocks: blocks.optional(), ...write },
   ),
   tool(
     "update_message",
