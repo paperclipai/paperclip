@@ -581,6 +581,10 @@ export function createAutomaticRunBrake(options: { loadRules?: () => Promise<Aut
     holdAutomaticRunStart,
     reserveStart,
     takeDueWakes,
+    isPersonOrigin,
+    isPersonWork,
+    invalidateCompany: (companyId: string) => { companies.delete(companyId); },
+    peekWakeAt: (companyId: string) => wakes.get(companyId) ?? null,
     cacheSizes: () => ({ companies: companies.size, runs: personOrigin.size, wakes: wakes.size }),
     reset: () => { companies.clear(); personOrigin.clear(); wakes.clear(); evictedWakeAt = null; },
   };

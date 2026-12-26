@@ -39,7 +39,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
-import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
+import { reserveAutomaticRunCreation } from "./recovery/automatic-retry-admission.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
@@ -691,13 +691,19 @@ export async function deliverReconciledExecutions(
           ? automaticFollowUpPacing(db).reserve(new Date()) : null;
         if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
         releasePace = pace?.release ?? null;
-        const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
-        if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
+        const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId }, action.returnOwnerAgentId, action.id);
+        if (slot.heldUntil) { releasePace?.(); await deferContinuationDelivery(db, action, slot.heldUntil); continue; }
+        let bound = !slot.requiresBinding;
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
           reason: "issue_recovery_action_restored",
           idempotencyKey: `execution-reconciliation:${action.id}`,
+          allowRunCoalescing: false,
+          automaticRetryAdmission: { async bindRun(runId, tx) {
+            await slot.bindRun!(runId, tx);
+            bound = true;
+          } },
           payload: { issueId: task.id, recoveryActionId: action.id },
           requestedByActorType: "system",
           requestedByActorId: "execution-recovery",
@@ -715,7 +721,7 @@ export async function deliverReconciledExecutions(
           },
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
-        if (!run) {
+        if (!run || !bound) {
           releasePace?.();
           await slot.release();
           await deferRefusedContinuation(action);
