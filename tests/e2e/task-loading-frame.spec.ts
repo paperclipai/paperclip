@@ -69,7 +69,28 @@ for (const mobile of [false, true]) test(`a rich task uses one stable loading fr
       };
       requestAnimationFrame(sample);
     });
-    await page.goto(fixture.route);
+    // Keep task data pending until the visible loading frame was sampled.
+    // The shell can prepare a cold task behind its preference gate; a fast
+    // response may otherwise finish loading before that gate becomes visible.
+    let releaseTaskData!: () => void;
+    const taskDataReady = new Promise<void>(resolve => { releaseTaskData = resolve; });
+    await page.route("**/api/**", async route => {
+      const url = new URL(route.request().url());
+      const task = /\/api\/issues\/([^/]+)(?:\/chat-bootstrap)?$/.exec(url.pathname);
+      const ownsTask = task && [fixture.issue.id, fixture.issue.identifier].includes(decodeURIComponent(task[1]));
+      const batch = url.pathname === `/api/companies/${fixture.company.id}/issues/chat-bootstrap`;
+      if (route.request().method() === "GET" && (ownsTask || batch)) await taskDataReady;
+      await route.fallback();
+    });
+    try {
+      await page.goto(fixture.route);
+      await expect(page.getByTestId("task-chat-loading-frame")).toBeVisible();
+      await page.waitForFunction(() => (window as unknown as {
+        taskLoadingFrames: Array<{ loading: number[] | null }>;
+      }).taskLoadingFrames.filter(frame => frame.loading).length > 1);
+    } finally {
+      releaseTaskData();
+    }
     await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible();
     await expect(page.getByRole("button", { name: "Approve patch", exact: true })).toBeVisible();
     await page.waitForTimeout(500);
