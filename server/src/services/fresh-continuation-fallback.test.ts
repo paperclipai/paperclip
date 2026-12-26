@@ -1098,6 +1098,38 @@ suite("fresh-continuation fallback", () => {
       .toMatchObject({ kind: "continued", isolation: "writer_ended" });
   }, 60_000);
 
+  it("keeps a local shared project workspace when isolated workspaces are off and the writer is proven gone", async () => {
+    const f = await unfinishedRun({ runtime: "legacy", errorCode: "process_lost" });
+    const sharedCwd = mkdtempSync(join(tmpdir(), "shared-project-ws-"));
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId,
+      mode: "shared_workspace", strategyType: "project_primary", name: "Project checkout", status: "active",
+      cwd: sharedCwd, providerType: "local_fs", providerRef: sharedCwd }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, f.issueId));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", isolation: "writer_ended" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.executionWorkspaceId).toBe(workspace.id);
+  }, 60_000);
+
+  it("does not isolate a local shared project workspace when isolated workspaces are off and the writer is unproven", async () => {
+    const f = await unfinishedRun({ runtime: "legacy", errorCode: "controller_lease_lost", error: "Legacy controller lease lost" });
+    const sharedCwd = mkdtempSync(join(tmpdir(), "shared-project-ws-"));
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: f.issueId,
+      mode: "shared_workspace", strategyType: "project_primary", name: "Project checkout", status: "active",
+      cwd: sharedCwd, providerType: "local_fs", providerRef: sharedCwd }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, f.issueId));
+    await db.update(heartbeatRuns).set({ processPid: 4242, processHostHash: "replaced-server", processStartedAt: new Date(Date.now() - 600_000) })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const waiting = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(waiting).toMatchObject({ kind: "exact_recovery_pending", reason: "local_shared_writer_unproven" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, waiting);
+    await waitedFor(f.actionId!, FRESH_CONTINUATION_PENDING_BOUND_MS + 1_000);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "person_owned", reason: "retry_needed" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task!.executionWorkspaceId).toBe(workspace.id);
+  }, 60_000);
+
   it("settles only the reconciliation holds it owns and leaves restore holds and history alone", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted" });
     const [history] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: f.issueId, kind: "active_run_watchdog",

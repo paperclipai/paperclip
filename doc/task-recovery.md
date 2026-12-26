@@ -16,11 +16,20 @@ exhausted generation that already requires an alternative strategy and has no
 fresh attempt. The click binds to that generation and continues without
 repeating the failed step. A Retry never silently drops the agent's work:
 
-- If the task's own local workspace (a git worktree or isolated directory) is
-  safe to reuse, the Retry continues there with a fresh session. Uncommitted
-  files, Git history and the task branch stay in place. Reuse requires the same
-  one local directory the failed run used, still bound to and owned by this
-  task, not a shared project workspace, and not under remote storage authority.
+- If the task's own local workspace (a git worktree or isolated directory), or
+  when isolated workspaces are off the task's bound local shared project
+  workspace, is safe to reuse, the Retry continues there with a fresh session.
+  Uncommitted files, Git history and the task branch stay in place. Reuse
+  requires the same one local directory the failed run used, still bound to and
+  owned by this task, and not under remote storage authority. Shared project
+  workspace reuse applies only while isolated workspaces stay disabled. There
+  the binding may name another task's row for the project directory; the
+  failed run must have used that same directory, and the binding is kept.
+  While another run or workspace operation holds that shared folder, the
+  Retry waits (`shared_workspace_busy`) and starts by itself once the folder
+  is free, instead of starting in a fresh isolated checkout. Board Retry and
+  connected-conversation Retry both wait. A finished workspace operation sends
+  no notification, so a waiting Retry is rechecked every 30 seconds.
   The prior executor must be stopped, its leases released, and the recovery
   generation settled. No other lease, failed cleanup or running workspace
   operation may hold the directory. A restart orphan does not count: an
@@ -170,6 +179,11 @@ Execution containment and file preservation are independent facts:
   `isolated-workspace-attempts` namespace. It does not modify the original
   directory or satisfy that source's preservation/cleanup obligation. It is
   used only when the task's own workspace cannot safely continue the work.
+- When isolated workspaces are off and the task runs in a local shared project
+  workspace, automatic fresh continuation reuses that directory once the previous
+  local writer is proven stopped. If the writer is still active or unproven,
+  continuation waits for operator action instead of binding the task to a fresh
+  isolated checkout that would omit uncommitted project files.
 
 A missing managed sandbox cannot answer another stop request. Core can request
 a signed absence observation from Cloud under a host-bound server capability.

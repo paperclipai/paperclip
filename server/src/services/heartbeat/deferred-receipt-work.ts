@@ -5,6 +5,7 @@ import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { assignmentWakePayloadSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
+import { SHARED_WORKSPACE_BUSY_WAIT } from "../fresh-workspace-continuation.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
 
@@ -171,6 +172,15 @@ export function registerDeferredReceiptWork(
           catch (error) { failed(error); }
         }
         if (errors.length) throw new AggregateError(errors, `Deferred receipt ${entry.id} could not settle`);
+        if (kind !== "native") {
+          // ponytail: a workspace operation finishing sends no notification, so a
+          // Retry waiting on the shared folder polls every 30 s while it waits.
+          const [waiting] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            eq(agentWakeupRequests.companyId, entry.companyId), eq(agentWakeupRequests.id, entry.id),
+            sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
+            sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = ${SHARED_WORKSPACE_BUSY_WAIT}`));
+          if (waiting) next = Math.min(next ?? Infinity, Date.now() + 30_000);
+        }
         return next === null ? null : { ...entry, dueAt: next, immediate: false, forced: false, gateCleared: false };
       },
     }, canRun);

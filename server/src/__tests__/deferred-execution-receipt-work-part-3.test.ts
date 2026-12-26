@@ -18,6 +18,7 @@ import { describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, chatActions, environmentLeases, nativeRunFinalizations, chatEndpoints, toolApplications, toolConnections, companies, companyMemberships, costEvents, createDb, projects, reconcileDatabaseWork, heartbeatRuns, issueComments, issueRelations, issues } from "@paperclipai/db";
 import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyNativeStatusWakeWork, notifyTaskRetrySettlement } from "../services/deferred-execution-notifications.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
+import { SHARED_WORKSPACE_BUSY_WAIT } from "../services/fresh-workspace-continuation.js";
 import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { issueService } from "../services/issues.js";
@@ -219,6 +220,27 @@ describe("deferred receipt durable dispatch (part 3)", () => {
       await quiet();
     }
     expect(resume).toHaveBeenCalledTimes(2);
+  });
+  it("rechecks a Retry waiting for a busy shared project folder without a notification until it starts", async () => {
+    const f = await fixture(); let busy = true;
+    const resume = vi.fn(async (scope: { companyId?: string; requestId?: string }) => {
+      if (busy) await writeDeferredExecutionWait(ctx.db, { companyId: scope.companyId!, requestId: scope.requestId! },
+        { reason: SHARED_WORKSPACE_BUSY_WAIT }, { replace: true });
+      else await ctx.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, scope.requestId!));
+    });
+    await ctx.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agent.id,
+      source: "on_demand", status: "deferred_issue_execution", reason: "task_retry" });
+    await registerDeferredReceiptWork(ctx.db, ctx.coordinator, { resume, settleTaskChat: async () => {}, createNativeBatch: () => async () => {},
+      schedulingSuppressed: async () => false }, () => !ctx.drain).ready;
+    await waitForReal(() => expect(resume).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(31_000);
+    await waitForReal(() => expect(resume).toHaveBeenCalledTimes(2));
+    busy = false;
+    await vi.advanceTimersByTimeAsync(31_000);
+    await waitForReal(() => expect(resume).toHaveBeenCalledTimes(3));
+    await quiet();
+    expect(resume).toHaveBeenCalledTimes(3);
   });
   it.each([false, true])("reactivates a saved Retry through ordinary restore cancelled task (held unrelated Retry: %s)", async heldFollowup => {
     const f = await fixture(), actor = { actorType: "user" as const, actorId: f.actorId, userId: f.actorId };
