@@ -1,3 +1,6 @@
+import { afterAll } from "vitest";
+import { drainQueuedTimers } from "./src/lib/test-timer-drain";
+
 const storageEntries = new Map<string, string>();
 
 function installStorageMock(target: Record<string, unknown>) {
@@ -94,3 +97,5 @@ if (typeof HTMLCanvasElement !== "undefined") {
     value: () => null,
   });
 }
+
+afterAll(drainQueuedTimers);
