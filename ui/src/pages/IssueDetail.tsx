@@ -207,7 +207,7 @@ import {
   shouldTrackIssueActiveRun,
 } from "../lib/issueActiveRun";
 import { prefetchIssueThread } from "../lib/issue-thread-queries";
-import { fetchIssueRuns } from "../lib/issue-history-query";
+import { fetchIssueRuns, issueHistoryLoadState } from "../lib/issue-history-query";
 import { getIssueCoreQueryOptions, getIssueDetailQueryOptions, isColdIssueChat } from "../lib/issueDetailCache";
 import {
   recordIssueDetailReadiness,
@@ -349,6 +349,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { usePageSettled } from "@/hooks/usePageSettled";
 import { whenPageSettles } from "@/lib/when-page-settles";
+import { IssueHistoryNotice } from "@/components/IssueHistoryNotice";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { describeError, isTransientError } from "@/api/errors";
 import {
@@ -3200,15 +3201,18 @@ function IssueDetailActivityTab({
   externalReferences,
 }: IssueDetailActivityTabProps) {
   const queryClient = useQueryClient();
-  const { data: activity, isLoading: activityLoading } = useQuery({
+  const activityQuery = useQuery({
     ...getIssueActivityQueryOptions(queryClient, issueId, queryIssueId),
     placeholderData: keepPreviousDataForSameQueryTail<ActivityEvent[]>(issueId),
   });
-  const { data: linkedRuns, isLoading: linkedRunsLoading } = useQuery({
+  const { data: activity, isLoading: activityLoading } = activityQuery;
+  const linkedRunsQuery = useQuery({
     queryKey: queryKeys.issues.runs(issueId),
     queryFn: () => fetchIssueRuns(queryClient, issueId),
     placeholderData: keepPreviousDataForSameQueryTail<RunForIssue[]>(issueId),
   });
+  const { data: linkedRuns, isLoading: linkedRunsLoading } = linkedRunsQuery;
+  const linkedRunsPartial = issueHistoryLoadState(linkedRunsQuery).partial;
   const { data: linkedApprovals } = useQuery({
     queryKey: queryKeys.issues.approvals(issueId),
     queryFn: () => issuesApi.listApprovals(issueId),
@@ -3329,6 +3333,7 @@ function IssueDetailActivityTab({
 
   return (
     <>
+      <IssueHistoryNotice queries={[activityQuery, linkedRunsQuery]} />
       {shouldShowCostSummary && (
         <div className="mb-3 px-3 py-2 rounded-lg border border-border">
           <div className="text-sm font-medium text-muted-foreground mb-1">
@@ -3343,7 +3348,9 @@ function IssueDetailActivityTab({
           ) : (
             <div className="space-y-1 text-xs text-muted-foreground tabular-nums">
               <div className="flex flex-wrap gap-3">
-                <span className="font-medium text-foreground">This task</span>
+                <span className="font-medium text-foreground">
+                  {linkedRunsPartial ? `Latest ${linkedRuns?.length ?? 0} runs only` : "This task"}
+                </span>
                 {issueCostSummary.hasCost ? (
                   <span className="font-medium text-foreground">
                     ${issueCostSummary.cost.toFixed(4)}

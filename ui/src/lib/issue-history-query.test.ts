@@ -6,7 +6,7 @@ vi.mock("@/api/client", () => ({ api: mockApi }));
 
 import { ISSUE_HISTORY_PAGE_MAX } from "@/api/activity";
 import { getIssueActivityQueryOptions } from "./issue-detail-activity-query";
-import { fetchIssueRuns } from "./issue-history-query";
+import { fetchIssueRuns, issueHistoryLoadState } from "./issue-history-query";
 import { queryKeys } from "./queryKeys";
 
 const rows = (prefix: string, count: number) =>
@@ -50,6 +50,28 @@ describe.each(histories)("issue $name history", ({ key, options }) => {
     await vi.waitFor(() => expect(queryClient.getQueryState(key)?.fetchStatus).toBe("idle"));
     expect(queryClient.getQueryData(key)).toEqual([...first, ...last]);
     expect(queryClient.getQueryState(key)?.dataUpdatedAt).toBeGreaterThan(0);
+    unsubscribe();
+  });
+
+  it("stays partial and failed through a retry until the full history loads", async () => {
+    const queryClient = client();
+    const first = rows("a", ISSUE_HISTORY_PAGE_MAX);
+    let resolveLast!: (page: unknown) => void;
+    mockApi.get
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error("503"))
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(new Promise((resolve) => { resolveLast = resolve; }));
+    const observer = new QueryObserver<unknown[]>(queryClient, options(queryClient) as never);
+    const unsubscribe = observer.subscribe(() => {});
+    const state = () => issueHistoryLoadState(observer.getCurrentResult());
+
+    await vi.waitFor(() => expect(state()).toEqual({ partial: true, failed: true }));
+    void observer.refetch();
+    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(4));
+    expect(state()).toEqual({ partial: true, failed: true });
+    resolveLast(rows("b", 1));
+    await vi.waitFor(() => expect(state()).toEqual({ partial: false, failed: false }));
     unsubscribe();
   });
 

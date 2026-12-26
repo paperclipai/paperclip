@@ -474,6 +474,70 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     expect(client.getQueryState(queryKeys.issues.activity(ISSUE_UUID))?.isInvalidated).toBe(true);
   });
 
+  it("marks partial run totals and offers a retry when older runs fail to load", async () => {
+    const run = (index: number) => ({
+      runId: `run-${index}`,
+      status: "succeeded",
+      agentId: AGENT.id,
+      adapterType: "claude_local",
+      startedAt: "2026-08-01T10:00:00.000Z",
+      finishedAt: "2026-08-01T10:01:00.000Z",
+      createdAt: "2026-08-01T10:00:00.000Z",
+      invocationSource: "assignment",
+      usageJson: { inputTokens: 10, outputTokens: 5 },
+      resultJson: null,
+    });
+    const defaultFetch = globalThis.fetch;
+    let olderRunsAvailable = false;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString(), "http://localhost");
+      if (!/\/issues\/[^/]+\/runs$/.test(url.pathname) || url.searchParams.get("limit") !== "100") {
+        return defaultFetch(input, init);
+      }
+      if (!url.searchParams.has("before")) return Response.json(Array.from({ length: 100 }, (_, index) => run(index)));
+      return olderRunsAvailable
+        ? Response.json([run(100)])
+        : Response.json({ error: "Unavailable" }, { status: 500 });
+    });
+
+    await act(async () => {
+      root.render(
+        <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
+          <Routes>
+            <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+          </Routes>
+        </Providers>,
+      );
+    });
+    await flushUi(12);
+    const activityTab = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="tab"]')).find(
+      (button) => button.textContent?.trim() === "Activity",
+    )!;
+    await act(async () => {
+      activityTab.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      activityTab.click();
+    });
+    await flushUi(8);
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Couldn’t load the full task history");
+      expect(container.textContent).toContain("Latest 100 runs only");
+    });
+    expect(container.textContent).not.toContain("This task");
+
+    olderRunsAvailable = true;
+    const retry = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="alert"] button')).find(
+      (button) => button.textContent?.trim() === "Retry",
+    )!;
+    await act(async () => {
+      retry.click();
+    });
+    await flushUi(8);
+    await vi.waitFor(() => expect(container.textContent).toContain("(101 runs)"));
+    expect(container.textContent).toContain("This task");
+    expect(container.textContent).not.toContain("Couldn’t load the full task history");
+  });
+
   it("fires full activity at most once across panels and caches sub-issue lists until WS invalidation", async () => {
     const renderDetail = () => (
       <Providers client={client} initialEntry={`/ACME/issues/${ISSUE_KEY}`}>
