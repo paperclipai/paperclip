@@ -476,6 +476,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
+import { terminateLocalService } from "../local-service-supervisor.js";
 import { proveOwnerGone } from "../owner-proof.js";
 import {
   binaryTargetFromHeader,
@@ -1417,6 +1418,7 @@ const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
 export const LOCAL_WARM_IDLE_SESSION_LIMIT = 8;
+const ABANDONED_LOCAL_RUNNER_EXIT_MS = 3_000;
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
 
 export function describeWarmCloseFailure(error: unknown): string {
@@ -7331,8 +7333,10 @@ function retirementReasonName(kind: keyof typeof RETIREMENT_REASON_NAMES, value:
  *
  * A local warm Runner stays `ready` the same way, and a killed controller never
  * suspends it. It is retired only under the local proof above: its recorded
- * process, process group and provider processes are all stopped. While any of
- * them lives, the live path stays decisive.
+ * process, process group and provider processes are all stopped. A Runner that
+ * outlived its killed controller can only retry a connection nobody accepts, so
+ * with `stopAbandonedLocalRunner` this stops it first, once every other proof
+ * holds and its PID, start time, group and process space match the record.
  */
 async function inspectFinishedPerTurnRunnerdOwner(input: {
   db: Db;
@@ -7342,6 +7346,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   projectedControlBytes?: string;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   pluginCheckpointUnavailableConfirmed?: boolean;
+  stopAbandonedLocalRunner?: boolean;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<{ finished: true; run: typeof heartbeatRuns.$inferSelect; recheck: () => Promise<string | null> }
   | { finished: false; refused: string }> {
@@ -7473,7 +7478,18 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
     });
   };
   if (localRunner) {
-    const runnerStopped = await proveLocalRunnerStopped();
+    let runnerStopped = await proveLocalRunnerStopped();
+    const { processPid, processGroupId, processHostHash } = prior.run;
+    if (!runnerStopped.stopped && runnerStopped.reason === "runner_process_alive" && input.stopAbandonedLocalRunner
+      && !provenFinishedHere && processPid && processGroupId === processPid && processHostHash === currentProcessSpaceHash()) {
+      await terminateLocalService({ pid: processPid, processGroupId }).catch(() => undefined);
+      const deadline = Date.now() + ABANDONED_LOCAL_RUNNER_EXIT_MS;
+      runnerStopped = await proveLocalRunnerStopped();
+      while (!runnerStopped.stopped && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        runnerStopped = await proveLocalRunnerStopped();
+      }
+    }
     if (!runnerStopped.stopped) return refuse(runnerStopped.reason);
   }
   // Earlier rejected admissions can quarantine the same projection. Each copy
@@ -7570,7 +7586,8 @@ async function waitForPriorRemoteSandboxLeasesToEnd(db: Db, input: {
 
 async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspectFinishedPerTurnRunnerdOwner>[0])
   : Promise<{ retired: true } | { retired: false; refused: string }> {
-  let proof = await inspectFinishedPerTurnRunnerdOwner(input);
+  const retiring = { ...input, stopAbandonedLocalRunner: true };
+  let proof = await inspectFinishedPerTurnRunnerdOwner(retiring);
   if (!proof.finished && proof.refused === "prior_lease_active" && typeof input.identity.runId === "string" && input.identity.runId) {
     const target = input.runnerExecutionTarget;
     const currentProviderLeaseId = target?.kind === "remote" && target.transport === "sandbox"
@@ -7581,7 +7598,7 @@ async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspec
       runId: input.identity.runId,
       currentProviderLeaseId,
     })) {
-      proof = await inspectFinishedPerTurnRunnerdOwner(input);
+      proof = await inspectFinishedPerTurnRunnerdOwner(retiring);
     }
   }
   if (!proof.finished) return { retired: false, refused: proof.refused };

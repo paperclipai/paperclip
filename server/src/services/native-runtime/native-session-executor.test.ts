@@ -2,7 +2,7 @@ import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-proce
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { currentControllerProcess } from "../controller-process-identity.js";
+import { currentControllerProcess, observedProcessStartedAt } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
 import { readIdleLocalWork, markIdleStartupComplete, markIdleIngressTracked } from "../idle-local-work.js";
@@ -27757,9 +27757,12 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-abandoned", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
+      const abandoned = mode === "runner-abandoned" || mode === "runner-of-other-start"
+        ? spawn("sleep", ["120"], { detached: true, stdio: "ignore" }) : null;
+      onTestFinished(() => { if (abandoned) { try { process.kill(-abandoned.pid!, "SIGKILL"); } catch { return; } } });
       const first = {
         ...scopedNativeExecution(`warm-local-${mode}`),
         schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
@@ -27786,19 +27789,23 @@ describe("runnerd provider runtime wiring", () => {
       await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
       const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
       const controller = await currentNativeControllerIdentity();
-      const processPid = mode === "runner-alive" ? process.pid : 2_000_000_031;
+      const processPid = abandoned?.pid ?? (mode === "runner-alive" ? process.pid : 2_000_000_031);
+      const abandonedStart = abandoned ? new Date((await observedProcessStartedAt(abandoned.pid!))!) : null;
+      if (mode === "runner-of-other-start") abandonedStart!.setMilliseconds(abandonedStart!.getMilliseconds() + 300);
       const committedPrior = {
         run: {
           id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
           nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
           resultJson: null, runnerProfileJson: { nativeExecutionInput: first },
-          processPid, processGroupId: processPid, processStartedAt: controller.processStartedAt,
+          processPid, processGroupId: processPid, processStartedAt: abandonedStart ?? controller.processStartedAt,
+          processHostHash: controller.hostHash,
         },
         owner: {
           runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
           phase: "committed", resultId: "result-1", failureCode: null, leaseOwner: null, recoveryState: null,
-          controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
-          controllerBootId: controller.bootId,
+          ...(abandoned
+            ? { controllerPid: 2_000_000_032, controllerProcessStartedAt: new Date(0), controllerBootId: randomUUID(), controllerHostHash: controller.hostHash }
+            : { controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerBootId: controller.bootId }),
         },
       };
       const db = leaseDb(next);
@@ -27817,14 +27824,17 @@ describe("runnerd provider runtime wiring", () => {
       }) as Db["select"];
       state.createBackend.mockClear();
       const launch = createRunnerdBackend({ db, execution: next, runnerInstanceId: "runner" });
-      if (mode === "runner-stopped") {
+      if (mode === "runner-stopped" || mode === "runner-abandoned") {
         await expect(launch).resolves.toBeDefined();
+        if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
         const [archive] = await readdir(join(scoped, "continuity-breaks"));
         expect(JSON.parse(await readFile(join(scoped, "continuity-breaks", archive!, "runner/runner-state.json"), "utf8")))
           .toMatchObject({ runId: identity.runId, lifecycle: "ready" });
       } else {
-        await expect(launch).rejects.toThrow("prior_owner_terminal_state_indeterminate; retirement_refused=runner_process_alive");
+        await expect(launch).rejects.toThrow(`prior_owner_terminal_state_indeterminate; retirement_refused=${
+          abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
+        if (abandoned) expect(abandoned.signalCode).toBeNull();
         expect(state.createBackend).not.toHaveBeenCalled();
       }
     },
