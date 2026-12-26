@@ -238,6 +238,28 @@ test("published Codex bridge uses its qualified producer closure without consume
   assert.throws(() => configureBundledProviderOverrides(conflict, serverPackage.bundleDependencies, rootPackage, profileData), /conflicting producer override/);
 });
 
+test("server staging reserves the direct versions that bundled dependencies can shadow", () => {
+  const published = materializePublishManifest(serverPackage);
+  const before = structuredClone(published);
+  const staged = createBundledInstallManifest(published, published.bundleDependencies);
+  assert.deepEqual(published, before);
+  for (const name of ["@agentclientprotocol/sdk", "tar-stream", "zod"]) {
+    assert.ok(published.dependencies[name]);
+    assert.equal(staged.dependencies[name], published.dependencies[name]);
+    assert.ok(!staged.bundleDependencies.includes(name));
+  }
+  assert.equal(staged.dependencies["@paperclipai/shared"], undefined);
+  const isolated = createBundledInstallManifest({
+    name: published.name,
+    optionalDependencies: { zod: "^3" },
+    peerDependencies: { "tar-stream": "^2" },
+  }, []);
+  assert.equal(isolated.optionalDependencies, undefined);
+  assert.equal(isolated.peerDependencies, undefined);
+  const other = createBundledInstallManifest({ name: "other", dependencies: { zod: "^3" } }, []);
+  assert.equal(other.dependencies, undefined);
+});
+
 test("Linux-produced Claude bundles retain the SDK and install native packages for the consumer platform", (t) => {
   const { directory, bridge, runtime, producer, profiles, publish } = claudeFixture(t);
   const bridgeBefore = readFileSync(join(bridge, "package.json"), "utf8");
