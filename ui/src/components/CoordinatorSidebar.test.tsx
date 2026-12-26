@@ -227,8 +227,11 @@ vi.mock("@/api/sidebarPreferences", () => ({
   },
 }));
 
+const mockOpenNewIssue = vi.fn();
+const mockOpenNewProject = vi.fn();
+
 vi.mock("@/context/DialogContext", () => ({
-  useDialogActions: () => ({ openNewIssue: vi.fn() }),
+  useDialogActions: () => ({ openNewIssue: mockOpenNewIssue, openNewProject: mockOpenNewProject }),
 }));
 
 vi.mock("@/context/SidebarContext", () => ({
@@ -621,6 +624,35 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(recentSvg).toBeTruthy();
     expect(recentSvg?.style.color).toBe("var(--chart-1)");
     expect(recentSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("shows a New project plus button on a pinned Projects destination that opens the new project dialog", () => {
+    seedPins(["/projects", "/routines", `project:${COMPANY_ID}:proj-alpha`]);
+
+    renderSidebar("/PAP/issues");
+
+    const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]');
+    expect(projectsLink).toBeTruthy();
+
+    const projectsRow = projectsLink!.closest(".design-sidebar-pinned-row");
+    expect(projectsRow).toBeTruthy();
+    expect(projectsRow?.getAttribute("data-has-quick-action")).toBe("true");
+
+    const newProjectButton = projectsRow!.querySelector<HTMLButtonElement>('button[aria-label="New project"]');
+    expect(newProjectButton).toBeTruthy();
+    expect(newProjectButton?.querySelector("svg.lucide-plus")).toBeTruthy();
+
+    act(() => {
+      newProjectButton!.click();
+    });
+    expect(mockOpenNewProject).toHaveBeenCalledTimes(1);
+
+    const routinesRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')?.closest(".design-sidebar-pinned-row");
+    expect(routinesRow?.querySelector('button[aria-label="New project"]')).toBeNull();
+    expect(routinesRow?.getAttribute("data-has-quick-action")).toBeNull();
+
+    const alphaProjectRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.closest(".design-sidebar-pinned-row");
+    expect(alphaProjectRow?.querySelector('button[aria-label="New project"]')).toBeNull();
   });
 
   it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {
