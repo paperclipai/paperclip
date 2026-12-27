@@ -726,7 +726,7 @@ export async function deliverReconciledExecutions(
               companyId: action.companyId, primaryId: action.id, delivery: "invalidated",
             });
           return false;
-        });
+        }).catch(async error => { await slot.release(); throw error; });
         if (!admit) {
           releasePace?.();
           await slot.release();
