@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonicalProviderEventsFromAcpxRuntimeEvent, canonicalProviderEventsFromCodex } from "./provider-events.js";
+import { claudeUserInputRead } from "./governance-events.js";
 import { validatePrpEvent } from "./protocol/replay-contract.js";
 
 type Mapped = ReturnType<typeof canonicalProviderEventsFromCodex>[number];
@@ -297,5 +298,15 @@ describe("Claude hook rich activity from the ACPX sidecar", () => {
     expect(() => validateAcpxRichEvent(event!)).not.toThrow();
     expect(claudeHookCanonicalEvent({ type: "status", tag: "session_info_update", text: "title" })).toBeNull();
     expect(claudeHookCanonicalEvent({ type: "text_delta", text: "hi" })).toBeNull();
+  });
+});
+
+describe("Claude user input reads", () => {
+  it("accepts only the adapter's own session update", () => {
+    const read = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    expect(claudeUserInputRead(read)).toBe(true);
+    expect(claudeUserInputRead({ ...read, tag: "usage_update" })).toBe(false);
+    expect(claudeUserInputRead({ ...read, _meta: { claudeCode: { userInputRead: "yes" } } })).toBe(false);
+    expect(claudeUserInputRead({ type: "status", tag: "session_info_update", text: "title" })).toBe(false);
   });
 });

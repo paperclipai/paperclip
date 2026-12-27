@@ -137,6 +137,7 @@ describe("native runtime context files", () => {
     expect(constraints[live]).toContain("when you then only wait for a running command");
     expect(constraints[live]).toContain("needs no completion report");
     expect(live).toBeLessThan(constraints.length - 1);
+    expect(constraints[live]!.includes("move your running command or subagent to the background")).toBe(kind === "acpx");
     expect(nativeTaskConstraints({
       ...runtimeInput("/bundle", "AGENTS.md"),
       provider: { kind: "opencode" },

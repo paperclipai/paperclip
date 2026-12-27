@@ -2018,7 +2018,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     for (const listedRun of runs) {
       if (liveRun && listedRun.id === liveRun.id) continue;
       const entries = transcriptByRun.get(listedRun.id) ?? [];
-      const source = isTerminalRunStatus(listedRun.status) || !liveRun
+      const source = isTerminalRunStatus(listedRun.status) || listedRun.id === settlingRun?.id
         ? listedRun : { ...listedRun, status: endedRunStatus(entries) ?? listedRun.status };
       if (!isTerminalRunStatus(source.status)) continue;
       const meta = linkedRunMetaById.get(source.id);

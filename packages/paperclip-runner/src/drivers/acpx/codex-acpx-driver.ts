@@ -1896,6 +1896,10 @@ class CodexAcpxSession implements HarnessSession {
     index: number,
   ): void {
     const fallbackItemId = `${turnId}:acp:${index}`;
+    if (event.type === "status" && (event as { userInputRead?: unknown }).userInputRead === true) {
+      this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
+      return;
+    }
     if (event.type === "text_delta") {
       const output = boundedText(event.text, 64 * 1024);
       const isReasoning =
