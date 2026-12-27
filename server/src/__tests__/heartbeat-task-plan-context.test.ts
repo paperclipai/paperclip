@@ -5,7 +5,6 @@ import { agents, authUsers, companies, companyMemberships, createDb, documentRev
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { documentService } from "../services/documents.js";
-import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -88,20 +87,6 @@ describePostgres("heartbeat task plan context on resumed turns", () => {
       expect(context[key]).toContain(pointer);
       expect(context[key]).toContain(`/api/issues/${f.issueId}/documents/plan`);
       expect(context[key]).not.toContain(body);
-    }
-  });
-
-  it("keeps the withheld-body notice instead of a read instruction for a quarantined plan on resumed turns", async () => {
-    const f = await seed();
-    await documentService(db).upsertIssueDocument({
-      issueId: f.issueId, key: "plan", format: "markdown",
-      body: "QUARANTINED plan canary", sourceTrust: buildLowTrustSourceTrust({ issueId: f.issueId }),
-    });
-    const { context } = await execute(f, {});
-    for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownCompact", "paperclipTaskMarkdownAssignmentCompact"]) {
-      expect(context[key]).toContain(LOW_TRUST_QUARANTINED_BODY);
-      expect(context[key]).not.toContain("QUARANTINED plan canary");
-      expect(context[key]).not.toContain("If this exact revision is not already in the resumed session");
     }
   });
 

@@ -5,7 +5,7 @@ import { agents, type toolCatalogEntries, type toolConnections } from "@papercli
 import type { ToolCatalogEntry, ToolConnectionInstall } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
 import { createConcurrencyLimiter } from "../services/attention-summary-enrichment.js";
-import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
+import { getActorTeamIds, withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { readConnectionCatalogRows } from "../services/tool-access/catalog/reader.js";
 import { dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
@@ -213,10 +213,36 @@ export async function loadConnectionGrantsPayload<
   const members = capabilities.canConfigure
     ? (prefetchedAudienceMembers ?? await params.listConnectionAudienceMembers(connection.companyId))
     : [];
-  const visibleGrants = grants.filter((grant) =>
-    grant.kind === "organization"
-    || capabilities.canViewOtherPersonalIdentities
-    || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId));
+  const hasTeamGrants = grants.some((grant) => grant.kind === "team" && grant.subjectTeamId);
+  let accessibleTeamIds: Set<string> | null = null;
+  if (hasTeamGrants) {
+    if (req.actor.type === "agent" && req.actor.agentId) {
+      const [agentTeams, userTeams] = await Promise.all([
+        getActorTeamIds(db, connection.companyId, "agent", req.actor.agentId),
+        grantContext.userId
+          ? getActorTeamIds(db, connection.companyId, "user", grantContext.userId)
+          : Promise.resolve(null),
+      ]);
+      const userTeamSet = userTeams ? new Set(userTeams) : null;
+      accessibleTeamIds = new Set(
+        agentTeams.filter((teamId) => !userTeamSet || userTeamSet.has(teamId)),
+      );
+    } else if (grantContext.userId) {
+      accessibleTeamIds = new Set(await getActorTeamIds(db, connection.companyId, "user", grantContext.userId));
+    } else {
+      accessibleTeamIds = new Set();
+    }
+  }
+  const visibleGrants = grants.filter((grant) => {
+    if (grant.kind === "team") {
+      return Boolean(grant.subjectTeamId && accessibleTeamIds?.has(grant.subjectTeamId));
+    }
+    return (
+      grant.kind === "organization"
+      || capabilities.canViewOtherPersonalIdentities
+      || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId)
+    );
+  });
   return {
     connection: { id: connection.id, uid: connection.uid },
     grants: visibleGrants.map((grant) => ({

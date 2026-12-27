@@ -1,9 +1,13 @@
-import { executionWorkspaces, withDedicatedDbConnection, type Db } from "@paperclipai/db";
-import { eq, sql } from "drizzle-orm";
+import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { workspaceSourceIdentities, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { localWorkspaceSourcePaths } from "./execution-workspace-source-roots.js";
-import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import {
+  acquireAdvisoryLockOnHandle,
+  tryAcquireAdvisoryLockOnHandle,
+  withSingleAdvisoryLock,
+} from "./session-advisory-lock.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -11,9 +15,7 @@ export async function acquireExecutionWorkspaceLifecycleLock(
   tx: Transaction,
   workspaceId: string,
 ) {
-  await tx.execute(
-    sql`select pg_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0))`,
-  );
+  await acquireAdvisoryLockOnHandle(tx, `execution_workspace_lifecycle:${workspaceId}`);
 }
 
 export async function withExecutionWorkspaceLifecycleLock<T>(
@@ -31,14 +33,13 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
   const issueIds = [...new Set([...sourceRoots.flatMap(root => root.issueIds),
     source && ["local_fs", "git_worktree"].includes(source.providerType) ? source.sourceIssueId : null,
   ].filter((id): id is string => Boolean(id)))].sort();
-  const workWithLifecycle = () => withDedicatedDbConnection(db, (connection) =>
-    connection.transaction(async (tx) => {
-      const rows = await tx.execute(
-        sql`select pg_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)),
-          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`,
-      );
+  const workWithLifecycle = () => withSingleAdvisoryLock(
+    db,
+    `execution_workspace_lifecycle:${workspaceId}`,
+    {},
+    async ({ lock }) => {
       if ((projectIds.length || issueIds.length) && source) {
-        const [fresh] = await tx.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
+        const [fresh] = await lock.select({ companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
           providerType: executionWorkspaces.providerType, sourceIssueId: executionWorkspaces.sourceIssueId, cwd: executionWorkspaces.cwd, providerRef: executionWorkspaces.providerRef }).from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
         const freshRoots = fresh ? await Promise.all(localWorkspaceSourcePaths(fresh)
           .map(cwd => workspaceSourceIdentities(fresh.companyId, cwd))) : [];
@@ -47,12 +48,8 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
           throw new Error("workspace_source_scope_changed");
         }
       }
-      return withWorkspaceLockKeepalive(
-        tx,
-        Number(rows[0]?.idle_timeout_ms),
-        () => work(tx),
-      );
-    }),
+      return work(lock as unknown as Transaction);
+    },
   );
   return (projectIds.length || issueIds.length) && source
     ? withWorkspaceSourceLocks(db, { companyId: source.companyId, projectIds, issueIds }, workWithLifecycle)
@@ -60,6 +57,5 @@ export async function withExecutionWorkspaceLifecycleLock<T>(
 }
 
 export async function tryAcquireExecutionWorkspaceLifecycleLock(tx: Transaction, workspaceId: string) {
-  const rows = await tx.execute(sql`select pg_try_advisory_xact_lock(hashtextextended(${`execution_workspace_lifecycle:${workspaceId}`}, 0)) as acquired`);
-  return rows[0]?.acquired === true;
+  return tryAcquireAdvisoryLockOnHandle(tx, `execution_workspace_lifecycle:${workspaceId}`);
 }

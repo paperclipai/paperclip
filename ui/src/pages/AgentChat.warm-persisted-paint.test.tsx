@@ -335,7 +335,6 @@ function seedPersistedSnapshot(
     {
       session: { id: "sess-warm-1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     },
     { updatedAt: now },
   );
@@ -733,7 +732,6 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
       queryFn: async () => ({
         session: { id: "sess-warm-2", userId: USER_ID },
         user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-        sentryDsn: null,
       }),
     });
     secondClient.setQueryData(detailKey, null, { updatedAt: Date.now() + 1_000 });
@@ -819,7 +817,6 @@ describe("AgentChat warm persisted-cache instant paint and fail-closed security"
       resolveSession({
         session: { id: "sess-other", userId: OTHER_USER_ID },
         user: { id: OTHER_USER_ID, email: "other@example.test", name: "Other", image: null },
-        sentryDsn: null,
       });
       await Promise.resolve();
       await Promise.resolve();

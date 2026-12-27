@@ -7,7 +7,7 @@ import a5 from "./app-definitions/github.json" with { type: "json" };
 import a6 from "./app-definitions/github-code-review-bot.json" with { type: "json" };
 import a7 from "./app-definitions/slack.json" with { type: "json" };
 import a8 from "./app-definitions/slackbot.json" with { type: "json" };
-import a9 from "./app-definitions/microsoft-teams.json" with { type: "json" };
+import a9 from "./app-definitions/microsoft-teams-bot.json" with { type: "json" };
 import a10 from "./app-definitions/imessage-photon.json" with { type: "json" };
 import a11 from "./app-definitions/telegram.json" with { type: "json" };
 import a12 from "./app-definitions/discord.json" with { type: "json" };

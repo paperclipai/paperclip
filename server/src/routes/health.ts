@@ -446,11 +446,6 @@ export function healthRoutes(
         })
       : Promise.resolve(undefined);
 
-    const experimentalFeaturesPromise =
-      exposeFullDetails && hasSelect
-        ? measureCloudBootstrapPhase("health.details", () => instanceSettingsService(probeDb).getExperimental()).catch(() => null)
-        : Promise.resolve(null);
-
     try {
       await probePromise;
     } catch (error) {
@@ -485,14 +480,12 @@ export function healthRoutes(
       settledWorkspace,
       settledDatabaseBackup,
       settledNativeRecovery,
-      settledExperimentalFeatures,
     ] = await Promise.allSettled([
       bootstrapPromise,
       devServerPromise,
       workspaceReadinessPromise,
       databaseBackupPromise,
       nativeRecoveryPromise,
-      experimentalFeaturesPromise,
     ]);
     if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
     if (settledDevServer.status === "rejected") throw settledDevServer.reason;
@@ -504,9 +497,6 @@ export function healthRoutes(
     const workspaceReadiness = settledWorkspace.value;
     const databaseBackup = settledDatabaseBackup.value;
     const nativeRecovery = settledNativeRecovery.value;
-    const interactiveDecisionViewsEnabled =
-      settledExperimentalFeatures.status === "fulfilled"
-      && settledExperimentalFeatures.value?.enableInteractiveDecisionViews === true;
     const warnings = databaseBackup?.warnings.length ? databaseBackup.warnings : undefined;
 
     markCloudBootstrapReady(healthStatus === "ok" && bootstrapStatus === "ready");
@@ -551,7 +541,7 @@ export function healthRoutes(
       bootstrapInviteActive,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
-        ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
+        interactiveDecisionViewsEnabled: true,
       },
       serverInfo,
       startupRecovery,

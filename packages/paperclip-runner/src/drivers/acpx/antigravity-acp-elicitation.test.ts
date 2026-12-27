@@ -294,6 +294,47 @@ rl.on('line', line => {
       return;
     }
 
+    if (scenario === 'steer-during-elicitation') {
+      if (pendingElicitation) {
+        write({ jsonrpc: '2.0', id, error: { code: -32603, message: "Can't add this prompt to session " + params.sessionId + ": the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again" } });
+        return;
+      }
+      if (pendingPromptId !== null) {
+        const steeredText = params.prompt && params.prompt[0] ? params.prompt[0].text : '';
+        write({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+        pendingPromptId = id;
+        setTimeout(() => {
+          write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'steered:' + steeredText } } } });
+          write({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 } } });
+          pendingPromptId = null;
+        }, 30);
+        return;
+      }
+      pendingPromptId = id;
+      sendElicitation(708, {
+        sessionId: params.sessionId,
+        mode: 'form',
+        message: 'Pick database before continuing.',
+        requestedSchema: {
+          type: 'object',
+          properties: { q0: { type: 'string', title: 'DB', oneOf: [{ const: 'postgres', title: 'Postgres' }] } },
+          required: ['q0'],
+        },
+      }).then(reply => {
+        log({ elicitationReply: reply });
+        const content = reply.result && reply.result.content ? reply.result.content : {};
+        write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answered:' + JSON.stringify(content) + '|' } } } });
+        write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'usage_update', used: 100, size: 1000 } } });
+        setTimeout(() => {
+          if (pendingPromptId === id) {
+            pendingPromptId = null;
+            write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 } } });
+          }
+        }, 120);
+      });
+      return;
+    }
+
     write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
     return;
   }
@@ -884,6 +925,49 @@ describe("Antigravity ACP elicitation/create contract", () => {
       }
       expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
       expect(chunks.join("")).toBe('selected:{"q0":"postgres","q0_other":"replica read pool"}');
+    } finally {
+      await runtime.close({ reason: "test" });
+    }
+  });
+
+  it("holds live steering prompts while elicitation/create is open and sends them after the answer", async () => {
+    const fx = await makeFixture("steer-during-elicitation");
+    const runtime = await openAntigravityAcpRuntime(
+      fx.openOptions({ elicitationModes: ["form"] }),
+      { awaitProviderOwnership: async () => undefined },
+    );
+    try {
+      let answerElicitation!: (response: { action: "accept"; content: { q0: string } }) => void;
+      let elicitationOpened!: () => void;
+      const opened = new Promise<void>(resolve => { elicitationOpened = resolve; });
+      const turn = runtime.startTurn({
+        requestId: "req-steer-elicit",
+        text: "initial task",
+        onElicitation: async () => {
+          elicitationOpened();
+          return await new Promise(resolve => { answerElicitation = resolve; });
+        },
+      });
+      const chunks: string[] = [];
+      const drained = (async () => {
+        for await (const event of turn.events) {
+          if (event.type === "text_delta" && event.stream === "output") chunks.push(event.text);
+        }
+      })();
+      await opened;
+      await runtime.steerActiveTurn!("also add index", "req-steer-elicit");
+      const beforeAnswerRpc = await fx.readRpcLog();
+      expect(beforeAnswerRpc.filter(entry => entry.method === "session/prompt")).toHaveLength(1);
+      answerElicitation({ action: "accept", content: { q0: "postgres" } });
+      expect(await turn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+      await drained;
+      expect(chunks.join("")).toContain('answered:{"q0":"postgres"}|');
+      expect(chunks.join("")).toContain("steered:also add index");
+      const rpc = await fx.readRpcLog();
+      const replyIdx = rpc.findIndex(entry => "elicitationReply" in entry);
+      const steeredPromptIdx = rpc.findIndex((entry, idx) => idx > 0 && entry.method === "session/prompt" && Array.isArray((entry.params as { prompt?: unknown[] } | undefined)?.prompt) && ((entry.params as { prompt: Array<{ text?: string }> }).prompt[0]?.text === "also add index"));
+      expect(replyIdx).toBeGreaterThan(-1);
+      expect(steeredPromptIdx).toBeGreaterThan(replyIdx);
     } finally {
       await runtime.close({ reason: "test" });
     }

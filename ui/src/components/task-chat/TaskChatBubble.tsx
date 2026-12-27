@@ -8,7 +8,7 @@ import { useCoordinatorPresentation } from "@/components/coordinator/Coordinator
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactRow, ArtifactRowGroup, inlineRowStyle, subjectFromAttachmentRef } from "@/components/artifacts/v1";
-import { isTextAttachment } from "@/lib/issue-attachments";
+import { isTextAttachment, sortAttachmentsChronologically } from "@/lib/issue-attachments";
 import { ArtifactPreview } from "@/components/artifacts/ArtifactCard";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isVideoLikeOutput } from "@/lib/issue-output";
@@ -49,10 +49,12 @@ import {
   type AttachmentRef,
 } from "./task-chat-attachments";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
+import { UndoMessageButton } from "./UndoMessage";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
+import { SentFromContextBadge } from "../minichat/SentFromContextBadge";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
@@ -96,6 +98,7 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+export const SteeringReceiptLabels = createContext<ReadonlyMap<string, string> | null>(null);
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
 
 export function TaskChatAgentIdentity({
@@ -223,6 +226,7 @@ function TaskChatBubbleContent({
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
+  const steeringReceipt = useContext(SteeringReceiptLabels)?.get(item.id);
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
@@ -263,6 +267,7 @@ function TaskChatBubbleContent({
   const footerNotes = [
     isHuman && item.nativeCommand === "swarm" ? "Swarm" : null,
     sentFromIMessage ? "Sent from iMessage" : null,
+    isHuman && steeringReceipt ? steeringReceipt : null,
   ].filter((note): note is string => note !== null);
   const footerLine = (
     <>
@@ -286,9 +291,9 @@ function TaskChatBubbleContent({
     embeddedImageRefs,
     attachments,
   );
-  const boundAttachmentRefs: AttachmentRef[] = attachments
-    .filter((attachment) => attachment.issueCommentId === item.id)
-    .map((attachment) => ({
+  const boundAttachmentRefs: AttachmentRef[] = sortAttachmentsChronologically(
+    attachments.filter((attachment) => attachment.issueCommentId === item.id),
+  ).map((attachment) => ({
       id: attachment.id,
       name: attachment.originalFilename?.trim() || "attachment",
       url: attachment.contentPath,
@@ -501,9 +506,13 @@ function TaskChatBubbleContent({
         </div>
       ) : isOwnMessage ? (
         <div className="group/message-toolbar flex items-center gap-1">
-          <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
+          <div className="flex items-center gap-0.5 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
+            <UndoMessageButton messageId={item.id} />
             <TaskChatBubbleActions copyText={item.text} />
           </div>
+          {item.pageContext ? (
+            <SentFromContextBadge context={item.pageContext} />
+          ) : null}
           <span className="px-1 text-(length:--text-micro) text-muted-foreground">
             {footerLine}
           </span>

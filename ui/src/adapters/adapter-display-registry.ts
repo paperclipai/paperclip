@@ -88,9 +88,8 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
   },
   paperclip_runner: {
     label: "Paperclip Runner",
-    description: "Experimental Rust runner with a Codex provider",
+    description: "Native Rust runner for Paperclip agents",
     icon: Cpu,
-    experimental: true,
   },
   gemini_local: {
     label: "Gemini CLI",
@@ -139,7 +138,7 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     description: "Custom agent hosted in Microsoft Foundry",
     icon: Cloud,
   },
-  grok_bot: { label: "Grok Bot", experimental: true, icon: Bot, description: "An existing external Bot in Grok" },
+  grok_bot: { label: "Grok Bot", icon: Bot, description: "An existing external Bot in Grok" },
   openai_dot: {
     label: "OpenAI Dot",
     description: "Your Dot in ChatGPT",

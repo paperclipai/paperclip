@@ -28,6 +28,7 @@ import type { SettledControllerArchiveOwner } from "./native-controller-archive-
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { attachNativeHarnessRestoreProgress, type NativeHarnessRestoreProgress } from "./native-harness-restore-diagnostics.js";
+import type { ArtifactRestoreScope } from "./native-provider-artifact-restore.js";
 
 const SCHEMA = "paperclip.native-harness-object.v1";
 type Binding = { companyId: string; scopeDigest: string; id: string };
@@ -211,7 +212,7 @@ export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInpu
   transferIdleTimeoutMs?: number; persistMaxMs?: number;
 }): Promise<void> {
   return withTransferProgressDeadline({ storage: input.storage, signal: input.signal, idleTimeoutMs: input.transferIdleTimeoutMs,
-    maxMs: input.persistMaxMs ?? NATIVE_HARNESS_PERSIST_MAX_MS, deadlineCode: NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED },
+    deadline: { ms: input.persistMaxMs ?? NATIVE_HARNESS_PERSIST_MAX_MS, code: NATIVE_HARNESS_PERSIST_DEADLINE_EXCEEDED } },
   (storage, signal) => waitOutStorageOutages(() => storageOutageWaitFor("saving the provider session",
     () => persistNativeHarnessBackupOnce({ ...input, storage, signal }))));
 }
@@ -325,8 +326,8 @@ async function withDownloadProgressDeadline<T>(
   run: (storage: StorageService, signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {
   return withTransferProgressDeadline({ storage: input.storage, signal: input.signal, idleTimeoutMs: input.downloadIdleTimeoutMs,
-    maxMs: input.restoreMaxMs ?? Math.max(input.downloadIdleTimeoutMs ?? 0, NATIVE_HARNESS_RESTORE_MAX_MS),
-    deadlineCode: NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED }, run);
+    deadline: { ms: input.restoreMaxMs ?? Math.max(input.downloadIdleTimeoutMs ?? 0, NATIVE_HARNESS_RESTORE_MAX_MS),
+      code: NATIVE_HARNESS_RESTORE_DEADLINE_EXCEEDED } }, run);
 }
 
 /**
@@ -337,15 +338,16 @@ async function withDownloadProgressDeadline<T>(
  * Caller cancellation (Stop) keeps its own reason.
  */
 async function withTransferProgressDeadline<T>(
-  input: { storage: StorageService; signal?: AbortSignal; idleTimeoutMs?: number; maxMs: number; deadlineCode: string },
+  input: { storage: StorageService; signal?: AbortSignal; idleTimeoutMs?: number; deadline?: { ms: number; code: string } },
   run: (storage: StorageService, signal: AbortSignal | undefined) => Promise<T>,
 ): Promise<T> {
   const idleMs = input.idleTimeoutMs;
   if (idleMs === undefined) return run(input.storage, input.signal);
   if (!Number.isSafeInteger(idleMs) || idleMs <= 0) throw new Error("native_harness_storage_idle_timeout_invalid");
   const stall = new AbortController();
-  const outer = setTimeout(() => stall.abort(new Error(input.deadlineCode)), input.maxMs);
-  outer.unref?.();
+  const deadline = input.deadline;
+  const outer = deadline ? setTimeout(() => stall.abort(new Error(deadline.code)), deadline.ms) : undefined;
+  outer?.unref?.();
   const signal = input.signal ? AbortSignal.any([input.signal, stall.signal]) : stall.signal;
   const base = input.storage;
   const idleTimer = (code: string) => {
@@ -430,11 +432,22 @@ export async function restoreDurableNativeHarnessBackup(input: {
     return await withDownloadProgressDeadline(input, (storage, signal) => {
       if (signal?.aborted) atAbort = { ...progress };
       else signal?.addEventListener("abort", () => { atAbort = { ...progress }; }, { once: true });
-      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress });
+      const artifactRestoreScope: ArtifactRestoreScope = {
+        storage: input.storage,
+        idleTimeoutMs: input.downloadIdleTimeoutMs,
+        runDownload: (flightSignal, run) => withTransferProgressDeadline({
+          storage: input.storage, signal: flightSignal, idleTimeoutMs: input.downloadIdleTimeoutMs,
+        }, run),
+      };
+      return restoreCurrentNativeHarnessBackup({ ...input, storage, signal, progress, artifactRestoreScope });
     });
   } catch (error) {
-    attachNativeHarnessRestoreProgress(error, atAbort ?? progress);
-    throw error;
+    const failure = progress.phase === "provider_artifacts" && error instanceof Error
+      && error.message === NATIVE_HARNESS_DOWNLOAD_STALLED && error !== input.signal?.reason
+      ? new Error(error.message, { cause: error })
+      : error;
+    attachNativeHarnessRestoreProgress(failure, atAbort ?? progress);
+    throw failure;
   }
 }
 
@@ -442,6 +455,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
   db: Db; storage: StorageService; companyId: string; scopeDigest: string;
   backupRoot: string; signal?: AbortSignal; replaceLocal?: boolean; onRestored?: (timings: NativeHarnessRestoreTimings) => void;
   progress: NativeHarnessRestoreProgress;
+  artifactRestoreScope: ArtifactRestoreScope;
 }): Promise<boolean> {
   const { progress } = input;
   const [row] = await input.db.select().from(nativeHarnessBackups).where(and(scope(input), eq(nativeHarnessBackups.status, "current")));

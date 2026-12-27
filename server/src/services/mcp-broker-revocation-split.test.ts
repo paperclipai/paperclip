@@ -31,7 +31,6 @@ import {
   type McpRevocationIndexReceipt,
   type McpRevocationIndexRequest,
 } from "./public-mcp/revocation-index-contract.js";
-import type { CloudStackAuthConfig } from "./cloud-stack-jws.js";
 
 const ORIGIN = "https://split.example.test";
 const STACK_ID = "11111111-1111-4111-8111-111111111111";
@@ -45,8 +44,6 @@ const runtimeState = vi.hoisted(() => ({
     claimId: "22222222-2222-4222-8222-222222222222",
     canonicalOrigin: "https://split.example.test",
   } as { stackId: string; claimId: string; canonicalOrigin: string } | null,
-  envConfig: null as CloudStackAuthConfig | null,
-  fallbackSyncRevocation: vi.fn(),
 }));
 
 vi.mock("./cloud-runtime-identity.js", async (importOriginal) => {
@@ -54,17 +51,6 @@ vi.mock("./cloud-runtime-identity.js", async (importOriginal) => {
   return {
     ...actual,
     getCloudRuntimeIdentity: () => runtimeState.identity,
-  };
-});
-
-vi.mock("./cloud-stack-jws.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./cloud-stack-jws.js")>();
-  return {
-    ...actual,
-    cloudStackAuthConfigFromEnv: () => runtimeState.envConfig,
-    createCloudStackJwsClient: () => ({
-      syncMcpRevocationIndex: runtimeState.fallbackSyncRevocation,
-    }),
   };
 });
 
@@ -390,7 +376,6 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
       claimId: CLAIM_ID,
       canonicalOrigin: ORIGIN,
     };
-    runtimeState.envConfig = null;
   });
 
   afterEach(async () => {
@@ -624,21 +609,13 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
     }
   });
 
-  it("allows split-routed plugin and legacy revocation receipts in readIdleMcpWakeProof without input.key while rejecting stale or mismatched company keys", async () => {
+  it("verifies per-company plugin revocation receipts in readIdleMcpWakeProof without input.key while rejecting stale, mismatched, or unconfigured company keys", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
 
     const companyA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
     const companyB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
-    stubManagedEnv(root, { enabledCompanies: [companyA] });
-
-    runtimeState.envConfig = {
-      baseUrl: "https://legacy-broker.example.test",
-      instanceId: "inst-legacy",
-      environment: "test",
-      signPrivateKey: "k1",
-      sealPrivateKey: "k2",
-    };
+    stubManagedEnv(root, { enabledCompanies: [companyA, companyB] });
 
     const grantAId = makeGrantId(10);
     const grantBId = makeGrantId(20);
@@ -690,13 +667,18 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
     ];
 
     const harness = createPaginatedHarness(initialGrants, initialTokens);
-    let pluginInstanceId = "inst-plugin";
+    let pluginInstanceIdA = "inst-plugin-a";
     let failPluginProbe = false;
 
     const { manager } = createMockWorkerManager(async (_pluginId, method, params) => {
       if (method === "getMcpBrokerIdentity") {
         if (failPluginProbe) throw new Error("plugin probe failed");
-        return { configured: true, instanceId: pluginInstanceId, environment: "test" };
+        const companyId = (params as { companyId?: string } | undefined)?.companyId;
+        return {
+          configured: true,
+          instanceId: companyId === companyB ? "inst-plugin-b" : pluginInstanceIdA,
+          environment: "test",
+        };
       }
       if (method === "syncMcpRevocationIndex") {
         const req = JSON.parse((params as { serialized: string }).serialized) as McpRevocationIndexRequest;
@@ -704,10 +686,6 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
       }
       return null;
     });
-
-    runtimeState.fallbackSyncRevocation.mockImplementation(async ({ serialized }: { serialized: string }) =>
-      completeRevocation(JSON.parse(serialized) as McpRevocationIndexRequest),
-    );
 
     registerDbPluginWorkerManager(harness.db, manager);
     const coordinator = createDeliveryWorkCoordinator({
@@ -718,7 +696,7 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
       },
     });
     try {
-      // Do NOT override input.key: plugin derives from inst-plugin, legacy derives from inst-legacy.
+      // Do NOT override input.key: each company derives from its plugin identity.
       const worker = startMcpRevocationIndexSync(harness.db, coordinator);
       await worker.ready;
       expect(coordinator.nextWakeAt()).toBeNull();
@@ -727,8 +705,8 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
       const receiptB = harness.grantRows[1]!.revocationIndexReceipt;
       expect(receiptA).not.toBeNull();
       expect(receiptB).not.toBeNull();
-      expect(receiptA!.keyId).toBe(deriveKeyId("inst-plugin"));
-      expect(receiptB!.keyId).toBe(deriveKeyId("inst-legacy"));
+      expect(receiptA!.keyId).toBe(deriveKeyId("inst-plugin-a"));
+      expect(receiptB!.keyId).toBe(deriveKeyId("inst-plugin-b"));
       expect(receiptA!.keyId).not.toBe(receiptB!.keyId);
 
       // Call readIdleMcpWakeProof using a separate transaction handle (tx !== db) + brokerOwner: db,
@@ -824,9 +802,9 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
         }),
       ).rejects.toThrow("MCP revocation key rotation is incomplete");
 
-      // If Company A's plugin rotates to a new instanceId while receipt still holds inst-plugin, must fail closed.
+      // If Company A's plugin rotates to a new instanceId while receipt still holds inst-plugin-a, must fail closed.
       failPluginProbe = false;
-      pluginInstanceId = "inst-plugin-v2";
+      pluginInstanceIdA = "inst-plugin-v2";
       vi.advanceTimersByTime(20_000);
       await expect(
         readIdleMcpWakeProof(harness.createTx(), {
@@ -849,7 +827,7 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
     }
   });
 
-  it("excludes companies with pluginCompanySettings.enabled = false from plugin revocation sync (falling back to legacy when configured, deferring without key leaks when plugin-only)", async () => {
+  it("excludes companies with pluginCompanySettings.enabled = false from plugin revocation sync without leaking keys", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000_000);
     const companyDisabled = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -885,27 +863,7 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
 
     stubManagedEnv(root, { enabledCompanies: [companyDisabled, companyEnabled] });
 
-    // Case 1: Legacy fallback configured -> disabled company must NOT be excluded from SQL scan
-    // and must publish via legacy while enabled company publishes via plugin; disabled company key
-    // is never sent to the disabled plugin.
     const pluginPublished: McpRevocationIndexRequest[] = [];
-    const legacyPublished: McpRevocationIndexRequest[] = [];
-    const legacyHarness = createPaginatedHarness(makeGrants(), [], [
-      { pluginId: "plugin-managed", companyId: companyDisabled, enabled: false },
-      { pluginId: "plugin-managed", companyId: companyEnabled, enabled: true },
-    ]);
-    runtimeState.envConfig = {
-      baseUrl: "https://legacy-broker.example.test",
-      instanceId: "inst-legacy-fallback",
-      environment: "test",
-      signPrivateKey: "sign-k",
-      sealPrivateKey: "seal-k",
-    };
-    runtimeState.fallbackSyncRevocation.mockImplementation(async ({ serialized }: { serialized: string }) => {
-      const req = JSON.parse(serialized) as McpRevocationIndexRequest;
-      legacyPublished.push(req);
-      return completeRevocation(req);
-    });
     const { manager } = createMockWorkerManager(async (_id, method, params) => {
       if (method === "getMcpBrokerIdentity") {
         return { configured: true, instanceId: "inst-plugin-active", environment: "test" };
@@ -918,34 +876,9 @@ describe("MCP broker revocation sync pagination, company isolation, and split-ro
       return null;
     });
 
-    registerDbPluginWorkerManager(legacyHarness.db, manager);
-    const legacyCoord = createDeliveryWorkCoordinator({
-      owner: legacyHarness.db,
-      canRun: () => true,
-      onError: (err) => {
-        throw err;
-      },
-    });
-    try {
-      const worker = startMcpRevocationIndexSync(legacyHarness.db, legacyCoord);
-      worker?.wake();
-      await vi.advanceTimersByTimeAsync(50);
-
-      expect(pluginPublished.map((r) => r.companyId)).toEqual([companyEnabled]);
-      expect(legacyPublished.map((r) => r.companyId)).toEqual([companyDisabled]);
-      expect(legacyHarness.grantRows[0]!.revocationIndexReceipt?.keyId).toBe(deriveKeyId("inst-legacy-fallback"));
-      expect(legacyHarness.grantRows[1]!.revocationIndexReceipt?.keyId).toBe(deriveKeyId("inst-plugin-active"));
-    } finally {
-      await legacyCoord.stop();
-      unregisterDbPluginWorkerManager(legacyHarness.db);
-    }
-
-    // Case 2: Plugin-only (no legacy configured) -> disabled company is deferred/skipped without
-    // sending its revocation key to the disabled plugin, while enabled company still publishes.
-    pluginPublished.length = 0;
-    runtimeState.envConfig = null;
     const pluginOnlyHarness = createPaginatedHarness(makeGrants(), [], [
       { pluginId: "plugin-managed", companyId: companyDisabled, enabled: false },
+      { pluginId: "plugin-managed", companyId: companyEnabled, enabled: true },
     ]);
     registerDbPluginWorkerManager(pluginOnlyHarness.db, manager);
     const pluginOnlyCoord = createDeliveryWorkCoordinator({
