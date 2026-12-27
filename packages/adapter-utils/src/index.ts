@@ -118,11 +118,13 @@ export type {
 export {
   PAPERCLIP_RUNNER_IDLE_TIMEOUT_DEFAULT_MS,
   PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS,
+  PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_ENV,
   PAPERCLIP_RUNNER_DEFAULT_MODELS,
   PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL,
   PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES,
   PAPERCLIP_RUNNER_ACPX_PROFILES,
   isPaperclipRunnerProvider,
+  resolveDefaultPaperclipRunnerIdleTimeoutMs,
   resolvePaperclipRunnerIdleTimeoutMs,
   resolvePaperclipRunnerModel,
   paperclipRunnerTransitionConfig,

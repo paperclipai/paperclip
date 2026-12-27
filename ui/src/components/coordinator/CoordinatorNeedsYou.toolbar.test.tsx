@@ -50,6 +50,7 @@ vi.mock("@/api/attention", () => ({ attentionApi: {
   runHistory: async () => ({ items: [], nextCursor: null }),
 } }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: { div: ({ children, id, tabIndex }: { children: ReactNode; id?: string; tabIndex?: number }) => <div id={id} tabIndex={tabIndex}>{children}</div> },
@@ -463,12 +464,14 @@ describe("Needs You keeps its toolbar between visits", () => {
     await chooseSectionOption("projects", "Website");
     await closeFilters();
 
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent?.startsWith("Waiting"))!;
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent?.startsWith("Waiting"))!;
+    expect(waitingTab.getAttribute("href")).toBe("/decisions?folder=waiting");
     await act(async () => waitingTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
     expect(folderDescription()).toContain("snoozed");
 
-    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs attention")!;
+    const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs attention")!;
+    expect(needsTab.getAttribute("href")).toBe("/decisions");
     await act(async () => needsTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
     await openFilters();
@@ -549,8 +552,8 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 7"]);
 
     await closeFilters();
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')]
-      .find((button) => button.textContent?.startsWith("Waiting"))!;
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')]
+      .find((link) => link.textContent?.startsWith("Waiting"))!;
     await act(async () => { waitingTab.click(); });
     await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["wait-1", "wait-2"]));

@@ -79,7 +79,7 @@ describe("execution_workspaces abandoned epochs query plans under force_generic_
     const nowMs = Date.now();
     dueRetainUntilIso = new Date(nowMs - 60_000).toISOString();
     futureRetainUntilIso = new Date(nowMs + 3_600_000).toISOString();
-    const pastAbandonedIso = new Date(nowMs - 8 * 86_400_000).toISOString();
+    const pastAbandonedIso = new Date(nowMs - 31 * 86_400_000).toISOString();
 
     await db.insert(companies).values([
       {

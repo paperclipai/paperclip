@@ -8,9 +8,14 @@ import type {
   DocumentAnnotationThreadWithComments,
   UpdateDocumentAnnotationThreadRequest,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export type DocumentAnnotationListFilter = "open" | "resolved" | "all";
+
+export interface DocumentAnnotationListOptions extends RequestOptions {
+  status?: DocumentAnnotationListFilter;
+  includeComments?: boolean;
+}
 
 export type DocumentAnnotationTarget =
   | { kind: "issue"; issueId: string; documentKey: string }
@@ -31,26 +36,36 @@ export const documentAnnotationsApi = {
   list: (
     issueId: string,
     key: string,
-    options: { status?: DocumentAnnotationListFilter; includeComments?: boolean } = {},
-  ) => documentAnnotationsApi.listForTarget(issueTarget(issueId, key), options),
+    options: DocumentAnnotationListOptions = {},
+    requestOptions?: RequestOptions,
+  ) => documentAnnotationsApi.listForTarget(issueTarget(issueId, key), options, requestOptions),
   listForTarget: (
     target: DocumentAnnotationTarget,
-    options: { status?: DocumentAnnotationListFilter; includeComments?: boolean } = {},
+    options: DocumentAnnotationListOptions = {},
+    requestOptions?: RequestOptions,
   ) => {
+    const { status, includeComments, ...inlineRequestOptions } = options;
     const params = new URLSearchParams();
-    if (options.status) params.set("status", options.status);
-    if (options.includeComments) params.set("includeComments", "true");
+    if (status) params.set("status", status);
+    if (includeComments) params.set("includeComments", "true");
     const qs = params.toString();
-    return api.get<DocumentAnnotationThreadWithComments[]>(
-      `${targetBasePath(target)}${qs ? `?${qs}` : ""}`,
-    );
+    const url = `${targetBasePath(target)}${qs ? `?${qs}` : ""}`;
+    const mergedOptions: RequestOptions | undefined =
+      requestOptions || Object.keys(inlineRequestOptions).length > 0
+        ? { ...inlineRequestOptions, ...requestOptions }
+        : undefined;
+    return mergedOptions
+      ? api.get<DocumentAnnotationThreadWithComments[]>(url, mergedOptions)
+      : api.get<DocumentAnnotationThreadWithComments[]>(url);
   },
-  get: (issueId: string, key: string, threadId: string) =>
-    documentAnnotationsApi.getForTarget(issueTarget(issueId, key), threadId),
-  getForTarget: (target: DocumentAnnotationTarget, threadId: string) =>
-    api.get<DocumentAnnotationThreadWithComments>(
-      `${targetBasePath(target)}/${threadId}`,
-    ),
+  get: (issueId: string, key: string, threadId: string, options?: RequestOptions) =>
+    documentAnnotationsApi.getForTarget(issueTarget(issueId, key), threadId, options),
+  getForTarget: (target: DocumentAnnotationTarget, threadId: string, options?: RequestOptions) => {
+    const url = `${targetBasePath(target)}/${threadId}`;
+    return options
+      ? api.get<DocumentAnnotationThreadWithComments>(url, options)
+      : api.get<DocumentAnnotationThreadWithComments>(url);
+  },
   create: (issueId: string, key: string, data: CreateDocumentAnnotationThreadRequest) =>
     documentAnnotationsApi.createForTarget(issueTarget(issueId, key), data),
   createForTarget: (target: DocumentAnnotationTarget, data: CreateDocumentAnnotationThreadRequest) =>

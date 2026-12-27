@@ -41,7 +41,7 @@ vi.mock("../services/agent-file-store.js", async (importOriginal) => {
   return { ...actual, agentFileStore: (...args: Parameters<typeof actual.agentFileStore>) => ({ ...actual.agentFileStore(...args), download: mockDownloadAgentFile, rename: mockRenameAgentFile }) };
 });
 
-const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
+const mockInstructionRevisions = vi.hoisted(() => ({ readCurrent: vi.fn(), readCurrentAuthorized: vi.fn(), commit: vi.fn(), restore: vi.fn(), history: vi.fn(), readRevision: vi.fn(), diff: vi.fn(), materializeCurrent: vi.fn() }));
 vi.mock("../services/agent-instruction-revisions.js", () => ({ agentInstructionRevisionService: () => mockInstructionRevisions }));
 
 const mockAuthorizeInstructionRead = vi.hoisted(() => vi.fn());
@@ -127,6 +127,7 @@ describe("agent instructions bundle routes", () => {
     mockSecretService.normalizeAdapterConfigForPersistence.mockImplementation(async (_companyId: string, config: Record<string, unknown>) => config);
     mockAuthorizeInstructionRead.mockImplementation(async (_db, actor) => actor);
     mockInstructionRevisions.readCurrent.mockResolvedValue(null);
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue(null);
     mockInstructionRevisions.commit.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 18 }, content: "# Updated Agent\n", changed: true, materialization: "current" });
     mockBuiltInAgentService.ensureCompanyDefaultAgentGrants.mockResolvedValue(0);
     mockSyncInstructionsBundleConfigFromFilePath.mockImplementation((_agent, config) => config);
@@ -683,13 +684,17 @@ describe("agent instructions bundle routes", () => {
   });
 
   it("returns committed entry content independently of its disk copy", async () => {
-    mockInstructionRevisions.readCurrent.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
+    mockInstructionRevisions.readCurrentAuthorized.mockResolvedValue({ revision: { id: "33333333-3333-4333-8333-333333333333", entryFile: "AGENTS.md", byteLength: 9 }, content: "committed" });
     const res = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
       .get("/api/agents/11111111-1111-4111-8111-111111111111/instructions-bundle/file?path=AGENTS.md"));
     expect(res.status).toBe(200);
     expect(res.body.content).toBe("committed");
     expect(res.body.updatedAt).toBe("2026-11-05T12:00:00.000Z");
     expect(res.body.revision.id).toBe("33333333-3333-4333-8333-333333333333");
+    expect(mockInstructionRevisions.readCurrentAuthorized).toHaveBeenCalledWith(
+      { companyId: "company-1", agentId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ type: "board" }),
+    );
     expect(mockAgentInstructionsService.readFile).not.toHaveBeenCalled();
   });
 

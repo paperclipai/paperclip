@@ -60,6 +60,7 @@ export function canonicalIssueActivityLogFilter(companyId: string): SQL {
 export const PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD = 3000;
 export const PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING = 300;
 export const PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP = 2500;
+export const PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP = 10000;
 
 const pgInputIsValidSupportByDb = new WeakMap<object, Promise<boolean>>();
 
@@ -92,15 +93,33 @@ export function lowercaseUuidTextCondition(expr: SQL, usePgInputIsValid: boolean
     AND translate(${expr}, '0123456789abcdef', '') = '----'`;
 }
 
+/**
+ * Builds bounded recent-activity CTEs for `remaining_eligible` issues when
+ * `t_cutoff` is known and `remaining_eligible` exceeds
+ * `PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING`.
+ *
+ * Each company-wide index scan (`issue_comments_company_created_at_idx` and
+ * `activity_log_company_issue_created_idx`) is strictly bounded to
+ * `PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1` rows in a materialized CTE so
+ * PostgreSQL never scans unbounded company history and never pushes `re.id`
+ * down into an O(N) Nested Loop under generic prepared plans. When the bounded
+ * scan stays within budget, rows are joined to `remaining_eligible` and
+ * aggregated per issue before checking `PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP`;
+ * if either budget is exceeded, the flags flip false and the caller falls back
+ * to indexed per-issue LATERAL lookups.
+ */
 export function buildBoundedRecentCutoffCtes(
   companyId: string,
   canonicalLogFilter: SQL,
-  options?: { enforceUpperBound?: boolean },
+  options?: { enforceUpperBound?: boolean; scanCap?: number },
 ): SQL {
   const adaptiveThresholdSql = positiveIntSqlLiteral(PARTICIPATION_ADAPTIVE_PROBE_THRESHOLD);
   const minRemainingSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_MIN_REMAINING);
   const rowCapSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP);
   const rowCapProbeLimitSql = positiveIntSqlLiteral(PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP + 1);
+  const scanCap = options?.scanCap ?? PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP;
+  const scanCapSql = positiveIntSqlLiteral(scanCap);
+  const scanCapProbeLimitSql = positiveIntSqlLiteral(scanCap + 1);
   const upperBoundClause = options?.enforceUpperBound === false
     ? sql``
     : sql`AND (SELECT cnt FROM remaining_stats) <= ${adaptiveThresholdSql}`;
@@ -108,7 +127,7 @@ export function buildBoundedRecentCutoffCtes(
       remaining_stats AS MATERIALIZED (
         SELECT count(*)::int AS cnt FROM remaining_eligible
       ),
-      recent_company_comments AS MATERIALIZED (
+      recent_company_comments_scan AS MATERIALIZED (
         SELECT
           ${issueComments.issueId} AS issue_id,
           ${issueComments.createdAt} AS created_at
@@ -119,9 +138,19 @@ export function buildBoundedRecentCutoffCtes(
           AND ${issueComments.companyId} = ${companyId}
           AND ${issueComments.createdAt} >= (SELECT t_cutoff FROM cutoff)
         ORDER BY ${issueComments.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
+      ),
+      recent_company_comments AS MATERIALIZED (
+        SELECT
+          c.issue_id,
+          MAX(c.created_at) AS latest_comment_at
+        FROM recent_company_comments_scan c
+        INNER JOIN remaining_eligible re ON re.id = c.issue_id
+        WHERE (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}
+        GROUP BY c.issue_id
         LIMIT ${rowCapProbeLimitSql}
       ),
-      recent_company_logs AS MATERIALIZED (
+      recent_company_logs_scan AS MATERIALIZED (
         SELECT
           ${activityLog.entityId} AS entity_id,
           ${activityLog.createdAt} AS created_at
@@ -132,6 +161,16 @@ export function buildBoundedRecentCutoffCtes(
           AND ${canonicalLogFilter}
           AND ${activityLog.createdAt} >= (SELECT t_cutoff FROM cutoff)
         ORDER BY ${activityLog.createdAt} DESC
+        LIMIT ${scanCapProbeLimitSql}
+      ),
+      recent_company_logs AS MATERIALIZED (
+        SELECT
+          al.entity_id,
+          MAX(al.created_at) AS latest_log_at
+        FROM recent_company_logs_scan al
+        INNER JOIN remaining_eligible re ON re.id::text = al.entity_id
+        WHERE (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}
+        GROUP BY al.entity_id
         LIMIT ${rowCapProbeLimitSql}
       ),
       recent_cutoff_flags AS MATERIALIZED (
@@ -139,23 +178,23 @@ export function buildBoundedRecentCutoffCtes(
           (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
             ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_comments_scan) <= ${scanCapSql}
             AND (SELECT count(*) FROM recent_company_comments) <= ${rowCapSql} AS use_recent_comments,
           (SELECT cnt FROM remaining_stats) > ${minRemainingSql}
             ${upperBoundClause}
             AND (SELECT t_cutoff FROM cutoff) IS NOT NULL
+            AND (SELECT count(*) FROM recent_company_logs_scan) <= ${scanCapSql}
             AND (SELECT count(*) FROM recent_company_logs) <= ${rowCapSql} AS use_recent_logs
       ),
       recent_comments_agg AS MATERIALIZED (
-        SELECT issue_id, MAX(created_at) AS latest_comment_at
+        SELECT issue_id, latest_comment_at
         FROM recent_company_comments
         WHERE (SELECT use_recent_comments FROM recent_cutoff_flags)
-        GROUP BY issue_id
       ),
       recent_logs_agg AS MATERIALIZED (
-        SELECT entity_id, MAX(created_at) AS latest_log_at
+        SELECT entity_id, latest_log_at
         FROM recent_company_logs
         WHERE (SELECT use_recent_logs FROM recent_cutoff_flags)
-        GROUP BY entity_id
       )`;
 }
 
@@ -434,10 +473,10 @@ export async function selectParticipationCandidates(
           AND i.status NOT IN ('done', 'cancelled')
       ) raw_fast_participants
     ),
-    comment_candidate_rows AS MATERIALIZED (
-      SELECT
-        ${issueComments.issueId} AS issue_id,
-        array_agg(${issueComments.id}) AS comment_ids
+    participant_ids AS MATERIALIZED (
+      SELECT id FROM fast_participant_ids
+      UNION
+      SELECT ${issueComments.issueId} AS id
       FROM ${issueComments}
       WHERE ${issueComments.companyId} = ${companyId}
         AND ${issueComments.authorUserId} = ${touchedByUserId}
@@ -447,20 +486,7 @@ export async function selectParticipationCandidates(
           FROM fast_participant_ids fp
           WHERE fp.id = ${issueComments.issueId}
         )
-      GROUP BY ${issueComments.issueId}
-    ),
-    participant_ids AS MATERIALIZED (
-      SELECT id FROM fast_participant_ids
-      UNION
-      SELECT cc.issue_id AS id
-      FROM comment_candidate_rows cc
-      WHERE EXISTS (
-        SELECT 1
-        FROM ${issueComments}
-        WHERE ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.id} = ANY(cc.comment_ids)
-          AND ${directHumanCommentPostIndexCondition()}
-      )
+        AND ${directHumanCommentPostIndexCondition()}
     )${archiveCte},
     eligible AS MATERIALIZED (
       SELECT
@@ -684,7 +710,12 @@ export async function selectParticipationCandidates(
           ${priorityRangeGuard}
           ${remainingVisibilityGuard}
       ),
-      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, { enforceUpperBound: false })},
+      ${buildBoundedRecentCutoffCtes(companyId, canonicalLogFilter, {
+        enforceUpperBound: false,
+        scanCap: useUpdatedCutoff
+          ? PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP
+          : PARTICIPATION_BOUNDED_CUTOFF_ROW_CAP,
+      })},
       remaining_probed AS (
         SELECT
           e.id,

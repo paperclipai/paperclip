@@ -1,7 +1,7 @@
-import type { ConnectionGrant, ToolConnection } from "@paperclipai/shared";
+import type { ConnectionGrant, ToolConnection, ToolConnectionPermissionsView } from "@paperclipai/shared";
 
 export interface GitHubIdentityRow {
-  connection: ToolConnection;
+  connection: ToolConnection | ToolConnectionPermissionsView;
   grant: ConnectionGrant;
   dedicatedAgentIds: string[];
 }

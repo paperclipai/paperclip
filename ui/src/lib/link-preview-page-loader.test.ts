@@ -119,6 +119,41 @@ describe("page link enrichment", () => {
     expect(f.client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(f.context, target).queryKey)?.preview).toEqual(result.preview);
     expect(f.context.readCached).not.toHaveBeenCalled();
   });
+  it("performs one bounded cached follow-up read when SWR returns an expired preview", async () => {
+    const f = fixture();
+    const staleOpen: LinkPreviewResult = {
+      preview: { target, title: "Open PR", state: "open", author: "alice", updatedAt: null },
+      maxAgeMs: 0,
+    };
+    const refreshedMerged: LinkPreviewResult = {
+      preview: { target, title: "Merged PR", state: "merged", author: "alice", updatedAt: null },
+      maxAgeMs: 300_000,
+    };
+    f.context.readCached.mockResolvedValueOnce({ results: { [target.canonicalUrl]: staleOpen } });
+    f.context.load.mockResolvedValueOnce(staleOpen);
+    f.context.readCached.mockResolvedValueOnce({ results: { [target.canonicalUrl]: refreshedMerged } });
+
+    f.loader.register(target);
+    f.loaded();
+    await settle();
+    expect(f.client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(f.context, target).queryKey)).toEqual(staleOpen);
+
+    // Idle refresh gets the immediate SWR stale response (maxAgeMs: 0)
+    f.runIdle();
+    await settle();
+    expect(f.context.load).toHaveBeenCalledTimes(1);
+    expect(f.context.readCached).toHaveBeenCalledTimes(1);
+
+    // After the bounded follow-up delay, the page picks up the background-refreshed preview via readCached
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(f.context.readCached).toHaveBeenCalledTimes(2);
+    expect(f.client.getQueryData<LinkPreviewResult>(linkPreviewQueryOptions(f.context, target).queryKey)).toEqual(refreshedMerged);
+
+    // Strictly bounded: no further follow-up reads or provider calls
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.context.readCached).toHaveBeenCalledTimes(2);
+    expect(f.context.load).toHaveBeenCalledTimes(1);
+  });
   it("bounds encoded batch URLs for long resource names", async () => {
     const f = fixture();
     for (let i = 0; i < 100; i++) f.loader.register(recognizeLinkPreview(`https://github.com/acme/${"a".repeat(1900)}/pull/${i + 1}`)!);

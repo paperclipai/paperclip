@@ -8,7 +8,6 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
-import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
@@ -26,6 +25,10 @@ import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { releaseProviderLimitWaits } from "./heartbeat/provider-limit-wait.js";
+import {
+  assertSingleAgentStarterBindingInTransaction,
+  readAgentAiConnectionId,
+} from "./ai-provider-exhaustion-signal.js";
 
 export async function lockAgentConfigurationInteractions(tx: Db, id: string, data: AgentConfigurationPatch, options?: UpdateAgentOptions) {
   const pluginOrigin = currentPluginInteractionOrigin();
@@ -137,8 +140,19 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
   }
-  if (normalizedPatch.adapterConfig !== undefined) {
-    await notifySkillVersionPinChange(db, existing.companyId, existing.adapterConfig ?? {}, normalizedPatch.adapterConfig);
+  if (
+    existing.status !== "terminated" &&
+    Object.prototype.hasOwnProperty.call(normalizedPatch, "runtimeConfig")
+  ) {
+    const nextConnectionId = readAgentAiConnectionId(normalizedPatch.runtimeConfig);
+    const prevConnectionId = readAgentAiConnectionId(existing.runtimeConfig);
+    if (nextConnectionId && nextConnectionId !== prevConnectionId) {
+      await assertSingleAgentStarterBindingInTransaction(db, {
+        companyId: existing.companyId,
+        targetAgentId: existing.id,
+        runtimeConfig: normalizedPatch.runtimeConfig,
+      });
+    }
   }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;

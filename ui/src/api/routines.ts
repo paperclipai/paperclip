@@ -5,13 +5,14 @@ import type {
   RoutineDetail,
   RoutineListItem,
   RoutineRevision,
+  RoutineRevisionDiffResponse,
   RoutineRun,
   RoutineRunSummary,
   RoutineTrigger,
   RoutineTriggerSecretMaterial,
 } from "@paperclipai/shared";
 import { activityApi } from "./activity";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 
 export interface RoutineTriggerResponse {
   trigger: RoutineTrigger;
@@ -48,19 +49,37 @@ export const routinesApi = {
     api.get<RoutineAutocompleteItem[]>(`/companies/${companyId}/routines?view=autocomplete`),
   create: (companyId: string, data: Record<string, unknown>) =>
     api.post<Routine>(`/companies/${companyId}/routines`, data),
-  get: (id: string) => api.get<RoutineDetail>(`/routines/${id}`),
+  get: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<RoutineDetail>(`/routines/${id}`, options)
+      : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
+  getRevisionDiff: (
+    id: string,
+    revisionId: string,
+    baseRevisionId?: string | null,
+    options?: RequestOptions,
+  ) => {
+    const query = baseRevisionId ? `?baseRevisionId=${encodeURIComponent(baseRevisionId)}` : "";
+    const path = `/routines/${id}/revisions/${revisionId}/diff${query}`;
+    return options?.signal
+      ? api.get<RoutineRevisionDiffResponse>(path, { signal: options.signal })
+      : api.get<RoutineRevisionDiffResponse>(path);
+  },
   restoreRevision: (
     id: string,
     revisionId: string,
-    body: { changeSummary?: string | null } = {},
+    body: { changeSummary?: string | null; expectedLatestRevisionId?: string | null } = {},
   ) =>
     api.post<RestoreRoutineRevisionResponse>(
       `/routines/${id}/revisions/${revisionId}/restore`,
       body,
     ),
-  listRuns: (id: string, limit: number = 50) => api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
+  listRuns: (id: string, limit: number = 50, options?: RequestOptions) =>
+    options?.signal
+      ? api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`, { signal: options.signal })
+      : api.get<RoutineRunSummary[]>(`/routines/${id}/runs?limit=${limit}`),
   createTrigger: (id: string, data: Record<string, unknown>) =>
     api.post<RoutineTriggerResponse>(`/routines/${id}/triggers`, data),
   updateTrigger: (id: string, data: Record<string, unknown>) =>

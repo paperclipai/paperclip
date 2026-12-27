@@ -21,7 +21,7 @@ import {
   Zap,
 } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../support/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";
 import { MarkdownBody } from "@/components/MarkdownBody";

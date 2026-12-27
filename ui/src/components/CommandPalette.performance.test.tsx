@@ -4,8 +4,11 @@ import { act, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Project } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { issueListBroadcastExclusions } from "@/lib/live-invalidation-policy";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { accountSessionQueryOptions } from "@/api/companies-query";
 import { CommandPalette } from "./CommandPalette";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -390,5 +393,101 @@ describe("CommandPalette query bounds and search debouncing", () => {
 
     expect(api.listLabels).toHaveBeenCalledTimes(1);
     expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts superseded in-flight quick-search requests when the query changes or the palette closes", async () => {
+    vi.useFakeTimers();
+
+    const signalsByQuery = new Map<string, AbortSignal>();
+    const resolversByQuery = new Map<string, (value: ReturnType<typeof makeCompactTask>[]) => void>();
+    api.listCompactIssues.mockImplementation(
+      (_companyId: string, params: { q?: string }, options?: { signal?: AbortSignal }) => {
+        if (!params.q) {
+          return Promise.resolve([makeCompactTask("issue-1", "ACME-1", "Recent task")]);
+        }
+        if (options?.signal) signalsByQuery.set(params.q, options.signal);
+        return new Promise<ReturnType<typeof makeCompactTask>[]>((resolve) => {
+          resolversByQuery.set(params.q!, resolve);
+        });
+      },
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    await setPaletteQuery("slack");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(signalsByQuery.get("slack")?.aborted).toBe(false);
+
+    await setPaletteQuery("deadlock");
+    expect(signalsByQuery.get("slack")?.aborted).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(signalsByQuery.get("deadlock")?.aborted).toBe(false);
+
+    await act(async () => {
+      commandHarness.onOpenChange?.(false);
+    });
+    expect(signalsByQuery.get("deadlock")?.aborted).toBe(true);
+  });
+
+  it("reuses warm companyProjectsQuery and accountSessionQueryOptions caches beyond 30s without refetching on Cmd+K", async () => {
+    vi.useFakeTimers();
+    const t0 = new Date("2026-01-10T12:00:00.000Z");
+    vi.setSystemTime(t0);
+
+    // Seed caches 45s in the past: older than PALETTE_QUERY_STALE_TIME_MS (30s),
+    // but well inside the shared 2-minute staleTime for projects and session.
+    const warmedAt = t0.getTime() - 45_000;
+    client.setQueryData(
+      companyProjectsQuery(COMPANY_ID).queryKey,
+      [
+        {
+          id: "proj-1",
+          companyId: COMPANY_ID,
+          urlKey: "warm-cached-project",
+          name: "Warm Cached Project",
+          description: "Loaded by sidebar",
+          archivedAt: null,
+        } as unknown as Project,
+      ],
+      { updatedAt: warmedAt },
+    );
+    client.setQueryData(
+      accountSessionQueryOptions.queryKey,
+      { user: { id: "user-1" }, session: { userId: "user-1" } },
+      { updatedAt: warmedAt },
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(api.listProjects).not.toHaveBeenCalled();
+    expect(api.getSession).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Warm Cached Project");
   });
 });

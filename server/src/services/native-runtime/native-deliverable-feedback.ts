@@ -1,6 +1,7 @@
 import { NativePullRequestCompletionError, nativePullRequestCompletionKey, nativePullRequestCompletionReferences, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { and, eq } from "drizzle-orm";
 import { createHash } from "node:crypto";
+import type { SchemaBlock } from "@paperclipai/shared";
 import { assets, companies, completionContracts, documents, documentRevisions, heartbeatRuns, issueDocuments, issueAttachments, issues, issueThreadInteractions, issueWorkProducts, mcpAttachmentUploads, dotRunnerAssignments, type Db } from "@paperclipai/db";
 import { projectHumanInteractionResponse } from "../execution-continuation.js";
 import { isCommittedToolReceiptResult } from "../heartbeat-run-summary.js";
@@ -350,7 +351,18 @@ async function completedChildAttachment(db: Db, binding: { companyId: string; is
 /** Files cited as completed output must be reachable outside the agent workspace. */
 export async function validateNativeDeliverableEvidence(
   db: Db,
-  binding: { companyId: string; issueId: string; runId: string; objective: string; semanticToolReceipts: unknown; lockSources?: boolean; authoritativeDone?: true; enteringConfiguredReview?: boolean; verifiedMergedPullRequests?: ReadonlySet<string> },
+  binding: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+    objective: string;
+    semanticToolReceipts: unknown;
+    lockSources?: boolean;
+    authoritativeDone?: true;
+    enteringConfiguredReview?: boolean;
+    verifiedMergedPullRequests?: ReadonlySet<string>;
+    onResultSchemaBlock?: (block: SchemaBlock | null) => void;
+  },
   result: unknown,
 ): Promise<void> {
   const evidence = publicationEvidence(result);
@@ -442,10 +454,11 @@ export async function validateNativeDeliverableEvidence(
     });
     if (!accessibleProduct) throw new NativeDeliverableEvidenceError("The requested file has no accessible delivery evidence. Use register_deliverable and cite deliverable:<attachmentId>, or cite an accessible work product registered by this run for this task. Empty evidence, prior-run output, and a verification result cannot substitute for the requested file. Continue publishing or report a concrete blocker; no human completion approval was created.");
   }
-  await assertNativeResultSchemaSatisfied(
+  const validatedResultSchemaBlock = await assertNativeResultSchemaSatisfied(
     db,
     binding,
     result,
     (message) => new NativeDeliverableEvidenceError(message),
   );
+  binding.onResultSchemaBlock?.(validatedResultSchemaBlock);
 }

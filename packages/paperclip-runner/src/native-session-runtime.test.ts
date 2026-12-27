@@ -21,6 +21,7 @@ import type {
   PersistedNativeSession,
 } from "./contracts/native-session-backend.js";
 import {
+  NativeFinalizationMissingError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeSessionCloseUnrecoverableError,
@@ -9875,6 +9876,505 @@ describe("executeNativeSession recovery", () => {
     expect(completeRun).not.toHaveBeenCalled();
     expect(events.some(event => event.eventType === "item.completed")).toBe(true);
     expect(events.some(event => event.eventType === "run.result.accepted")).toBe(false);
+  });
+
+  it("classifies clean turn.completed without semantic result as NativeFinalizationMissingError across initial and disposition-recovery turns", async () => {
+    const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const initialSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        yield runnerEvent(1, "item.completed", { kind: "agentMessage", channel: "final", text: "Done without semantic tool." });
+        yield runnerEvent(2, "turn.completed", { status: "completed", error: null });
+      },
+      async startTurn() { return { turnId: "turn-1" }; },
+      async result() { return null; },
+      async snapshot() {
+        return {
+          backendKind: "mock", sessionId: identity.sessionId, identity,
+          providerSessionId: "provider-recovery", cursor: "2", activeTurnId: null,
+          terminalTurns: [{ turnId: "turn-1", fingerprint: "clean-1" }],
+          dispositionOnlyRecoveryConsumed: false,
+          pendingRuntimeRequests: [], lineage: [],
+        };
+      },
+      async close() {},
+    };
+    const initialFailure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "mock", name: "clean-missing-initial", version: "1", capabilities }; },
+        async openSession() { return initialSession; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(initialFailure).toBeInstanceOf(NativeFinalizationMissingError);
+    expect(initialFailure).toMatchObject({
+      code: "native_finalization_missing",
+      message: "native_finalization_missing: session returned no semantic result",
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: false,
+    });
+
+    const persistedCheckpoint: PersistedNativeSession = {
+      backendKind: "mock", sessionId: identity.sessionId, identity,
+      providerSessionId: "provider-recovery", cursor: "2", activeTurnId: null,
+      terminalTurns: [{ turnId: "turn-1", fingerprint: "clean-1" }],
+      dispositionOnlyRecoveryConsumed: false,
+      pendingRuntimeRequests: [], lineage: [],
+    };
+    const checkpoints: PersistedNativeSession[] = [];
+    let dispositionStarted = false;
+    let dispositionCompleted = false;
+    const dispositionStartTurn = vi.fn<NativeSession["startTurn"]>(async () => {
+      dispositionStarted = true;
+      return { turnId: "turn-disposition" };
+    });
+    const dispositionSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        while (!dispositionStarted) {
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        yield { ...runnerEvent(3, "item.completed", { kind: "agentMessage", channel: "final", text: "Still no semantic tool." }), turnId: "turn-disposition" };
+        dispositionCompleted = true;
+        yield { ...runnerEvent(4, "turn.completed", { status: "completed", error: null }), turnId: "turn-disposition" };
+      },
+      startTurn: dispositionStartTurn,
+      async result() { return null; },
+      async snapshot() {
+        return {
+          ...persistedCheckpoint,
+          cursor: dispositionCompleted ? "4" : "2",
+          activeTurnId: dispositionStarted && !dispositionCompleted ? "turn-disposition" : null,
+          terminalTurns: [
+            ...persistedCheckpoint.terminalTurns!,
+            ...(dispositionCompleted ? [{ turnId: "turn-disposition", fingerprint: "clean-2" }] : []),
+          ],
+          dispositionOnlyRecoveryConsumed: dispositionStarted,
+          dispositionOnlyRecoveryTurnId: dispositionStarted ? "turn-disposition" : null,
+        };
+      },
+      async close() {},
+    };
+    const dispositionFailure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "mock", name: "clean-missing-disposition", version: "1", capabilities }; },
+        async openSession() { throw new Error("must recover"); },
+        async recoverSession() { return { recovered: true, session: dispositionSession }; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession(snapshot) { checkpoints.push(structuredClone(snapshot)); },
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      persistedSession: persistedCheckpoint,
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(dispositionStartTurn).toHaveBeenCalledOnce();
+    expect(checkpoints.at(-1)?.dispositionRecoveryTurnId).toBe("turn-disposition");
+    expect(checkpoints.at(-1)?.dispositionRecoveryRunId).toBe(identity.runId);
+    expect(dispositionFailure).toBeInstanceOf(NativeFinalizationMissingError);
+    expect(dispositionFailure).toMatchObject({
+      code: "native_finalization_missing",
+      message: "native_finalization_missing: session returned no semantic result",
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: true,
+    });
+
+    const reboundCheckpoints: PersistedNativeSession[] = [];
+    const reboundCheckpoint: PersistedNativeSession = {
+      backendKind: "mock", sessionId: identity.sessionId, identity,
+      providerSessionId: "provider-recovery", cursor: null, activeTurnId: null,
+      terminalTurns: [], semanticResult: null, terminal: null,
+      dispositionOnlyRecoveryConsumed: false,
+      dispositionOnlyRecoveryTurnId: null,
+      dispositionRecoveryTurnId: "turn-disposition",
+      dispositionRecoveryRunId: "prior-run-id",
+      pendingRuntimeRequests: [], lineage: [],
+    };
+    const reboundSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        yield { ...runnerEvent(1, "item.completed", { kind: "agentMessage", channel: "final", text: "New run clean turn." }), turnId: "turn-new-run" };
+        yield { ...runnerEvent(2, "turn.completed", { status: "completed", error: null }), turnId: "turn-new-run" };
+      },
+      async startTurn() { return { turnId: "turn-new-run" }; },
+      async result() { return null; },
+      async snapshot() {
+        return {
+          ...reboundCheckpoint,
+          cursor: "2",
+          terminalTurns: [{ turnId: "turn-new-run", fingerprint: "clean-new-run" }],
+        };
+      },
+      async close() {},
+    };
+    const reboundFailure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "mock", name: "rebound-clean-missing", version: "1", capabilities }; },
+        async openSession() { throw new Error("must recover"); },
+        async recoverSession() { return { recovered: true, session: reboundSession }; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession(snapshot) { reboundCheckpoints.push(structuredClone(snapshot)); },
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      persistedSession: reboundCheckpoint,
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(reboundCheckpoints.at(-1)?.dispositionRecoveryTurnId).toBeUndefined();
+    expect(reboundCheckpoints.at(-1)?.dispositionRecoveryRunId).toBeUndefined();
+    expect(reboundFailure).toBeInstanceOf(NativeFinalizationMissingError);
+    expect(reboundFailure).toMatchObject({
+      code: "native_finalization_missing",
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: false,
+    });
+
+    const sameRunLegacyNullCheckpoint: PersistedNativeSession = {
+      backendKind: "runner", driverKind: "acpx_runtime", sessionId: identity.sessionId, identity,
+      providerSessionId: "provider-acpx", cursor: "2", activeTurnId: "turn-disposition",
+      terminalTurns: [{ turnId: "turn-1", fingerprint: "clean-1" }],
+      semanticResult: null, terminal: null,
+      dispositionOnlyRecoveryConsumed: false,
+      dispositionOnlyRecoveryTurnId: null,
+      dispositionRecoveryTurnId: "turn-disposition",
+      dispositionRecoveryRunId: identity.runId,
+      pendingRuntimeRequests: [], lineage: [],
+    };
+    const sameRunLegacyNullTerminal: PrpEvent = {
+      ...runnerEvent(4, "turn.completed", { status: "completed", error: null }),
+      turnId: "turn-disposition",
+    };
+    const sameRunLegacyNullSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        yield { ...runnerEvent(3, "item.completed", { kind: "agentMessage", channel: "final", text: "ACPX disposition reply." }), turnId: "turn-disposition" };
+        yield sameRunLegacyNullTerminal;
+      },
+      async startTurn() { throw new Error("unexpected startTurn"); },
+      async result() { return null; },
+      async snapshot() {
+        return {
+          ...sameRunLegacyNullCheckpoint,
+          cursor: "4",
+          activeTurnId: null,
+          terminalTurns: [{ turnId: "turn-1", fingerprint: "clean-1" }, { turnId: "turn-disposition", fingerprint: "clean-2" }],
+          dispositionOnlyRecoveryConsumed: false,
+          dispositionOnlyRecoveryTurnId: null,
+        };
+      },
+      async close() {},
+    };
+    const sameRunLegacyNullFailure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "runner", name: "same-run-acpx-legacy-null", version: "1", capabilities }; },
+        async openSession() { throw new Error("must recover"); },
+        async recoverSession() { return { recovered: true, session: sameRunLegacyNullSession }; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      persistedSession: sameRunLegacyNullCheckpoint,
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(sameRunLegacyNullFailure).toBeInstanceOf(NativeFinalizationMissingError);
+    expect(sameRunLegacyNullFailure).toMatchObject({
+      code: "native_finalization_missing",
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: true,
+    });
+  });
+
+  it("sets dispositionRecoveryAttempted only when a disposition turn was requested across borrowed continuations and active-continuation restarts", async () => {
+    const capabilities = { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const failure = { code: "provider_turn_lost_on_restore", recoverable: true };
+    const lostTerminal = { turnId: "turn-lost", fingerprint: JSON.stringify({ terminalState: "failed", error: failure, result: null }) };
+    const completedTerminal = (turnId: string) => ({ turnId, fingerprint: JSON.stringify({ terminalState: "completed", error: null, result: null }) });
+
+    let continuationStarts = 0;
+    let continuationDone = false;
+    let dispositionDone = false;
+    const continuationStartTurn = vi.fn<NativeSession["startTurn"]>(async () => {
+      continuationStarts += 1;
+      return continuationStarts === 1
+        ? { turnId: "turn-continuation", borrowedDispositionMarker: true as const }
+        : { turnId: "turn-disposition" };
+    });
+    const continuationCheckpoint: PersistedNativeSession = {
+      backendKind: "runner", driverKind: "acpx_runtime", sessionId: "record-cont", identity,
+      providerSessionId: "provider-cont", cursor: "0", activeTurnId: "turn-lost",
+      terminalTurns: [], semanticResult: null, pendingRuntimeRequests: [], lineage: [],
+    };
+    const continuationSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        yield { ...runnerEvent(1, "turn.failed", { status: "failed", error: failure }), turnId: "turn-lost" };
+        while (continuationStarts < 1) await new Promise((resolve) => setTimeout(resolve, 1));
+        continuationDone = true;
+        yield { ...runnerEvent(2, "turn.completed", { status: "completed", error: null }), turnId: "turn-continuation" };
+        while (continuationStarts < 2) await new Promise((resolve) => setTimeout(resolve, 1));
+        dispositionDone = true;
+        yield { ...runnerEvent(3, "turn.completed", { status: "completed", error: null }), turnId: "turn-disposition" };
+      },
+      startTurn: continuationStartTurn,
+      async result() { return null; },
+      async snapshot() {
+        if (continuationStarts === 0) return { ...continuationCheckpoint, activeTurnId: null, terminalTurns: [lostTerminal] };
+        if (continuationStarts === 1 && !continuationDone) {
+          return {
+            ...continuationCheckpoint, activeTurnId: "turn-continuation", terminalTurns: [lostTerminal],
+            dispositionOnlyRecoveryConsumed: true, dispositionOnlyRecoveryTurnId: "turn-continuation",
+          };
+        }
+        if (continuationStarts === 1) {
+          return {
+            ...continuationCheckpoint, activeTurnId: null, terminalTurns: [lostTerminal, completedTerminal("turn-continuation")],
+            dispositionOnlyRecoveryConsumed: false, dispositionOnlyRecoveryTurnId: null,
+          };
+        }
+        return {
+          ...continuationCheckpoint,
+          activeTurnId: dispositionDone ? null : "turn-disposition",
+          terminalTurns: [lostTerminal, completedTerminal("turn-continuation"), ...(dispositionDone ? [completedTerminal("turn-disposition")] : [])],
+          dispositionOnlyRecoveryConsumed: true,
+          dispositionOnlyRecoveryTurnId: "turn-disposition",
+        };
+      },
+      async close() {},
+    };
+    const withDispositionFailure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "runner", name: "cont-disposition", version: "1", capabilities }; },
+        async openSession() { throw new Error("must recover"); },
+        async recoverSession() { return { recovered: true, session: continuationSession }; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      persistedSession: continuationCheckpoint,
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      resumeInterruptedTurn: true,
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(continuationStartTurn).toHaveBeenCalledTimes(2);
+    expect(withDispositionFailure).toBeInstanceOf(NativeFinalizationMissingError);
+    expect(withDispositionFailure).toMatchObject({
+      terminalEventType: "turn.completed",
+      dispositionRecoveryAttempted: true,
+    });
+
+    for (const activeDuringRecovery of [true, false] as const) {
+      const restartedContinuationCheckpoint: PersistedNativeSession = {
+        backendKind: "runner", driverKind: "acpx_runtime", sessionId: "record-inflight", identity,
+        providerSessionId: "provider-inflight", cursor: "1", activeTurnId: "turn-continuation",
+        terminalTurns: [lostTerminal], semanticResult: null,
+        dispositionOnlyRecoveryConsumed: true, dispositionOnlyRecoveryTurnId: "turn-continuation",
+        pendingRuntimeRequests: [], lineage: [],
+      };
+      const recoveredContinuationSession: NativeSession = {
+        identity: () => identity,
+        async capabilities() { return capabilities; },
+        async *events() {
+          yield { ...runnerEvent(2, "turn.completed", { status: "completed", error: null }), turnId: "turn-continuation" };
+        },
+        async startTurn() { throw new Error("unexpected startTurn"); },
+        async result() { return null; },
+        async snapshot() {
+          return {
+            ...restartedContinuationCheckpoint,
+            cursor: "2",
+            activeTurnId: activeDuringRecovery ? "turn-continuation" : null,
+            terminalTurns: activeDuringRecovery
+              ? [lostTerminal]
+              : [lostTerminal, completedTerminal("turn-continuation")],
+          };
+        },
+        async close() {},
+      };
+      const restartedContinuationFailure = await executeNativeSession({
+        input,
+        backend: {
+          async descriptor() { return { kind: "runner", name: "cont-restarted", version: "1", capabilities }; },
+          async openSession() { throw new Error("must recover"); },
+          async recoverSession() { return { recovered: true, session: recoveredContinuationSession }; },
+        },
+        controlPlane: {
+          async openRun() {},
+          async checkpointSession() {},
+          async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+          async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+          async completeRun() {},
+        },
+        persistedSession: restartedContinuationCheckpoint,
+        runnerInstanceId: "runner-recovery",
+        controlPlaneInstanceId: "control-recovery",
+        resumeInterruptedTurn: true,
+        timeoutMs: 1000,
+        resolveMissingResult: async () => null,
+      }).catch((error: unknown) => error);
+
+      expect(restartedContinuationFailure).toBeInstanceOf(NativeFinalizationMissingError);
+      expect(restartedContinuationFailure).toMatchObject({
+        terminalEventType: "turn.completed",
+        dispositionRecoveryAttempted: false,
+      });
+    }
+
+    for (const recoveredTerminalTurns of [
+      [lostTerminal, completedTerminal("turn-continuation")],
+      [],
+    ]) {
+      const completedContinuationCheckpoint: PersistedNativeSession = {
+        backendKind: "runner", driverKind: "acpx_runtime", sessionId: "record-completed-cont", identity,
+        providerSessionId: "provider-completed-cont", cursor: "2", activeTurnId: null,
+        terminalTurns: [lostTerminal, completedTerminal("turn-continuation")],
+        semanticResult: null,
+        dispositionOnlyRecoveryConsumed: true, dispositionOnlyRecoveryTurnId: "turn-continuation",
+        pendingRuntimeRequests: [], lineage: [],
+      };
+      const completedContinuationTerminal: PrpEvent = {
+        ...runnerEvent(2, "turn.completed", { status: "completed", error: null }),
+        turnId: "turn-continuation",
+      };
+      const completedContinuationSession: NativeSession = {
+        identity: () => identity,
+        async capabilities() { return capabilities; },
+        async *events() {},
+        async startTurn() { throw new Error("unexpected startTurn"); },
+        async result() { return null; },
+        async snapshot() {
+          return {
+            ...completedContinuationCheckpoint,
+            terminalTurns: recoveredTerminalTurns,
+          };
+        },
+        async close() {},
+      };
+      const completedContinuationFailure = await executeNativeSession({
+        input,
+        backend: {
+          async descriptor() { return { kind: "runner", name: "cont-completed", version: "1", capabilities }; },
+          async openSession() { throw new Error("must recover"); },
+          async recoverSession() { return { recovered: true, session: completedContinuationSession }; },
+        },
+        controlPlane: {
+          async openRun() {},
+          async checkpointSession() {},
+          async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+          async replayEvents(replay) {
+            return {
+              events: [completedContinuationTerminal].filter((event) => event.sourceSeq > replay.afterSourceSeq),
+              highestContiguousSourceSeq: 2,
+            };
+          },
+          async completeRun() {},
+        },
+        persistedSession: completedContinuationCheckpoint,
+        runnerInstanceId: "runner-recovery",
+        controlPlaneInstanceId: "control-recovery",
+        resumeInterruptedTurn: true,
+        timeoutMs: 1000,
+        resolveMissingResult: async () => null,
+      }).catch((error: unknown) => error);
+
+      expect(completedContinuationFailure).toBeInstanceOf(NativeFinalizationMissingError);
+      expect(completedContinuationFailure).toMatchObject({
+        terminalEventType: "turn.completed",
+        dispositionRecoveryAttempted: false,
+      });
+    }
+  });
+
+  it("keeps turn.interrupted without semantic result as a plain interruption error", async () => {
+    const capabilities = { resume: false, typedEvents: true, steering: false, interruption: true, structuredResult: true };
+    const interruptedSession: NativeSession = {
+      identity: () => identity,
+      async capabilities() { return capabilities; },
+      async *events() {
+        yield runnerEvent(1, "turn.interrupted", { status: "interrupted", error: null });
+      },
+      async startTurn() { return { turnId: "turn-interrupted" }; },
+      async result() { return null; },
+      async snapshot() {
+        return {
+          backendKind: "mock", sessionId: identity.sessionId, identity,
+          providerSessionId: "provider-recovery", cursor: "1", activeTurnId: null,
+          pendingRuntimeRequests: [], lineage: [],
+        };
+      },
+      async close() {},
+    };
+    const failure = await executeNativeSession({
+      input,
+      backend: {
+        async descriptor() { return { kind: "mock", name: "interrupted-missing", version: "1", capabilities }; },
+        async openSession() { return interruptedSession; },
+      },
+      controlPlane: {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent(event: PrpEvent) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        async completeRun() {},
+      },
+      runnerInstanceId: "runner-recovery",
+      controlPlaneInstanceId: "control-recovery",
+      timeoutMs: 1000,
+      resolveMissingResult: async () => null,
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(NativeFinalizationMissingError);
+    expect((failure as Error).message).toBe("native_finalization_missing: session returned no semantic result");
   });
 
   it("accepts a control-plane governed wait when a completed turn omitted its semantic result", async () => {

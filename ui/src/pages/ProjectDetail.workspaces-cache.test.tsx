@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   listAllIssues: vi.fn(),
   listIssues: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
+  listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock("@/api/issues", () => ({
 vi.mock("@/api/execution-workspaces", () => ({
   executionWorkspacesApi: {
     list: api.listExecutionWorkspaces,
+    listSummaries: api.listExecutionWorkspaceSummaries,
   },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
@@ -93,7 +95,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -102,8 +103,8 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
     <div data-issues-list data-loading={String(Boolean(isLoading))}>
       {issues.map((issue) => (
         <span key={issue.id} data-project-issue>{issue.title}</span>
@@ -213,6 +214,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     api.listAllIssues.mockResolvedValue([]);
     api.listIssues.mockResolvedValue([]);
     api.listExecutionWorkspaces.mockResolvedValue([]);
+    api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
     api.listAgents.mockImplementation(never);
     api.liveRuns.mockImplementation(never);
     api.budgetsOverview.mockImplementation(never);

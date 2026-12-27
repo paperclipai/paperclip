@@ -50,7 +50,8 @@ vi.mock("../api/instanceSettings", () => ({
   },
 }));
 
-vi.mock("../api/companies-query", () => ({
+vi.mock("../api/companies-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/companies-query")>()),
   useCompanyListQuery: () => ({
     isSuccess: true,
     isFetching: false,

@@ -18,7 +18,8 @@ import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryView } from "@/components/QueryView";
+import { QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
 import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
@@ -52,6 +53,8 @@ import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { cn } from "@/lib/utils";
 import {
   DatabaseCoordinationDrawerContent,
   RecordCoordinationDrawerContent,
@@ -94,6 +97,8 @@ export function ResponsibilityCoordinationView({
     queryFn: () => coordinationApi.getResponsibilityOverview(responsibilityId),
     enabled: Boolean(responsibilityId && companyId),
   });
+  const overviewView = useQueryView(overviewQuery);
+  usePageContentReady(!responsibilityId || !companyId || isQueryViewSettled(overviewView.kind));
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(companyId),
@@ -245,37 +250,39 @@ export function ResponsibilityCoordinationView({
                       </span>
                     ) : null}
 
-                    {editingTitle && canEdit ? (
-                      <Input
-                        value={titleDraft}
-                        autoFocus
-                        onChange={(event) => setTitleDraft(event.target.value)}
-                        onBlur={() => {
-                          const trimmed = titleDraft.trim();
-                          setEditingTitle(false);
-                          if (trimmed && trimmed !== responsibility.title) {
-                            updateResponsibilityMutation.mutate({ title: trimmed });
-                          }
-                        }}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") event.currentTarget.blur();
-                          if (event.key === "Escape") setEditingTitle(false);
-                        }}
-                        aria-label="Responsibility title"
-                        className="h-9 text-xl font-semibold"
-                      />
-                    ) : (
-                      <h1
-                        className="cursor-text text-2xl font-semibold tracking-tight text-foreground"
-                        onClick={() => {
-                          if (!canEdit) return;
-                          setTitleDraft(responsibility.title);
-                          setEditingTitle(true);
-                        }}
-                      >
-                        {responsibility.title}
-                      </h1>
-                    )}
+                    <div className="-mx-1.5">
+                      {editingTitle && canEdit ? (
+                        <Input
+                          value={titleDraft}
+                          autoFocus
+                          onChange={(event) => setTitleDraft(event.target.value)}
+                          onBlur={() => {
+                            const trimmed = titleDraft.trim();
+                            setEditingTitle(false);
+                            if (trimmed && trimmed !== responsibility.title) {
+                              updateResponsibilityMutation.mutate({ title: trimmed });
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") event.currentTarget.blur();
+                            if (event.key === "Escape") setEditingTitle(false);
+                          }}
+                          aria-label="Responsibility title"
+                          className="h-10 px-1.5 py-0.5 text-2xl md:text-2xl font-semibold tracking-tight"
+                        />
+                      ) : (
+                        <h1
+                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
+                          onClick={() => {
+                            if (!canEdit) return;
+                            setTitleDraft(responsibility.title);
+                            setEditingTitle(true);
+                          }}
+                        >
+                          {responsibility.title}
+                        </h1>
+                      )}
+                    </div>
                   </div>
 
                   <DropdownMenu>
@@ -698,7 +705,7 @@ export function ResponsibilityCoordinationView({
                               <span className="font-mono text-xs text-muted-foreground">
                                 {task.identifier ?? task.id.slice(0, 8)}
                               </span>
-                              <span className="truncate">{task.title}</span>
+                              <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
                             </Link>
                             {task.waitingReasons.length > 0 ? (
                               <span className="pl-6 text-xs text-muted-foreground">

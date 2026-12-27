@@ -120,7 +120,7 @@ function VideoPreview({ artifact }: { artifact: PreviewArtifact }) {
     <PreviewFrame frameRef={frameRef} className="bg-black">
       <video
         src={videoNear ? artifact.contentPath : undefined}
-        preload={videoNear ? "metadata" : "none"}
+        preload="none"
         muted
         playsInline
         data-frame-ready={frameReady ? "true" : "false"}

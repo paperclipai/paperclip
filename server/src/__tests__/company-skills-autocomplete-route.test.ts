@@ -1,7 +1,8 @@
+import { companySkillService } from "../services/company-skills.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   companySkills,
@@ -12,7 +13,12 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
-import { companySkillRoutes } from "../routes/company-skills.js";
+import {
+  companySkillRoutes,
+  formatSkillAutocompleteDescription,
+  SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS,
+  SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS,
+} from "../routes/company-skills.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -82,11 +88,11 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .expect(400);
   }, 60_000);
 
-  it("returns only lightweight { id, key, name, slug, description } fields sorted by name and key, supports ETag 304, and seeds unseeded companies", async () => {
+  it("returns only lightweight { id, key, name, slug, description } fields sorted by name and key, supports ETag 304, and lists initialized skills", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Autocomplete Projection");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
-    // Brand-new unseeded company should seed bundled core skills and return lightweight items
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
     const seededRes = await request(app)
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
@@ -191,6 +197,198 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     expect(fullZeta).toBeDefined();
     expect(fullZeta).toHaveProperty("sourceType", "local_path");
     expect(fullZeta).toHaveProperty("attachedAgentCount");
+  }, 60_000);
+
+  it("collapses whitespace and truncates long descriptions to <= 120 chars on view=autocomplete while preserving full /skills descriptions", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Truncation");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    const longId = randomUUID();
+    const whitespaceId = randomUUID();
+    const emojiBoundaryId = randomUUID();
+    const fullLongDescription =
+      "  First paragraph with   irregular\tspacing.\n\nSecond paragraph explaining every single detail of how this skill works in production across multiple lines and repositories so that the full description exceeds two hundred characters easily.  ";
+    const emojiDescription = `${"a".repeat(118)}🚀${"b".repeat(20)}`;
+
+    await ctx.db.insert(companySkills).values([
+      {
+        id: longId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/long-desc`,
+        slug: "long-desc",
+        name: "Long Desc Skill",
+        description: fullLongDescription,
+        markdown: "# Long",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: whitespaceId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/whitespace-desc`,
+        slug: "whitespace-desc",
+        name: "Whitespace Desc Skill",
+        description: "   \n\t  ",
+        markdown: "# Whitespace",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: emojiBoundaryId,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/emoji-desc`,
+        slug: "emoji-desc",
+        name: "Emoji Desc Skill",
+        description: emojiDescription,
+        markdown: "# Emoji",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+    ]);
+
+    const autoRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(autoRes.headers.etag).toMatch(/^W\/"/);
+
+    const items = autoRes.body as Array<{ id: string; description: string | null }>;
+    const longItem = items.find((item) => item.id === longId);
+    const whitespaceItem = items.find((item) => item.id === whitespaceId);
+    const emojiItem = items.find((item) => item.id === emojiBoundaryId);
+
+    expect(longItem?.description).toBeTruthy();
+    expect(longItem!.description!).not.toMatch(/[\r\n\t]/);
+    expect(Array.from(longItem!.description!).length).toBeLessThanOrEqual(120);
+    expect(longItem!.description!.endsWith("…")).toBe(true);
+    expect(longItem!.description!.startsWith("First paragraph with irregular spacing. Second paragraph")).toBe(true);
+
+    expect(whitespaceItem?.description).toBeNull();
+
+    expect(emojiItem?.description).toBe(`${"a".repeat(118)}🚀…`);
+    expect(Array.from(emojiItem!.description!).length).toBe(120);
+
+    // Weak ETag matches the truncated autocomplete payload
+    await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .set("If-None-Match", autoRes.headers.etag!)
+      .expect(304);
+
+    // Full /skills endpoint still returns the unmodified full description
+    const fullRes = await request(app)
+      .get(`/api/companies/${company.companyId}/skills`)
+      .expect(200);
+    const fullLong = (fullRes.body as Array<{ id: string; description: string | null }>).find(
+      (item) => item.id === longId,
+    );
+    expect(fullLong?.description).toBe(fullLongDescription);
+  }, 60_000);
+
+  it("handles leading/heavy whitespace past the SQL prefix cap and exact 120/121/360/361 codepoint boundaries", async () => {
+    // Direct unit checks on formatSkillAutocompleteDescription boundaries
+    const exact120 = "a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS);
+    expect(formatSkillAutocompleteDescription(exact120, { boundedPrefix: true })).toEqual({
+      preview: exact120,
+      needsFullFallback: false,
+    });
+
+    const exact121 = "a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS + 1);
+    expect(formatSkillAutocompleteDescription(exact121, { boundedPrefix: true })).toEqual({
+      preview: `${"a".repeat(SKILL_AUTOCOMPLETE_DESCRIPTION_MAX_CHARS - 1)}…`,
+      needsFullFallback: false,
+    });
+
+    const exact360Collapsible = `${" ".repeat(300)}${"b".repeat(60)}`;
+    expect(exact360Collapsible.length).toBe(SKILL_AUTOCOMPLETE_DESCRIPTION_SQL_PREFIX_CHARS);
+    expect(formatSkillAutocompleteDescription(exact360Collapsible, { boundedPrefix: true })).toEqual({
+      preview: "b".repeat(60),
+      needsFullFallback: false,
+    });
+
+    const over360WhitespaceOnlyPrefix = `${" ".repeat(361)}`;
+    expect(formatSkillAutocompleteDescription(over360WhitespaceOnlyPrefix, { boundedPrefix: true })).toEqual({
+      preview: null,
+      needsFullFallback: true,
+    });
+
+    // End-to-end HTTP checks proving the fallback path recovers visible text after >360 spaces
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Whitespace Fallback");
+    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    const leading400Id = randomUUID();
+    const mixed111Id = randomUUID();
+    const mixedOver120Id = randomUUID();
+    const spacesOnly400Id = randomUUID();
+
+    await ctx.db.insert(companySkills).values([
+      {
+        id: leading400Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/leading-400`,
+        slug: "leading-400",
+        name: "Leading 400 Spaces",
+        description: `${" ".repeat(400)}Visible text after leading spaces`,
+        markdown: "# Leading",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: mixed111Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/mixed-111`,
+        slug: "mixed-111",
+        name: "Mixed 111",
+        description: `${" ".repeat(300)}${"X".repeat(60)} ${"Y".repeat(50)}`,
+        markdown: "# Mixed 111",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: mixedOver120Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/mixed-over-120`,
+        slug: "mixed-over-120",
+        name: "Mixed Over 120",
+        description: `${" ".repeat(300)}${"X".repeat(60)} ${"Y".repeat(70)}`,
+        markdown: "# Mixed Over 120",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+      {
+        id: spacesOnly400Id,
+        companyId: company.companyId,
+        key: `company/${company.companyId}/spaces-only-400`,
+        slug: "spaces-only-400",
+        name: "Spaces Only 400",
+        description: " ".repeat(400),
+        markdown: "# Spaces Only",
+        sourceType: "local_path",
+        trustLevel: "markdown_only",
+        compatibility: "compatible",
+        metadata: { sourceKind: "managed_local" },
+      },
+    ]);
+
+    const res = await request(app)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const items = res.body as Array<{ id: string; description: string | null }>;
+
+    expect(items.find((item) => item.id === leading400Id)?.description).toBe("Visible text after leading spaces");
+    expect(items.find((item) => item.id === mixed111Id)?.description).toBe(`${"X".repeat(60)} ${"Y".repeat(50)}`);
+    expect(items.find((item) => item.id === mixedOver120Id)?.description).toBe(`${"X".repeat(60)} ${"Y".repeat(58)}…`);
+    expect(items.find((item) => item.id === spacesOnly400Id)?.description).toBeNull();
   }, 60_000);
 
   it("enforces project-scoped skill source visibility on view=autocomplete", async () => {
@@ -312,7 +510,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     expect(afterDeleteIds).not.toContain(secretSkillId);
   }, 60_000);
 
-  it("repairs missing bundled skills for an existing company on view=autocomplete", async () => {
+  it("only reflects bundled skill upgrades after explicit sync", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Bundled Repair");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
@@ -339,10 +537,12 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
 
     const keys = (res.body as Array<{ key: string }>).map((item) => item.key);
     expect(keys).toContain(`company/${company.companyId}/existing-custom-skill`);
-    expect(keys).toContain("paperclipai/paperclip/paperclip");
-    expect(keys).toContain("paperclipai/paperclip/first-task");
+    expect(keys).toHaveLength(1);
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
+    const upgraded = await request(app).get(`/api/companies/${company.companyId}/skills?view=autocomplete`).expect(200);
+    expect(upgraded.body.map((item: { key: string }) => item.key)).toContain("paperclipai/paperclip/first-task");
 
-    // Also repairs when a single bundled skill is missing from an already-seeded company
+    // Reads cannot install a missing bundle, even in an initialized company.
     await ctx.db
       .delete(companySkills)
       .where(eq(companySkills.key, "paperclipai/paperclip/first-task"));
@@ -351,6 +551,84 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
     const repairedKeys = (repairedRes.body as Array<{ key: string }>).map((item) => item.key);
-    expect(repairedKeys).toContain("paperclipai/paperclip/first-task");
+    expect(repairedKeys).not.toContain("paperclipai/paperclip/first-task");
+  }, 60_000);
+
+  it("keeps restricted bundled skills hidden on repeated autocomplete reads", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Restricted Bundled");
+    const adminApp = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
+    const initialRes = await request(adminApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const initialKeys = (initialRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(initialKeys).toContain("paperclipai/paperclip/first-task");
+
+    // Restrict a bundled skill to a private project so non-member actors cannot see it
+    const [privateProject] = await ctx.db
+      .insert(projects)
+      .values({
+        companyId: company.companyId,
+        name: "Private Bundled Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+
+    const [restrictedSource] = await ctx.db
+      .insert(companySkillSources)
+      .values({
+        companyId: company.companyId,
+        repositoryUrl: "https://github.com/example/private-bundled",
+        fullName: "example/private-bundled",
+        trackingRef: "main",
+        accessScope: "projects",
+        enabled: true,
+        automaticUpdates: false,
+      })
+      .returning();
+
+    await ctx.db.insert(projectSkillSources).values({
+      companyId: company.companyId,
+      projectId: privateProject!.id,
+      sourceId: restrictedSource!.id,
+      repositoryUrl: restrictedSource!.repositoryUrl,
+      trackingRef: restrictedSource!.trackingRef,
+      active: true,
+      status: "ready",
+    });
+
+    await ctx.db
+      .update(companySkills)
+      .set({ accessSourceId: restrictedSource!.id })
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+
+    const restrictedMemberActor = {
+      type: "board" as const,
+      userId: "member-without-bundled-access",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [company.companyId],
+      memberships: [{ companyId: company.companyId, membershipRole: "member", status: "active" }],
+    };
+    const restrictedApp = routeApp(ctx.db, restrictedMemberActor, (db) => companySkillRoutes(db));
+
+    const restrictedRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const restrictedKeys = (restrictedRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(restrictedKeys).not.toContain("paperclipai/paperclip/first-task");
+    expect(restrictedRes.headers["server-timing"]).toContain("paperclip_skills;dur=");
+
+    const secondRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(secondRes.body).toEqual(restrictedRes.body);
   }, 60_000);
 });

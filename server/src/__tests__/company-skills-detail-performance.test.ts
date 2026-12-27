@@ -5,7 +5,8 @@ import { promises as fs } from "node:fs";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterEach, expect, it } from "vitest";
-import { agents, companySkills, companySkillStars, companySkillVersions } from "@paperclipai/db";
+import { companySkillService } from "../services/company-skills.js";
+import { agents, companySkills, companySkillStars, companySkillVersions, projects, projectWorkspaces } from "@paperclipai/db";
 import { companySkillRoutes } from "../routes/company-skills.js";
 import { folderService } from "../services/folders.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
@@ -193,10 +194,15 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
       const versionMetadataQueries = log.filter(
         (entry) => /from\s+"company_skill_versions"/i.test(entry.sql) && !/count\(\*\)/i.test(entry.sql),
       );
+      const costEventQueries = log.filter((entry) => /cost_events/i.test(entry.sql));
+      const agentQueries = log.filter((entry) => /from\s+"agents"/i.test(entry.sql));
 
       expect(visibilityQueries.length).toBeLessThanOrEqual(1);
       expect(forkVersionCountQueries.length).toBeLessThanOrEqual(1);
       expect(versionMetadataQueries.length).toBeLessThanOrEqual(1);
+      expect(costEventQueries).toHaveLength(0);
+      expect(agentQueries).toHaveLength(1);
+      expect(agentQueries[0]!.sql).not.toMatch(/runtime_config|metadata|permissions/i);
       expect(after.statements - before.statements).toBeLessThanOrEqual(11);
     } finally {
       statements.uninstall();
@@ -271,66 +277,168 @@ describeEmbeddedPostgres("skill detail, versions, and file read performance", ()
     }
   }, 60_000);
 
-  it("reconciles local_path disk changes on GET /skills/:skillId without serving stale cached rows", async () => {
-    const company = await seedCompanyWithBoardAccess(ctx.db, "Skill Local Reconcile");
+  async function linkedSkillFixture() {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Linked skill");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+    const { companyId } = company;
+    const workspace = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-local-refresh-")));
+    cleanupDirs.add(workspace);
+    const projectId = randomUUID();
+    await ctx.db.insert(projects).values({ id: projectId, companyId, name: "Workspace" });
+    await ctx.db.insert(projectWorkspaces).values({ companyId, projectId, name: "Primary", cwd: workspace, isPrimary: true });
+    const skillDir = path.join(workspace, "skills", "linked");
+    await fs.mkdir(skillDir, { recursive: true });
+    const markdown = "---\nname: linked\n---\n# Linked\n";
+    await fs.writeFile(path.join(skillDir, "SKILL.md"), markdown);
     const skillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-local-reconcile-"));
-    cleanupDirs.add(skillDir);
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Local Skill\n", "utf8");
-
     await ctx.db.insert(companySkills).values({
-      id: skillId,
-      companyId: company.companyId,
-      key: `company/${company.companyId}/local-reconcile`,
-      slug: "local-reconcile",
-      name: "Local Reconcile",
-      description: null,
-      markdown: "# Local Skill\n",
-      sourceType: "local_path",
-      sourceLocator: skillDir,
-      trustLevel: "markdown_only",
-      compatibility: "compatible",
-      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-      metadata: { sourceKind: "local_path" },
+      id: skillId, companyId, key: `company/${companyId}/linked`, slug: "linked", name: "Linked", markdown,
+      sourceType: "local_path", sourceLocator: skillDir, trustLevel: "markdown_only", compatibility: "compatible",
+      fileInventory: [{ path: "SKILL.md", kind: "skill" }], metadata: { sourceKind: "project_scan", workspaceCwd: workspace },
     });
+    return { app, skillDir, skillId, url: `/api/companies/${companyId}/skills/linked`,
+      refresh: () => companySkillService(ctx.db).refreshInventory(companyId) };
+  }
 
-    await fs.writeFile(path.join(skillDir, "guide.md"), "# Guide\n", "utf8");
-    const res = await request(app)
-      .get(`/api/companies/${company.companyId}/skills/local-reconcile`)
-      .expect(200);
-    expect(res.body.fileInventory).toContainEqual({ path: "guide.md", kind: "markdown" });
+  it("serves the recorded inventory until an explicit refresh publishes local file changes", async () => {
+    const { app, skillDir, url, refresh } = await linkedSkillFixture();
+    await fs.writeFile(path.join(skillDir, "guide.md"), "# Guide\n");
+    const before = await request(app).get(url).expect(200);
+    expect(before.body.fileInventory).toEqual([{ path: "SKILL.md", kind: "skill" }]);
+    await refresh();
+    const after = await request(app).get(url).expect(200);
+    expect(after.body.fileInventory).toContainEqual({ path: "guide.md", kind: "markdown" });
   }, 60_000);
 
-  it("invalidates request-cached skills when ensureSkillInventoryCurrent removes a missing local_path skill on fork-precheck", async () => {
-    const company = await seedCompanyWithBoardAccess(ctx.db, "Skill Fork Precheck Reconcile");
-    const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
-    const skillId = randomUUID();
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-local-missing-"));
-    await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Ephemeral Local Skill\n", "utf8");
+  it.each(["directory", "SKILL.md"])("keeps an unused linked skill until refresh confirms a missing %s", async missing => {
+    const { app, skillDir, skillId, url, refresh } = await linkedSkillFixture();
+    await fs.rm(missing === "directory" ? skillDir : path.join(skillDir, "SKILL.md"), { recursive: true });
+    const existing = await request(app).get(`${url}/fork-precheck`).expect(200);
+    expect(existing.body.skillId).toBe(skillId);
+    await request(app).get(url).expect(200);
+    await refresh();
+    await request(app).get(`${url}/fork-precheck`).expect(404);
+    await request(app).get(url).expect(404);
+  }, 60_000);
 
-    await ctx.db.insert(companySkills).values({
-      id: skillId,
-      companyId: company.companyId,
-      key: `company/${company.companyId}/ephemeral-local`,
-      slug: "ephemeral-local",
-      name: "Ephemeral Local",
-      description: null,
-      markdown: "# Ephemeral Local Skill\n",
-      sourceType: "local_path",
-      sourceLocator: skillDir,
-      trustLevel: "markdown_only",
-      compatibility: "compatible",
-      fileInventory: [{ path: "SKILL.md", kind: "skill" }],
-      metadata: { sourceKind: "local_path" },
+  it("projects skill usage without cost_events scans while preserving terminated/company filtering and pinned versions", async () => {
+    const fixture = await seedSkillFixture();
+    const otherCompany = await seedCompanyWithBoardAccess(ctx.db, "Other Company");
+    const pinnedAgentId = randomUUID();
+    const terminatedAgentId = randomUUID();
+    const unconfiguredAgentId = randomUUID();
+
+    await ctx.db.insert(agents).values([
+      {
+        id: pinnedAgentId,
+        companyId: fixture.company.companyId,
+        name: "Release Reviewer",
+        role: "engineer",
+        adapterType: "claude_local",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [{ key: fixture.skillKey, versionId: fixture.latestVersionId }],
+          },
+        },
+      },
+      {
+        id: terminatedAgentId,
+        companyId: fixture.company.companyId,
+        name: "Retired Writer",
+        role: "engineer",
+        status: "terminated",
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [fixture.skillKey],
+          },
+        },
+      },
+      {
+        id: unconfiguredAgentId,
+        companyId: fixture.company.companyId,
+        name: "Plain Agent",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {},
+      },
+      {
+        id: randomUUID(),
+        companyId: otherCompany.companyId,
+        name: "Foreign Agent",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {
+          paperclipSkillSync: {
+            desiredSkills: [fixture.skillKey],
+          },
+        },
+      },
+    ]);
+
+    const app = routeApp(ctx.db, fixture.company.actor, (db) => companySkillRoutes(db));
+    const statements = meter();
+    try {
+      statements.startLog();
+      const res = await request(app)
+        .get(`/api/companies/${fixture.company.companyId}/skills/${fixture.skillId}`)
+        .expect(200);
+      const log = statements.stopLog();
+
+      expect(log.filter((entry) => /cost_events/i.test(entry.sql))).toHaveLength(0);
+      expect(res.body.usedByAgents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: "Technical Writer",
+            urlKey: "technical-writer",
+            adapterType: "process",
+            desired: true,
+            actualState: null,
+            versionId: null,
+          }),
+          expect.objectContaining({
+            id: pinnedAgentId,
+            name: "Release Reviewer",
+            urlKey: "release-reviewer",
+            adapterType: "claude_local",
+            desired: true,
+            actualState: null,
+            versionId: fixture.latestVersionId,
+          }),
+        ]),
+      );
+      expect(res.body.usedByAgents).toHaveLength(2);
+      expect(res.body.attachedAgentCount).toBe(2);
+    } finally {
+      statements.uninstall();
+    }
+  }, 60_000);
+
+  it("checks skill existence in listVersions without reading markdown or enriching folderPath", async () => {
+    const fixture = await seedSkillFixture();
+    const service = companySkillService(ctx.db, {
+      actor: {
+        type: "board",
+        userId: fixture.company.actor.userId,
+        companyIds: [fixture.company.companyId],
+        isInstanceAdmin: true,
+        source: "session",
+      },
     });
+    const statements = meter();
+    try {
+      statements.startLog();
+      const versions = await service.listVersions(fixture.company.companyId, fixture.skillId);
+      const log = statements.stopLog();
 
-    // Remove the external directory before the request so ensureSkillInventoryCurrent deletes the unused row
-    // after router.param("skillId") has already resolved and cached it.
-    await fs.rm(skillDir, { recursive: true, force: true });
-
-    await request(app)
-      .get(`/api/companies/${company.companyId}/skills/ephemeral-local/fork-precheck`)
-      .expect(404);
+      expect(versions).toHaveLength(8);
+      const skillQueries = log.filter((entry) => /from\s+"company_skills"/i.test(entry.sql));
+      const folderQueries = log.filter((entry) => /from\s+"folders"/i.test(entry.sql));
+      expect(skillQueries).toHaveLength(1);
+      expect(skillQueries[0]!.sql).not.toMatch(/"markdown"/i);
+      expect(folderQueries).toHaveLength(0);
+    } finally {
+      statements.uninstall();
+    }
   }, 60_000);
 });

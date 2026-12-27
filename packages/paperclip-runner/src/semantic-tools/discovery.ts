@@ -41,6 +41,7 @@ const NAMESPACE: Readonly<Record<CapabilitySemanticOperationId, string>> = Objec
   create_responsibility: "responsibilities", update_responsibility: "responsibilities", delete_responsibility: "responsibilities",
   file_under_responsibility: "responsibilities", remove_from_responsibility: "responsibilities",
   list_routines: "routines", update_routine: "routines",
+  search_routine_templates: "routines", get_routine_template: "routines", recommend_routine_template: "routines", create_routine_template: "routines",
   update_skill_details: "skills",
   list_record_databases: "records", get_record_database: "records",
   create_record_database: "records", update_record_database: "records",

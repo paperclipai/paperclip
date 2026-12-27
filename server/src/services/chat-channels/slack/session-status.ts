@@ -51,7 +51,13 @@ import type { EndpointRecord } from "../runtime-types.js";
 type SlackSessionStatusOptions = {
   endpointRecord: (id: string) => Promise<EndpointRecord | null>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
-  runtimeCallbackEndpoint: (tx: DbTransaction, endpointId: string, context: LifecycleRuntimeFence, statuses: EndpointRow["status"][]) => Promise<EndpointRow | null>;
+  runtimeCallbackEndpoint: (
+    tx: DbTransaction,
+    endpointId: string,
+    context: LifecycleRuntimeFence,
+    statuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
+  ) => Promise<EndpointRow | null>;
   nonDirectDestinationAllowed: (endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect | null | undefined) => boolean;
   runIdFromMilestonePublication: (publication: typeof chatPublications.$inferSelect) => string | null;
   resolveCredentials: (endpoint: EndpointRow, database?: DbOrTransaction) => Promise<Record<string, string>>;
@@ -145,6 +151,7 @@ export function createSlackSessionStatus(db: Db, options: SlackSessionStatusOpti
                 credentialFingerprint: payload.credentialFingerprint,
               },
               ["active", "verifying"],
+              { lockMode: "share" },
             );
             const conversation = endpoint
               ? await tx

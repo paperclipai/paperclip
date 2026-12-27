@@ -85,7 +85,7 @@
     {
       "path": "schemas/provider-descriptor.schema.json",
       "id": "https://paperclip.dev/schemas/prp/v1/provider-descriptor.schema.json",
-      "sha256": "811e6a345fd21fa18a135dee082a5249db1f37b31a3ae098e7e25a5f9294495b"
+      "sha256": "507f8c87bd19e1b777b002c6dedda5d96b228a22ab86f052ca817d727fd0c14a"
     },
     {
       "path": "schemas/provider-event.schema.json",
@@ -190,7 +190,7 @@
     },
     {
       "path": "fixtures/evals/native-execution-seeded.json",
-      "sha256": "2f52150e77da6e17d9c7d6524cd2df822dd50c48d6e781e09c0e4dfebfae5efb",
+      "sha256": "a6df8a4cf73159c59f2d757c9026a9a24bca1ef7d369373507d509389cf9b0b5",
       "expectation": "accept",
       "compatibilityCase": "canonical"
     },

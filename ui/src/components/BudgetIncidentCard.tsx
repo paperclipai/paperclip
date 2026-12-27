@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import type { BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
 import { AlertOctagon, AlertTriangle, ArrowUpRight } from "lucide-react";
@@ -76,22 +77,22 @@ export function BudgetIncidentCard({
   const formatAmount = (value: number) => (isRunCap ? formatRunCount(value) : formatCents(value));
 
   return (
-    <Card className={isWarning ? "overflow-hidden border-amber-500/30 bg-amber-500/5" : "overflow-hidden border-red-500/20 bg-(image:--gradient-extract-4)"}>
+    <Card className={isWarning ? uiStyle("overflow-hidden border-amber-500/30 bg-amber-500/5", "overflow-hidden border-warning/30 bg-warning-surface") : uiStyle("overflow-hidden border-red-500/20 bg-(image:--gradient-extract-4)", "overflow-hidden border-destructive/30 bg-danger-surface")}>
       <CardHeader className="px-5 pt-5 pb-3">
         <div className="flex items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <div className={isWarning
-                ? "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-amber-700 dark:text-amber-200"
-                : "text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-red-700/90 dark:text-red-200/80"}>
+                ? `text-(length:--text-micro) uppercase tracking-(--tracking-caps) ${uiStyle("text-amber-700 dark:text-amber-200", "text-warning")}`
+                : `text-(length:--text-micro) uppercase tracking-(--tracking-caps) ${uiStyle("text-red-700/90 dark:text-red-200/80", "text-destructive")}`}>
                 {incident.scopeType} {isWarning ? "budget warning" : "hard stop"}
               </div>
               <Badge variant={incident.status === "resolved" ? "outline" : "secondary"}>
                 {stateLabel}
               </Badge>
             </div>
-            <CardTitle className={isWarning ? "mt-1 text-base" : "mt-1 text-base text-red-950 dark:text-red-50"}>{incident.scopeName}</CardTitle>
-            <CardDescription className={isWarning ? "mt-1" : "mt-1 text-red-900/75 dark:text-red-100/70"}>
+            <CardTitle className={isWarning ? "mt-1 text-base" : uiStyle("mt-1 text-base text-red-950 dark:text-red-50", "mt-1 text-base text-destructive")}>{incident.scopeName}</CardTitle>
+            <CardDescription className={isWarning ? "mt-1" : uiStyle("mt-1 text-red-900/75 dark:text-red-100/70", "mt-1 text-destructive")}>
               {isIncompleteAccountingHardStop
                 ? `${formatCents(effectiveObserved)} of ${formatCents(effectiveLimit)} spent · paused on unpriced or pending usage.`
                 : isRunCap
@@ -104,11 +105,11 @@ export function BudgetIncidentCard({
             </CardDescription>
           </div>
           {isWarning ? (
-            <div className="rounded-full border border-amber-500/30 bg-amber-500/10 p-2 text-amber-600 dark:text-amber-200">
+            <div className={`rounded-full border ${uiStyle("border-amber-500/30 bg-amber-500/10 p-2 text-amber-600 dark:text-amber-200", "border-warning/30 bg-warning-surface p-2 text-warning")}`}>
               <AlertTriangle className="h-4 w-4" />
             </div>
           ) : (
-            <div className="rounded-full border border-red-400/30 bg-red-500/10 p-2 text-red-600 dark:text-red-200">
+            <div className={`rounded-full border ${uiStyle("border-red-400/30 bg-red-500/10 p-2 text-red-600 dark:text-red-200", "border-destructive/30 bg-danger-surface p-2 text-destructive")}`}>
               <AlertOctagon className="h-4 w-4" />
             </div>
           )}
@@ -147,7 +148,7 @@ export function BudgetIncidentCard({
               </Button>
             </div>
             {parsed !== null && parsed <= effectiveObserved ? (
-              <p className="mt-2 text-xs text-red-700 dark:text-red-200/80">
+              <p className={uiStyle("mt-2 text-xs text-red-700 dark:text-red-200/80", "mt-2 text-xs text-destructive")}>
                 Must exceed current spend.
               </p>
             ) : null}

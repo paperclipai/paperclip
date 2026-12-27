@@ -62,6 +62,14 @@ describe("durable tool approval target", () => {
     expect(approvalSnapshotsMatch(reviewed, current)).toBe(false);
   });
 
+  it("compares projected schemas for new approvals and preserves previously signed snapshots", () => {
+    const live = { ...snapshot(), projectedSchemaHash: "effective" };
+    expect(approvalSnapshotsMatch(snapshot(), live)).toBe(true);
+    expect(approvalSnapshotsMatch(live, snapshot())).toBe(false);
+    expect(approvalSnapshotsMatch(live, { ...live, projectedSchemaHash: "edited" })).toBe(false);
+    expect(approvalTargetChangeMessage(live, { ...live, projectedSchemaHash: "edited" })).toContain("tool definition");
+  });
+
   it("refuses an unknown saved snapshot version", () => {
     expect(approvalSnapshotsMatch({ ...snapshot(), approvalSnapshotVersion: 3 }, snapshot())).toBe(false);
   });

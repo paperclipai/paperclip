@@ -34,7 +34,7 @@ export function PluginGroup({ id, label, count, children }: { id: string; label:
     <section aria-labelledby={id} className="flex flex-col gap-2">
       <h2 id={id} className="flex items-baseline gap-2 px-4 text-sm text-muted-foreground">
         {label}
-        {count === undefined ? null : <span className="tabular-nums">{count}</span>}
+        {count === undefined ? null : <span className="count-badge tabular-nums">{count}</span>}
       </h2>
       <div className="overflow-hidden rounded-2xl bg-muted/50">{children}</div>
     </section>

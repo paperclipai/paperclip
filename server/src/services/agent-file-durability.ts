@@ -9,7 +9,7 @@ import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
-import { assertInstructionPathSafe, instructionPath } from "./agent-instruction-files.js";
+import { assertInstructionPathSafe, instructionPath, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
 
@@ -18,6 +18,154 @@ type Owner = { companyId: string; id: string; createdAt: Date };
 export type DurableAgentFileHead = typeof agentFileRoots.$inferSelect;
 type Head = DurableAgentFileHead;
 const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+const DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES = 128;
+const DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES = MAX_INSTRUCTION_BYTES;
+
+const durableFileBytesCache = new Map<string, Buffer>();
+let durableFileBytesCacheTotalBytes = 0;
+
+export type DurableGenerationCache<V> = {
+  get(companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string): { hit: true; value: V } | { hit: false };
+  set(companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string, value: V, ttlMs: number): void;
+  invalidateAgent(companyId: string, agentId: string): void;
+};
+
+export function createDurableGenerationCache<V>(options?: { maxEntries?: number }): (db: Db) => DurableGenerationCache<V> {
+  const maxEntries = options?.maxEntries ?? 512;
+  const caches = new WeakMap<Db, Map<string, { value: V; expiresAt: number }>>();
+  const keyOf = (companyId: string, agentId: string, generation: string, relativePath: string, contentHash: string) =>
+    `${companyId}\0${agentId}\0${generation}\0${relativePath}\0${contentHash}`;
+  return (db: Db) => {
+    let cache = caches.get(db);
+    if (!cache) {
+      cache = new Map();
+      caches.set(db, cache);
+    }
+    return {
+      get(companyId, agentId, generation, relativePath, contentHash) {
+        const key = keyOf(companyId, agentId, generation, relativePath, contentHash);
+        const entry = cache.get(key);
+        if (!entry) return { hit: false };
+        if (entry.expiresAt <= Date.now()) {
+          cache.delete(key);
+          return { hit: false };
+        }
+        cache.delete(key);
+        cache.set(key, entry);
+        return { hit: true, value: entry.value };
+      },
+      set(companyId, agentId, generation, relativePath, contentHash, value, ttlMs) {
+        const key = keyOf(companyId, agentId, generation, relativePath, contentHash);
+        if (cache.has(key)) {
+          cache.delete(key);
+        } else if (cache.size >= maxEntries) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey !== undefined) cache.delete(oldestKey);
+        }
+        cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+      },
+      invalidateAgent(companyId, agentId) {
+        const prefix = `${companyId}\0${agentId}\0`;
+        for (const key of cache.keys()) {
+          if (key.startsWith(prefix)) cache.delete(key);
+        }
+      },
+    };
+  };
+}
+
+const snapshotDurableGenerations = new WeakMap<object, string>();
+
+export function tagSnapshotDurableGeneration(snapshot: object, generation: string): void {
+  snapshotDurableGenerations.set(snapshot, generation);
+}
+
+export function getSnapshotDurableGeneration(snapshot: object): string | undefined {
+  return snapshotDurableGenerations.get(snapshot);
+}
+
+function durableFileBytesCacheKey(companyId: string, objectKey: string, sha256: string): string {
+  return `${companyId}\0${objectKey}\0${sha256}`;
+}
+
+function getCachedDurableFileBytes(key: string, expectedSize: number): Buffer | null {
+  const cached = durableFileBytesCache.get(key);
+  if (!cached || cached.length !== expectedSize) return null;
+  durableFileBytesCache.delete(key);
+  durableFileBytesCache.set(key, cached);
+  return Buffer.from(cached);
+}
+
+function setCachedDurableFileBytes(key: string, bytes: Buffer): void {
+  if (bytes.length > DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES) return;
+  const existing = durableFileBytesCache.get(key);
+  if (existing) {
+    durableFileBytesCacheTotalBytes -= existing.length;
+    durableFileBytesCache.delete(key);
+  }
+  while (
+    durableFileBytesCache.size >= DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES
+    || durableFileBytesCacheTotalBytes + bytes.length > DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES
+  ) {
+    const oldestKey = durableFileBytesCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = durableFileBytesCache.get(oldestKey);
+    durableFileBytesCache.delete(oldestKey);
+    if (oldest) durableFileBytesCacheTotalBytes -= oldest.length;
+  }
+  durableFileBytesCache.set(key, bytes);
+  durableFileBytesCacheTotalBytes += bytes.length;
+}
+
+type ColdDurableRootRow = {
+  agent: typeof agents.$inferSelect;
+  head: Head | null;
+};
+
+const inFlightColdRootReads = new WeakMap<Db, Map<string, Promise<ColdDurableRootRow | undefined>>>();
+
+export function hasLocalAgentFileProjection(root: string): Promise<boolean> {
+  return hasLocalProjectionOnDisk(root);
+}
+
+export function readDurableAgentRoot(
+  db: Db,
+  owner: { companyId: string; id: string },
+): Promise<ColdDurableRootRow | undefined> {
+  return readColdDurableRoot(db, owner);
+}
+
+function readColdDurableRoot(
+  db: Db,
+  owner: { companyId: string; id: string },
+): Promise<ColdDurableRootRow | undefined> {
+  let byOwner = inFlightColdRootReads.get(db);
+  if (!byOwner) {
+    byOwner = new Map();
+    inFlightColdRootReads.set(db, byOwner);
+  }
+  const key = `${owner.companyId}\0${owner.id}`;
+  const existing = byOwner.get(key);
+  if (existing) return existing;
+
+  const pending = db
+    .select({ agent: agents, head: agentFileRoots })
+    .from(agents)
+    .leftJoin(
+      agentFileRoots,
+      and(eq(agentFileRoots.companyId, agents.companyId), eq(agentFileRoots.agentId, agents.id)),
+    )
+    .where(and(eq(agents.id, owner.id), eq(agents.companyId, owner.companyId)))
+    .then((rows) => rows[0])
+    .finally(() => {
+      if (byOwner.get(key) === pending) {
+        byOwner.delete(key);
+      }
+    });
+  byOwner.set(key, pending);
+  return pending;
+}
 const where = (owner: Pick<Owner, "companyId" | "id">) => and(eq(agentFileRoots.companyId, owner.companyId), eq(agentFileRoots.agentId, owner.id));
 const marker = (root: string) => path.join(path.dirname(root), "file-sync", "durable-generation");
 const adoptionReceipt = (root: string) => path.join(path.dirname(root), "file-sync", "durable-adoption.json");
@@ -97,15 +245,40 @@ export function resolveDurableAgentFileEntry(
   return { normalizedPath, entry };
 }
 
+async function readVerifiedLocalDurableFile(
+  localRoot: string,
+  entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
+): Promise<Buffer | null> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    const safeFilename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
+    handle = await fs.open(safeFilename, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== entry.size) return null;
+    const bytes = await handle.readFile();
+    if (bytes.length !== entry.size) return null;
+    if (createHash("sha256").update(bytes).digest("hex") !== entry.sha256) return null;
+    return bytes;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /**
  * Read a single committed file directly from shared object storage, verifying
  * both its committed byte length and SHA-256 digest before returning bytes.
+ * When `options.localRoot` is provided, a matching local file verified against
+ * the committed byte length and SHA-256 digest is reused before downloading
+ * from object storage.
  */
 export async function readDurableAgentFileBytes(
   owner: Pick<Owner, "companyId">,
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
-  options?: { maxBytes?: number; signal?: AbortSignal },
+  options?: { maxBytes?: number; signal?: AbortSignal; localRoot?: string },
 ): Promise<Buffer> {
+  options?.signal?.throwIfAborted();
   const maxBytes = options?.maxBytes;
   if (maxBytes !== undefined && entry.size > maxBytes) {
     throw new Error("Agent file exceeds maximum readable size");
@@ -115,6 +288,18 @@ export async function readDurableAgentFileBytes(
       throw new Error("Agent file does not match its committed digest");
     }
     return Buffer.alloc(0);
+  }
+  const cacheKey = durableFileBytesCacheKey(owner.companyId, entry.objectKey, entry.sha256);
+  const cached = getCachedDurableFileBytes(cacheKey, entry.size);
+  if (cached !== null) {
+    return cached;
+  }
+  if (options?.localRoot) {
+    const localBytes = await readVerifiedLocalDurableFile(options.localRoot, entry);
+    if (localBytes !== null) {
+      setCachedDurableFileBytes(cacheKey, localBytes);
+      return Buffer.from(localBytes);
+    }
   }
   const service = storage();
   const signal = options?.signal
@@ -142,7 +327,9 @@ export async function readDurableAgentFileBytes(
   if (size !== entry.size || hash.digest("hex") !== entry.sha256) {
     throw new Error("Agent file does not match its committed digest");
   }
-  return Buffer.concat(chunks);
+  const result = Buffer.concat(chunks);
+  setCachedDurableFileBytes(cacheKey, result);
+  return Buffer.from(result);
 }
 
 type SharedProjectionReadOutcome<T> =
@@ -150,26 +337,66 @@ type SharedProjectionReadOutcome<T> =
   | { kind: "deferred"; finalize: () => Promise<T> }
   | { kind: "fallback" };
 
+export type SharedAgentFileProjectionReadConnection = Db | Tx;
+
+async function hasLocalProjectionOnDisk(root: string): Promise<boolean> {
+  const exists = (filename: string) => fs.stat(filename).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  });
+  return await exists(root) || await exists(marker(root));
+}
+
+async function readLocalProjectionGeneration(root: string): Promise<string | null> {
+  return fs.readFile(marker(root), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+}
+
 /**
  * Run a read-only operation against a managed agent's local file projection
- * under a shared row lock (`FOR SHARE`) when the projection is already current.
+ * under a shared row lock (`FOR SHARE`) when the projection exists on disk.
  * Concurrent readers run in parallel without serializing on `FOR UPDATE`, while
  * writers (`FOR UPDATE`) remain mutually exclusive so reads never observe
- * half-written trees or removed files. When the local projection is cold or
- * behind an authoritative durable head, an optional `durableRead` hook can read
- * metadata under `FOR SHARE` and return an async finalizer that runs after the
- * transaction releases its lock (e.g. for a single-file object fetch). Falls
- * back to `fallback()` whenever the projection is not current and no direct
- * durable read handled it.
+ * half-written trees or removed files. When `options.coldRoot` does not exist
+ * on disk (e.g. cold ephemeral Cloud disk) and `durableRead` is supplied, the
+ * read fetches `agents` and `agent_file_roots` together in one joined MVCC
+ * snapshot query without opening a `FOR SHARE` transaction so agent settings
+ * and committed file entries stay atomically consistent. When a local
+ * projection exists on disk, `FOR SHARE` is acquired; warm single-file reads
+ * probe only `generation` unless `options.prefetchHeadForWarmRead` is set.
  */
 export async function withSharedAgentFileProjectionRead<T>(
   db: Db,
   owner: { companyId: string; id: string },
   resolveRoot: (agent: typeof agents.$inferSelect) => string | null,
-  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string) => Promise<T>,
+  read: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head?: Head, headGeneration?: string) => Promise<T>,
   fallback: () => Promise<T>,
-  durableRead?: (tx: Tx, agent: typeof agents.$inferSelect, root: string, head: Head) => Promise<(() => Promise<T>) | null>,
+  durableRead?: (
+    connection: SharedAgentFileProjectionReadConnection,
+    agent: typeof agents.$inferSelect,
+    root: string,
+    head: Head,
+  ) => Promise<(() => Promise<T>) | null>,
+  options?: {
+    coldRoot?: string;
+    prefetchHeadForWarmRead?: boolean;
+  },
 ): Promise<T> {
+  if (durableRead && options?.coldRoot && !(await hasLocalProjectionOnDisk(options.coldRoot))) {
+    const row = await readColdDurableRoot(db, owner);
+    if (!row) throw notFound("Agent not found");
+    const freshRoot = resolveRoot(row.agent);
+    if (!freshRoot) return fallback();
+    if (freshRoot === options.coldRoot || !(await hasLocalProjectionOnDisk(freshRoot))) {
+      if (row.head) {
+        const finalize = await durableRead(db, row.agent, freshRoot, row.head);
+        if (finalize !== null) return finalize();
+      }
+      return fallback();
+    }
+  }
   const outcome: SharedProjectionReadOutcome<T> = await db.transaction(async (tx) => {
     const [current] = await tx
       .select()
@@ -179,16 +406,39 @@ export async function withSharedAgentFileProjectionRead<T>(
     if (!current) throw notFound("Agent not found");
     const root = resolveRoot(current);
     if (!root) return { kind: "fallback" };
-    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
-    if (await isLocalProjectionCurrent(headMeta, root)) {
-      return { kind: "value", value: await read(tx, current, root) };
-    }
-    if (headMeta && durableRead) {
+    if (durableRead) {
+      const localGeneration = options?.prefetchHeadForWarmRead ? null : await readLocalProjectionGeneration(root);
+      if (localGeneration !== null) {
+        const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
+        if (headMeta && headMeta.generation === localGeneration && await fs.stat(root).then((info) => info.isDirectory(), () => false)) {
+          return { kind: "value", value: await read(tx, current, root, undefined, headMeta.generation) };
+        }
+        if (headMeta) {
+          const [head] = await tx.select().from(agentFileRoots).where(where(current));
+          if (head) {
+            const finalize = await durableRead(tx, current, root, head);
+            if (finalize !== null) return { kind: "deferred", finalize };
+          }
+        }
+        return { kind: "fallback" };
+      }
       const [head] = await tx.select().from(agentFileRoots).where(where(current));
+      if (await isLocalProjectionCurrent(head, root)) {
+        if (options?.prefetchHeadForWarmRead && head) {
+          const finalize = await durableRead(tx, current, root, head);
+          if (finalize !== null) return { kind: "deferred", finalize };
+        }
+        return { kind: "value", value: await read(tx, current, root, head, head?.generation) };
+      }
       if (head) {
         const finalize = await durableRead(tx, current, root, head);
         if (finalize !== null) return { kind: "deferred", finalize };
       }
+      return { kind: "fallback" };
+    }
+    const [headMeta] = await tx.select({ generation: agentFileRoots.generation }).from(agentFileRoots).where(where(current));
+    if (await isLocalProjectionCurrent(headMeta, root)) {
+      return { kind: "value", value: await read(tx, current, root, undefined, headMeta?.generation) };
     }
     return { kind: "fallback" };
   });
@@ -379,21 +629,24 @@ export async function withAgentFilesRestoredBeforeLock<T>(
 }
 
 /** Objects uploaded before the agent row lock, by content (`sha256:size`). */
-export type PreparedAgentFileObjects = ReadonlyMap<string, string>;
+export type PreparedAgentFileObjects = ReadonlyMap<string, { objectKey: string; binary: boolean }>;
 const contentKey = (sha256: string, size: number) => `${sha256}:${size}`;
 
 /** Stream one file to object storage. The upload fails unless the bytes match
  * the expected size and digest, so a stored object always has that content. */
 async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { companyId: string; id: string },
-  filename: string, size: number, sha256: string, signal: AbortSignal): Promise<string> {
+  filename: string, size: number, sha256: string, signal: AbortSignal): Promise<{ objectKey: string; binary: boolean }> {
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   const source = handle.createReadStream();
   const hash = createHash("sha256");
+  const chunks: Buffer[] | null = size <= MAX_INSTRUCTION_BYTES ? [] : null;
   let read = 0;
   const body = new Transform({ transform(chunk: Buffer, _encoding, callback) {
     read += chunk.length;
     if (read > size) return callback(new Error("Agent file changed during upload"));
-    hash.update(chunk); callback(null, chunk);
+    hash.update(chunk);
+    chunks?.push(chunk);
+    callback(null, chunk);
   }, flush(callback) {
     callback(read === size && hash.digest("hex") === sha256 ? null : new Error("Agent file changed during upload"));
   } });
@@ -401,7 +654,7 @@ async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { com
     const [result] = await Promise.all([service.putFile({ companyId: owner.companyId, namespace: `agent-files/${owner.id}`,
       originalFilename: null, contentType: "application/octet-stream", body,
       byteSize: size, sha256, signal }), pipeline(source, body, { signal })]);
-    return result.objectKey;
+    return { objectKey: result.objectKey, binary: chunks ? isBinaryInstructionBuffer(Buffer.concat(chunks)) : true };
   } finally { source.destroy(); body.destroy(); await handle.close(); }
 }
 
@@ -416,7 +669,7 @@ async function uploadAgentFile(service: ReturnType<typeof storage>, owner: { com
  */
 export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: string; id: string }, sourceDir: string,
   files: ReadonlyArray<{ path: string; size: number; sha256: string }>): Promise<PreparedAgentFileObjects> {
-  const prepared = new Map<string, string>();
+  const prepared = new Map<string, { objectKey: string; binary: boolean }>();
   if (files.length === 0) return prepared;
   try {
     const [head] = await db.select({ entries: agentFileRoots.entries }).from(agentFileRoots).where(where(owner));
@@ -435,6 +688,108 @@ export async function uploadAgentFilesBeforeCommit(db: Db, owner: { companyId: s
     // The locked commit uploads whatever is missing and reports its own errors.
   }
   return prepared;
+}
+
+const inFlightLegacyBinaryBackfills = new WeakMap<Db, Map<string, Promise<Head>>>();
+
+export async function backfillLegacyDurableBinaryFlags(
+  db: Db,
+  owner: { companyId: string; id: string },
+  head: Head,
+  localRoot?: string,
+): Promise<Head> {
+  if (head.entries.every((entry) => entry.kind !== "file" || entry.binary !== undefined)) {
+    return head;
+  }
+  let byKey = inFlightLegacyBinaryBackfills.get(db);
+  if (!byKey) {
+    byKey = new Map();
+    inFlightLegacyBinaryBackfills.set(db, byKey);
+  }
+  const key = `${owner.companyId}\0${owner.id}\0${head.generation}`;
+  const existing = byKey.get(key);
+  if (existing) return existing;
+
+  const pending = (async (): Promise<Head> => {
+    const healedEntries: DurableAgentFileEntry[] = [...head.entries];
+    const pendingIndexes: number[] = [];
+    let changed = false;
+    for (let index = 0; index < healedEntries.length; index++) {
+      const entry = healedEntries[index]!;
+      if (entry.kind !== "file" || entry.binary !== undefined) continue;
+      if (entry.size === 0) {
+        healedEntries[index] = { ...entry, binary: false };
+        changed = true;
+      } else if (entry.size > MAX_INSTRUCTION_BYTES) {
+        healedEntries[index] = { ...entry, binary: true };
+        changed = true;
+      } else {
+        pendingIndexes.push(index);
+      }
+    }
+    for (let offset = 0; offset < pendingIndexes.length; offset += 8) {
+      await Promise.all(pendingIndexes.slice(offset, offset + 8).map(async (index) => {
+        const entry = healedEntries[index] as Extract<DurableAgentFileEntry, { kind: "file" }>;
+        if (localRoot) {
+          try {
+            const filename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
+            const binary = await classifyAgentFileBinary(filename, entry.size, entry.sha256);
+            healedEntries[index] = { ...entry, binary };
+            changed = true;
+            return;
+          } catch {
+          }
+        }
+        try {
+          const bytes = await readDurableAgentFileBytes(owner, entry, { maxBytes: MAX_INSTRUCTION_BYTES });
+          healedEntries[index] = { ...entry, binary: isBinaryInstructionBuffer(bytes) };
+          changed = true;
+        } catch {
+        }
+      }));
+    }
+    if (changed) {
+      await db
+        .update(agentFileRoots)
+        .set({ entries: healedEntries })
+        .where(and(where(owner), eq(agentFileRoots.generation, head.generation)))
+        .catch(() => {});
+    }
+    return { ...head, entries: healedEntries };
+  })().finally(() => {
+    if (byKey.get(key) === pending) {
+      byKey.delete(key);
+    }
+  });
+  byKey.set(key, pending);
+  return pending;
+}
+
+async function classifyAgentFileBinary(filename: string, expectedSize: number, expectedSha256: string): Promise<boolean> {
+  if (expectedSize === 0) return false;
+  if (expectedSize > MAX_INSTRUCTION_BYTES) return true;
+  const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== expectedSize) {
+      throw new Error("Agent file changed during upload");
+    }
+    const buffer = Buffer.alloc(expectedSize + 1);
+    let length = 0;
+    while (length <= expectedSize) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== expectedSize) throw new Error("Agent file changed during upload");
+    const bytes = buffer.subarray(0, length);
+    if (createHash("sha256").update(bytes).digest("hex") !== expectedSha256) {
+      throw new Error("Agent file changed during upload");
+    }
+    return isBinaryInstructionBuffer(bytes);
+  } finally {
+    await handle.close();
+  }
 }
 
 /** Publish immutable bytes before the database head. A failed/uncertain database
@@ -463,12 +818,25 @@ export async function persistDurableAgentFiles(tx: Tx, owner: Owner, root: strin
     if (entry.kind !== "file") throw new Error("Agent files cannot contain symbolic links");
     if (entry.size === undefined || entry.mode === undefined || !entry.hash) throw new Error("Agent file metadata is incomplete");
     const old = before.get(relative);
-    let objectKey = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size ? old.objectKey
-      : prepared.get(contentKey(entry.hash, entry.size)) ?? null;
+    const sameContent = old?.kind === "file" && old.sha256 === entry.hash && old.size === entry.size;
+    const preparedEntry = sameContent ? undefined : prepared.get(contentKey(entry.hash, entry.size));
+    let objectKey = sameContent ? old.objectKey : preparedEntry?.objectKey ?? null;
+    let binary: boolean | undefined = sameContent ? old.binary : preparedEntry?.binary;
+    let safeFilename: string | null = null;
     if (!objectKey && entry.size !== 0) {
-      objectKey = await uploadAgentFile(service, owner, await assertInstructionPathSafe(root, relative), entry.size, entry.hash, signal);
+      safeFilename = await assertInstructionPathSafe(root, relative);
+      const uploaded = await uploadAgentFile(service, owner, safeFilename, entry.size, entry.hash, signal);
+      objectKey = uploaded.objectKey;
+      binary = uploaded.binary;
     }
-    entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey });
+    if (binary === undefined) {
+      binary = entry.size === 0
+        ? false
+        : entry.size > MAX_INSTRUCTION_BYTES
+          ? true
+          : await classifyAgentFileBinary(safeFilename ?? await assertInstructionPathSafe(root, relative), entry.size, entry.hash);
+    }
+    entries.push({ path: relative, kind: "file", mode: entry.mode, size: entry.size, sha256: entry.hash, objectKey, binary });
   }
   if (previous && JSON.stringify(previous.entries) === JSON.stringify(entries)) {
     await mark(root, previous.generation);

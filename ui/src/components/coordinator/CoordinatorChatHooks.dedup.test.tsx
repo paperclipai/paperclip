@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { detachInflightGets } from "@/api/client";
+import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorChatDecisionReceipts } from "./CoordinatorChatDecisionReceipts";
 import { useCoordinatorChatPendingQuestions } from "./CoordinatorChatPendingQuestions";
 import { useCoordinatorChatTaskHandoffs } from "./CoordinatorChatTaskHandoffs";
@@ -188,5 +189,80 @@ describe("CoordinatorChat hooks deduplication and viewer isolation", () => {
       secondClient.clear();
       secondHost.remove();
     }
+  });
+
+  it("canonicalizes identifier to cached UUID from agent-chats so identifier and UUID observers fire 1x per endpoint", async () => {
+    const issueUuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    client.setQueryData(queryKeys.agentChats.list("company-1", "user-1"), [
+      { id: issueUuid, identifier: "ACME-42", companyId: "company-1" },
+    ]);
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/pending-questions")) return jsonResponse([]);
+      return jsonResponse({ items: [], nextCursor: null });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe issueId="ACME-42" tag="by-identifier" />
+          <Probe issueId={issueUuid} tag="by-uuid" />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+    for (const call of fetchMock.mock.calls) {
+      expect(String(call[0])).toContain(`/issues/${issueUuid}/`);
+    }
+  });
+
+  it("does not refetch on window focus while preserving explicit live-update invalidations", async () => {
+    const issueUuid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/pending-questions")) return jsonResponse([]);
+      return jsonResponse({ items: [], nextCursor: null });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <Probe issueId={issueUuid} tag="focus-probe" />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    // Mark queries stale and simulate blur -> focus: must trigger 0 refetches.
+    await act(async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["issues", "chat-handoffs"], refetchType: "none" }),
+        client.invalidateQueries({ queryKey: ["issues", "pending-questions"], refetchType: "none" }),
+        client.invalidateQueries({ queryKey: ["issues", "decision-receipts"], refetchType: "none" }),
+      ]);
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Explicit live-update invalidation must still refetch all 3 endpoints.
+    await act(async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["issues", "chat-handoffs"] }),
+        client.invalidateQueries({ queryKey: ["issues", "pending-questions"] }),
+        client.invalidateQueries({ queryKey: ["issues", "decision-receipts"] }),
+      ]);
+    });
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    });
   });
 });

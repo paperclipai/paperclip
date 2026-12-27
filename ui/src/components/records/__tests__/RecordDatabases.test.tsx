@@ -2,7 +2,7 @@
 import { act, forwardRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   CompanyRecord,
@@ -23,7 +23,13 @@ import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordDocumentSection } from "@/components/records/RecordDocumentSection";
 import { RecordPropertyCell } from "@/components/records/RecordPropertyCell";
 import { RecordFilesCell, RecordTableView } from "@/components/records/RecordTableView";
-import { RecordDatabases, RecordsExperimentalGate } from "@/pages/RecordDatabases";
+import {
+  RecordDatabases,
+  RecordDetail,
+  RecordPathRoute,
+  RecordsExperimentalGate,
+} from "@/pages/RecordDatabases";
+import { queryKeys } from "@/lib/queryKeys";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,6 +43,8 @@ if (typeof globalThis.ResizeObserver === "undefined") {
 
 const mockRecordsApi = vi.hoisted(() => ({
   listDatabases: vi.fn(),
+  getDatabase: vi.fn(),
+  getRecord: vi.fn(),
   createDatabase: vi.fn(),
   renameFolder: vi.fn(),
   updateDatabase: vi.fn(),
@@ -59,6 +67,26 @@ const mockInstanceSettingsApi = vi.hoisted(() => ({
 
 vi.mock("@/api/records", () => ({
   recordsApi: mockRecordsApi,
+  useRecordDetailMutations: () => ({
+    pending: false,
+    uploadingFiles: false,
+    error: null,
+    conflictError: false,
+    reloadConflict: vi.fn(),
+    updateTitle: vi.fn(),
+    updateRecordKey: vi.fn(),
+    updateProperty: vi.fn(),
+    uploadPropertyFiles: vi.fn(),
+    removePropertyAttachment: vi.fn(),
+    uploadInlineAttachment: vi.fn(),
+    removeInlineAttachment: vi.fn(),
+    linkRelation: vi.fn(),
+    unlinkRelation: vi.fn(),
+    linkTask: vi.fn(),
+    unlinkTask: vi.fn(),
+    saveDocumentBody: vi.fn(),
+    toggleArchive: vi.fn(),
+  }),
 }));
 
 vi.mock("@/api/access", () => ({
@@ -95,6 +123,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 
 vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn(), dismissToast: vi.fn() }),
 }));
 
 vi.mock("@/components/CompanyHomeRedirect", () => ({
@@ -397,6 +426,156 @@ describe("Record Databases Web UI", () => {
     expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
   });
 
+  it("sorts databases in Records by Name (default, independent of path), Recently updated, and Recently created", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-alpha",
+          path: "z-alpha",
+          name: "Alpha",
+          createdAt: "2026-12-01T10:00:00Z",
+          updatedAt: "2026-12-02T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-beta",
+          path: "m-beta",
+          name: "Beta",
+          createdAt: "2026-12-05T10:00:00Z",
+          updatedAt: "2026-12-06T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-gamma",
+          path: "a-gamma",
+          name: "Gamma",
+          createdAt: "2026-12-03T10:00:00Z",
+          updatedAt: "2026-12-10T10:00:00Z",
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+
+    const rowNames = () =>
+      Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
+        a.textContent?.trim(),
+      );
+
+    expect(rowNames()).toEqual(["Alpha", "Beta", "Gamma"]);
+
+    const openSortMenu = async () => {
+      const sortBtn = container.querySelector('button[aria-label="Sort databases"]') as HTMLButtonElement | null;
+      expect(sortBtn).not.toBeNull();
+      await act(async () => {
+        sortBtn!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        sortBtn!.click();
+      });
+    };
+
+    await openSortMenu();
+    const recentlyUpdatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently updated"),
+    ) as HTMLElement | undefined;
+    expect(recentlyUpdatedItem).toBeDefined();
+    await act(async () => {
+      recentlyUpdatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Gamma", "Beta", "Alpha"]);
+
+    await openSortMenu();
+    const recentlyCreatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently created"),
+    ) as HTMLElement | undefined;
+    expect(recentlyCreatedItem).toBeDefined();
+    await act(async () => {
+      recentlyCreatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Beta", "Gamma", "Alpha"]);
+  });
+
+  it("sorts 250 databases across all sort modes with bounded O(n) timestamp parsing and O(n log n) comparisons", async () => {
+    const count = 250;
+    const baseMs = Date.parse("2026-01-01T00:00:00Z");
+    const databases: RecordDatabase[] = Array.from({ length: count }, (_, idx) => {
+      const padded = String(count - 1 - idx).padStart(3, "0");
+      return makeDatabase({
+        id: `db-${idx}`,
+        path: `path-${String(idx).padStart(3, "0")}`,
+        name: `Database ${padded}`,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs + ((idx * 37) % count) * 60_000).toISOString(),
+      });
+    });
+
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases,
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    const localeCompareSpy = vi.spyOn(String.prototype, "localeCompare");
+    const dateParseSpy = vi.spyOn(Date, "parse");
+
+    try {
+      await renderWithProviders(<RecordDatabases />, "/records");
+
+      const rowNames = () =>
+        Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
+          a.textContent?.trim(),
+        );
+
+      const maxComparisons = count * Math.ceil(Math.log2(count)) * 3;
+      const initialNames = rowNames();
+      expect(initialNames).toHaveLength(count);
+      expect(initialNames[0]).toBe("Database 000");
+      expect(initialNames[count - 1]).toBe(`Database ${String(count - 1).padStart(3, "0")}`);
+      expect(localeCompareSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(localeCompareSpy.mock.calls.length).toBeLessThanOrEqual(maxComparisons);
+
+      const openSortMenu = async () => {
+        const sortBtn = container.querySelector('button[aria-label="Sort databases"]') as HTMLButtonElement;
+        await act(async () => {
+          sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+          sortBtn.click();
+        });
+      };
+
+      dateParseSpy.mockClear();
+      localeCompareSpy.mockClear();
+      await openSortMenu();
+      const updatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+        el.textContent?.includes("Recently updated"),
+      ) as HTMLElement;
+      await act(async () => {
+        updatedItem.click();
+      });
+      const dateParseCountForUpdated = dateParseSpy.mock.calls.length;
+      expect(dateParseCountForUpdated).toBeGreaterThanOrEqual(count);
+      expect(dateParseCountForUpdated).toBeLessThanOrEqual(count * 2);
+      const updatedNames = rowNames();
+      const expectedMostRecentlyUpdated = databases
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!.name;
+      expect(updatedNames[0]).toBe(expectedMostRecentlyUpdated);
+
+      dateParseSpy.mockClear();
+      await openSortMenu();
+      const createdItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+        el.textContent?.includes("Recently created"),
+      ) as HTMLElement;
+      await act(async () => {
+        createdItem.click();
+      });
+      expect(dateParseSpy.mock.calls.length).toBeLessThanOrEqual(count * 2);
+      const createdNames = rowNames();
+      expect(createdNames[0]).toBe("Database 000");
+      expect(createdNames[count - 1]).toBe(`Database ${String(count - 1).padStart(3, "0")}`);
+    } finally {
+      localeCompareSpy.mockRestore();
+      dateParseSpy.mockRestore();
+    }
+  });
+
   it("derives lazy folder navigation, filters by folder subtree and search, and renames folders", async () => {
     const response: ListRecordDatabasesResponse = {
       databases: [
@@ -669,6 +848,37 @@ describe("Record Databases Web UI", () => {
     });
 
     expect(onMoveRecord).toHaveBeenCalledWith(activeRec, "done");
+  });
+
+  it("stretches the board scroll area and kanban columns vertically so sparse boards fill available height for horizontal scrolling", async () => {
+    await renderWithProviders(
+      <RecordBoardView
+        records={[]}
+        columns={[volumeColumn]}
+        groupByColumn={statusColumn}
+        viewSettings={{ colorColumns: true }}
+        onOpenRecord={vi.fn()}
+        onMoveRecord={vi.fn()}
+      />,
+    );
+
+    const scrollArea = container.querySelector(".overflow-x-auto") as HTMLElement | null;
+    expect(scrollArea).not.toBeNull();
+    const boardRoot = scrollArea!.parentElement as HTMLElement | null;
+    expect(boardRoot).not.toBeNull();
+
+    // Board root and horizontal scroll container grow to fill vertical space in flex layouts
+    expect(boardRoot!.className).toContain("flex");
+    expect(boardRoot!.className).toContain("flex-col");
+    expect(boardRoot!.className).toContain("flex-auto");
+
+    // Columns stretch to fill the scroll area rather than collapsing to header height
+    expect(scrollArea!.className).toContain("flex-auto");
+    expect(scrollArea!.className).toContain("items-stretch");
+    expect(scrollArea!.className).not.toContain("items-start");
+
+    const lanes = container.querySelectorAll('section[aria-label$=" column"]');
+    expect(lanes.length).toBeGreaterThan(0);
   });
 
   it("edits RecordDetailContent properties, relations, linked tasks, and Markdown document body", async () => {
@@ -1015,6 +1225,125 @@ describe("Record Databases Web UI", () => {
         path: "growth/competitors",
       }),
     );
+  });
+
+  it("reuses fresh listDatabases cache across RecordDatabases -> RecordPathRoute navigation and refreshes on mutation invalidation", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-competitors",
+          path: "aeo/competitors",
+          name: "Competitors",
+          recordCount: 12,
+          columnCount: 5,
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    let navigateTo: ((to: string) => void) | null = null;
+    function NavHarness() {
+      const navigate = useNavigate();
+      navigateTo = navigate;
+      return null;
+    }
+
+    await renderWithProviders(
+      <>
+        <NavHarness />
+        <Routes>
+          <Route path="/records" element={<RecordDatabases />} />
+          <Route path="/records/*" element={<RecordPathRoute />} />
+        </Routes>
+      </>,
+      "/records",
+    );
+
+    expect(container.textContent).toContain("Competitors");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+    expect(mockRecordsApi.listDatabases.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+
+    // Navigate from /records -> /records/aeo so RecordPathRoute mounts.
+    await act(async () => {
+      navigateTo!("/records/aeo");
+    });
+    await flushAsync();
+
+    // RecordPathRoute + nested RecordDatabases reuse the fresh cache with 0 extra fetches.
+    expect(container.querySelector("h1")?.textContent).toBe("aeo");
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(1);
+
+    // Mutation invalidation on queryKeys.records.all immediately triggers a fresh refetch.
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: queryKeys.records.all("company-1") });
+    });
+    await flushAsync();
+    expect(mockRecordsApi.listDatabases).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards AbortSignal and aborts in-flight RecordDatabases and RecordDetail queries on unmount", async () => {
+    let listSignal: AbortSignal | undefined;
+    mockRecordsApi.listDatabases.mockImplementation(
+      (_companyId: string, params?: { signal?: AbortSignal }) => {
+        listSignal = params?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+    expect(listSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(listSignal?.aborted).toBe(true);
+
+    // Now mount RecordDetail with pending read queries and verify unmount aborts them.
+    root = createRoot(container);
+    let recordSignal: AbortSignal | undefined;
+    let agentsSignal: AbortSignal | undefined;
+    let membersSignal: AbortSignal | undefined;
+    mockRecordsApi.getRecord.mockImplementation(
+      (_companyId: string, _recordId: string, opts?: { signal?: AbortSignal }) => {
+        recordSignal = opts?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAgentsApi.list.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        agentsSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockAccessApi.listUserDirectory.mockImplementation(
+      (_companyId: string, options?: { signal?: AbortSignal }) => {
+        membersSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    await renderWithProviders(
+      <Routes>
+        <Route path="/records/item/:recordId" element={<RecordDetail />} />
+      </Routes>,
+      "/records/item/rec-1",
+    );
+
+    expect(recordSignal).toBeInstanceOf(AbortSignal);
+    expect(agentsSignal).toBeInstanceOf(AbortSignal);
+    expect(membersSignal).toBeInstanceOf(AbortSignal);
+    expect(recordSignal?.aborted).toBe(false);
+    expect(agentsSignal?.aborted).toBe(false);
+    expect(membersSignal?.aborted).toBe(false);
+
+    act(() => {
+      root.unmount();
+    });
+    expect(recordSignal?.aborted).toBe(true);
+    expect(agentsSignal?.aborted).toBe(true);
+    expect(membersSignal?.aborted).toBe(true);
   });
 });
 
@@ -1586,6 +1915,169 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(mockRecordsApi.putPermissions).not.toHaveBeenCalled();
   });
 
+  it("shows low-trust write-lock warning before opening database to company or adding a standard-trust agent", async () => {
+    const originalScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = () => {};
+    try {
+    const privateDb: RecordDatabase = {
+      id: "db-candidates",
+      companyId: "company-1",
+      path: "hiring/candidates",
+      name: "Candidates",
+      singularName: "candidate",
+      description: null,
+      icon: null,
+      instructions: null,
+      useTitleInNaturalKey: false,
+      naturalKeyColumnIds: [],
+      accessMode: "restricted",
+      schemaVersion: 1,
+      createdByUserId: "user-owner",
+      createdByAgentId: null,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+    };
+    const permissionsPayload: RecordDatabasePermissionsResponse = {
+      databaseId: "db-candidates",
+      accessMode: "restricted",
+      permissions: [],
+      effectivePermissions: {
+        read: true,
+        create: true,
+        update: true,
+        delete: true,
+        manage_schema: true,
+      },
+      lowTrustWriteLockWarning: {
+        affectedLowTrustAgentIds: ["agent-triage"],
+        affectedLowTrustAgentNames: ["TriageBot"],
+        blockedByStandardTrustReaders: false,
+      },
+    };
+    mockRecordsApi.getPermissions.mockResolvedValue(permissionsPayload);
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockAgentsApi.list.mockResolvedValue([
+      {
+        id: "agent-codex",
+        companyId: "company-1",
+        name: "CodexCoder",
+        permissions: {},
+      },
+      {
+        id: "agent-low",
+        companyId: "company-1",
+        name: "ReviewBot",
+        permissions: { trustPreset: "low_trust_review" },
+      },
+    ]);
+
+    const flushAsync = async () => {
+      for (let i = 0; i < 4; i += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={["/records/hiring/candidates"]}>
+            <DatabaseShareDialog
+              companyId="company-1"
+              database={privateDb}
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await flushAsync();
+
+    // Not shown before selecting a standard-trust agent or opening to company
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Open the picker and select a standard-trust agent
+    const pickerTrigger = document.body.querySelector(
+      'button[aria-label="Add a person or agent"]',
+    ) as HTMLButtonElement;
+    expect(pickerTrigger).not.toBeNull();
+    await act(async () => {
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+
+    const codexOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("CodexCoder")) as HTMLElement;
+    expect(codexOption).toBeDefined();
+    await act(async () => {
+      codexOption.click();
+    });
+    await flushAsync();
+
+    const addWarning = document.body.querySelector(
+      '[data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(addWarning).not.toBeNull();
+    expect(addWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+
+    // Selecting a low-trust agent clears the standard-trust warning
+    await act(async () => {
+      pickerTrigger.blur();
+      pickerTrigger.focus();
+    });
+    await flushAsync();
+    const lowTrustOption = Array.from(
+      document.body.querySelectorAll('[role="option"], [cmdk-item], button'),
+    ).find((el) => el.textContent?.includes("ReviewBot")) as HTMLElement;
+    expect(lowTrustOption).toBeDefined();
+    await act(async () => {
+      lowTrustOption.click();
+    });
+    await flushAsync();
+    expect(
+      document.body.querySelector('[data-testid="db-low-trust-write-lock-warning"]'),
+    ).toBeNull();
+
+    // Clicking "Open to company…" shows the warning in the confirmation dialog before save
+    const openCompanyBtn = Array.from(document.body.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Open to company"),
+    ) as HTMLButtonElement;
+    expect(openCompanyBtn).toBeDefined();
+    await act(async () => {
+      openCompanyBtn.click();
+    });
+    await flushAsync();
+
+    const dialogWarning = document.body.querySelector(
+      '[role="alertdialog"] [data-testid="db-low-trust-write-lock-warning"]',
+    );
+    expect(dialogWarning).not.toBeNull();
+    expect(dialogWarning?.textContent).toContain(
+      "Granting a standard-trust agent read access will block TriageBot from writing to this database.",
+    );
+    } finally {
+      Element.prototype.scrollIntoView = originalScrollIntoView;
+    }
+  });
+
   it("keeps RecordDocumentSection draft open on save failure and preserves active draft across savedBody refreshes", async () => {
     const onSaveBody = vi
       .fn()
@@ -1724,5 +2216,166 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(onCommit).toHaveBeenCalledTimes(1);
     const committedIso = onCommit.mock.calls[0]?.[2] as string;
     expect(committedIso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/);
+  });
+
+  it("keeps identical box geometry between resting and editing states on RecordPropertyCell (no outline pixel shifts)", async () => {
+    const onCommit = vi.fn();
+    const textCol: RecordColumn = {
+      id: "col-dim",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "dimensions",
+      name: "Dimensions",
+      description: null,
+      kind: "text",
+      config: {},
+      required: false,
+      position: 0,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const rec: CompanyRecord = {
+      ...buildSampleFilesRecord([]),
+      properties: { dimensions: "1920x1080 (16:9) · 30s" },
+      rawValues: { "col-dim": "1920x1080 (16:9) · 30s" },
+    };
+
+    await act(async () => {
+      root.render(
+        <RecordPropertyCell
+          record={rec}
+          column={textCol}
+          showEmptyPlaceholder
+          onCommit={onCommit}
+        />,
+      );
+    });
+
+    const restingBtn = container.querySelector(
+      'button[aria-label="Edit Dimensions for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(restingBtn).not.toBeNull();
+    const restingClasses = restingBtn.className.split(/\s+/);
+    expect(restingClasses).toContain("min-h-7");
+    expect(restingClasses).toContain("border");
+    expect(restingClasses).toContain("border-transparent");
+    expect(restingClasses).toContain("px-1.5");
+    expect(restingClasses).toContain("py-0.5");
+
+    await act(async () => {
+      restingBtn.click();
+    });
+
+    const editInput = container.querySelector(
+      'input[aria-label="Edit Dimensions for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(editInput).not.toBeNull();
+    const editClasses = editInput.className.split(/\s+/);
+    expect(editClasses).toContain("h-7");
+    expect(editClasses).toContain("border");
+    expect(editClasses).toContain("px-1.5");
+    expect(editClasses).toContain("py-0.5");
+  });
+
+  it("keeps identical box geometry for right-aligned number and URL cells when entering edit mode", async () => {
+    const onCommit = vi.fn();
+    const numCol: RecordColumn = {
+      id: "col-dur",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "duration",
+      name: "Duration (s)",
+      description: null,
+      kind: "number",
+      config: {},
+      required: false,
+      position: 1,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const urlCol: RecordColumn = {
+      id: "col-url",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "source_url",
+      name: "Source URL",
+      description: null,
+      kind: "url",
+      config: {},
+      required: false,
+      position: 2,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const rec: CompanyRecord = {
+      ...buildSampleFilesRecord([]),
+      properties: { duration: 30, source_url: "https://example.com" },
+      rawValues: { "col-dur": 30, "col-url": "https://example.com" },
+    };
+
+    await act(async () => {
+      root.render(
+        <div>
+          <RecordPropertyCell record={rec} column={numCol} onCommit={onCommit} />
+          <RecordPropertyCell record={rec} column={urlCol} onCommit={onCommit} />
+        </div>,
+      );
+    });
+
+    const numBtn = container.querySelector(
+      'button[aria-label="Edit Duration (s) for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(numBtn.className.split(/\s+/)).toContain("text-right");
+    await act(async () => {
+      numBtn.click();
+    });
+    const numInput = container.querySelector(
+      'input[aria-label="Edit Duration (s) for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(numInput.className.split(/\s+/)).toContain("text-right");
+    expect(numInput.className.split(/\s+/)).toContain("h-7");
+    expect(numInput.className.split(/\s+/)).toContain("px-1.5");
+
+    const urlLink = container.querySelector('a[href^="https://example.com"]') as HTMLAnchorElement;
+    expect(urlLink).not.toBeNull();
+    const urlRow = urlLink.parentElement as HTMLDivElement;
+    const urlRowClasses = urlRow.className.split(/\s+/);
+    expect(urlRowClasses).toContain("h-7");
+    expect(urlRowClasses).toContain("border");
+    expect(urlRowClasses).toContain("border-transparent");
+    expect(urlRowClasses).toContain("px-1.5");
+    expect(urlRowClasses).toContain("py-0.5");
+
+    const urlEditBtn = container.querySelector(
+      'button[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(urlEditBtn).not.toBeNull();
+    expect(urlEditBtn.className.split(/\s+/)).toContain("size-5");
+
+    await act(async () => {
+      urlEditBtn.click();
+    });
+
+    const urlInput = container.querySelector(
+      'input[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    const urlInputClasses = urlInput.className.split(/\s+/);
+    expect(urlInputClasses).toContain("h-7");
+    expect(urlInputClasses).toContain("border");
+    expect(urlInputClasses).toContain("px-1.5");
+    expect(urlInputClasses).toContain("py-0.5");
   });
 });

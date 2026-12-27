@@ -9,12 +9,14 @@ use crate::acpx_provider_state::{
     PRP_COMPLETION_TOOL_NAME,
 };
 use crate::acpx_sidecar_transport::{
-    AcpxSidecarTransport, AcpxSidecarTransportConfig, ACPX_SIDECAR_MAX_FRAME_BYTES,
+    AcpxSidecarTransport, AcpxSidecarTransportConfig, ObservationOutcome,
+    ACPX_SIDECAR_MAX_FRAME_BYTES,
 };
 use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
-    GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_STEERING_AGENTS,
 };
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::{
@@ -369,7 +371,9 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if agent != "pi" && (controls.steering || controls.queued_follow_up) {
+    if (controls.steering && !GENERATED_ACPX_STEERING_AGENTS.contains(&agent))
+        || (controls.queued_follow_up && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent))
+    {
         return Err(LocalRunnerError::invalid(
             "ACPX profile cannot advertise these turn controls",
         ));
@@ -385,6 +389,7 @@ pub struct AcpxProviderSession {
     reserved_tool_bridge: ProviderToolBridge,
     identity: AcpxProviderSessionIdentity,
     turn_controls: AcpxTurnControlCapabilities,
+    initial_goal: Option<Value>,
     catalog_revision: u64,
     working_directory: PathBuf,
     closed: bool,
@@ -427,20 +432,44 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
             ))
 }
 
+pub(crate) enum LiveRequestSnapshot {
+    Requests(std::collections::BTreeMap<String, String>),
+    TurnChanged,
+    TimedOut(LocalRunnerError),
+}
+
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
         config.validate()?;
+        let transport = AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        Self::start_with_transport(config, transport)
+    }
+
+    pub fn start_with_transport(
+        config: &AcpxProviderSessionConfig,
+        mut transport: AcpxSidecarTransport,
+    ) -> Result<Self, LocalRunnerError> {
+        if let Err(error) = config.validate() {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(error, cleanup));
+        }
         let mut tool_bridge = ProviderToolBridge::default();
-        tool_bridge
-            .prepare(config.tool_set.clone())
-            .map_err(|error| {
-                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}"))
-            })?;
-        let reserved_tool_bridge = reserved_terminal_tool_bridge()?;
-        let mut transport =
-            AcpxSidecarTransport::start_for_agent(&config.transport, &config.agent)?;
+        if let Err(error) = tool_bridge.prepare(config.tool_set.clone()) {
+            let cleanup = transport.shutdown();
+            return Err(with_cleanup_error(
+                LocalRunnerError::invalid(format!("ACPX authorized tools are invalid: {error}")),
+                cleanup,
+            ));
+        }
+        let reserved_tool_bridge = match reserved_terminal_tool_bridge() {
+            Ok(bridge) => bridge,
+            Err(error) => {
+                let cleanup = transport.shutdown();
+                return Err(with_cleanup_error(error, cleanup));
+            }
+        };
         let bootstrap = bootstrap(&mut transport, config);
-        let (identity, state, turn_controls) = match bootstrap {
+        let (identity, state, turn_controls, initial_goal) = match bootstrap {
             Ok(value) => value,
             Err(error) => {
                 let cleanup = transport.shutdown();
@@ -455,6 +484,7 @@ impl AcpxProviderSession {
             reserved_tool_bridge,
             identity,
             turn_controls,
+            initial_goal,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             closed: false,
@@ -480,6 +510,14 @@ impl AcpxProviderSession {
         self.runtime_retired
     }
 
+    pub(crate) fn can_continue(&mut self) -> bool {
+        !self.closed
+            && self.failure.is_none()
+            && !self.transport_terminated
+            && !self.runtime_retired
+            && self.transport.is_usable()
+    }
+
     pub fn process_id(&self) -> u32 {
         self.transport.process_id()
     }
@@ -494,6 +532,10 @@ impl AcpxProviderSession {
 
     pub fn turn_control_capabilities(&self) -> AcpxTurnControlCapabilities {
         self.turn_controls
+    }
+
+    pub fn take_initial_goal(&mut self) -> Option<Value> {
+        self.initial_goal.take()
     }
 
     pub fn state(&self) -> &AcpxProviderState {
@@ -599,32 +641,64 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
+        match self.read_live_request_snapshot(None)? {
+            LiveRequestSnapshot::Requests(requests) => Ok(requests),
+            LiveRequestSnapshot::TurnChanged => Err(LocalRunnerError::invalid(
+                "ACPX request snapshot changed session or turn",
+            )),
+            LiveRequestSnapshot::TimedOut(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn read_live_request_snapshot(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<LiveRequestSnapshot, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot requires a live provider",
             ));
         }
-        let snapshot = self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?;
+        let snapshot = match deadline {
+            Some(deadline) => match self
+                .transport
+                .observe_within(GeneratedAcpxSidecarCommand::SessionSnapshot, deadline)?
+            {
+                ObservationOutcome::Success(snapshot) => snapshot,
+                ObservationOutcome::Rejected(error) => return Err(error),
+                ObservationOutcome::TimedOut(error) => {
+                    return Ok(LiveRequestSnapshot::TimedOut(error))
+                }
+            },
+            None => self
+                .transport
+                .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?,
+        };
         let identity: AcpxProviderSessionIdentity =
             serde_json::from_value(snapshot["identity"].clone()).map_err(|_| {
                 LocalRunnerError::invalid("ACPX request snapshot identity is invalid")
             })?;
         if identity != self.identity
             || snapshot["runId"].as_str() != Some(self.config.run_id.as_str())
-            || snapshot["turnId"].as_str() != self.state.active_turn_id()
         {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot changed session or turn",
             ));
         }
+        if snapshot["turnId"].as_str() != self.state.active_turn_id() {
+            return Ok(LiveRequestSnapshot::TurnChanged);
+        }
         live_snapshot_requests(&snapshot, self.state.active_turn_id())
+            .map(LiveRequestSnapshot::Requests)
     }
 
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
     }
 
     /// Session controls are independent of a prompt's receipt epoch.
@@ -633,6 +707,7 @@ impl AcpxProviderSession {
         command: GeneratedAcpxSidecarCommand,
         payload: Value,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.ensure_open()?;
         if !matches!(
             command,
@@ -641,6 +716,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }
@@ -665,6 +750,7 @@ impl AcpxProviderSession {
         working_directory: &Path,
         performance: bool,
     ) -> Result<Value, LocalRunnerError> {
+        self.initial_goal = None;
         self.rejected_start_resumable = false;
         self.ensure_open()?;
         if self.runtime_retired {
@@ -1542,7 +1628,7 @@ impl AcpxProviderSession {
             &restart_config.agent,
         )?;
         replacement.bound_requests_by(deadline);
-        let (replacement_identity, _, turn_controls) =
+        let (replacement_identity, _, turn_controls, _initial_goal) =
             match bootstrap(&mut replacement, &restart_config) {
                 Ok(value) => value,
                 Err(error) => {
@@ -1559,6 +1645,7 @@ impl AcpxProviderSession {
         }
         self.transport = replacement;
         self.turn_controls = turn_controls;
+        self.initial_goal = None;
         self.transport_terminated = false;
         self.generation_has_run_turn = false;
         self.quiet_turn_observed = false;
@@ -1934,6 +2021,7 @@ fn bootstrap(
         AcpxProviderSessionIdentity,
         AcpxProviderState,
         AcpxTurnControlCapabilities,
+        Option<Value>,
     ),
     LocalRunnerError,
 > {
@@ -1950,6 +2038,13 @@ fn bootstrap(
     )?;
     let identity = verify_open_response(&opened, transport.process_id(), config)?;
     let turn_controls = verified_turn_controls(opened.get("turnControls"), &config.agent)?;
+    let initial_goal = opened
+        .get("goal")
+        .filter(|value| {
+            value.get("schema").and_then(Value::as_str)
+                == Some("paperclip.session_goal.snapshot.v1")
+        })
+        .cloned();
 
     let attached = transport.request(
         GeneratedAcpxSidecarCommand::RunAttach,
@@ -1970,6 +2065,7 @@ fn bootstrap(
         identity,
         AcpxProviderState::new(&config.run_id)?,
         turn_controls,
+        initial_goal,
     ))
 }
 
@@ -2235,6 +2331,7 @@ impl AcpxProviderSession {
             tool_bridge,
             reserved_tool_bridge: reserved_terminal_tool_bridge().unwrap(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: config.catalog_revision,
             working_directory: config.working_directory.clone(),
             config,
@@ -2367,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_controls_require_exact_live_pi_capability_fields() {
+    fn turn_controls_require_an_admitted_agent_and_exact_live_capability_fields() {
         use super::*;
         assert_eq!(
             verified_turn_controls(None, "pi").unwrap(),
@@ -2386,7 +2483,20 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        for agent in ["codex", "claude", "cursor", "copilot"] {
+        assert!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "claude"
+            )
+            .unwrap()
+            .steering
+        );
+        assert!(verified_turn_controls(
+            Some(&json!({"steering":true,"queuedFollowUp":true})),
+            "claude"
+        )
+        .is_err());
+        for agent in ["codex", "cursor", "copilot"] {
             assert!(verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
                 agent
@@ -2593,6 +2703,7 @@ mod mode_tests {
             tool_bridge: ProviderToolBridge::default(),
             reserved_tool_bridge: ProviderToolBridge::default(),
             turn_controls: AcpxTurnControlCapabilities::default(),
+            initial_goal: None,
             catalog_revision: cfg.catalog_revision,
             working_directory: cfg.working_directory.clone(),
             config: cfg,

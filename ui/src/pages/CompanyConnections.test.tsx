@@ -129,15 +129,10 @@ describe("CompanyConnections fast-response visibility", () => {
     };
   }
 
-  it("hides fast-response settings and skips API calls on hosted cloud-managed stacks even when enableFastResponses is true", async () => {
+  it("hides fast-response settings and skips API calls when company.connections.fastResponses is in hiddenSettings", async () => {
     const { unmount } = await renderWithHealth({
       status: "ok",
-      cloud: {
-        managed: true,
-        managedBy: "paperclip-cloud",
-        stackSlug: "acme",
-        cloudBaseUrl: "https://cloud.paperclip.ing",
-      },
+      hiddenSettings: ["company.connections.fastResponses"],
     });
     try {
       expect(container.querySelector('[data-testid="decision-model-settings"]')).not.toBeNull();
@@ -150,15 +145,20 @@ describe("CompanyConnections fast-response visibility", () => {
     }
   });
 
-  it("hides fast-response settings when company.connections.fastResponses is in hiddenSettings", async () => {
+  it("does not hide fast-response settings from cloud metadata alone when company.connections.fastResponses is not hidden", async () => {
     const { unmount } = await renderWithHealth({
       status: "ok",
-      hiddenSettings: ["company.connections.fastResponses"],
+      cloud: {
+        managed: true,
+        managedBy: "paperclip-cloud",
+        stackSlug: "acme",
+        cloudBaseUrl: "https://cloud.paperclip.ing",
+      },
     });
     try {
-      expect(container.querySelector('[data-testid="fast-response-settings"]')).toBeNull();
-      expect(container.textContent).not.toContain("Fast response");
-      expect(fastResponseSettingsMock).not.toHaveBeenCalled();
+      expect(container.querySelector('[data-testid="fast-response-settings"]')).not.toBeNull();
+      expect(container.textContent).toContain("Fast response");
+      expect(fastResponseSettingsMock).toHaveBeenCalledWith("company-1");
     } finally {
       await unmount();
     }

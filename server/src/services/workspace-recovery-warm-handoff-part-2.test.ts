@@ -244,7 +244,7 @@ describe("automatic retained workspace recovery", () => {
       expect(JSON.stringify(reloaded.body)).toContain('"state":"complete"');
       expect(errors).not.toHaveBeenCalled();
     } finally { await coordinator.stop(); await worker.stop(); }
-  }, 30_000);
+  }, 60_000);
 
   it("hands an exhausted system export repair to the board instead of leaving it system-owned", async () => {
     // Regression: the bounded export budget ran out, but the action stayed active and

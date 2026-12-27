@@ -21,6 +21,8 @@ export interface AgentLifecycleOperation {
   recheckRequested?: boolean;
   /** A failed configuration check waits for configuration repair or an explicit retry. */
   retryRequired?: boolean;
+  /** Paused verification still needs its waiting-issue notice delivered. */
+  verificationPauseNoticePending?: boolean;
   /** Failed generic host verification tests for this saved configuration. */
   verificationFailures?: number;
   attempts: number;

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { Hourglass, Loader2 } from "lucide-react";
 import type { TranscriptEntry } from "../../adapters";
@@ -106,7 +107,7 @@ export function TaskChatLiveRunPill({
           </span>
         ) : (
           <span className="flex size-5 shrink-0 items-center justify-center">
-            <span className={cn("h-1.5 w-1.5 rounded-full", (failed || active) ? "bg-muted-foreground/40" : "bg-emerald-500/70")} />
+            <span className={cn("h-1.5 w-1.5 rounded-full", (failed || active) ? "bg-muted-foreground/40" : uiStyle("bg-emerald-500/70", "bg-success"))} />
           </span>
         )}
         {active && !waitingToStart ? <span className={cn(shimmer && "shimmer-text")}>{verb}</span> : verb}

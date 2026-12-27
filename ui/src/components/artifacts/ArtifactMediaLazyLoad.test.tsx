@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyArtifact } from "@/api/artifacts";
 import { ArtifactCard } from "./ArtifactCard";
+import { VideoCard } from "./RichArtifactCards";
 import { ArtifactPrint } from "./v1/ArtifactPrint";
 import { ArtifactRow } from "./v1/ArtifactRow";
 import { subjectFromCompanyArtifact } from "./v1/kinds";
@@ -238,7 +239,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
 
       trigger(records[0]!, true);
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-1/content");
-      expect(video?.getAttribute("preload")).toBe("metadata");
+      expect(video?.getAttribute("preload")).toBe("none");
       expect(records[0]?.disconnect).toHaveBeenCalled();
 
       act(() => {
@@ -266,7 +267,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
 
       const video = container.querySelector("video");
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-fallback/content");
-      expect(video?.getAttribute("preload")).toBe("metadata");
+      expect(video?.getAttribute("preload")).toBe("none");
     });
 
     it("gates ArtifactRow video src/preload behind IntersectionObserver and disconnects on unmount", () => {
@@ -291,7 +292,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
 
       trigger(records[0]!, true);
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-2/content");
-      expect(video?.getAttribute("preload")).toBe("metadata");
+      expect(video?.getAttribute("preload")).toBe("none");
       expect(records[0]?.disconnect).toHaveBeenCalled();
 
       act(() => {
@@ -340,7 +341,7 @@ describe("Artifact media lazy loading and video viewport gating", () => {
 
       trigger(records[0]!, true);
       expect(video?.getAttribute("src")).toBe("/api/attachments/vid-3/content");
-      expect(video?.getAttribute("preload")).toBe("metadata");
+      expect(video?.getAttribute("preload")).toBe("none");
       expect(records[0]?.disconnect).toHaveBeenCalled();
 
       act(() => {
@@ -366,6 +367,28 @@ describe("Artifact media lazy loading and video viewport gating", () => {
         root.unmount();
       });
       expect(records[1]?.disconnect).toHaveBeenCalled();
+    });
+
+    it("keeps RichArtifactCards VideoCard at preload=none until the user plays it", () => {
+      act(() => {
+        root.render(
+          <VideoCard
+            title="Release demo"
+            summary="Walkthrough clip"
+            filename="demo.mp4"
+            videoUrl="/api/attachments/vid-rich/content"
+            posterUrl="/api/attachments/vid-rich/poster.png"
+            duration="0:42"
+            author="Builder"
+            updatedAt="Just now"
+          />,
+        );
+      });
+
+      const video = container.querySelector("video");
+      expect(video).not.toBeNull();
+      expect(video?.getAttribute("src")).toBe("/api/attachments/vid-rich/content");
+      expect(video?.getAttribute("preload")).toBe("none");
     });
   });
 });

@@ -11,7 +11,9 @@ import {
   createDb,
   heartbeatRuns,
   issueApprovals,
+  issueComments,
   issueRecoveryActions,
+  issueRelations,
   issueThreadInteractions,
   issues,
   toolActionDeliveries,
@@ -31,7 +33,10 @@ import {
 } from "../services/attention-read-timing.js";
 import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { loadAttentionSourceLanes } from "../services/attention-source-lanes.js";
-import { loadConsolidatedReviewAttentionFacts } from "../services/issue-review-attention-queries.js";
+import {
+  loadConsolidatedReviewAttentionFacts,
+  loadSharedAttentionLivenessFacts,
+} from "../services/issue-review-attention-queries.js";
 import { issueService } from "../services/issues.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -1051,7 +1056,9 @@ describeEmbeddedPostgres("issue review attention", () => {
       await tx.unsafe("DEALLOCATE review_attention_bundle");
       return JSON.stringify(plan);
     });
-    expect(genericPlanJson).toContain("heartbeat_runs_company_live_ctx_issue_idx");
+    expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_null_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
 
     expect(consolidatedWithHints).toEqual(consolidatedWithoutHints);
@@ -1453,11 +1460,11 @@ describeEmbeddedPostgres("issue review attention", () => {
     const externalWaitLateralQueries = executedSql.filter((q) => q.includes('"status_decisions"'));
     expect(externalWaitLateralQueries).toHaveLength(0);
 
-    // Blocker BFS queries inline positive integer LIMIT literals instead of parameterized `limit $N`!
+    // Blocker graph collapses into 1 single WITH RECURSIVE query with literal integer LIMITs (never `limit $N`)!
     const blockerBfsQueries = executedSql.filter(
       (q) => q.includes('"issue_relations"') || q.includes('"issues"."parent_id" in'),
     );
-    expect(blockerBfsQueries.length).toBeGreaterThanOrEqual(2);
+    expect(blockerBfsQueries).toHaveLength(1);
     for (const q of blockerBfsQueries) {
       expect(q).not.toMatch(/\blimit\s+\$\d+/i);
       expect(q).toMatch(/\blimit\s+\d+\b/i);
@@ -1640,5 +1647,458 @@ describeEmbeddedPostgres("issue review attention", () => {
       [targetDirectWakeId, targetFallbackWakeId, targetToolActiveWakeId].sort(),
     );
     expect(scoped.runLinkedToolWakes.map((row) => row.id)).toEqual([targetRunLinkedToolWakeId]);
+  });
+
+  it("scopes active tool-action wakes before touching tool_action_requests, matches column-bound and native-bound active runs, and ignores malformed tool wake keys", async () => {
+    const { companyId, agentId } = await seed();
+    const columnBoundIssueId = randomUUID();
+    const nativeBoundIssueId = randomUUID();
+    const legacySnapshotIssueId = randomUUID();
+    const toolOnlyIssueId = randomUUID();
+
+    await db.insert(issues).values([
+      { id: columnBoundIssueId, companyId, title: "Column-bound run review", status: "in_review", assigneeAgentId: agentId },
+      { id: nativeBoundIssueId, companyId, title: "Native-bound run review", status: "in_review", assigneeAgentId: agentId },
+      { id: legacySnapshotIssueId, companyId, title: "Legacy snapshot run review", status: "in_review", assigneeAgentId: agentId },
+      { id: toolOnlyIssueId, companyId, title: "Historical tool requests review", status: "in_review", assigneeAgentId: agentId },
+    ]);
+
+    const invocationId = randomUUID();
+    const historicalToolRequestIds = Array.from({ length: 120 }, () => randomUUID());
+    const targetHistoricalToolRequestId = historicalToolRequestIds[historicalToolRequestIds.length - 1]!;
+    await db.insert(toolInvocations).values({
+      id: invocationId,
+      companyId,
+      toolName: "review.action",
+      issueId: toolOnlyIssueId,
+      agentId,
+      approvalState: "approved",
+      status: "pending",
+    });
+    await db.insert(toolActionRequests).values(
+      historicalToolRequestIds.map((id, idx) => ({
+        id,
+        companyId,
+        invocationId,
+        issueId: toolOnlyIssueId,
+        requestedByAgentId: agentId,
+        canonicalArgumentsHash: `hash-historical-tool-${idx}`,
+        canonicalArgumentsSummary: { type: "object" } as never,
+      })),
+    );
+
+    const columnBoundRunId = randomUUID();
+    const nativeBoundRunId = randomUUID();
+    const legacySnapshotRunId = randomUUID();
+    const scheduledRetryRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: columnBoundRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: columnBoundIssueId,
+        invocationSource: "on_demand",
+        status: "running",
+        contextSnapshot: null,
+      },
+      {
+        id: nativeBoundRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        issueId: null,
+        nativeIssueId: nativeBoundIssueId,
+        invocationSource: "on_demand",
+        status: "running",
+        contextSnapshot: null,
+      },
+      {
+        id: legacySnapshotRunId,
+        companyId,
+        agentId,
+        scopeKind: "company",
+        issueId: null,
+        invocationSource: "on_demand",
+        status: "queued",
+        contextSnapshot: { taskId: legacySnapshotIssueId },
+      },
+      {
+        id: scheduledRetryRunId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId: toolOnlyIssueId,
+        invocationSource: "on_demand",
+        status: "scheduled_retry",
+        contextSnapshot: { issueId: toolOnlyIssueId },
+      },
+    ]);
+
+    await db.$client.unsafe("VACUUM ANALYZE tool_action_requests, agent_wakeup_requests, heartbeat_runs");
+
+    type PlanNode = {
+      "Relation Name"?: string;
+      "Index Name"?: string;
+      "Actual Loops"?: number;
+      "Actual Rows"?: number;
+      "Rows Removed by Filter"?: number;
+      Plans?: PlanNode[];
+    };
+    const collectToolActionNodes = (node: PlanNode, out: PlanNode[] = []): PlanNode[] => {
+      if (node["Relation Name"] === "tool_action_requests") out.push(node);
+      for (const child of node.Plans ?? []) collectToolActionNodes(child, out);
+      return out;
+    };
+    const collectIndexNames = (node: PlanNode, out: string[] = []): string[] => {
+      if (node["Index Name"]) out.push(node["Index Name"]);
+      for (const child of node.Plans ?? []) collectIndexNames(child, out);
+      return out;
+    };
+    const formatExplainLiteral = (value: unknown) =>
+      Array.isArray(value)
+        ? `'{${value.map((item) => String(item).replaceAll('"', '\\"').replaceAll("'", "''")).join(",")}}'`
+        : `'${String(value).replaceAll("'", "''")}'`;
+    const explainCapturedQuery = async (capturedSql: string, capturedParams: unknown[]) => {
+      const rows = await db.$client.begin(async (tx) => {
+        await tx.unsafe("SET LOCAL enable_seqscan = off");
+        await tx.unsafe(`PREPARE review_wake_explain AS ${capturedSql}`);
+        const plan = await tx.unsafe(
+          `EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE review_wake_explain(${capturedParams.map(formatExplainLiteral).join(", ")})`,
+        );
+        await tx.unsafe("DEALLOCATE review_wake_explain");
+        return plan as unknown as Array<{ "QUERY PLAN": Array<{ Plan: PlanNode }> }>;
+      });
+      return rows[0]!["QUERY PLAN"][0]!.Plan;
+    };
+
+    const runWithCapture = async () => {
+      let capturedSql = "";
+      let capturedParams: unknown[] = [];
+      let queryCount = 0;
+      const origUnsafe = (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe;
+      (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = function (...args: unknown[]) {
+        queryCount += 1;
+        if (typeof args[0] === "string") {
+          capturedSql = args[0];
+          capturedParams = Array.isArray(args[1]) ? args[1] : [];
+        }
+        return Reflect.apply(origUnsafe, this, args);
+      };
+      try {
+        const result = await loadConsolidatedReviewAttentionFacts(
+          db,
+          companyId,
+          [columnBoundIssueId, nativeBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+          {
+            loadIssues: true,
+            loadAgents: false,
+            loadApprovals: false,
+            loadRecoveryActions: false,
+            // Check wake matching separately from undelivered deliveries so tool_action_requests
+            // nodes in EXPLAIN ANALYZE reflect only active/run-linked wake lookups.
+            undeliveredToolDeliveryIssueIds: [],
+          },
+        );
+        return { result, capturedSql, capturedParams, queryCount };
+      } finally {
+        (db.$client as unknown as { unsafe: (...args: unknown[]) => unknown }).unsafe = origUnsafe;
+      }
+    };
+
+    // 1. Zero active wakes: column-bound, native-bound, and legacy snapshot runs match (in both loaders),
+    //    scheduled_retry is excluded, and EXPLAIN ANALYZE proves 0 loops / 0 rows scanned on tool_action_requests
+    //    despite 120 historical rows.
+    const expectedActiveRuns = [
+      { id: columnBoundRunId, issueId: columnBoundIssueId },
+      { id: nativeBoundRunId, issueId: nativeBoundIssueId },
+      { id: legacySnapshotRunId, issueId: legacySnapshotIssueId },
+    ].sort((a, b) => a.id.localeCompare(b.id));
+
+    const zeroWakeRun = await runWithCapture();
+    expect(
+      zeroWakeRun.result.activeRuns
+        .map((row) => ({ id: row.id, issueId: row.issueId }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    ).toEqual(expectedActiveRuns);
+
+    const sharedFacts = await loadSharedAttentionLivenessFacts(db, companyId, { loadActiveChatEndpoints: false });
+    expect(
+      sharedFacts.activeRuns
+        .map((row) => ({ id: row.id, issueId: row.issueId }))
+        .sort((a, b) => a.id.localeCompare(b.id)),
+    ).toEqual(expectedActiveRuns);
+
+    expect(zeroWakeRun.result.activeWakes).toEqual([]);
+    expect(zeroWakeRun.result.runLinkedToolWakes).toEqual([]);
+    expect(zeroWakeRun.queryCount).toBe(1);
+    expect(zeroWakeRun.capturedSql).toContain("_active_tool_action_wakes");
+    expect(zeroWakeRun.capturedSql).not.toContain("_review_tool_action_keys");
+
+    const zeroWakePlan = await explainCapturedQuery(zeroWakeRun.capturedSql, zeroWakeRun.capturedParams);
+    const zeroWakeToolNodes = collectToolActionNodes(zeroWakePlan);
+    for (const node of zeroWakeToolNodes) {
+      expect(node["Actual Loops"] ?? 0).toBe(0);
+      expect(node["Actual Rows"] ?? 0).toBe(0);
+    }
+
+    // 2. Valid active tool-action wake: matches via bounded PK lookup (<= 1 row scanned across 20 historical requests).
+    const validToolWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: validToolWakeId,
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      idempotencyKey: `tool-action-response:${targetHistoricalToolRequestId}`,
+      payload: {},
+    });
+
+    const oneWakeRun = await runWithCapture();
+    expect(oneWakeRun.result.activeWakes.map((row) => row.id)).toEqual([validToolWakeId]);
+    const oneWakePlan = await explainCapturedQuery(oneWakeRun.capturedSql, oneWakeRun.capturedParams);
+    const oneWakeToolNodes = collectToolActionNodes(oneWakePlan);
+    const executedToolNodes = oneWakeToolNodes.filter((node) => (node["Actual Loops"] ?? 0) > 0);
+    expect(executedToolNodes).toHaveLength(1);
+    expect(collectIndexNames(executedToolNodes[0]!)).toContain("tool_action_requests_pkey");
+    expect(executedToolNodes[0]!["Actual Rows"]).toBe(1);
+    expect(executedToolNodes[0]!["Actual Loops"]).toBe(1);
+    expect(executedToolNodes[0]!["Rows Removed by Filter"] ?? 0).toBe(0);
+
+    // 3. Malformed tool-action-response idempotency key on an active wake must not fail UUID parsing.
+    const malformedWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: malformedWakeId,
+      companyId,
+      agentId,
+      source: "assignment",
+      status: "queued",
+      idempotencyKey: "tool-action-response:not-a-valid-uuid",
+      payload: {},
+    });
+
+    const malformedResult = await loadConsolidatedReviewAttentionFacts(
+      db,
+      companyId,
+      [columnBoundIssueId, legacySnapshotIssueId, toolOnlyIssueId],
+      {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+        undeliveredToolDeliveryIssueIds: [],
+      },
+    );
+    expect(malformedResult.activeWakes.map((row) => row.id)).toEqual([validToolWakeId]);
+  });
+
+  it("treats dismissed and post-comment native_completion_review interactions as non-covering in both standalone and preloaded paths", async () => {
+    const { companyId, agentId } = await seed();
+    const dismissedReviewId = await insertReview({ companyId, agentId, identifier: "RVA-DIS-1" });
+    const postCommentReviewId = await insertReview({ companyId, agentId, identifier: "RVA-POST-1" });
+    const activeReviewId = await insertReview({ companyId, agentId, identifier: "RVA-ACT-1" });
+    const governedPostCommentReviewId = await insertReview({ companyId, agentId, identifier: "RVA-GOV-1" });
+
+    const createdAt = new Date("2026-08-10T10:00:00.000Z");
+    const commentAt = new Date("2026-08-10T10:05:00.000Z");
+    const reviewPayload = {
+      version: 1 as const,
+      prompt: "Review completed work.",
+      target: { type: "custom" as const, key: "native_completion_review" },
+    };
+
+    await db.insert(issueThreadInteractions).values([
+      {
+        companyId,
+        issueId: dismissedReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        dismissedAt: commentAt,
+        dismissedByUserId: "board-user",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: activeReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: reviewPayload,
+      },
+      {
+        companyId,
+        issueId: governedPostCommentReviewId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        effectiveResolverPolicySource: "requested",
+        createdAt,
+        payload: {
+          ...reviewPayload,
+          toolAction: {
+            version: 1,
+            actionRequestId: randomUUID(),
+            invocationId: randomUUID(),
+            toolName: "send_email",
+            toolDisplayName: "Send email",
+            connectionId: null,
+            applicationId: null,
+            appDisplayName: "Gmail",
+            risk: "write",
+            previewMarkdown: "Send email",
+            argumentsSummaryJson: "{}",
+            argumentsHash: "hash",
+            expiresAt: null,
+          },
+        },
+      },
+    ]);
+
+    await db.insert(issueComments).values([
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        authorUserId: "board-user",
+        body: "Looks good, go ahead and merge",
+        createdAt: commentAt,
+      },
+      {
+        companyId,
+        issueId: governedPostCommentReviewId,
+        authorUserId: "board-user",
+        body: "Following up in thread",
+        createdAt: commentAt,
+      },
+    ]);
+
+    const reviewIds = [dismissedReviewId, postCommentReviewId, activeReviewId, governedPostCommentReviewId];
+    const standalone = await svc.listReviewAttention(
+      companyId,
+      reviewIds.map((id) => ({ id, companyId, status: "in_review" as const })),
+    );
+    expect(standalone.get(dismissedReviewId)?.state).toBe("stalled");
+    expect(standalone.get(postCommentReviewId)?.state).toBe("stalled");
+    expect(standalone.get(activeReviewId)?.state).toBe("covered");
+    expect(standalone.get(governedPostCommentReviewId)?.state).toBe("covered");
+
+    const lanes = await loadAttentionSourceLanes({
+      readDb: db,
+      companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+    const preloaded = await svc.listReviewAttention(companyId, lanes.pre.reviewRows, db, {
+      preloaded: {
+        reviewIssues: lanes.pre.reviewRows.map((row) => ({
+          ...row,
+          conversationAgentId: null,
+          conversationUserId: null,
+          conversationState: null,
+          externalConversationState: null,
+        })),
+        agents: lanes.pre.preloadedAgents,
+        activeRecoveryActions: lanes.pre.activeRecoveryActionFacts,
+        pendingOrRevisionApprovals: lanes.pre.pendingOrRevisionApprovalFacts,
+        pendingInteractions: lanes.pre.pendingInteractionFacts,
+      },
+    });
+    expect(preloaded).toEqual(standalone);
+
+    // Blocked tasks depending on a review whose only wait is a dismissed or
+    // post-comment completion review must agree across standalone
+    // `listBlockerAttention` and preloaded `loadAttentionSourceLanes`.
+    const [blockedByDismissed, blockedByPostComment] = await db.insert(issues).values([
+      {
+        companyId,
+        identifier: "RVA-BLK-1",
+        title: "Blocked by dismissed review",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      },
+      {
+        companyId,
+        identifier: "RVA-BLK-2",
+        title: "Blocked by post-comment review",
+        status: "blocked",
+        priority: "medium",
+        assigneeAgentId: agentId,
+      },
+    ]).returning({
+      id: issues.id,
+      companyId: issues.companyId,
+      parentId: issues.parentId,
+      identifier: issues.identifier,
+      title: issues.title,
+      status: issues.status,
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+    });
+    await db.insert(issueRelations).values([
+      {
+        companyId,
+        issueId: dismissedReviewId,
+        relatedIssueId: blockedByDismissed!.id,
+        type: "blocks",
+      },
+      {
+        companyId,
+        issueId: postCommentReviewId,
+        relatedIssueId: blockedByPostComment!.id,
+        type: "blocks",
+      },
+    ]);
+
+    const blockedLanes = await loadAttentionSourceLanes({
+      readDb: db,
+      companyId,
+      readCondition: sql`true`,
+      dismissals: new Map(),
+      timing: createAttentionReadTiming(),
+      summaryOnly: true,
+      countsOnly: false,
+      includeQueues: false,
+      includeApprovals: true,
+      includeAllSources: true,
+      includeJoins: false,
+      openDecisionLimit: 50,
+    });
+    const standaloneBlockers = await svc.listBlockerAttention(companyId, [
+      blockedByDismissed!,
+      blockedByPostComment!,
+    ]);
+    expect(standaloneBlockers.get(blockedByDismissed!.id)?.state).toBe("stalled");
+    expect(standaloneBlockers.get(blockedByDismissed!.id)?.blockingTreeLive).toBe(false);
+    expect(standaloneBlockers.get(blockedByPostComment!.id)?.state).toBe("stalled");
+    expect(standaloneBlockers.get(blockedByPostComment!.id)?.blockingTreeLive).toBe(false);
+    expect(blockedLanes.blockerAttentionOf(blockedLanes.blockedIssues.find((row) => row.id === blockedByDismissed!.id)!)).toEqual(
+      standaloneBlockers.get(blockedByDismissed!.id),
+    );
+    expect(blockedLanes.blockerAttentionOf(blockedLanes.blockedIssues.find((row) => row.id === blockedByPostComment!.id)!)).toEqual(
+      standaloneBlockers.get(blockedByPostComment!.id),
+    );
   });
 });

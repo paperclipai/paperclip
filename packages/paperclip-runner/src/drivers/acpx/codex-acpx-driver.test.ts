@@ -486,6 +486,80 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "banners classified" });
   });
 
+  it("breaks a Claude compaction thrashing loop mid-turn with context_window_exhausted", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-loop", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Continue Figma updates" } });
+    fixture.finishTurn({ status: "cancelled", stopReason: "cancelled" });
+    const events = await collectUntil(session.events(), "turn.failed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).toHaveBeenCalledWith("context_window_exhausted");
+    const failed = events.find(e => e.eventType === "turn.failed");
+    expect(failed?.payload).toMatchObject({
+      status: "failed",
+      error: {
+        code: "context_window_exhausted",
+      },
+    });
+    await session.close({ reason: "compaction loop broken" });
+  });
+
+  it("allows repeated Claude compactions when real tool progress occurs between them", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5-5" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "tool_call", tag: "tool_call", toolCallId: "tc-figma-1", title: "Figma", kind: "execute", status: "completed", text: "Figma (completed)" } as AcpRuntimeEvent,
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "Finished updating the page." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-progress", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Update Figma" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    await session.close({ reason: "compaction with progress completed" });
+  });
+
+  it("does not abort an in-flight Claude compaction on 30-second Compacting... keepalive banners", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-keepalive", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Render Phase 1 frames" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    const notices = events
+      .filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "context_compaction")
+      .map(e => e.payload);
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(notices.map(n => n.noticeId)).size).toBe(1);
+    expect(notices.at(-1)).toMatchObject({
+      category: "context_compaction",
+      details: [{ name: "Phase", value: "completed" }],
+    });
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("All ten frames render.");
+    await session.close({ reason: "in-flight compaction keepalive completed" });
+  });
+
   it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {
     const fixture = driverFixture({ agent: "claude", model: "claude-sonnet-5" }, {
       runtimeEvents: [

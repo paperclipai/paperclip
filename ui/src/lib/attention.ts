@@ -382,6 +382,25 @@ export function buildDeskShelves(items: AttentionItem[], now: number): DeskShelf
   return shelves;
 }
 
+export function buildPriorityShelves(items: AttentionItem[], now: number): DeskShelf[] {
+  const decideNow = items
+    .filter((item) => attentionIsDecideNow(item, now))
+    .sort((a, b) => {
+      const [, aDeadline] = attentionDecideOrder(a, now);
+      const [, bDeadline] = attentionDecideOrder(b, now);
+      if (aDeadline !== bDeadline) return aDeadline - bDeadline;
+      return a.rank - b.rank;
+    });
+  const rest = items
+    .filter((item) => !attentionIsDecideNow(item, now))
+    .sort((a, b) => a.rank - b.rank);
+
+  const shelves: DeskShelf[] = [];
+  if (decideNow.length > 0) shelves.push({ key: "desk:decide-now", label: "Decide now", items: decideNow });
+  if (rest.length > 0) shelves.push({ key: "desk:prioritized", label: "Prioritized", items: rest });
+  return shelves;
+}
+
 function attentionArrivalTimestamp(item: AttentionItem): number {
   const ts = new Date(item.createdAt).getTime();
   return Number.isFinite(ts) ? ts : 0;
@@ -523,7 +542,7 @@ export function resolveAttentionDateRange(
 // ---------------------------------------------------------------------------
 
 export type AttentionGroupBy = "none" | "date" | "type" | "project" | "severity";
-export type AttentionSortOrder = "newest" | "oldest";
+export type AttentionSortOrder = "priority" | "newest" | "oldest";
 
 /** Ordered list used to render the group-by picker (label + value). */
 export const ATTENTION_GROUP_BY_OPTIONS: ReadonlyArray<[AttentionGroupBy, string]> = [
@@ -538,6 +557,14 @@ export const ATTENTION_SORT_OPTIONS: ReadonlyArray<[AttentionSortOrder, string]>
   ["newest", "Newest first"],
   ["oldest", "Oldest first"],
 ];
+
+export function getAttentionSortOptions(
+  prioritizationActive: boolean,
+): ReadonlyArray<[AttentionSortOrder, string]> {
+  return prioritizationActive
+    ? [["priority", "Priority"], ...ATTENTION_SORT_OPTIONS]
+    : ATTENTION_SORT_OPTIONS;
+}
 
 /**
  * Filter selections. Empty arrays mean "no filter" (show everything). The
@@ -602,13 +629,18 @@ export function saveAttentionGroupBy(groupBy: AttentionGroupBy) {
   }
 }
 
-export function loadAttentionSortOrder(): AttentionSortOrder {
+export function loadStoredAttentionSortOrder(): AttentionSortOrder | null {
   try {
     const raw = localStorage.getItem(ATTENTION_SORT_KEY);
-    return raw === "oldest" ? "oldest" : "newest";
+    if (raw === "priority" || raw === "newest" || raw === "oldest") return raw;
+    return null;
   } catch {
-    return "newest";
+    return null;
   }
+}
+
+export function loadAttentionSortOrder(): AttentionSortOrder {
+  return loadStoredAttentionSortOrder() ?? "newest";
 }
 
 export function saveAttentionSortOrder(order: AttentionSortOrder) {
@@ -715,6 +747,9 @@ function attentionActivityTimestamp(item: AttentionItem): number {
  * server's escalation order.
  */
 export function sortAttentionItems(items: AttentionItem[], order: AttentionSortOrder): AttentionItem[] {
+  if (order === "priority") {
+    return [...items].sort((a, b) => a.rank - b.rank);
+  }
   const sign = order === "oldest" ? -1 : 1;
   return [...items].sort((a, b) => {
     const diff = attentionActivityTimestamp(b) - attentionActivityTimestamp(a);

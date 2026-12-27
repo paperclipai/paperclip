@@ -467,7 +467,7 @@ export function IssuePropertiesArtifactsTab({
   }, [workProducts]);
   const { data: runs } = useQuery({
     queryKey: [...queryKeys.issues.runs(issue.id), "by-ids", artifactRunIds],
-    queryFn: () => activityApi.runsByIdsForIssue(issue.id, artifactRunIds),
+    queryFn: ({ signal }) => activityApi.runsByIdsForIssue(issue.id, artifactRunIds, { signal }),
     enabled: artifactRunIds.length > 0,
   });
   const { data: agents } = useQuery({

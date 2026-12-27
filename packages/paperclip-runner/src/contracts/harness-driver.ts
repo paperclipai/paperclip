@@ -497,6 +497,8 @@ export interface PersistedHarnessSession {
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
+  /** Owning root turn id per known descendant thread, preserved across recovery. */
+  descendantOwnerTurns?: Record<string, string>;
   lastSourceSequence?: number;
   /** Tagged provider identity used to reject cross-profile recovery. */
   providerIdentity?: PersistedHarnessProviderIdentity;
@@ -674,6 +676,7 @@ export interface CancelledTurnSettlement {
 }
 
 export interface HarnessSession {
+  readonly replaysSettledResult?: true;
   supportsTurnReasoning?(): boolean;
   downloadAttachment?: DownloadRunnerAttachment;
   turnControlCapabilities?(): NativeTurnControlCapabilities | null;

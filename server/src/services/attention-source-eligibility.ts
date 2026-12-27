@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { heartbeatRuns, issueRecoveryActions, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 
 export const HUMAN_RECOVERY_OWNER_TYPES = ["user", "board"] as const;
 const OPEN_RECOVERY_ATTENTION_STATUSES = ["active", "escalated"] as const;
@@ -85,7 +86,7 @@ export async function loadNewestSettledConfirmationAt(db: Db, companyId: string,
     createdAt: sql<string>`max(${issueThreadInteractions.createdAt})::text`,
   }).from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, companyId),
-    inArray(issueThreadInteractions.issueId, ids),
+    inUuidArray(issueThreadInteractions.issueId, ids),
     eq(issueThreadInteractions.kind, "request_confirmation"),
     inArray(issueThreadInteractions.status, [...SETTLED_CONFIRMATION_STATUSES]),
     sql`jsonb_typeof(${issueThreadInteractions.payload}->'qualityReview') is distinct from 'object'`,
@@ -170,20 +171,25 @@ async function listKeyedFailedRunsWithNewerRun(
   keyed: Array<FailedRunProbe & { issueId: string }>,
 ) {
   if (keyed.length === 0) return [];
-  const oldestByPair = new Map<string, Map<string, Date>>();
+  const boundsByPair = new Map<string, Map<string, { oldest: Date; newest: Date }>>();
   for (const run of keyed) {
-    let byIssue = oldestByPair.get(run.agentId);
+    let byIssue = boundsByPair.get(run.agentId);
     if (!byIssue) {
-      byIssue = new Map<string, Date>();
-      oldestByPair.set(run.agentId, byIssue);
+      byIssue = new Map<string, { oldest: Date; newest: Date }>();
+      boundsByPair.set(run.agentId, byIssue);
     }
     const existing = byIssue.get(run.issueId);
-    if (!existing || run.createdAt < existing) byIssue.set(run.issueId, run.createdAt);
+    if (!existing) {
+      byIssue.set(run.issueId, { oldest: run.createdAt, newest: run.createdAt });
+    } else {
+      if (run.createdAt < existing.oldest) existing.oldest = run.createdAt;
+      if (run.createdAt > existing.newest) existing.newest = run.createdAt;
+    }
   }
-  const pairEntries: Array<{ agentId: string; issueId: string; oldestCreatedAt: Date }> = [];
-  for (const [agentId, byIssue] of oldestByPair) {
-    for (const [issueId, oldestCreatedAt] of byIssue) {
-      pairEntries.push({ agentId, issueId, oldestCreatedAt });
+  const pairEntries: Array<{ agentId: string; issueId: string; oldestCreatedAt: Date; newestCreatedAt: Date }> = [];
+  for (const [agentId, byIssue] of boundsByPair) {
+    for (const [issueId, bounds] of byIssue) {
+      pairEntries.push({ agentId, issueId, oldestCreatedAt: bounds.oldest, newestCreatedAt: bounds.newest });
     }
   }
   const latestByPair = new Map<string, Map<string, number>>();
@@ -191,28 +197,45 @@ async function listKeyedFailedRunsWithNewerRun(
     const batch = pairEntries.slice(start, start + FAILED_RUN_PROBE_BATCH_SIZE);
     const agentIds = batch.map((entry) => entry.agentId);
     const issueIds = batch.map((entry) => entry.issueId);
-    // Add 1 ms so JS millisecond-truncated timestamps never match sub-millisecond
-    // ties (preserving `created_at >= failed.createdAt + 1ms` semantics).
     const newerFromDates = batch.map((entry) => new Date(entry.oldestCreatedAt.getTime() + 1).toISOString());
-    // Probe one newest run per unique (agent_id, issue_id) via LATERAL LIMIT 1 aligned
-    // with `heartbeat_runs_company_context_issue_created_idx` so repeated failures for
-    // the same agent/issue execute one indexed lookup without detoasting `context_snapshot`.
+    const newestFromDates = batch.map((entry) => new Date(entry.newestCreatedAt.getTime() + 1).toISOString());
     const rows = await db.execute(sql`
       select probe.agent_id as "agentId", probe.issue_id as "issueId", latest.created_at as "createdAt"
       from unnest(
         ${sql.param(agentIds)}::uuid[],
         ${sql.param(issueIds)}::text[],
-        ${sql.param(newerFromDates)}::text[]
-      ) as probe(agent_id, issue_id, newer_from)
+        ${sql.param(newerFromDates)}::text[],
+        ${sql.param(newestFromDates)}::text[]
+      ) as probe(agent_id, issue_id, newer_from, newest_from)
       cross join lateral (
-        select ${heartbeatRuns.createdAt} as created_at
-        from ${heartbeatRuns}
-        where ${heartbeatRuns.companyId} = ${companyId}
-          and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = probe.issue_id
-          and ${heartbeatRuns.agentId} = probe.agent_id
-          and ${heartbeatRuns.createdAt} >= probe.newer_from::timestamptz
-        order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
-        limit 1
+        select coalesce(legacy_latest.created_at, native_latest.created_at) as created_at
+        from (
+          select ${textAsUuid(sql`probe.issue_id`)} as issue_uuid
+        ) parsed
+        left join lateral (
+          select ${heartbeatRuns.createdAt} as created_at
+          from ${heartbeatRuns}
+          where parsed.issue_uuid is not null
+            and ${heartbeatRuns.companyId} = ${companyId}
+            and ${heartbeatRuns.nativeIssueId} = parsed.issue_uuid
+            and ${heartbeatRuns.nativeIssueId} is not null
+            and ${heartbeatRuns.agentId} = probe.agent_id
+            and ${heartbeatRuns.createdAt} >= probe.newer_from::timestamptz
+          order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
+          limit 1
+        ) native_latest on true
+        left join lateral (
+          select ${heartbeatRuns.createdAt} as created_at
+          from ${heartbeatRuns}
+          where (native_latest.created_at is null or native_latest.created_at < probe.newest_from::timestamptz)
+            and ${heartbeatRuns.companyId} = ${companyId}
+            and coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = probe.issue_id
+            and ${heartbeatRuns.agentId} = probe.agent_id
+            and ${heartbeatRuns.createdAt} >= greatest(probe.newer_from::timestamptz, coalesce(native_latest.created_at, '-infinity'::timestamptz))
+          order by ${heartbeatRuns.createdAt} desc nulls first, ${heartbeatRuns.id} desc nulls first
+          limit 1
+        ) legacy_latest on true
+        where native_latest.created_at is not null or legacy_latest.created_at is not null
       ) latest
     `) as unknown as Array<{ agentId: string; issueId: string; createdAt: Date | string }>;
     for (const row of rows) {

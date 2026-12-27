@@ -194,6 +194,21 @@ rl.on('line', line => {
       write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
       return;
     }
+    if (scenario === 'verification-required') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Verification Required\\n' } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'license-required') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ You do not have a valid license of this product. Please check your subscription. (#3501)' } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    if (scenario === 'license-prose') {
+      write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I investigated the license check (#3501) and updated the docs.' } } } });
+      write({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+      return;
+    }
     if (scenario === 'plan-permission' || scenario === 'interactive-permission' || scenario === 'permission-exit') {
       const permPromise = new Promise(resolve => { pendingPerm = { id: 901, resolve }; });
       write({
@@ -400,6 +415,56 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     expect(retryAtMs).toBeGreaterThanOrEqual(beforeMs + (19 * 60 + 41) * 1000 - 5_000);
     expect(retryAtMs).toBeLessThanOrEqual(Date.now() + (19 * 60 + 41) * 1000 + 5_000);
     await lateQuotaRt.close({ reason: "test" });
+
+    const verificationFx = await makeFixture("verification-required");
+    const verificationRt = await openAntigravityAcpRuntime(verificationFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    const onVerificationFailure = vi.fn();
+    const verificationTurn = verificationRt.startTurn({ requestId: "req-verify", text: "hi", onTerminalSessionFailure: onVerificationFailure });
+    for await (const _ of verificationTurn.events) { /* drain */ }
+    const verificationRes = await verificationTurn.result;
+    expect(verificationRes).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_AUTH_REQUIRED", retryable: false } });
+    expect(onVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      category: "access",
+      provider: expect.objectContaining({ kind: "authentication", status: "VALIDATION_REQUIRED" }),
+    }));
+    const verificationTerminal = acpxTerminalResult(verificationRes, "antigravity", {}, onVerificationFailure.mock.calls[0]?.[0]);
+    expect((verificationTerminal.error as Record<string, unknown> | undefined)?.providerFailure).toMatchObject({
+      provider: "antigravity",
+      phase: "turn",
+      category: "authentication",
+      providerCode: "VALIDATION_REQUIRED",
+      retryability: "requires_action",
+    });
+    await verificationRt.close({ reason: "test" });
+
+    const licenseFx = await makeFixture("license-required");
+    const licenseRt = await openAntigravityAcpRuntime(licenseFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    const onLicenseFailure = vi.fn();
+    const licenseTurn = licenseRt.startTurn({ requestId: "req-license", text: "hi", onTerminalSessionFailure: onLicenseFailure });
+    for await (const _ of licenseTurn.events) { /* drain */ }
+    const licenseRes = await licenseTurn.result;
+    expect(licenseRes).toMatchObject({ status: "failed", error: { code: "ANTIGRAVITY_AUTH_REQUIRED", retryable: false } });
+    expect(onLicenseFailure).toHaveBeenCalledWith(expect.objectContaining({
+      category: "access",
+      provider: expect.objectContaining({ kind: "authentication" }),
+    }));
+    const licenseTerminal = acpxTerminalResult(licenseRes, "antigravity", {}, onLicenseFailure.mock.calls[0]?.[0]);
+    expect((licenseTerminal.error as Record<string, unknown> | undefined)?.providerFailure).toMatchObject({
+      provider: "antigravity",
+      phase: "turn",
+      category: "authentication",
+      retryability: "requires_action",
+    });
+    await licenseRt.close({ reason: "test" });
+
+    const licenseProseFx = await makeFixture("license-prose");
+    const licenseProseRt = await openAntigravityAcpRuntime(licenseProseFx.openOptions(), { awaitProviderOwnership: async () => undefined });
+    const onLicenseProseFailure = vi.fn();
+    const licenseProseTurn = licenseProseRt.startTurn({ requestId: "req-license-prose", text: "hi", onTerminalSessionFailure: onLicenseProseFailure });
+    for await (const _ of licenseProseTurn.events) { /* drain */ }
+    expect(await licenseProseTurn.result).toEqual({ status: "completed", stopReason: "end_turn" });
+    expect(onLicenseProseFailure).not.toHaveBeenCalled();
+    await licenseProseRt.close({ reason: "test" });
 
     const cancelFx = await makeFixture("cancel");
     const cancelRt = await openAntigravityAcpRuntime(cancelFx.openOptions(), { awaitProviderOwnership: async () => undefined });
@@ -630,6 +695,8 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
         expect.arrayContaining([
           "acpx.verify_installation",
           "acpx.sandbox",
+          "acpx.credential",
+          "acpx.configuration",
           "acpx.command_and_bridge",
           "acpx.spawn",
           "acpx.initialize",

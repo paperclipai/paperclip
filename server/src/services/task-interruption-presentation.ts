@@ -9,7 +9,7 @@ import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, chatActions, companies, environmentLeases, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
-import { captureTaskInterruptionFailure } from "../sentry.js";
+import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
@@ -26,6 +26,8 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+import { isVerifiedPreDispatchTaskWaitRun } from "./heartbeat/run-failure-cause.js";
 import {
   NATIVE_RUN_PAYLOAD_TOO_LARGE,
   describeNativeRunConfigurationLimit,
@@ -81,7 +83,7 @@ const QUEUED_INPUT_DISPATCH_GRACE_MS = 2 * 60_000;
 const AUTOMATIC_DISPOSITION_GRACE_MS = 2 * 60_000;
 const WAITING_CONTINUATION_MOVE_FORWARD_MS = 15 * 60_000;
 const NO_WORK_CONTINUATION_HANDOFF_GRACE_MS = 30_000;
-const NO_WORK_CONTINUATION_CAUSES = new Set(["native_predecessor_retirement_unproven", "native_failed_before_provider_turn"]);
+const NO_WORK_CONTINUATION_CAUSES = new Set([NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, "native_failed_before_provider_turn"]);
 
 function awaitsExactRemoteResume(issue: Pick<typeof issues.$inferSelect, "status" | "executionRunId">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processGroupId">,
@@ -121,6 +123,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   rejectedModel?: string | null;
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
+  undone?: boolean;
 };
 type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | null; executionWaitReason?: string | null;
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
@@ -157,6 +160,9 @@ type ProjectionState = {
    * remote environment, or a scheduled close in this process. Without one,
    * nothing settles the gate by itself, so Retry is the way forward. */
   cleanupSettling?: boolean;
+  /** A queued run is held because the previous run's in-process session
+   * cleanup requires operator attention (`nativeSessionCleanupBlock === "operator_required"`). */
+  predecessorCleanupRequired?: boolean;
   /** The fresh-continuation fallback is continuing this run's task (recorded,
    * not yet started) or will check it again at `nextCheckAt`. */
   freshContinuation?: { state: "continuing"; pendingSince?: number } | { state: "scheduled"; nextCheckAt: number };
@@ -263,12 +269,17 @@ const admissionWaitMessages: Record<string, string> = {
   [UNPRICED_USAGE_WAIT]: "Waiting because recorded usage has no price. Check Costs, or allow unpriced usage in the budget policy.",
 };
 
+const SAVED_COMMITS_NOT_RESTORED_MESSAGE = "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.";
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
+  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+    return undefined;
+  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -312,6 +323,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     state: "resolved", nextRetryAt: null, canRetry: false, userAction: null,
     sourceRunIds: [run.id], observedRunId: run.id, observedRunStatus: run.status };
   if (["done", "cancelled"].includes(issue.status)) return base;
+  if (run.undone && !wait) return base;
   // Retry took effect: the saved result is being applied again.
   if (run.status === "succeeded" && run.nativeFinalizationRetryPending)
     return { ...base, state: "working", recoveryStep: "finishing_recovery" };
@@ -323,6 +335,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
+  if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
@@ -349,9 +362,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "failed", canRetry: !blocked,
       retryWait: { reason: CLAUDE_CODE_VERSION_FAILURE, message: blocked ?? describeClaudeCodeVersionFailure(run) } };
   }
-  // The task's existing dependency UI owns this wait. Keep actual recovery and
-  // Retry preparation failures authoritative; this does not change admission.
-  if (!action && !retryWait?.preparationStatus && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  // The task's existing dependency or response-wait UI owns this wait. Keep
+  // actual recovery and saved Retry holds/preparation failures authoritative;
+  // this does not change admission.
+  if (!action && !retryWait?.preparationStatus
+    && (isQueuedDependencyWait(run) || isSuppressedDispositionRepairRun(run))) return base;
+  if (!action && !retryWait && isVerifiedPreDispatchTaskWaitRun(run)) return base;
   if (!wait && !action && isAcknowledgedLegacyUserStop(run)) return base;
   // Intentional Stop is not an unsuccessful attempt. This is presentation only;
   // physical containment and pending cleanup keep their execution-side gates.
@@ -367,6 +383,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       && Number.isFinite(interruptAt) && now - interruptAt < QUEUED_INTERRUPT_HANDOFF_GRACE_MS
       && !(retryWait?.sourceRunId === run.id && retryWait.preparationStatus) && system?.state !== "exhausted")
     return { ...base, intentId: interruptWait.id, state: "working" };
+  if (run.status === "queued" && input.predecessorCleanupRequired) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: "The previous run's cleanup did not finish automatically. Inspect or reconcile the previous run before this turn can start.",
+      },
+    };
+  }
   const waiting = input.waitingContinuation;
   if (run.status === "queued" && waiting && !waiting.personRequested && run.agentId === issue.assigneeAgentId
       && now - waiting.queuedAt >= WAITING_CONTINUATION_MOVE_FORWARD_MS)
@@ -385,7 +412,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
-  if (run.status === "failed" && NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause))
+  if (run.status === "failed"
+      && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
+        || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
       && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt
       && now - run.finishedAt.getTime() < NO_WORK_CONTINUATION_HANDOFF_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
@@ -770,7 +799,7 @@ async function emitTaskInterruptionFailures(params: {
         .where(and(eq(agents.companyId, companyId), inArray(agents.id, missingAgentIds)))).map(row => [row.id, row.adapterType]))
     : null;
   for (const { issueId, run, runStatus, intentId } of sentryFailures) {
-    captureTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
+    reportTaskInterruptionFailure({ companyId, taskId: issueId, agentId: run.agentId!,
       runId: run.id, runStatus, intentId, runErrorCode: run.errorCode ?? null,
       agentAdapter: agentMap.get(run.agentId!)?.adapterType ?? extraAdapters?.get(run.agentId!) ?? "unknown" });
   }
@@ -1070,6 +1099,8 @@ export async function taskInterruptionPresentations(
       waitingOnBlockers: waitingOnBlockers.has(issue.id),
       waitingOnOpenSubtasks: waitingOnOpenSubtasks.has(issue.id),
       cleanupSettling: cleanupSettling.has(issue.id),
+      predecessorCleanupRequired: facts.run?.status === "queued"
+        && nativeSessionCleanupBlock({ companyId, issueId: facts.run.nativeIssueId ?? issue.id }) === "operator_required",
       aiAuthenticationRepaired: facts.run ? repairedAiAuth.repairedRunKeys.has(`${issue.id}:${facts.run.id}`) : false,
       restoreHoldCandidate: restoreHoldCandidateIssueIds.has(issue.id),
       hasUnreconciledExecutionHold: facts.run ? unreconciledHoldRunKeys.has(`${issue.id}:${facts.run.id}`) : false,

@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useState } from "react";
 import { Clock, RotateCcw, AlertCircle, Loader2, CheckCircle2 } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -99,12 +100,12 @@ export function IssueScheduledRetryCard({
   return (
     <div
       data-testid="issue-scheduled-retry-card"
-      className="mb-3 rounded-lg border border-blue-500/30 bg-blue-500/5 px-3 py-3"
+      className={`mb-3 rounded-lg border ${uiStyle("border-blue-500/30 bg-blue-500/5", "border-info/30 bg-info-surface")} px-3 py-3`}
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Badge variant="outline" className="border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300">
+            <Badge variant="outline" className={uiStyle("border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300", "border-info/30 bg-info-surface text-info")}>
               <Clock className="h-3 w-3" aria-hidden="true" />
               {badgeLabel}
             </Badge>

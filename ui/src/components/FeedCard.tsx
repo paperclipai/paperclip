@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Link } from "@/lib/router";
 import { timeAgo } from "../lib/timeAgo";
@@ -180,7 +181,7 @@ function getIconSpec(
   // Heartbeat — animated when active, static otherwise
   if (action.startsWith("heartbeat.")) {
     if (isActive && action === "heartbeat.invoked") {
-      return { kind: "lucide", Icon: Loader2, color: "text-blue-600 dark:text-blue-400", spin: true };
+      return { kind: "lucide", Icon: Loader2, color: uiStyle("text-blue-600 dark:text-blue-400", "text-info"), spin: true };
     }
     return { kind: "lucide", Icon: Loader2, color: "text-muted-foreground" };
   }
@@ -189,13 +190,13 @@ function getIconSpec(
   // Rendered unfilled so the stroke glyph (check / alert / slash) stays visible.
   switch (action) {
     case "approval.created":
-      return { kind: "lucide", Icon: CircleAlert, color: "text-amber-600 dark:text-amber-400" };
+      return { kind: "lucide", Icon: CircleAlert, color: uiStyle("text-amber-600 dark:text-amber-400", "text-warning") };
     case "approval.approved":
-      return { kind: "lucide", Icon: CircleCheck, color: "text-green-600 dark:text-green-400" };
+      return { kind: "lucide", Icon: CircleCheck, color: uiStyle("text-green-600 dark:text-green-400", "text-success") };
     case "approval.rejected":
-      return { kind: "lucide", Icon: CircleSlash, color: "text-red-600 dark:text-red-400" };
+      return { kind: "lucide", Icon: CircleSlash, color: uiStyle("text-red-600 dark:text-red-400", "text-destructive") };
     case "approval.revision_requested":
-      return { kind: "lucide", Icon: PencilLine, color: "text-amber-600 dark:text-amber-400", filled: true };
+      return { kind: "lucide", Icon: PencilLine, color: uiStyle("text-amber-600 dark:text-amber-400", "text-warning"), filled: true };
   }
 
   // Agent
@@ -213,7 +214,7 @@ function getIconSpec(
 
   // Document on issue
   if (action === "issue.document_created" || action === "issue.document_updated") {
-    return { kind: "lucide", Icon: FileText, color: "text-blue-600 dark:text-blue-400" };
+    return { kind: "lucide", Icon: FileText, color: uiStyle("text-blue-600 dark:text-blue-400", "text-info") };
   }
 
   // Work product / artifact on issue

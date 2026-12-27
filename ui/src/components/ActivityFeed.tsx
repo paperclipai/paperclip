@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useVisibilityRefetchInterval } from "@/lib/polling";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import type { ActivityEvent, Agent } from "@paperclipai/shared";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "../lib/companyUserDirectoryQuery";
 import { buildCompanyUserLabelMap } from "../lib/company-members";
 import { activityApi } from "../api/activity";
 import { agentsApi } from "../api/agents";
@@ -366,11 +366,11 @@ export function ActivityFeed({ className }: ActivityFeedProps) {
   });
   usePublishSharedQueryData(sharedActivity, activity, activityUpdatedAt);
 
-  const { data: directory } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(selectedCompanyId ?? ""),
-    queryFn: () => accessApi.listUserDirectory(selectedCompanyId!),
-    enabled: !!selectedCompanyId && !!activity?.some((event) => event.actorType === "user"),
-  });
+  const { data: directory } = useQuery(
+    companyUserDirectoryQueryOptions(selectedCompanyId, {
+      enabled: !!activity?.some((event) => event.actorType === "user"),
+    }),
+  );
   const userLabels = useMemo(() => buildCompanyUserLabelMap(directory?.users), [directory]);
 
   // Fetch agents for name resolution + empty state

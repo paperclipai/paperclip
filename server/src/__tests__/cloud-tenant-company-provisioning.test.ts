@@ -1,11 +1,14 @@
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHash } from "node:crypto";
 import { afterAll, afterEach, beforeEach, beforeAll, describe, expect, it } from "vitest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   activityLog,
   authUsers,
   companies,
+  companySkillRepositorySnapshots,
+  companySkills,
+  folders,
   companyMemberships,
   createDb,
   instanceUserRoles,
@@ -16,7 +19,17 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../middleware/auth.js";
+import { cloudActorHeaderSourceFromHeaders, humanizeCloudStackSlug, resolveCloudTenantActor } from "../middleware/auth.js";
+import {
+  clearCloudStandbyCompanyMayBeUnclaimed,
+  cloudStandbyCompanyMayBeUnclaimed,
+  cloudStandbyCompanySeed,
+  hasOnlyCloudStandbyCompany,
+  recoverCloudStandbyCompanyEligibility,
+  seedCloudStandbyCompany,
+} from "../services/cloud-standby-company.js";
+import { deriveIssuePrefixBase } from "../services/issue-prefix.js";
+import { reconcileBuiltInAgentsOnStartup } from "../services/built-in-agents.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_CLOUD_PROVISIONING_TEST_DATABASE_URL");
 const embeddedPostgresSupport = external ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -74,6 +87,8 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
     await db.delete(issues);
+    await db.delete(companySkills);
+    await db.delete(folders);
     await db.delete(companies);
     await db.delete(instanceUserRoles);
     await db.delete(authUsers);
@@ -105,6 +120,156 @@ describeEmbeddedPostgres("cloud tenant company provisioning", () => {
       issues: issueRows.map((row) => row.identifier).sort(),
     };
   }
+
+  describe("warm standby", () => {
+    async function readSkillIds(companyId: string) {
+      return db
+        .select({ id: companySkills.id })
+        .from(companySkills)
+        .where(eq(companySkills.companyId, companyId))
+        .then((rows) => rows.map((row) => row.id).sort());
+    }
+
+    it("creates its company with skills before the claim, and the claim only names it", async () => {
+      const stackId = "stack-standby-1";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+      const seededSkills = await readSkillIds(seed.id);
+      expect(seededSkills.length).toBeGreaterThan(0);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+
+      const claimedAt = Date.now();
+      const actor = await resolveCloudTenantActor(
+        db,
+        tenantHeaders({ stackId, userId: "user-standby-1", companyName: "Acme Robotics" }),
+      );
+
+      expect(actor!.companyIds).toEqual([seed.id]);
+      await expect(readCompany(seed.id)).resolves.toEqual({
+        name: "Acme Robotics",
+        issuePrefix: "ACM",
+        description: null,
+      });
+      const [company] = await db.select({ createdAt: companies.createdAt }).from(companies).where(eq(companies.id, seed.id));
+      expect(company!.createdAt.getTime()).toBeGreaterThanOrEqual(claimedAt - 1_000);
+      // The claim reuses the published skills rather than publishing again.
+      await expect(readSkillIds(seed.id)).resolves.toEqual(seededSkills);
+      // The claim writes no repair activity for a company the user never saw.
+      await expect(db.select().from(activityLog).where(eq(activityLog.companyId, seed.id))).resolves.toEqual([]);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      // Later tenant syncs in this process skip the adoption write.
+      expect(cloudStandbyCompanyMayBeUnclaimed()).toBe(false);
+    });
+
+    it("names the company after a restart between the claim and the owner's first request", async () => {
+      const stackId = "stack-standby-restart";
+      const seed = cloudStandbyCompanySeed(stackId);
+      const env = { PAPERCLIP_CLOUD_STACK_ID: stackId, PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: SERVER_TOKEN };
+      await seedCloudStandbyCompany(db, stackId);
+      // A new process restores the saved identity and never enters standby.
+      clearCloudStandbyCompanyMayBeUnclaimed();
+      await expect(recoverCloudStandbyCompanyEligibility(db, env)).resolves.toBe(true);
+
+      // No company-name header: the humanized stack name, not the UUID.
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-restart" }));
+      const name = humanizeCloudStackSlug(stackId);
+      await expect(readCompany(seed.id)).resolves.toEqual({
+        name,
+        issuePrefix: deriveIssuePrefixBase(name),
+        description: null,
+      });
+    });
+
+    it("recovers no eligibility for a claimed company or an ordinary instance", async () => {
+      const stackId = "stack-standby-recover";
+      const env = { PAPERCLIP_CLOUD_STACK_ID: stackId, PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: SERVER_TOKEN };
+      await seedCloudStandbyCompany(db, stackId);
+      clearCloudStandbyCompanyMayBeUnclaimed();
+      await expect(recoverCloudStandbyCompanyEligibility(db, { PAPERCLIP_CLOUD_STACK_ID: stackId })).resolves.toBe(false);
+
+      await db.update(companies).set({ name: "Already Named" }).where(eq(companies.id, cloudStandbyCompanySeed(stackId).id));
+      await expect(recoverCloudStandbyCompanyEligibility(db, env)).resolves.toBe(false);
+      expect(cloudStandbyCompanyMayBeUnclaimed()).toBe(false);
+    });
+
+    async function markBundledSkillStale(companyId: string) {
+      const [skill] = await db
+        .select({ id: companySkills.id })
+        .from(companySkills)
+        .where(and(eq(companySkills.companyId, companyId), sql`${companySkills.metadata}->>'sourceKind' = 'paperclip_bundled'`))
+        .limit(1);
+      await db.update(companySkills)
+        .set({ metadata: sql`${companySkills.metadata} || '{"snapshotHash":"stale"}'::jsonb` })
+        .where(eq(companySkills.id, skill!.id));
+      return skill!.id;
+    }
+
+    async function readSnapshotHash(skillId: string) {
+      const [row] = await db.select({ metadata: companySkills.metadata }).from(companySkills).where(eq(companySkills.id, skillId));
+      return (row!.metadata as Record<string, unknown> | null)?.snapshotHash;
+    }
+
+    async function countPackageSnapshots(companyId: string) {
+      return db.select({ id: companySkillRepositorySnapshots.id })
+        .from(companySkillRepositorySnapshots)
+        .where(eq(companySkillRepositorySnapshots.companyId, companyId))
+        .then((rows) => rows.length);
+    }
+
+    it("refreshes changed bundled skills on a later standby boot without the package store", async () => {
+      const stackId = "stack-standby-refresh";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      const snapshotsBefore = await countPackageSnapshots(seed.id);
+      const staleSkillId = await markBundledSkillStale(seed.id);
+
+      // A later boot on a release whose bundled skills changed.
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      expect(await readSnapshotHash(staleSkillId)).not.toBe("stale");
+      // New versions are inline; uploads wait for the workers after the claim.
+      await expect(countPackageSnapshots(seed.id)).resolves.toBe(snapshotsBefore);
+      await expect(hasOnlyCloudStandbyCompany(db, stackId)).resolves.toBe(true);
+    });
+
+    it("lets startup reconciliation skip the standby company, which would otherwise use the package store", async () => {
+      const stackId = "stack-standby-reconcile";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      const snapshotsBefore = await countPackageSnapshots(seed.id);
+      const staleSkillId = await markBundledSkillStale(seed.id);
+      // Reconciliation builds services that, in Cloud mode, need the runtime
+      // configuration this file does not initialize; it does not use Cloud mode.
+      delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+
+      await reconcileBuiltInAgentsOnStartup(db, { skipCompany: (companyId) => companyId === seed.id });
+      expect(await readSnapshotHash(staleSkillId)).toBe("stale");
+
+      // Control: the ordinary refresh path writes through the package store.
+      await reconcileBuiltInAgentsOnStartup(db);
+      expect(await readSnapshotHash(staleSkillId)).not.toBe("stale");
+      expect(await countPackageSnapshots(seed.id)).toBeGreaterThan(snapshotsBefore);
+    });
+
+    it("seeds once, and leaves a company the claim created first alone", async () => {
+      const stackId = "stack-standby-2";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-2", companyName: "Borealis Labs" }));
+
+      await expect(seedCloudStandbyCompany(db, stackId)).resolves.toBe(false);
+      await expect(readCompany(seed.id)).resolves.toEqual({ name: "Borealis Labs", issuePrefix: "BOR", description: null });
+    });
+
+    it("does not adopt a second time when the claim repeats", async () => {
+      const stackId = "stack-standby-3";
+      const seed = cloudStandbyCompanySeed(stackId);
+      await seedCloudStandbyCompany(db, stackId);
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-3", companyName: "Cobalt Works" }));
+      await db.update(companies).set({ name: "Cobalt Renamed" }).where(eq(companies.id, seed.id));
+
+      await resolveCloudTenantActor(db, tenantHeaders({ stackId, userId: "user-standby-3b", companyName: "Cobalt Works" }));
+      await expect(readCompany(seed.id)).resolves.toMatchObject({ name: "Cobalt Renamed", issuePrefix: "COB" });
+    });
+  });
 
   describe("claim time", () => {
     it("derives the issue prefix from the company name and writes no placeholder description", async () => {

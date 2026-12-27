@@ -25,7 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -1169,5 +1169,106 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(saturated.countsByType.agent).toBe(3);
     expect(saturated.countsByType.project).toBe(3);
     expect(saturated.countsByType.artifact).toBe(3);
+  });
+
+  it("uses pg_trgm-friendly artifact count predicates, single-pass conditional aggregation, GROUPING SETS, and deferred description projection", async () => {
+    const companyId = await createCompany();
+    const agentId = await createAgent(companyId, { name: "Slack integration bot" });
+    const projectId = await createProject(companyId, { name: "Slack connector" });
+    const titleIssueId = await createIssue(companyId, {
+      identifier: "TST-101",
+      title: "Slack webhook retry policy",
+      description: "Retries failed deliveries",
+      status: "todo",
+      priority: "high",
+      assigneeAgentId: agentId,
+      projectId,
+    });
+    const descOnlyIssueId = await createIssue(companyId, {
+      identifier: "TST-102",
+      title: "Webhook queue monitor",
+      description: "Tracks Slack delivery timeouts in production",
+      status: "done",
+      priority: "low",
+    });
+    const docId = randomUUID();
+    await db.insert(documents).values({
+      id: docId,
+      companyId,
+      title: null,
+      latestBody: "Slack alert runbook",
+      format: "markdown",
+      createdByAgentId: agentId,
+    });
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: titleIssueId,
+      documentId: docId,
+      key: "slack-runbook",
+    });
+    await db.insert(issueWorkProducts).values([
+      {
+        companyId,
+        issueId: titleIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Slack trace 1",
+        summary: null,
+        status: "ready",
+      },
+      {
+        companyId,
+        issueId: titleIssueId,
+        type: "artifact",
+        provider: "paperclip",
+        externalId: `wp-${randomUUID()}`,
+        title: "Slack trace 2",
+        summary: null,
+        status: "ready",
+      },
+    ]);
+
+    const { queries: clientQueries, result: txCaptured } = await captureClientQueries(db, () => captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 }))));
+    const captured = { result: txCaptured.result, queries: [...clientQueries, ...txCaptured.queries] };
+
+    expect(captured.result.countsByType.issue).toBe(2);
+    expect(captured.result.countsByType.artifact).toBe(3);
+    expect(captured.result.countsByType.agent).toBe(1);
+    expect(captured.result.countsByType.project).toBe(1);
+    expect(captured.result.filterOptionCounts.status).toEqual({ todo: 1, done: 1 });
+    expect(captured.result.filterOptionCounts.priority).toEqual({ high: 1, low: 1 });
+    expect(captured.result.filterOptionCounts.assigneeAgentId).toEqual({ [agentId]: 1 });
+    expect(captured.result.filterOptionCounts.projectId).toEqual({ [projectId]: 1 });
+    expect(captured.result.filterOptionCounts.updatedWithin["24h"]).toBe(2);
+
+    const fullPage = await svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "issues", limit: 10 }));
+    const descMatch = fullPage.results.find((row) => row.id === descOnlyIssueId);
+    expect(descMatch?.matchedFields).toEqual(["description"]);
+
+    const issueSearchSql = captured.queries.find((q) => q.query.includes("matched AS MATERIALIZED"))?.query ?? "";
+    expect(issueSearchSql).toContain("FILTER (WHERE");
+    expect(issueSearchSql).toContain("GROUP BY GROUPING SETS");
+    const matchedScanCount = (issueSearchSql.match(/\bFROM matched m\b/g) ?? []).length;
+    expect(matchedScanCount).toBeLessThanOrEqual(4);
+    expect(issueSearchSql).toContain("INNER JOIN issues issue_text");
+
+    const artifactSearchQueries = captured.queries.filter(
+      (q) =>
+        q.query.includes("count(*) OVER()::int") &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(artifactSearchQueries).toHaveLength(3);
+    for (const q of artifactSearchQueries) {
+      expect(q.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(q.query).not.toMatch(/\bESCAPE\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
+    }
+    const separateArtifactCountQueries = captured.queries.filter(
+      (q) =>
+        /select\s+count\(\*\)::int/i.test(q.query) &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(separateArtifactCountQueries).toHaveLength(0);
   });
 });

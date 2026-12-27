@@ -32,11 +32,20 @@ export function agentCommentaryRoutes(db: Db) {
 
   async function authorizeBoardRead(req: Request, companyId: string) {
     assertBoard(req);
-    if (req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
-      && (!req.actor.userId || !await access.canUser(companyId, req.actor.userId, "commentary:view"))) {
+    const needsPermissionCheck = req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin;
+    if (needsPermissionCheck && !req.actor.userId) {
       throw forbidden("Missing permission: commentary:view");
     }
-    return issueReadSqlCondition(db, req.actor);
+    const [allowed, readCondition] = await Promise.all([
+      needsPermissionCheck
+        ? access.canUser(companyId, req.actor.userId!, "commentary:view")
+        : Promise.resolve(true),
+      issueReadSqlCondition(db, req.actor),
+    ]);
+    if (!allowed) {
+      throw forbidden("Missing permission: commentary:view");
+    }
+    return readCondition;
   }
 
   router.get("/companies/:companyId/agent-commentary", async (req, res) => {
@@ -46,8 +55,13 @@ export function agentCommentaryRoutes(db: Db) {
     if (!query.success) throw badRequest("Invalid agent commentary filters", query.error.issues);
     if (req.actor.type === "agent") {
       // Without the grant, only an explicit request for its own entries is allowed.
-      if (!await agentCanReadAll(req, companyId) && query.data.agentId !== req.actor.agentId) await denyAgentRead(companyId);
-      res.json(await reader.list(companyId, query.data, await issueReadSqlCondition(db, req.actor)));
+      const isSelfQuery = Boolean(req.actor.agentId) && query.data.agentId === req.actor.agentId;
+      const [canReadAll, readCondition] = await Promise.all([
+        isSelfQuery ? Promise.resolve(true) : agentCanReadAll(req, companyId),
+        issueReadSqlCondition(db, req.actor),
+      ]);
+      if (!canReadAll) await denyAgentRead(companyId);
+      res.json(await reader.list(companyId, query.data, readCondition));
       return;
     }
     if (req.actor.type !== "board") await denyAgentRead(companyId);
@@ -63,8 +77,12 @@ export function agentCommentaryRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const id = req.params.id as string;
     if (req.actor.type === "agent") {
-      const entry = isUuidLike(id) ? await reader.get(companyId, id, await issueReadSqlCondition(db, req.actor)) : null;
-      if (!await agentCanReadAll(req, companyId) && entry?.agent.id !== req.actor.agentId) await denyAgentRead(companyId);
+      const [canReadAll, readCondition] = await Promise.all([
+        agentCanReadAll(req, companyId),
+        isUuidLike(id) ? issueReadSqlCondition(db, req.actor) : Promise.resolve(null),
+      ]);
+      const entry = readCondition ? await reader.get(companyId, id, readCondition) : null;
+      if (!canReadAll && entry?.agent.id !== req.actor.agentId) await denyAgentRead(companyId);
       if (!entry) throw notFound("Commentary not found");
       res.json(entry);
       return;

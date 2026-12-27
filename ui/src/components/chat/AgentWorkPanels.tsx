@@ -21,6 +21,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn, formatDate, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { useIssueUpdatedFilterNow } from "@/hooks/useIssueUpdatedFilterNow";
@@ -175,7 +176,7 @@ export function AgentTaskCard({ task }: { task: AgentPanelTask }) {
           {...taskStatusIconProps(task)}
           className="mt-0.5 shrink-0"
         />
-        <span className="min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground">
+        <span className={cn("min-w-0 flex-1 line-clamp-2 text-sm font-medium text-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>
           {task.title}
         </span>
       </div>

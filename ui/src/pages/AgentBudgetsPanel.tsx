@@ -46,7 +46,8 @@ export function AgentBudgetsPanel({ agent, companyId }: { agent: BudgetAgent; co
     queryKey: [...queryKeys.budgets.overview(companyId), "agent", agent.id],
     queryFn: ({ signal }) => budgetsApi.overview(companyId, { scopeType: "agent", scopeId: agent.id, signal }),
     refetchInterval: 30_000,
-    staleTime: 5_000,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const summary = agentBudgetSummary(overview.data, agent, companyId);
   const incidents = (overview.data?.activeIncidents ?? []).filter(

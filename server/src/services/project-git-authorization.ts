@@ -18,7 +18,10 @@ import { authorizationService, type AuthorizationActor } from "./authorization.j
 import { forbidden, HttpError, notFound } from "../errors.js";
 import { isGitHubHttpsRemoteUrl, resolveManagedGitHubCredential } from "./git-credentials.js";
 import type { PluginHostCallRefusalReason } from "@paperclipai/plugin-sdk";
-import { resolveGitHubOperationCredentials } from "./github-operation-credentials.js";
+import {
+  resolveGitHubOperationCredentials,
+  resolveGitHubWorkspacePrepareCredentials,
+} from "./github-operation-credentials.js";
 import { loadProjectRepositoryVisibility, normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { recordProjectLifecycleEvent } from "./resource-lifecycle-events.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -128,25 +131,36 @@ export function projectGitAuthorizationService(db: Db) {
     }));
   }
   async function read(companyId: string, projectId: string, userId: string): Promise<ProjectGitAuthorization> {
-    const row = await project(companyId, projectId, true);
-    const own = await eligible(companyId, userId);
-    const selected = row.gitAuthorizedByUserId && row.gitAuthorizationGrantId
-      ? (row.gitAuthorizedByUserId === userId ? own : await eligible(companyId, row.gitAuthorizedByUserId))
-        .find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : undefined;
-    const sources = await db.select().from(projectWorkspaces)
-      .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
-    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
-    const sourceNames = new Set<string>();
-    const privateNames: string[] = [];
-    for (const source of sources) {
-      if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl)) continue;
-      const name = normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase();
-      sourceNames.add(name);
-      let isPrivate = true;
-      try { isPrivate = await isPrivateRepository(source); }
-      catch (error) { if (!(error instanceof HttpError) || error.status !== 422) throw error; }
-      if (isPrivate) privateNames.push(name);
-    }
+    const [row, own, sources, isPrivateRepository] = await Promise.all([
+      project(companyId, projectId, true),
+      eligible(companyId, userId),
+      db.select().from(projectWorkspaces)
+        .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId))),
+      loadProjectRepositoryVisibility(db, companyId),
+    ]);
+    const githubSources = sources
+      .filter((source): source is typeof source & { repoUrl: string } =>
+        Boolean(source.repoUrl && isGitHubHttpsRemoteUrl(source.repoUrl)))
+      .map((source) => ({
+        source,
+        name: normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase(),
+      }));
+    const [selected, visibilityResults] = await Promise.all([
+      row.gitAuthorizedByUserId && row.gitAuthorizationGrantId
+        ? (row.gitAuthorizedByUserId === userId ? Promise.resolve(own) : eligible(companyId, row.gitAuthorizedByUserId))
+            .then((grants) => grants.find(({ grant }) => grant.id === row.gitAuthorizationGrantId))
+        : Promise.resolve(undefined),
+      Promise.all(
+        githubSources.map(async ({ source, name }) => {
+          let isPrivate = true;
+          try { isPrivate = await isPrivateRepository(source); }
+          catch (error) { if (!(error instanceof HttpError) || error.status !== 422) throw error; }
+          return { name, isPrivate };
+        }),
+      ),
+    ]);
+    const sourceNames = new Set(visibilityResults.map((entry) => entry.name));
+    const privateNames = visibilityResults.filter((entry) => entry.isPrivate).map((entry) => entry.name);
     const visibleIds = new Set(own.flatMap(({ grant }) => grant.providerTenant?.github?.repositories?.map(repo => repo.id) ?? []));
     return { grantId: row.gitAuthorizationGrantId, authorizedByUserId: row.gitAuthorizedByUserId,
       authorizedRepositoryIds: selected?.grant.providerTenant?.github?.repositories
@@ -167,7 +181,7 @@ export function projectGitAuthorizationService(db: Db) {
     if (selected) {
       const sources = await db.select().from(projectWorkspaces)
         .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
-      const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+      const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true });
       const names = new Set(selected.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
       for (const source of sources) {
         if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
@@ -190,7 +204,7 @@ export function projectGitAuthorizationService(db: Db) {
       ? (await eligible(companyId, row.gitAuthorizedByUserId)).find(({ grant }) => grant.id === row.gitAuthorizationGrantId) : null;
     const sources = await db.select().from(projectWorkspaces)
       .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId)));
-    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId);
+    const isPrivateRepository = await loadProjectRepositoryVisibility(db, companyId, { bypassDiscoveryCache: true });
     const names = new Set(selected?.grant.providerTenant?.github?.repositories?.map(repo => repo.fullName.toLowerCase()));
     for (const source of sources) {
       if (!source.repoUrl || !isGitHubHttpsRemoteUrl(source.repoUrl) || !await isPrivateRepository(source)) continue;
@@ -340,11 +354,18 @@ export function projectGitAuthorizationService(db: Db) {
           issueId, workspaceId: issue.executionWorkspaceId, projectWorkspaceId: workspace.id,
         });
         if (!isPrivate) return null;
-        const result = await resolveGitHubOperationCredentials(db, {
-          companyId: input.companyId,
-          runId: scope.runId,
-          agentId: scope.agentId,
-        });
+        const result = scope.operation === "prepare"
+          ? await resolveGitHubWorkspacePrepareCredentials(db, {
+              companyId: input.companyId,
+              runId: scope.runId,
+              agentId: scope.agentId,
+              remoteUrl: workspace.repoUrl,
+            })
+          : await resolveGitHubOperationCredentials(db, {
+              companyId: input.companyId,
+              runId: scope.runId,
+              agentId: scope.agentId,
+            });
         if (result.status !== "available") throw forbidden(result.reason ?? "Run GitHub authorization unavailable");
         return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
       }

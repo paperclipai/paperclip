@@ -61,7 +61,8 @@ Keep its original owner, or use the workspace storage provider contract.
 
 1. Return an opaque task ID from lease acquisition as `providerLeaseId`.
 2. Return the installed Runner version and SHA-256 digest from `describe`.
-3. Return `launchPreparationVersion: 1` from `describe`.
+3. Return `launchPreparationVersion: 1` from `describe`. Core describes a new
+   task before it reads the saved state of an earlier task through it.
 4. Handle `prepare` with the [launch preparation contract](../runner-launch-preparation.md).
 5. Save the result under its configuration ID.
 6. Handle `submit` with that ID in `preparedLaunchId`.

@@ -45,6 +45,15 @@ describe.skipIf(!support.supported)("run authority read projections", () => {
             query.execute = async (...executeArgs: Parameters<typeof execute>) => {
               const rows = await execute(...executeArgs); reads.push(rows); return rows;
             };
+            const prepare = query.prepare.bind(query);
+            query.prepare = ((...prepareArgs: Parameters<typeof prepare>) => {
+              const prepared = prepare(...prepareArgs);
+              const executePrepared = prepared.execute.bind(prepared);
+              prepared.execute = async (values?: Record<string, unknown>) => {
+                const rows = await executePrepared(values); reads.push(rows); return rows;
+              };
+              return prepared;
+            }) as typeof query.prepare;
           }
           return query;
         }) as typeof builder.from;

@@ -9,6 +9,11 @@ import { BudgetPolicyCard } from "./BudgetPolicyCard";
 import { CompanyAiBillingPolicyCard } from "./CompanyAiBillingPolicyCard";
 import { CompanyEmergencyStopCard } from "./CompanyEmergencyStopCard";
 
+vi.mock("@/lib/ui-refresh", () => ({
+  uiRefresh: true,
+  uiStyle: (_production: string, refresh: string) => refresh,
+}));
+
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
@@ -36,44 +41,51 @@ afterEach(() => {
 });
 
 describe("Budget guardrails UI components", () => {
+  const summary: BudgetPolicySummary = {
+    policyId: "pol-1",
+    companyId: "co-1",
+    scopeType: "company",
+    scopeId: "co-1",
+    scopeName: "Acme Co",
+    metric: "attempted_runs",
+    windowKind: "rolling_72h",
+    amount: 12,
+    observedAmount: 7,
+    observedAmountExact: "7.0000000",
+    unpricedEventCount: 0,
+    pendingRunCount: 0,
+    attemptBreakdown: {
+      manual: 2,
+      scheduled: 2,
+      delegated: 1,
+      webhook: 1,
+      retried: 1,
+      preLeaseFailed: 0,
+    },
+    remainingAmount: 5,
+    utilizationPercent: 58.33,
+    warnPercent: 80,
+    hardStopEnabled: true,
+    unpricedUsagePolicy: "block",
+    notifyEnabled: true,
+    isActive: true,
+    status: "ok",
+    paused: false,
+    pauseReason: null,
+    windowStart: new Date("2026-12-09T00:00:00Z"),
+    windowEnd: new Date("2026-12-12T00:00:00Z"),
+  };
+
+  it.each(["card", "plain"] as const)("shows a paused %s policy as a warning even with healthy usage", (variant) => {
+    const el = render(<BudgetPolicyCard variant={variant} summary={{ ...summary, paused: true }} />);
+    const marker = Array.from(el.querySelectorAll("div")).find((node) => node.textContent === "Paused");
+    expect(marker?.classList.contains("text-warning")).toBe(true);
+    expect(marker?.querySelector("svg")).toBeTruthy();
+  });
+
   it("renders BudgetPolicyCard for attempted_runs with rolling window selector and breakdown", () => {
     const onSave = vi.fn();
     const onWindowKindChange = vi.fn();
-    const summary: BudgetPolicySummary = {
-      policyId: "pol-1",
-      companyId: "co-1",
-      scopeType: "company",
-      scopeId: "co-1",
-      scopeName: "Acme Co",
-      metric: "attempted_runs",
-      windowKind: "rolling_72h",
-      amount: 12,
-      observedAmount: 7,
-      observedAmountExact: "7.0000000",
-      unpricedEventCount: 0,
-      pendingRunCount: 0,
-      attemptBreakdown: {
-        manual: 2,
-        scheduled: 2,
-        delegated: 1,
-        webhook: 1,
-        retried: 1,
-        preLeaseFailed: 0,
-      },
-      remainingAmount: 5,
-      utilizationPercent: 58.33,
-      warnPercent: 80,
-      hardStopEnabled: true,
-      unpricedUsagePolicy: "block",
-      notifyEnabled: true,
-      isActive: true,
-      status: "ok",
-      paused: false,
-      pauseReason: null,
-      windowStart: new Date("2026-12-09T00:00:00Z"),
-      windowEnd: new Date("2026-12-12T00:00:00Z"),
-    };
-
     const el = render(
       <BudgetPolicyCard summary={summary} onSave={onSave} onWindowKindChange={onWindowKindChange} />,
     );

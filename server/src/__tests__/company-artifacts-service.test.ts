@@ -1047,7 +1047,9 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
       const ungroupedLog = statements.stopLog();
       const ungroupedDocQueries = ungroupedLog.filter((entry) => /from\s+"issue_documents"/i.test(entry.sql));
       expect(ungroupedDocQueries.length).toBe(1);
-      expect(ungroupedDocQueries[0]?.sql).toMatch(/\bleft\s*\(/i);
+      expect(ungroupedDocQueries[0]?.sql).not.toMatch(/latest_body/i);
+      const ungroupedHydrationQueries = ungroupedLog.filter((entry) => /from\s+"documents"/i.test(entry.sql));
+      expect(ungroupedHydrationQueries.every((entry) => /\bleft\s*\(/i.test(entry.sql))).toBe(true);
       expect(ungroupedRes.artifacts.find((a) => a.source === "attachment")?.previewText).toBe("Text body for tree 15");
 
       // Concurrent reads across 15 text attachments coalesce duplicates and cap concurrency at <= 6.

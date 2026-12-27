@@ -3,6 +3,8 @@ export const agentRosterColumns = [
   { id: "harness", label: "Harness" },
   { id: "model", label: "Default model" },
   { id: "connection", label: "Connection" },
+  { id: "environment", label: "Environment" },
+  { id: "lastRun", label: "Last run" },
   { id: "createdBy", label: "Created by" },
 ] as const;
 
@@ -12,7 +14,13 @@ export const allAgentRosterColumns: readonly AgentRosterColumnId[] = agentRoster
   (column) => column.id,
 );
 
-export const defaultAgentRosterColumns: readonly AgentRosterColumnId[] = allAgentRosterColumns;
+export const defaultAgentRosterColumns: readonly AgentRosterColumnId[] = [
+  "harness",
+  "model",
+  "connection",
+  "environment",
+  "createdBy",
+];
 
 export function normalizeAgentRosterColumns(
   value: unknown,

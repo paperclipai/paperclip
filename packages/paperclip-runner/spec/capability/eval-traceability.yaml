@@ -1596,10 +1596,12 @@
       ],
       "evidenceIds": [
         "eval:ix-checkbox-01",
-        "mcp:paperclipRequestCheckboxConfirmation"
+        "mcp:paperclipRequestCheckboxConfirmation",
+        "mcp:paperclipRequestDecisionView"
       ],
       "legacyMcpAliases": [
-        "mcp:paperclipRequestCheckboxConfirmation"
+        "mcp:paperclipRequestCheckboxConfirmation",
+        "mcp:paperclipRequestDecisionView"
       ]
     },
     {

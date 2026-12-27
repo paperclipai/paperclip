@@ -40,13 +40,25 @@ function workProductRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function fixture(options: { failures?: Record<string, Error[]>; rows?: Record<string, unknown>[] } = {}) {
+function fixture(options: {
+  failures?: Record<string, Error[]>;
+  rows?: Array<{
+    product: Record<string, unknown>;
+    runtimeService: {
+      id: string;
+      url: string | null;
+      status: string;
+      healthStatus: string;
+    } | null;
+  }>;
+} = {}) {
   const attempts: string[] = [];
   const select = vi.fn(() => ({
     from(table: Parameters<typeof getTableName>[0]) {
       const name = getTableName(table);
       let result: Promise<unknown[]> | undefined;
       const query = {
+        leftJoin() { return query; },
         where() { return query; },
         orderBy() { return query; },
         then(resolve: (value: unknown[]) => unknown, reject: (error: unknown) => unknown) {
@@ -56,9 +68,8 @@ function fixture(options: { failures?: Record<string, Error[]>; rows?: Record<st
             attempts.push(name);
             const error = options.failures?.[name]?.[attempt];
             if (error) throw error;
-            if (name === "issue_work_products") return options.rows ?? [workProductRow()];
-            if (name === "workspace_runtime_services") {
-              return [{ id: runtimeServiceId, url: "http://localhost:3000", status: "running", healthStatus: "healthy" }];
+            if (name === "issue_work_products") {
+              return options.rows ?? [{ product: workProductRow(), runtimeService: null }];
             }
             throw new Error(`Unexpected read: ${name}`);
           });
@@ -89,16 +100,31 @@ describe("work product list connection recovery", () => {
     },
   );
 
-  it("replays the live runtime-service read after a dropped connection", async () => {
+  it("replays the joined runtime-service read after a dropped connection", async () => {
     const test = fixture({
-      rows: [workProductRow({ type: "runtime_service", runtimeServiceId, status: "active", healthStatus: "unhealthy" })],
-      failures: { workspace_runtime_services: [disconnected("CONNECTION_CLOSED")] },
+      rows: [
+        {
+          product: workProductRow({
+            type: "runtime_service",
+            runtimeServiceId,
+            status: "active",
+            healthStatus: "unhealthy",
+          }),
+          runtimeService: {
+            id: runtimeServiceId,
+            url: "http://localhost:3000",
+            status: "running",
+            healthStatus: "healthy",
+          },
+        },
+      ],
+      failures: { issue_work_products: [disconnected("CONNECTION_CLOSED")] },
     });
 
     const products = await test.service.listForIssue(issueId);
 
     expect(products[0]).toMatchObject({ status: "active", healthStatus: "healthy", url: "http://localhost:3000" });
-    expect(test.attempts).toEqual(["issue_work_products", "workspace_runtime_services", "workspace_runtime_services"]);
+    expect(test.attempts).toEqual(["issue_work_products", "issue_work_products"]);
   });
 
   it("propagates the connection failure once the replay budget is spent", async () => {

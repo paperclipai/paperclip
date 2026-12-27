@@ -114,7 +114,7 @@ export function ArtifactPrint({
           className="absolute inset-0 h-full w-full object-cover object-top"
           muted
           playsInline
-          preload={videoNear ? "metadata" : "none"}
+          preload="none"
           onLoadedMetadata={(event) => {
             onOwnLoad(event);
             onMediaLoad?.(event);

@@ -105,3 +105,7 @@ export function parseRunnerGoalCommand(value: string): ParsedRunnerGoalCommand {
   }
   return { matched: true, command: { action: "create", objective: remainder } };
 }
+
+export function startsComposerCommand(value: string): boolean {
+  return parsePlanCommand(value).matched || parseRunnerGoalCommand(value).matched || parseSwarmCommand(value) !== null;
+}

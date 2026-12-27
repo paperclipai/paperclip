@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { Profiler, type AnchorHTMLAttributes, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, AgentSkillSnapshot, CompanySkillListItem } from "@paperclipai/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ApiError } from "@/api/client";
+import { api, ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentOverviewSkillsSnapshotQueryOptions } from "../agent-detail/overview-queries";
 import { AgentSkillsTab } from "./AgentSkillsTab";
@@ -156,7 +156,7 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
   async function renderTab(agent: Agent, libraryCount: number, desiredCount: number) {
     const library = makeLibrarySkills(libraryCount);
     const desired = library.slice(0, desiredCount).map((skill) => skill.key);
-    mockCompanySkillsApi.list.mockResolvedValue(library);
+    vi.spyOn(api, "get").mockResolvedValue(library);
     mockAgentsApi.skills.mockResolvedValue(makeSnapshot(desired));
 
     const queryClient = new QueryClient({
@@ -238,7 +238,7 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     const agent = makeAgent("paperclip_runner");
     const library = makeLibrarySkills(3);
     const desired = [library[0]!.key];
-    mockCompanySkillsApi.list.mockResolvedValue(library);
+    vi.spyOn(api, "get").mockResolvedValue(library);
     mockAgentsApi.skills.mockResolvedValue(makeSnapshot(desired));
 
     const queryClient = new QueryClient({
@@ -277,7 +277,7 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
     const afterExternalAttach = [library[0]!.key, library[1]!.key];
     const afterToggleThird = [library[0]!.key, library[1]!.key, library[2]!.key];
 
-    mockCompanySkillsApi.list.mockResolvedValue(library);
+    vi.spyOn(api, "get").mockResolvedValue(library);
     mockAgentsApi.skills.mockResolvedValueOnce(makeSnapshot(initialDesired));
     mockAgentsApi.syncSkills.mockResolvedValue(makeSnapshot(afterToggleThird));
 
@@ -364,5 +364,274 @@ describe("AgentSkillsTab Pinned vs Library UX", () => {
 
     expect(container.textContent).toContain("Skill limit exceeded");
     expect(container.textContent).toContain(limitMessage);
+  });
+
+  it("reuses fresh companySkills, experimentalSettings, and paperclipVersions caches across remounts and refreshes on invalidation", async () => {
+    const agent = makeAgent("codex_local");
+    const coreSkill: CompanySkillListItem = {
+      ...makeLibrarySkills(1)[0]!,
+      id: "skill-core",
+      key: "paperclipai/paperclip/paperclip",
+      slug: "paperclip",
+      name: "Paperclip",
+    };
+    const snapshot: AgentSkillSnapshot = {
+      adapterType: agent.adapterType,
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: [coreSkill.key],
+      entries: [],
+      warnings: [],
+    };
+    mockAgentsApi.skills.mockResolvedValue(snapshot);
+    const getSpy = vi.spyOn(api, "get").mockResolvedValue([coreSkill]);
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBetaSkills: true });
+    mockCompanySkillsApi.versions.mockResolvedValue([
+      {
+        id: "ver-1",
+        versionNumber: 1,
+        releaseId: "rel-1",
+        releaseName: "v1.0.0-beta.1",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(1);
+
+    // Unmount and remount within staleTime window -> 0 extra fetches.
+    flushSync(() => {
+      root.render(<div />);
+    });
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(1);
+
+    // Invalidation on the companySkills prefix refreshes both list and versions immediately.
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list("company-1") });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(mockCompanySkillsApi.versions).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards AbortSignal to AgentSkillsTab read queries and aborts in-flight requests on unmount", async () => {
+    const agent = makeAgent("paperclip_runner");
+    let skillsSignal: AbortSignal | undefined;
+    let listSignal: AbortSignal | undefined;
+    let experimentalSignal: AbortSignal | undefined;
+
+    mockAgentsApi.skills.mockImplementation(
+      (_agentId: string, _companyId?: string, options?: { signal?: AbortSignal }) => {
+        skillsSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    vi.spyOn(api, "get").mockImplementation(
+      (_path: string, options?: { signal?: AbortSignal }) => {
+        listSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+    mockInstanceSettingsApi.getExperimental.mockImplementation(
+      (options?: { signal?: AbortSignal }) => {
+        experimentalSignal = options?.signal;
+        return new Promise(() => {});
+      },
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(skillsSignal).toBeInstanceOf(AbortSignal);
+    expect(listSignal).toBeInstanceOf(AbortSignal);
+    expect(experimentalSignal).toBeInstanceOf(AbortSignal);
+    expect(skillsSignal?.aborted).toBe(false);
+    expect(listSignal?.aborted).toBe(false);
+    expect(experimentalSignal?.aborted).toBe(false);
+
+    flushSync(() => {
+      root.unmount();
+    });
+    expect(skillsSignal?.aborted).toBe(true);
+    expect(listSignal?.aborted).toBe(true);
+    expect(experimentalSignal?.aborted).toBe(true);
+  });
+
+  it("requests /companies/:id/skills?view=list, shares the CompanySkills list cache, and refreshes on prefix invalidation", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const library = makeLibrarySkills(3);
+    const getSpy = vi.spyOn(api, "get").mockResolvedValue(library);
+    mockAgentsApi.skills.mockResolvedValue(makeSnapshot([library[0]!.key]));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(mockCompanySkillsApi.list).not.toHaveBeenCalled();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledWith(
+      "/companies/company-1/skills?view=list",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(container.textContent).toContain("Skill 1");
+
+    await queryClient.invalidateQueries({ queryKey: queryKeys.companySkills.list("company-1") });
+    await flushReact();
+    expect(getSpy).toHaveBeenCalledTimes(2);
+
+    flushSync(() => {
+      root.render(<div />);
+    });
+    getSpy.mockClear();
+
+    const warmClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    warmClient.setQueryData([...queryKeys.companySkills.list("company-1"), "list"], library);
+    warmClient.setQueryData(queryKeys.agents.skills(agent.id), makeSnapshot([library[0]!.key]));
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={warmClient}>
+          <TooltipProvider>
+            <AgentSkillsTab agent={agent} companyId="company-1" />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Skill 1");
+  });
+
+  it("searches full descriptions via ?view=list&q on a 240-skill library, surfaces search errors with retry, and bounds render commits", async () => {
+    const agent = makeAgent("paperclip_runner");
+    const totalSkills = 240;
+    const targetIndex = 187;
+    const tailNeedle = "tailneedle-187";
+    const library = makeLibrarySkills(totalSkills);
+    const tailSkill = library[targetIndex]!;
+    let failFirstSearch = true;
+    let searchCalls = 0;
+    const getSpy = vi.spyOn(api, "get").mockImplementation(async (path: string) => {
+      if (path === `/companies/company-1/skills?view=list&q=${tailNeedle}`) {
+        searchCalls += 1;
+        if (failFirstSearch) {
+          failFirstSearch = false;
+          throw new ApiError("Search backend temporarily unavailable", 500, {
+            error: "Search backend temporarily unavailable",
+          });
+        }
+        return [tailSkill];
+      }
+      return library;
+    });
+    mockAgentsApi.skills.mockResolvedValue(
+      makeSnapshot(library.slice(0, 8).map((skill) => skill.key)),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    let profilerCommits = 0;
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <Profiler id="agent-skills-tab" onRender={() => { profilerCommits += 1; }}>
+              <AgentSkillsTab agent={agent} companyId="company-1" />
+            </Profiler>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    const commitsAfterInitialLoad = profilerCommits;
+    const input = container.querySelector('input[aria-label="Search skills"]') as HTMLInputElement | null;
+    expect(input).toBeTruthy();
+
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    flushSync(() => {
+      valueSetter?.call(input, tailNeedle);
+      input!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await new Promise((resolve) => window.setTimeout(resolve, 250));
+    await flushReact();
+
+    expect(searchCalls).toBe(1);
+    expect(container.textContent).toContain("Search backend temporarily unavailable");
+
+    const retryButton = [...container.querySelectorAll("button")].find((button) =>
+      /retry|try again/i.test(button.textContent ?? ""),
+    );
+    expect(retryButton).toBeTruthy();
+
+    flushSync(() => {
+      retryButton!.click();
+    });
+    await flushReact();
+
+    expect(searchCalls).toBe(2);
+    expect(getSpy).toHaveBeenCalledWith(
+      `/companies/company-1/skills?view=list&q=${tailNeedle}`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(container.textContent).toContain(`Skill ${targetIndex + 1}`);
+    expect(container.textContent).not.toContain("Search backend temporarily unavailable");
+    expect(profilerCommits - commitsAfterInitialLoad).toBeLessThanOrEqual(12);
   });
 });

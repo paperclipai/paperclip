@@ -175,13 +175,16 @@ describe("remote workspace snapshot storage streaming digest and local archive c
       expect(warmMs).toBeLessThan(coldMs);
 
       const bypassTarget = path.join(root, "bypass.pcws");
+      const bypassTiming = newWorkspaceSnapshotStorageTiming();
       await loadWorkspaceSnapshotArchive({
         storage,
         reference: ref,
         targetPath: bypassTarget,
         bypassCache: true,
+        timing: bypassTiming,
       });
       expect(getObjectCalls).toBe(2);
+      expect(bypassTiming.plaintextVerifyMs).toBe(0);
       expect(await sha256File(bypassTarget)).toBe(plaintextSha256);
 
       console.log(
@@ -396,6 +399,75 @@ describe("remote workspace snapshot storage streaming digest and local archive c
         loadWorkspaceSnapshotArchive({ storage: tamperedStorage, reference: ref, targetPath: badTarget }),
       ).rejects.toThrow("remote_workspace_snapshot_object_hash_mismatch");
       await expect(fs.lstat(badTarget)).rejects.toMatchObject({ code: "ENOENT" });
+
+      // Tampering inside the MAGIC header still fails with object_hash_mismatch before ciphertext_header_invalid.
+      const tamperedHeaderStorage: StorageService = {
+        ...baseStorage,
+        getObject: async (cid, key, opts) => {
+          const obj = await baseStorage.getObject(cid, key, opts);
+          const chunks: Buffer[] = [];
+          for await (const chunk of obj.stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const buf = Buffer.concat(chunks);
+          buf[0] = buf[0]! ^ 0xff;
+          const { Readable } = await import("node:stream");
+          return { ...obj, stream: Readable.from([buf]) };
+        },
+      };
+      await expect(
+        loadWorkspaceSnapshotArchive({
+          storage: tamperedHeaderStorage,
+          reference: ref,
+          targetPath: path.join(root, "tampered-header.pcws"),
+          bypassCache: true,
+        }),
+      ).rejects.toThrow("remote_workspace_snapshot_object_hash_mismatch");
+
+      // Truncated and oversized streams fail with their expected errors.
+      const truncatedStorage: StorageService = {
+        ...baseStorage,
+        getObject: async (cid, key, opts) => {
+          const obj = await baseStorage.getObject(cid, key, opts);
+          const chunks: Buffer[] = [];
+          for await (const chunk of obj.stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const buf = Buffer.concat(chunks).subarray(0, ref.byteSize - 5);
+          const { Readable } = await import("node:stream");
+          return { ...obj, stream: Readable.from([buf]) };
+        },
+      };
+      await expect(
+        loadWorkspaceSnapshotArchive({
+          storage: truncatedStorage,
+          reference: ref,
+          targetPath: path.join(root, "truncated.pcws"),
+          bypassCache: true,
+        }),
+      ).rejects.toThrow("remote_workspace_snapshot_object_hash_mismatch");
+
+      const oversizedStorage: StorageService = {
+        ...baseStorage,
+        getObject: async (cid, key, opts) => {
+          const obj = await baseStorage.getObject(cid, key, opts);
+          const chunks: Buffer[] = [];
+          for await (const chunk of obj.stream) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const buf = Buffer.concat([...chunks, Buffer.from("extra")]);
+          const { Readable } = await import("node:stream");
+          return { ...obj, stream: Readable.from([buf]) };
+        },
+      };
+      await expect(
+        loadWorkspaceSnapshotArchive({
+          storage: oversizedStorage,
+          reference: ref,
+          targetPath: path.join(root, "oversized.pcws"),
+          bypassCache: true,
+        }),
+      ).rejects.toThrow("remote_workspace_snapshot_object_size_mismatch");
     } finally {
       await configureWorkspaceSnapshotArchiveCacheForTests(storage, { clear: true });
     }

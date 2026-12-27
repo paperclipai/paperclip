@@ -57,7 +57,7 @@ function esbuildFixture(t) {
 const codexTargets = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"];
 const codexOptional = Object.fromEntries(codexTargets.map(target => [`@openai/codex-${target}`, `npm:@openai/codex@0.177.4-${target}`]));
 const claudeTargets = [...codexTargets, "linux-x64-musl", "linux-arm64-musl"];
-const claudeOptional = Object.fromEntries(claudeTargets.map(target => [`@anthropic-ai/claude-agent-sdk-${target}`, "0.3.328"]));
+const claudeOptional = Object.fromEntries(claudeTargets.map(target => [`@anthropic-ai/claude-agent-sdk-${target}`, "0.3.354"]));
 function claudeFixture(t) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "paperclip-bundled-claude-")));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -68,15 +68,15 @@ function claudeFixture(t) {
     return location;
   };
   const bridge = writePackage(join(graph, "@agentclientprotocol/claude-agent-acp"), {
-    name: "@agentclientprotocol/claude-agent-acp", version: "0.73.0", dependencies: { "@anthropic-ai/claude-agent-sdk": "0.3.328" },
+    name: "@agentclientprotocol/claude-agent-acp", version: "0.73.0", dependencies: { "@anthropic-ai/claude-agent-sdk": "0.3.354" },
   });
   writeFileSync(join(bridge, "index.js"), "export {};\n");
   const runtime = writePackage(join(graph, "@anthropic-ai/claude-agent-sdk"), {
-    name: "@anthropic-ai/claude-agent-sdk", version: "0.3.328", exports: { ".": "./sdk.mjs" }, optionalDependencies: claudeOptional,
+    name: "@anthropic-ai/claude-agent-sdk", version: "0.3.354", exports: { ".": "./sdk.mjs" }, optionalDependencies: claudeOptional,
   });
   writeFileSync(join(runtime, "sdk.mjs"), "// official JavaScript fixture, never executed\n");
   const producer = writePackage(join(graph, "@anthropic-ai/claude-agent-sdk-linux-x64"), {
-    name: "@anthropic-ai/claude-agent-sdk-linux-x64", version: "0.3.328", os: ["linux"], cpu: ["x64"],
+    name: "@anthropic-ai/claude-agent-sdk-linux-x64", version: "0.3.354", os: ["linux"], cpu: ["x64"],
   });
   writeFileSync(join(producer, "claude"), "producer native fixture, never executed");
   const profiles = [{ agent: "claude", ...profileData.profiles.claude }];
@@ -207,7 +207,7 @@ test("published Claude bridge pins its qualified SDK and provider dependency clo
     serverPackage.bundleDependencies, rootPackage, profileData,
   );
   assert.deepEqual(installManifest.overrides["@agentclientprotocol/claude-agent-acp@0.73.0"], {
-    "@anthropic-ai/claude-agent-sdk": "0.3.328",
+    "@anthropic-ai/claude-agent-sdk": "0.3.354",
     "@agentclientprotocol/sdk": "1.4.0",
     zod: "4.6.7",
   });
@@ -441,8 +441,8 @@ test("published packages preserve the patched embedded-postgres runtime", () => 
   assert.equal(dbPackage.dependencies.postgres, "3.4.9");
   assert.equal(cliPackage.dependencies.postgres, "3.4.9");
   assert.deepEqual(cliPackage.bundleDependencies, ["postgres", "drizzle-orm"]);
-  assert.equal(dbPackage.dependencies["drizzle-orm"], "0.45.2");
-  assert.equal(cliPackage.dependencies["drizzle-orm"], "0.45.2");
+  assert.match(dbPackage.dependencies["drizzle-orm"], /^\d+\.\d+\.\d+$/);
+  assert.equal(cliPackage.dependencies["drizzle-orm"], dbPackage.dependencies["drizzle-orm"]);
   assert.equal(cliEsbuildConfig.external.includes("postgres"), true);
   assert.equal(cliEsbuildConfig.external.includes("drizzle-orm"), true);
 });

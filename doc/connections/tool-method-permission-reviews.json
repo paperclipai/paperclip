@@ -57,6 +57,28 @@
       "evidenceLimit": "Read-only live proof only; reconnect and API key revocation were not run live."
     },
     {
+      "app": "activecampaign",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "org:read",
+        "project:write",
+        "team:write",
+        "event:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Read and manage ActiveCampaign contacts, email campaigns, automations, lists, tags, and CRM deals via ActiveCampaign's official hosted MCP server using OAuth 2.1 Dynamic Client Registration.",
+      "evidence": [
+        "https://mcp.app-us1.com/.well-known/oauth-protected-resource",
+        "https://mcp.app-us1.com/.well-known/oauth-authorization-server",
+        "https://mcp.app-us1.com/oauth/register"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run",
+      "evidenceLimit": "Live protocol discovery verified on 2026-12-19: POST https://mcp.app-us1.com/http returned 401 with WWW-Authenticate resource_metadata, RFC 9728 PRM and RFC 8414 AS metadata returned 200, and RFC 7591 DCR at https://mcp.app-us1.com/oauth/register with loopback redirect URI returned 201 Created. Interactive browser OAuth token exchange pending account sign-in."
+    },
+    {
       "app": "activepieces",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -76,6 +98,53 @@
       ],
       "reviewedAt": "2026-12-13",
       "liveProof": "verified-live: Connected Activepieces Hosted MCP (https://mcp.activepieces.com/mcp) live in Chrome via OAuth DCR (dotta@paperclip.ing, Paperclip's Project), discovered 51 MCP actions (Read 22, Write 29) all defaulted to Allowed with Track D activepieces-default-v1 ON, and executed a real Paperclip Runner task (CON-50) invoking ap_list_flows, ap_flow_structure, ap_list_folders, and ap_list_tables against live workspace data (Paperclip Test Flow 9H8jc22M4UpjjPU1UWcT6, DISABLED draft, 1 EMPTY trigger step, 0 folders, 0 tables, zero mutations). (Write tools and OAuth token refresh not separately exercised live.)"
+    },
+    {
+      "app": "adobe-creative-cloud",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "AdobeID",
+        "offline_access",
+        "llm.assets.manage",
+        "llm.assets.upload"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and preview Creative Cloud assets and brand kits, upload and organize files, license Adobe Stock assets, generate Firefly visuals, render layouts, and edit images or audio/video through Adobe's official hosted MCP server.",
+      "evidence": [
+        "https://adobe-creativity.adobe.io/mcp",
+        "https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp",
+        "https://ims-na1.adobelogin.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "protocol-verified: Probed RFC 9728 protected-resource metadata at https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp (200; mcp_protocol_version=2025-06-18, authorization_servers=https://ims-na1.adobelogin.com), RFC 8414 & OIDC metadata at https://ims-na1.adobelogin.com/.well-known/oauth-authorization-server (200; S256 PKCE, PAR, DCR), and live DCR POST https://ims-na1.adobelogin.com/ims/register with loopback redirect (201 Created, token_endpoint_auth_method=none). Unauthenticated POST/GET to /mcp returns 403, so discoveryUrl is explicitly pinned to the RFC 9728 PRM URL. Interactive Adobe ID browser OAuth sign-in not run in headless automation."
+    },
+    {
+      "app": "adspirer",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "mcp.full",
+        "campaigns:read",
+        "campaigns:write",
+        "performance:read",
+        "accounts:read"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect ad-platform connections, query campaign performance, research keywords, analyze wasted spend, and create or update paid media campaigns through Adspirer's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.adspirer.com/mcp",
+        "https://mcp.adspirer.com/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.adspirer.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "protocol-verified: Probed https://mcp.adspirer.com/mcp (401 + RFC 9728 WWW-Authenticate), RFC 9728 protected-resource metadata (200), RFC 8414 authorization-server & OIDC metadata (200; S256 PKCE, CIMD + DCR), and live DCR POST https://mcp.adspirer.com/oauth/register with loopback redirect (200 OK, token_endpoint_auth_method=none). Free Forever Adspirer account provisioned (no static API key required); interactive browser OAuth sign-in not run in headless automation."
     },
     {
       "app": "aftership",
@@ -1400,6 +1469,27 @@
       "keyPermissions": "Copy a Production or Test API key from Courier Settings -> API Keys."
     },
     {
+      "app": "creative-claw",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "profile",
+        "email"
+      ],
+      "capability": "write",
+      "supportedActions": "Discover AI media models, brand themes, and assets, generate and edit images, videos, speech, music, characters, and multi-shot films, and manage Creative Claw library resources via Creative Claw's official hosted MCP server.",
+      "evidence": [
+        "https://app.creativeclaw.co/.well-known/oauth-protected-resource/mcp",
+        "https://app.creativeclaw.co/.well-known/oauth-authorization-server",
+        "https://creativeclaw.co/.well-known/mcp.json",
+        "https://creativeclaw.co/auth.md",
+        "https://creativeclaw.co/developers/"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: POST https://app.creativeclaw.co/mcp returned 401 with WWW-Authenticate resource_metadata; RFC 9728 protected-resource metadata 200 OK with scopes_supported [profile, email]; RFC 8414 auth server metadata via Clerk 200 OK with PKCE S256; RFC 7591 DCR POST https://clerk.creativeclaw.co/oauth/register returned 201 Created for both loopback and HTTPS redirect URIs; openid intentionally omitted per auth.md; interactive browser OAuth sign-in not run headlessly)"
+    },
+    {
       "app": "cron-job-org",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -1613,6 +1703,28 @@
       "evidenceLimit": "Read-only live proof only; user/tenant creation writes, reconnect, and key revocation were not run live."
     },
     {
+      "app": "descript",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "offline_access",
+        "mcp:call_tool",
+        "mcp:full_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Search Descript drives and projects, import audio and video media, prompt Underlord to edit compositions, and export or publish projects via Descript's official hosted MCP server.",
+      "evidence": [
+        "https://api.descript.com/.well-known/oauth-protected-resource/v2/mcp",
+        "https://auth.descript.com/.well-known/oauth-authorization-server",
+        "https://www.descript.com/api"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: POST https://api.descript.com/v2/mcp returned 401 with WWW-Authenticate resource_metadata; RFC 9728 protected-resource metadata 200 OK; RFC 8414 auth server metadata at https://auth.descript.com 200 OK with PKCE S256 + CIMD; RFC 7591 DCR POST https://auth.descript.com/v1/oauth2/register returned 201 Created for both loopback and HTTPS redirect URIs; interactive browser OAuth sign-in not run headlessly)"
+    },
+    {
       "app": "dev-to",
       "method": "rest-api-key",
       "auth": "api_key",
@@ -1731,6 +1843,50 @@
       "keyPermissions": "Create a Personal API key in Dovetail Settings -> Account -> Personal API keys. Available tools reflect the key owner's workspace permissions.",
       "reviewedAt": "2026-12-12",
       "liveProof": "2026-12-12: live MCP initialize and tools/list at https://dovetail.com/api/mcp returned 73 reviewed tools (51 read, 22 write); live browser Permissions Test dialog (0.4s) and real Paperclip agent task (CON-4) returned Paperclip Test Project (5j2AcQzbguzTO4adEFSuE5)."
+    },
+    {
+      "app": "dreamdata",
+      "method": "managed",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "reports:write",
+        "audiences:write",
+        "dashboards:write"
+      ],
+      "capability": "write",
+      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards via Paperclip Cloud's managed dreamdata.mcp OAuth broker profile. All three save actions are additive create-only; no destructive delete tools exist in the documented MCP toolset. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
+      "evidence": [
+        "https://developer.dreamdata.io/mcp/mcp-server/",
+        "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        "https://authenticate.dreamdata.io/.well-known/oauth-authorization-server/oauth/2.1"
+      ],
+      "reviewedAt": "2026-12-10",
+      "liveProof": "not-run",
+      "evidenceLimit": "Added on 2026-12-10 behind the default-off experimentalFeatureKey enableDreamdataConnector with companion Paperclip Cloud broker profile dreamdata.mcp (fixed callbacks https://my-staging.paperclip.app/v1/connector/oauth/dreamdata/callback and https://my.paperclip.app/v1/connector/oauth/dreamdata/callback) so hosted deployments satisfy Dreamdata's OAuth client allowlist. Public MCP 401 WWW-Authenticate, RFC 9728 protected-resource metadata, and RFC 8414 authorization-server metadata verified live on 2026-12-10; managed method also remains withheld by appWithPaperclipCloudConnectorAvailability until Dreamdata allowlists the Cloud callbacks (via mcp-feedback@dreamdata.io) and Paperclip Cloud enables dreamdata.mcp. Account-bound live OAuth, catalog discovery, read/save, refresh, and revocation proof pending allowlist approval."
+    },
+    {
+      "app": "dreamdata",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "reports:write",
+        "audiences:write",
+        "dashboards:write"
+      ],
+      "capability": "write",
+      "supportedActions": "List accessible Dreamdata accounts, check account currency, list and run saved Analytics Hub reports and metric drilldowns, query and inspect audiences and company journeys, build and run ad-hoc reports, and create new saved audiences, reports, and dashboards using RFC 7591 dynamic client registration or a Dreamdata-allowlisted customer OAuth client ID (and optional client secret) under Advanced. Undocumented administrative scopes (configuration:write, configuration:delete, activation:write) are intentionally omitted.",
+      "evidence": [
+        "https://developer.dreamdata.io/mcp/mcp-server/",
+        "https://mcp.dreamdata.io/.well-known/oauth-protected-resource/mcp",
+        "https://authenticate.dreamdata.io/.well-known/oauth-authorization-server/oauth/2.1"
+      ],
+      "reviewedAt": "2026-12-10",
+      "liveProof": "not-run",
+      "evidenceLimit": "Acts as the automatic fallback method when Paperclip Cloud's dreamdata.mcp profile is not advertised, supporting RFC 7591 dynamic client registration on Dreamdata-allowlisted self-hosted callbacks and customer-supplied OAuth client credentials under Advanced (from mcp-feedback@dreamdata.io). Dreamdata's OAuth server uses a closed client/redirect-URI allowlist and does not support CIMD (client_id_metadata_document_supported: false). Public MCP and OAuth 2.1 metadata verified live on 2026-12-10; account-bound live OAuth proof pending allowlist approval."
     },
     {
       "app": "dropbox",
@@ -2212,6 +2368,40 @@
       "liveProof": "verified-live: Connected live against https://mcp.frankfurter.dev/ with zero auth, synced all 4 reviewed read-only MCP tools (convert, get_rates, list_currencies, list_providers) defaulted to Allowed with Track D frankfurter-default-v1 enabled, and executed a real Paperclip agent task invoking get_rates, convert, list_currencies, and list_providers live. Not run: reconnect and revocation were not separately exercised live."
     },
     {
+      "app": "gamma",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and read Gamma workspaces, themes, folders, and presentations, and generate, edit, or export decks, documents, webpages, and social posts via Gamma's official hosted MCP server using an X-API-KEY header.",
+      "evidence": [
+        "https://mcp.gamma.app/mcp",
+        "https://developers.gamma.app"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: unauthenticated POST https://mcp.gamma.app/mcp returned 401 requesting X-API-KEY or Authorization: Bearer; vaulted Gamma account is Free tier without Pro/Ultra API key)"
+    },
+    {
+      "app": "gamma",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "generate",
+        "gamma:read"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and read Gamma workspaces, themes, folders, and presentations, and generate, edit, or export decks, documents, webpages, and social posts via Gamma's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.gamma.app/.well-known/oauth-protected-resource",
+        "https://auth.gamma.app/.well-known/oauth-authorization-server",
+        "https://developers.gamma.app"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with PKCE S256, loopback DCR POST https://auth.gamma.app/oauth/register 201 Created, non-loopback HTTPS DCR 400 invalid_redirect_uri confirming customer OAuth fallback; vaulted Gamma test account is Free Google SSO with no interactive browser OAuth token)"
+    },
+    {
       "app": "gauge",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -2309,6 +2499,23 @@
       "liveProof": "not-run",
       "keyPermissions": "Repository contents, issues, pull requests and other granted toolsets; selected repos and installation/PAT permissions apply. Create a key with read and write permissions for these actions; Paperclip cannot increase an existing key’s permissions.",
       "evidenceLimit": "Provider documentation was unavailable or not readable during this review; metadata/registered source only. Account-bound proof remains outstanding."
+    },
+    {
+      "app": "github",
+      "method": "github-app",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Dedicated GitHub App bot identity for repository contents and pull requests via short-lived server-minted installation tokens (no Workflows permission).",
+      "evidence": [
+        "https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app",
+        "https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps"
+      ],
+      "reviewedAt": "2026-12-21",
+      "liveProof": "not-run",
+      "keyPermissions": "Configure Contents (Read & Write), Pull requests (Read & Write), Metadata (Read), and Workflows (No access) on the GitHub App; install only on target repositories. Paperclip mints short-lived 1-hour repo-scoped installation tokens server-side and never exposes the private key or raw tokens to low-trust sandboxes.",
+      "evidenceLimit": "Verified with unit and integration tests using generated RSA keys and mocked GitHub App token endpoints; live GitHub App install proof remains outstanding."
     },
     {
       "app": "gmail",
@@ -3077,6 +3284,64 @@
       "liveProof": "verified-live: Connected live via OAuth DCR against https://mcp.granola.ai/mcp (HTTP 201 registration on https://mcp-auth.granola.ai/oauth2/register), discovered 19 MCP tools (9 read, 9 write, 1 destructive) all defaulted to Allowed, and executed real Paperclip agent task CON-1 returning live Granola account metadata (dotta@paperclip.ing, free MCP plan). (write mutations and paid-tier transcript reads not exercised on free test account)"
     },
     {
+      "app": "greptile",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Same 31 Greptile MCP tools as OAuth, scoped to the API key's single organization. Greptile organization API keys created in the dashboard carry the ADMIN role and are attributed to the admin who created them.",
+      "evidence": [
+        "https://www.greptile.com/docs/mcp/overview",
+        "https://www.greptile.com/docs/mcp/setup",
+        "https://www.greptile.com/docs/mcp/tools",
+        "https://www.greptile.com/docs/api-reference/authentication"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: Greptile documents organization API keys sent as Authorization: Bearer on https://api.greptile.com/mcp; no Greptile API key is in the vault for a live read)",
+      "keyPermissions": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization; choose an expiry and revoke unused keys."
+    },
+    {
+      "app": "greptile",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "read",
+        "write",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Read Greptile organizations, repositories, pull/merge requests, code reviews, findings, review comments, custom rules, review settings, members, invitations, repository knowledge bases, and review analytics; create code reviews, create/update/delete custom rules, update review settings, and create/delete organization invitations via Greptile's official hosted MCP server (31 reviewed tools: 24 read, 2 write, 5 destructive), acting as the signed-in user's Greptile role.",
+      "evidence": [
+        "https://www.greptile.com/docs/mcp/overview",
+        "https://www.greptile.com/docs/mcp/setup",
+        "https://www.greptile.com/docs/mcp/tools",
+        "https://api.greptile.com/.well-known/oauth-protected-resource",
+        "https://auth.greptile.com/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: unauthenticated initialize and tools/list on https://api.greptile.com/mcp returned 200 with 31 tools and MCP annotations; tools/call returned 401 with WWW-Authenticate resource_metadata and scope=\"read write offline_access\"; RFC 9728 metadata lists authorization server https://auth.greptile.com with scopes read/write/offline_access; RFC 8414 metadata advertises a DCR registration_endpoint, PKCE S256, and token_endpoint_auth_method none, and no CIMD support. DCR registration and interactive sign-in not run because no Greptile test account is in the vault)"
+    },
+    {
+      "app": "greptile",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Run Greptile code reviews through Paperclip's reviewed Greptile REST API v1 adapter (https://api.greptile.com/v1): read API key details, list and get repositories, list and get code reviews, and list findings (read); create a code review of a unified diff, two pushed commits, or an open merge request, optionally posting it on the merge request (write). 7 reviewed actions: 6 read, 1 write.",
+      "evidence": [
+        "https://www.greptile.com/docs/api-reference/run-a-review",
+        "https://www.greptile.com/docs/api-reference/authentication",
+        "https://www.greptile.com/docs/api-reference/v1/code-reviews/create-a-code-review",
+        "https://www.greptile.com/docs/api-reference/v1/findings/list-findings"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified 2026-12-17: GET https://api.greptile.com/v1/whoami without credentials returned 401; request shapes follow Greptile's public OpenAPI v1 spec and are covered by adapter unit tests; no Greptile API key is in the vault for a live read or review)",
+      "keyPermissions": "Organization admins create API keys in Greptile under Settings -> API Keys (/settings/api-keys). Keys receive the ADMIN role for that organization. Creating a review requires Member or Admin; reading reviews and findings requires Viewer or higher."
+    },
+    {
       "app": "growthbook",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -3230,6 +3495,22 @@
       "keyPermissions": "Copy a Read-Only or Read & Write project API key from Project Settings -> API Access."
     },
     {
+      "app": "hightouch",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Inspect Hightouch Reverse ETL syncs, sync run history, models, destinations, and sources, and manually trigger sync runs via Hightouch REST API v1 using a vaulted Workspace API key.",
+      "evidence": [
+        "https://hightouch.com/docs/api-reference",
+        "https://api.hightouch.com/api/v1/syncs"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run",
+      "evidenceLimit": "Unauthenticated live probe of https://api.hightouch.com/api/v1/syncs verified 401 JSON authentication error on 2026-12-19. Authenticated live workspace API key verification pending Workspace API key provisioning."
+    },
+    {
       "app": "honcho",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -3285,14 +3566,19 @@
       "policy": "provider-key",
       "requestedScopes": [],
       "capability": "provider-controlled",
-      "supportedActions": "Inspect HubSpot portal info and list, search, create, and update CRM contacts, companies, deals, and notes via the reviewed HubSpot REST adapter.",
+      "supportedActions": "Inspect HubSpot portal info; list, search, create, and update CRM contacts, companies, deals, notes, and tasks; manage CRM target account/contact lists and memberships; list and log CRM email engagements; send marketing single-send emails; and inspect marketing email statistics, email click/open events, and behavioral timeline events via the reviewed HubSpot REST adapter.",
       "evidence": [
         "https://developers.hubspot.com/docs/api/crm/understanding-the-crm",
+        "https://developers.hubspot.com/docs/api/crm/tasks",
+        "https://developers.hubspot.com/docs/api/crm/lists",
+        "https://developers.hubspot.com/docs/api/crm/email",
+        "https://developers.hubspot.com/docs/api/marketing/marketing-emails",
+        "https://developers.hubspot.com/docs/api/events/analytics-events",
         "https://developers.hubspot.com/docs/api/private-apps"
       ],
-      "reviewedAt": "2026-12-12",
-      "liveProof": "verified-live: Connected live against HubSpot CRM v3 (`account-info/v3/details` verified), discovered 10 tools (5 read, 5 write) all defaulted to Allowed, and executed a real Paperclip agent task returning live portal, contact, and company records. (write mutations and token refresh not separately exercised in automated run)",
-      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with crm.objects.contacts, crm.objects.companies, and crm.objects.deals scopes."
+      "reviewedAt": "2026-12-23",
+      "liveProof": "verified-live (prior baseline) + unit-tested task expansion: Connected live on 2026-12-17 against HubSpot Free CRM portal 248353035 (`account-info/v3/details` and `crm/v3/objects/contacts` returned HTTP 200). Expanded catalog on 2026-12-23 to 25 tools (14 read, 10 write, 1 destructive) adding `hubspot_list_tasks` and `hubspot_create_task` against `/crm/v3/objects/tasks`; task actions were verified with unit tests and mocked responses, and live probes against `/crm/v3/objects/tasks` were not run in this change. Prior live probes on `/crm/v3/lists/search` and `/crm/v3/objects/emails` returned HTTP 403 MISSING_SCOPES (`crm.lists.read`, `crm.objects.emails.read`) because the shared Free CRM Private App token currently lacks those scopes; `/marketing/v3/emails`, `/marketing/v3/emails/statistics/list`, `/email/public/v1/events`, and `/events/v3/events` returned HTTP 403 (Marketing Hub / `business-intelligence` Enterprise scopes).",
+      "keyPermissions": "Create a HubSpot Service Key (Settings → Integrations → Keys) or Private App token (pat-...) with CRM contacts, companies, deals, notes, tasks, emails, and lists scopes (plus optional marketing-email, content, and business-intelligence scopes)."
     },
     {
       "app": "hugging-face",
@@ -3883,6 +4169,30 @@
       "liveProof": "verified-live: Connected live with a vaulted Loops API key against `https://app.loops.so/api/v1`, discovered 8 reviewed REST actions (5 read, 3 write) all defaulted to Allowed with Track D agent instructions enabled, and executed a strictly read-only, privacy-safe Paperclip Runner agent task (`CON-29`) calling only metadata endpoints (`loops_test_api_key`, `loops_list_mailing_lists`, `loops_list_contact_properties`, `loops_list_transactional_emails`) — returning team `Paperclip Labs`, 1 mailing list (`Beta access`), 44 contact properties, and 0 transactional emails with zero contact lookups or mutations. (contact lookup and write actions covered by unit tests rather than mutating the production workspace)"
     },
     {
+      "app": "lovable",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "offline",
+        "projects:read",
+        "projects:write",
+        "workspaces:read",
+        "workspaces:write",
+        "lovable:mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "List and inspect Lovable workspaces and projects, create or remix projects from prompts, send iterative build messages, read and update project files and Lovable Cloud database state, and deploy projects via Lovable's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.lovable.dev/.well-known/oauth-protected-resource",
+        "https://lovable.dev/.well-known/oauth-authorization-server/oauth",
+        "https://docs.lovable.dev/integrations/lovable-mcp-server",
+        "https://docs.lovable.dev/features/oauth-clients"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "not-run (protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with CIMD + PKCE S256, loopback DCR POST /oauth/register 201 Created, non-loopback HTTPS DCR 400 invalid_redirect_uri confirming customer OAuth fallback; no Lovable test account in vault for interactive browser OAuth sign-in)"
+    },
+    {
       "app": "lusha",
       "method": "mcp-api-key",
       "auth": "api_key",
@@ -3915,6 +4225,25 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "not-run"
+    },
+    {
+      "app": "magicpath",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "magicpath:read",
+        "magicpath:write"
+      ],
+      "capability": "write",
+      "supportedActions": "Inspect MagicPath teams, projects, themes, and components, create or edit interactive React/TypeScript UI designs and canvas shapes, and export components to local code via MagicPath's official hosted MCP server.",
+      "evidence": [
+        "https://api.magicpath.ai/.well-known/oauth-protected-resource/mcp",
+        "https://api.magicpath.ai/.well-known/oauth-authorization-server",
+        "https://github.com/MagicPathAI/magicpath-agent-plugin"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: POST https://api.magicpath.ai/mcp returned 401 JSON-RPC -32001; RFC 9728 protected-resource metadata at /.well-known/oauth-protected-resource/mcp 200 OK with scopes_supported [magicpath:read, magicpath:write]; RFC 8414 auth server metadata 200 OK with PKCE S256; RFC 7591 DCR POST https://api.magicpath.ai/register returned 201 Created for both loopback and HTTPS redirect URIs; interactive browser OAuth sign-in not run headlessly)"
     },
     {
       "app": "mailboxlayer",
@@ -4277,6 +4606,24 @@
       "liveProof": "blocked-before-consent: provider DCR HTTP 400 says redirect_uris are not allowed and asks to contact monday for callback allowlisting.",
       "providerDefaultReason": "The official hosted-MCP DCR documentation describes OAuth authorization and account-admin approval for additional connectors; the hosted MCP runs as the authorizing user, inheriting that user's monday.com permissions and account MCP limits. The DCR guide does not document client-selected OAuth scope names for this route, so Paperclip sends no guessed scopes. Tool-level authority is bounded by the provider account and user's permissions; verify the live catalog before enabling actions.",
       "evidenceLimit": "Public metadata and registration failure only. No client registered, consent accepted, authenticated catalog, or account read."
+    },
+    {
+      "app": "monday",
+      "method": "rest-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read current user, list boards, inspect board groups and column schemas, list and search board items by column value, inspect item details and updates, create items, update item column values, post item updates, and archive items via the pinned monday.com GraphQL API v2 (https://api.monday.com/v2, API-Version: 2026-10).",
+      "evidence": [
+        "https://developer.monday.com/api-reference/docs/basics",
+        "https://developer.monday.com/api-reference/docs/authentication",
+        "https://developer.monday.com/api-reference/reference/items-page",
+        "https://developer.monday.com/api-reference/reference/items-page-by-column-values"
+      ],
+      "reviewedAt": "2026-12-17",
+      "liveProof": "verified-live (probe=pass, read=pass, write=pass, destructive=pass, cleanup=pass): Verified all 11 governed CRM tools live via mondayClient against https://api.monday.com/v2 (API-Version: 2026-10) on monday.com account paperclip5 (board Paperclip Sandbox, id 18444597700): probe, monday_get_current_user (user 124257180), monday_list_boards (1 board), monday_get_board (2 groups, 4 columns), monday_list_board_items (3 items), monday_search_items_by_column (matched Paperclip Test Item id 13818622593), monday_create_item (created item 13822872672), monday_get_item, monday_update_item_columns (renamed item), monday_create_update (update 5816868391), monday_list_item_updates (1 update), and monday_archive_item (archived test item 13822872672). Also verified 7 unit tests covering auth rejection, rate limits, secret redaction, 4 MiB response cap, and fail-closed mutation ID checks.",
+      "keyPermissions": "Generate a Personal API Token in monday.com under Avatar -> Developers -> My access tokens (or Admin -> Connections -> API). The token inherits the user's board and workspace permissions."
     },
     {
       "app": "mux",
@@ -5356,6 +5703,27 @@
       "evidenceLimit": "Live-verified strictly read-only account, model, collection, and hardware calls against https://api.replicate.com/v1; billable prediction creation/cancellation is unit-tested."
     },
     {
+      "app": "replit",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "apps:read",
+        "apps:write",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Ask questions about Replit apps and create or iterate on full-stack Replit applications via Replit's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.replit.com/.well-known/oauth-protected-resource/server/mcp",
+        "https://mcp.replit.com/.well-known/oauth-authorization-server",
+        "https://replit.com/.well-known/oauth-authorization-server/oidc",
+        "https://mcp.replit.com/server/mcp"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with PKCE S256, loopback and HTTPS DCR POST https://replit.com/oidc/reg both returned 201 Created; no Replit test account in vault for interactive browser OAuth sign-in)"
+    },
+    {
       "app": "resend",
       "method": "mcp-oauth",
       "auth": "oauth",
@@ -6024,6 +6392,31 @@
       "keyPermissions": "Copy your Project ID and Secret from Stytch Dashboard -> API Keys."
     },
     {
+      "app": "suno",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "api:v0",
+        "credits:spend",
+        "download",
+        "library:read",
+        "library:search",
+        "library:write",
+        "offline_access",
+        "profile:read"
+      ],
+      "capability": "write",
+      "supportedActions": "Generate songs, stems, covers, and lyrics, download audio, and search or manage your Suno music library through Suno's official hosted MCP server.",
+      "evidence": [
+        "https://api.suno.com/mcp",
+        "https://api.suno.com/.well-known/oauth-protected-resource/mcp",
+        "https://studio-api-prod.suno.com/api/v2/external/oauth/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "protocol-verified: Probed https://api.suno.com/mcp (401 + RFC 9728 WWW-Authenticate), RFC 9728 protected-resource metadata (200), RFC 8414 authorization-server metadata (200; S256 PKCE, CIMD + DCR), and live DCR POST https://studio-api-prod.suno.com/api/v2/external/oauth/register/ with loopback redirect (201 Created, token_endpoint_auth_method=none). Interactive browser OAuth sign-in not run in headless automation."
+    },
+    {
       "app": "supabase",
       "method": "management-api",
       "auth": "api_key",
@@ -6128,6 +6521,50 @@
       ],
       "reviewedAt": "2026-09-30",
       "liveProof": "not-run"
+    },
+    {
+      "app": "supermetrics",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "explicit",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Connect to Supermetrics' official hosted MCP server using a customer-created Supermetrics API key as a Bearer token.",
+      "evidence": [
+        "https://mcp.supermetrics.com/openapi.json",
+        "https://supermetrics.com/docs/product-api-oauth/"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run",
+      "evidenceLimit": "Hosted MCP endpoint and 30 tool definitions verified live on 2026-12-19. Authenticated API key verification pending Supermetrics API key provisioning."
+    },
+    {
+      "app": "supermetrics",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "team_read",
+        "user_read",
+        "ds_logins_read",
+        "ds_accounts_read",
+        "ds_queries_run",
+        "openid",
+        "offline_access",
+        "business_context_read",
+        "business_context_write"
+      ],
+      "capability": "write",
+      "supportedActions": "Discover connected marketing data sources, accounts, and fields, run async marketing queries, and manage campaigns, dashboards, and business context via Supermetrics' official hosted MCP server using OAuth 2.1 Dynamic Client Registration.",
+      "evidence": [
+        "https://mcp.supermetrics.com/.well-known/oauth-protected-resource/mcp",
+        "https://api.supermetrics.com/.well-known/oauth-authorization-server",
+        "https://api.supermetrics.com/oauth/register",
+        "https://mcp.supermetrics.com/openapi.json"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run",
+      "evidenceLimit": "Live protocol discovery verified on 2026-12-19: GET /health returned 200 healthy, POST /mcp returned 401 with WWW-Authenticate resource_metadata, RFC 9728 PRM and RFC 8414 AS metadata returned 200, RFC 7591 DCR at https://api.supermetrics.com/oauth/register with loopback redirect returned 201 Created, and /openapi.json returned 30 tool definitions. Interactive browser OAuth token exchange pending account sign-in."
     },
     {
       "app": "survey-monkey",
@@ -6298,6 +6735,41 @@
       ],
       "reviewedAt": "2026-12-12",
       "liveProof": "verified"
+    },
+    {
+      "app": "tinyfish",
+      "method": "mcp-api-key",
+      "auth": "api_key",
+      "policy": "provider-key",
+      "requestedScopes": [],
+      "capability": "provider-controlled",
+      "supportedActions": "Search and fetch web content, inspect runs and wallets, create webpage monitors and datasets, and execute multi-step browser automations across 43 reviewed TinyFish MCP tools (19 read, 12 write, 12 destructive) via X-API-Key header.",
+      "evidence": [
+        "https://agent.tinyfish.ai/mcp"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "verified-live: Authenticated against https://agent.tinyfish.ai/mcp with vaulted X-API-Key (1Password aeiuy2ggyljmagqa2za62ap52m), initialized Streamable HTTP MCP session (200 OK), ran tools/list discovering all 43 tools (19 read, 12 write, 12 destructive), and executed read-only list_runs live (200 OK, total: 0)."
+    },
+    {
+      "app": "tinyfish",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "openid",
+        "profile",
+        "email",
+        "offline_access"
+      ],
+      "capability": "write",
+      "supportedActions": "Search and fetch web content, inspect runs and wallets, create webpage monitors and datasets, and execute multi-step browser automations across 43 reviewed TinyFish MCP tools (19 read, 12 write, 12 destructive).",
+      "evidence": [
+        "https://agent.tinyfish.ai/.well-known/oauth-protected-resource/mcp",
+        "https://clerk.tinyfish.ai/.well-known/oauth-authorization-server",
+        "https://agent.tinyfish.ai/mcp"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with PKCE S256, loopback and HTTPS DCR POST https://clerk.tinyfish.ai/oauth/register both returned 201 Created; full 43-tool MCP catalog and read-only execution verified live via mcp-api-key against https://agent.tinyfish.ai/mcp"
     },
     {
       "app": "tinyurl",
@@ -6628,6 +7100,24 @@
       "reviewedAt": "2026-10-22",
       "liveProof": "2026-10-22: Approved one-hour team token connected in an isolated Paperclip instance with 17 actions. Actual process-agent gateway runs listed and created disposable projects, wrote a synthetic preview environment secret, read metadata without its value, and deployed a preview that reached READY. The signed-in browser displayed the exact deployed marker; anonymous access retained the existing protection redirect. Gateway cleanup deleted both disposable projects and confirmed absence. The temporary provider token and local connection were removed; a fresh agent saw no tools and an old-name call returned404. Production, GitHub-source deployments, domains, forced refresh, and all account plans were not live-tested.",
       "evidenceLimit": "Official documentation/OpenAPI plus local fixtures. No authenticated account-bound deployment/configuration/revocation proof; no disposable project credential supplied."
+    },
+    {
+      "app": "vidiq",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "api"
+      ],
+      "capability": "read",
+      "supportedActions": "Query YouTube, TikTok, and Instagram trends, outlier videos, keyword demand, video transcripts, competitor channels, and connected channel analytics via vidIQ's official hosted MCP server.",
+      "evidence": [
+        "https://mcp.vidiq.com/.well-known/oauth-protected-resource",
+        "https://mcp.vidiq.com/.well-known/oauth-authorization-server",
+        "https://mcp.vidiq.com/mcp"
+      ],
+      "reviewedAt": "2026-12-19",
+      "liveProof": "not-run (protocol-verified: RFC 9728 protected-resource metadata 200 OK, RFC 8414 auth server metadata 200 OK with PKCE S256 and client_id_metadata_document_supported: true, loopback DCR POST https://mcp.vidiq.com/mcp/register 201 Created; no vidIQ test account in vault for interactive browser OAuth sign-in)"
     },
     {
       "app": "vimeo",

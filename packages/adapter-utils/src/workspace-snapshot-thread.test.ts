@@ -125,6 +125,7 @@ describe("workspace snapshot threads", () => {
       return result;
     });
     await mergeDirectoryWithBaseline({
+      checkRepositories: false,
       baseline, sourceDir: source, targetDir: target, workspaceSnapshotIsolation: "worker",
       ...(supplied ? { snapshots: { source: supplied } } : {}),
     });

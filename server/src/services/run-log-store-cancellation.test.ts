@@ -21,6 +21,12 @@ describe("run-log read cancellation", () => {
     let started!: () => void;
     const stalled = new Promise<void>((resolve) => { started = resolve; });
     const server = createServer((request, response) => {
+      if (!recover && stage === "head" && request.method === "GET") {
+        // readS3Range issues a ranged GET first and falls back to HEAD on 416.
+        response.writeHead(416, { "Content-Length": "0" });
+        response.end();
+        return;
+      }
       const shouldStall = !recover && (stage === "head" ? request.method === "HEAD" : request.method === "GET");
       if (shouldStall) {
         response.on("close", () => { closed = true; });

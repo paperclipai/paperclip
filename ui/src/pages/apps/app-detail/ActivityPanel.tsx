@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { useMemo } from "react";
 import {
   humanizeConnectionDisplayName,
@@ -268,16 +269,16 @@ function lower(who: string): string {
 
 function dotColor(event: ToolCallEvent): string {
   if (event.eventType === "call_failed" || event.outcome === "failure" || event.outcome === "timeout") {
-    return "bg-red-400";
+    return uiStyle("bg-red-400", "bg-destructive");
   }
-  if (event.eventType === "call_denied" || event.outcome === "denied") return "bg-amber-400";
-  if (event.eventType === "approval_requested") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.eventType === "call_denied" || event.outcome === "denied") return uiStyle("bg-amber-400", "bg-warning");
+  if (event.eventType === "approval_requested") return uiStyle("bg-amber-400", "bg-warning");
+  return uiStyle("bg-emerald-400", "bg-success");
 }
 
 function lifecycleDotColor(event: ToolConnectionLifecycleEvent): string {
-  if (event.type === "disconnected") return "bg-red-400";
-  if (event.type === "app_paused" || event.type === "actions_quarantined") return "bg-amber-400";
-  if (event.type === "google_access_not_ended" && event.details?.result !== "other_connections_remain") return "bg-amber-400";
-  return "bg-emerald-400";
+  if (event.type === "disconnected") return uiStyle("bg-red-400", "bg-destructive");
+  if (event.type === "app_paused" || event.type === "actions_quarantined") return uiStyle("bg-amber-400", "bg-warning");
+  if (event.type === "google_access_not_ended" && event.details?.result !== "other_connections_remain") return uiStyle("bg-amber-400", "bg-warning");
+  return uiStyle("bg-emerald-400", "bg-success");
 }

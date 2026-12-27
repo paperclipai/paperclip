@@ -1,7 +1,11 @@
 import { useLayoutEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { agentsApi } from "../api/agents";
-import { agentLifecycleQueryKey, getInFlightAgentDetailFetch } from "../lib/agent-detail-query";
+import {
+  AGENT_DETAIL_STALE_TIME_MS,
+  agentLifecycleQueryKey,
+  fetchAgentDetailWithAliases,
+  getFreshSeededAgentDetail,
+} from "../lib/agent-detail-query";
 import type { Agent, AgentLifecycleState } from "@paperclipai/shared";
 import { Loader2, Pause } from "lucide-react";
 import { Badge } from "./ui/badge";
@@ -30,28 +34,76 @@ export function agentSetupInProgress(state?: AgentLifecycleState) {
   return state === "preparing" || state === "pausing" || state === "resuming";
 }
 
-export function agentLifecycleRefetchInterval(state?: AgentLifecycleState) {
-  return pendingPhase(state) ? 2_000 : 30_000;
+export function agentLifecycleRefetchInterval(state?: AgentLifecycleState): number | false {
+  return pendingPhase(state) ? 2_000 : false;
+}
+
+export type KeyCreationBlockReason = "setup" | "pending_approval" | "terminated";
+
+export interface AgentKeyLifecycleInput {
+  status: string;
+  pauseReason?: string | null;
+  lifecycleState?: string | null;
+  lifecycleHolds?: readonly string[] | null;
+}
+
+const TERMINAL_LIFECYCLE_STATES = new Set([
+  "terminating",
+  "cleaning_up",
+  "terminated",
+  "rejected",
+]);
+
+export function keyCreationBlockReasonFor(
+  agent: AgentKeyLifecycleInput,
+): KeyCreationBlockReason | null {
+  const isTerminalLifecycle =
+    agent.status === "terminated" ||
+    (agent.lifecycleState != null && TERMINAL_LIFECYCLE_STATES.has(agent.lifecycleState));
+  const hasSetupHold =
+    agent.lifecycleHolds?.includes("setup") || agent.pauseReason === "setup";
+
+  if (hasSetupHold && !isTerminalLifecycle) {
+    return "setup";
+  }
+  if (agent.status === "pending_approval") {
+    return "pending_approval";
+  }
+  if (agent.status === "terminated") {
+    return "terminated";
+  }
+  return null;
 }
 
 /** Poll lifecycle fields without refreshing the record used by editable forms. */
 export function useAgentLifecycleStatus(agent?: Agent, options?: { initialDataUpdatedAt?: number }) {
   const queryClient = useQueryClient();
   const initialDataUpdatedAt = options?.initialDataUpdatedAt;
-  const hasFreshSeed = Boolean(agent && typeof initialDataUpdatedAt === "number" && initialDataUpdatedAt > 0);
+  const explicitSeed = typeof initialDataUpdatedAt === "number" && initialDataUpdatedAt > 0;
+  const seededDetail = agent && !explicitSeed ? getFreshSeededAgentDetail(queryClient, agent) : undefined;
+  const resolvedInitialDataUpdatedAt = explicitSeed ? initialDataUpdatedAt : seededDetail?.dataUpdatedAt;
+  const hasFreshSeed = Boolean(
+    agent && typeof resolvedInitialDataUpdatedAt === "number" && resolvedInitialDataUpdatedAt > 0,
+  );
   return useQuery({
     queryKey: agentLifecycleQueryKey(agent?.id ?? "", agent?.companyId),
-    queryFn: () => getInFlightAgentDetailFetch(queryClient, agent!) ?? agentsApi.get(agent!.id, agent!.companyId),
+    queryFn: () =>
+      fetchAgentDetailWithAliases(queryClient, agent!.id, agent!.companyId, {
+        seedDetailCache: false,
+        urlKey: agent!.urlKey,
+      }),
     enabled: Boolean(agent),
-    staleTime: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
+    staleTime: AGENT_DETAIL_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    refetchIntervalInBackground: false,
     ...(hasFreshSeed
       ? {
-          initialData: agent,
-          initialDataUpdatedAt,
+          initialData: seededDetail?.data ?? agent,
+          initialDataUpdatedAt: resolvedInitialDataUpdatedAt,
         }
       : {}),
     select: current => ({ status: current.status, pauseReason: current.pauseReason, pausedAt: current.pausedAt, lifecycleState: current.lifecycleState,
-      lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError }),
+      lifecycleHolds: current.lifecycleHolds, lifecycleVersion: current.lifecycleVersion, lifecycleError: current.lifecycleError }),
     refetchInterval: query => agentLifecycleRefetchInterval(query.state.data?.lifecycleState ?? agent?.lifecycleState),
   });
 }

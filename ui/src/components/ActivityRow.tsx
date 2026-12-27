@@ -1,4 +1,5 @@
 import { AgentAvatar } from "./AgentAvatar";
+import { DashboardListRow } from "./DashboardListRow";
 import { Link } from "@/lib/router";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { deriveInitials } from "./Identity";
@@ -29,7 +30,7 @@ export interface ActivityRowProps {
   entityNameMap: Map<string, string>;
   entityTitleMap?: Map<string, string>;
   className?: string;
-  appearance?: "default" | "refreshed";
+  appearance?: "default" | "refreshed" | "dashboard";
   density?: "comfortable" | "compact";
 }
 
@@ -64,6 +65,23 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
       <AvatarFallback>{deriveInitials(actorName)}</AvatarFallback>
     </Avatar>
   );
+
+  if (appearance === "dashboard") {
+    const isTask = event.entityType === "issue";
+    const subject = isTask ? entityTitle || (name ? "" : "a task") : [name, entityTitle].filter(Boolean).join(" — ");
+    return (
+      <DashboardListRow
+        leading={avatar}
+        to={link}
+        className={className}
+        identifier={isTask ? name ?? undefined : undefined}
+        timestamp={event.createdAt}
+        metadata={<IssueReferenceActivitySummary event={event} compact />}
+      >
+        {actorName} <span className="text-muted-foreground">{verb}</span>{subject && ` ${subject}`}
+      </DashboardListRow>
+    );
+  }
 
   if (appearance === "refreshed") {
     const subject = event.entityType === "issue" ? entityTitle || name || "Task" : [name, entityTitle].filter(Boolean).join(" — ");

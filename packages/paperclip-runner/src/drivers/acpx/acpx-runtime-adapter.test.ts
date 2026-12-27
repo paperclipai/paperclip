@@ -24,7 +24,7 @@ import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { persistedAcpxTurnUsage } from "./usage-accounting.js";
 import { createAcpxCommandLeaseOwner } from "./command-lease-owner.js";
 import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
-import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
+import type { AcpxRuntimePortIdentity, AcpxRuntimePortOpenOptions } from "./runtime-host.js";
 
 const HANDLE: AcpRuntimeHandle = {
   sessionKey: "session-key",
@@ -830,7 +830,7 @@ describe("Codex ACPX runtime adapter", () => {
     await expect(port.steerActiveTurn!("Update", "turn-1")).rejects.toThrow("supported active turn");
     initializeOverWire(created, { agentCapabilities: { _meta: { paperclipPi: { version: 1, steering: true, queuedFollowUp: true } } } });
     expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: true });
-    await expect(port.steerActiveTurn!("Update", "wrong")).rejects.toThrow("supported active turn");
+    await expect(port.steerActiveTurn!("Update", "wrong")).rejects.toThrow("already ended");
     await port.steerActiveTurn!("Update", "turn-1");
     await Promise.all([port.queueFollowUp!("One", "turn-1"), port.queueFollowUp!("Two", "turn-1")]);
     expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual([
@@ -845,7 +845,45 @@ describe("Codex ACPX runtime adapter", () => {
     const stale = port.queueFollowUp!("Stale", "turn-1");
     const rejected = expect(stale).rejects.toThrow("expired");
     pending.settle(); await turn.result; await rejected;
-    await expect(port.queueFollowUp!("Late", "turn-1")).rejects.toThrow("supported active turn");
+    await expect(port.queueFollowUp!("Late", "turn-1")).rejects.toThrow("already ended");
+    await port.close({ reason: "test finished" });
+  });
+
+  it("steers a running Claude turn without preempting it and accepts only an injected message", async () => {
+    const pending = pendingExtensionTurn("turn-1");
+    const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async (_input: unknown): Promise<unknown> => ({ outcome: "injected" })) });
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "claude" };
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(),
+      createRuntime: (value) => { created = value; return runtime as never; },
+    });
+    const turn = port.startTurn({ text: "Initial", requestId: "turn-1" });
+    initializeOverWire(created, { agentCapabilities: { _meta: { claudeCode: { promptQueueing: true } } }, _meta: { steering: { supported: true } } });
+    expect(port.steeringCapability!()).toBeNull();
+    await expect(port.steerActiveTurn!("Update", "turn-1")).rejects.toThrow("supported active turn");
+    initializeOverWire(created, { agentCapabilities: { _meta: { paperclipClaude: { version: 1, steering: true } } } });
+    expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: false });
+    await port.steerActiveTurn!("Update", "turn-1");
+    expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual([{
+      handle: HANDLE, method: "_session/steering", sessionMode: "persistent",
+      params: { sessionId: "backend-1", prompt: [{ type: "text", text: "Update" }],
+        _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } },
+    }]);
+    await port.steerActiveTurn!("/clear", "turn-1");
+    expect(runtime.requestExtension).toHaveBeenLastCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }] }) }));
+    await expect(port.queueFollowUp!("Later", "turn-1")).rejects.toThrow("supported active turn");
+    runtime.requestExtension.mockResolvedValueOnce({ outcome: "promptRequired" });
+    await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
+    for (const outcome of ["startedNewTurn", "failed"]) {
+      runtime.requestExtension.mockResolvedValueOnce({ outcome });
+      await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toThrow("not acknowledged");
+    }
+    expect(runtime.startTurn).toHaveBeenCalledTimes(1);
+    pending.settle(); await turn.result;
     await port.close({ reason: "test finished" });
   });
 
@@ -3120,6 +3158,7 @@ describe("Codex ACPX runtime adapter", () => {
       ["holds a conversation", { messages: [{ User: { id: "m", content: [] } }] as unknown as AcpSessionRecord["messages"] }],
       ["recorded a prompt", { lastPromptAt: "2026-11-07T00:33:09.553Z" }],
       ["recorded provider events", { lastSeq: 3 }],
+      ["was opened from a resume id", { acpx: { session_origin: "resume" } } as Partial<AcpSessionRecord>],
     ])("keeps a record that %s", async (_label, overrides) => {
       const sessions = store();
       vi.mocked(sessions.load).mockResolvedValue(savedRecord(overrides));
@@ -4204,6 +4243,152 @@ describe("Codex ACPX runtime adapter", () => {
     expect(postCleanupChild.kill).toHaveBeenCalledWith("SIGKILL");
     expect(retainCleanup).toHaveBeenCalledTimes(4);
     await retainCleanup.mock.calls[3]?.[0];
+  });
+});
+
+describe("a restored Claude session that connects when it opens", () => {
+  const prompted = (overrides: Partial<AcpSessionRecord> = {}): AcpSessionRecord => ({
+    schema: "acpx.session.v1", acpxRecordId: "provider-key", acpSessionId: "backend-1", agentCommand: "agent",
+    cwd: "/workspace", name: "provider-key", createdAt: "2026-11-07T00:32:24.053Z", lastUsedAt: "2026-11-07T00:33:09.553Z",
+    lastPromptAt: "2026-11-07T00:33:09.553Z", lastSeq: 4, eventLog: {} as AcpSessionRecord["eventLog"], messages: [],
+    updated_at: "2026-11-07T00:33:09.553Z", cumulative_token_usage: {}, request_token_usage: {}, acpx: {},
+    ...overrides,
+  }) as AcpSessionRecord;
+
+  async function open(input: { agent?: "claude" | "codex"; restoring: boolean; saved: AcpSessionRecord | undefined }) {
+    const runtime = fakeRuntime();
+    const options = openOptions({ spawn: () => fakeChild(), close: async () => undefined });
+    if (input.agent !== "codex") options.profile = { ...options.profile, agent: "claude" };
+    options.resumeIdentity = input.restoring
+      ? { acpxRecordId: "provider-key", backendSessionId: "backend-1", agentSessionId: "backend-1" }
+      : undefined;
+    const sessions = store();
+    vi.mocked(sessions.load).mockResolvedValue(input.saved);
+    let created!: AcpRuntimeOptions;
+    const seenDuringEnsure: Array<AcpSessionRecord | undefined> = [];
+    vi.mocked(runtime.ensureSession).mockImplementation(async () => {
+      seenDuringEnsure.push(await created.sessionStore!.load("provider-key"));
+      return HANDLE;
+    });
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => sessions, createRuntime: value => { created = value; return runtime; },
+      awaitProviderOwnership: providerOwnershipEstablished,
+      awaitProviderExit: providerOwnershipEstablished,
+    });
+    const seenAfterOpen = await created.sessionStore!.load("provider-key");
+    await port.close({ reason: "test complete" });
+    return { ensured: vi.mocked(runtime.ensureSession).mock.calls[0]![0], seenDuringEnsure, seenAfterOpen, sessions };
+  }
+
+  it("resumes the saved backend session while it opens, hiding the saved record from ACPX only for that call", async () => {
+    const saved = prompted();
+    const result = await open({ restoring: true, saved });
+    expect(result.ensured).toMatchObject({ sessionKey: "provider-key", resumeSessionId: "backend-1" });
+    expect(result.seenDuringEnsure).toEqual([undefined]);
+    expect(result.seenAfterOpen).toBe(saved);
+    expect(result.sessions.save).not.toHaveBeenCalled();
+  });
+
+  it("resumes again from a record an earlier connect-on-open wrote before any prompt", async () => {
+    const result = await open({ restoring: true, saved: prompted({ lastPromptAt: undefined, acpx: { session_origin: "resume" } }) });
+    expect(result.ensured).toMatchObject({ resumeSessionId: "backend-1" });
+    expect(result.seenDuringEnsure).toEqual([undefined]);
+  });
+
+  it.each([undefined, "high"] as const)("starts the real Claude agent once, while it opens, and continues the conversation (effort=%s)", async effort => {
+    const root = await mkdtemp(join(tmpdir(), "claude-connect-on-open-"));
+    const home = join(root, "home"), cwd = join(root, "workspace"), config = join(home, ".claude");
+    await Promise.all([mkdir(config, { recursive: true }), mkdir(cwd)]);
+    await writeFile(join(config, "settings.json"), JSON.stringify({ model: "claude-sonnet-5-5" }));
+    const conversations: string[][] = [];
+    const api = createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const parsed = JSON.parse(body || "{}") as { stream?: boolean; messages?: Array<{ role: string; content: unknown }> };
+      if (request.url?.startsWith("/v1/messages") && parsed.stream) {
+        conversations.push((parsed.messages ?? []).filter(message => message.role === "user")
+          .flatMap(message => JSON.stringify(message.content).match(/turn-[a-z]+/g) ?? []));
+        response.writeHead(200, { "Content-Type": "text/event-stream" });
+        const event = (type: string, data: Record<string, unknown>) => response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+        event("message_start", { message: { id: "msg_fixture", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [],
+          stop_reason: null, usage: { input_tokens: 1, output_tokens: 0 } } });
+        event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+        event("content_block_delta", { index: 0, delta: { type: "text_delta", text: "OK" } });
+        event("content_block_stop", { index: 0 });
+        event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } });
+        event("message_stop", {});
+        response.end();
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "msg_fixture", type: "message", role: "assistant", model: "claude-sonnet-5-5",
+        content: [{ type: "text", text: "OK" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+    });
+    await new Promise<void>(resolve => api.listen(0, "127.0.0.1", resolve));
+    const address = api.address() as { port: number };
+    const entry = createRequire(import.meta.url).resolve("@agentclientprotocol/claude-agent-acp/dist/index.js");
+    let spawns = 0;
+    const command: VerifiedAcpxCommandLease = {
+      spawn: (args, input) => {
+        spawns += 1;
+        return spawn(process.execPath, [entry, ...(args ?? [])], { ...input, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+      },
+      close: async () => undefined,
+    };
+    const options = (resumeIdentity: AcpxRuntimePortIdentity | undefined): AcpxRuntimePortOpenOptions => ({
+      ...openOptions(command), profile: resolveQualifiedAcpxProfile("claude", "claude-sonnet-5-5"),
+      cwd, stateDirectory: join(root, "state"), permissionMode: "approve-all" as const, resumeIdentity,
+      refreshConsumedCommand: async () => undefined, ...(effort ? { claudeEffort: effort } : {}),
+      launchEnvironment: { HOME: home, CLAUDE_CONFIG_DIR: config, PATH: "/usr/bin:/bin", TMPDIR: root,
+        PAPERCLIP_RUNNER_HOME_MODE: "preconfigured", ANTHROPIC_API_KEY: "local-fixture-only",
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}`, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
+    });
+    const dependencies = {
+      awaitProviderOwnership: async () => undefined,
+      awaitProviderExit: (child: ChildProcess) => new Promise<void>(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) resolve();
+        else child.once("exit", () => resolve());
+      }),
+    };
+    let identity: AcpxRuntimePortIdentity | undefined;
+    const run = async (resumeIdentity: AcpxRuntimePortIdentity | undefined, text: string) => {
+      const before = spawns;
+      const port = await openQualifiedAcpxRuntime(options(resumeIdentity), dependencies);
+      const openSpawns = spawns - before;
+      try {
+        const turn = port.startTurn({ text, requestId: text });
+        for await (const _event of turn.events) continue;
+        expect(await turn.result).toMatchObject({ status: "completed" });
+        identity = await port.identity();
+        return { openSpawns, turnSpawns: spawns - before - openSpawns };
+      } finally {
+        await port.close({ reason: "turn complete" });
+      }
+    };
+    const priorSettingsFlag = process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS;
+    process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS = "1";
+    try {
+      expect(await run(undefined, "turn-first")).toEqual({ openSpawns: 1, turnSpawns: 0 });
+      expect(await run(identity, "turn-second")).toEqual({ openSpawns: 1, turnSpawns: 0 });
+      expect(conversations).toContainEqual(["turn-first", "turn-second"]);
+      const saved = JSON.parse(await readFile(join(root, "state", "sessions", "provider-key.json"), "utf8")) as { acpx?: { session_origin?: string } };
+      expect(saved.acpx?.session_origin).toBe("resume");
+    } finally {
+      if (priorSettingsFlag === undefined) delete process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS;
+      else process.env.ACPX_CLAUDE_INCLUDE_USER_SETTINGS = priorSettingsFlag;
+      api.closeAllConnections();
+      await new Promise<void>(resolve => api.close(() => resolve()));
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 30_000);
+
+  it.each([
+    ["a fresh open", { restoring: false, saved: prompted() }],
+    ["another agent", { agent: "codex" as const, restoring: true, saved: prompted() }],
+    ["a never-prompted record", { restoring: true, saved: prompted({ lastPromptAt: undefined }) }],
+  ])("keeps ACPX's lazy reuse for %s", async (_label, input) => {
+    const result = await open(input);
+    expect(result.seenDuringEnsure).toEqual([input.saved]);
   });
 });
 

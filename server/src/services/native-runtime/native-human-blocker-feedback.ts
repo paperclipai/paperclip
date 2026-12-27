@@ -31,7 +31,7 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
       or(
         eq(issueThreadInteractions.kind, "ask_user_questions"),
         and(
-          inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts"]),
+          inArray(issueThreadInteractions.kind, ["request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "request_decision_view"]),
           eq(issueThreadInteractions.effectiveResolverPolicy, "human_only"),
         ),
       ),

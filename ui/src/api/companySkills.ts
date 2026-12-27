@@ -41,7 +41,7 @@ import type {
   CompanySkillVersionSummary,
   CompanySkillVersionCreateRequest,
 } from "@paperclipai/shared";
-import { api } from "./client";
+import { api, type RequestOptions } from "./client";
 import { ApiError } from "./api-error";
 
 const SKILL_FILE_LINK_CODES = ["skill_file_outside_project", "skill_file_is_link"];
@@ -57,7 +57,7 @@ export interface CatalogListQuery {
 }
 
 export const companySkillsApi = {
-  list: (companyId: string, query: CompanySkillListQuery = {}) => {
+  list: (companyId: string, query: CompanySkillListQuery & RequestOptions = {}) => {
     const params = new URLSearchParams();
     if (query.q) params.set("q", query.q);
     if (query.sort) params.set("sort", query.sort);
@@ -65,17 +65,28 @@ export const companySkillsApi = {
     for (const category of query.categories ?? []) params.append("categories[]", category);
     for (const include of query.include ?? []) params.append("include[]", include);
     const search = params.toString();
-    return api.get<CompanySkillListItem[]>(`/companies/${encodeURIComponent(companyId)}/skills${search ? `?${search}` : ""}`);
+    const requestOptions: RequestOptions = {};
+    if (query.fresh !== undefined) requestOptions.fresh = query.fresh;
+    if (query.timeoutMs !== undefined) requestOptions.timeoutMs = query.timeoutMs;
+    if (query.signal !== undefined) requestOptions.signal = query.signal;
+    if (query.headers !== undefined) requestOptions.headers = query.headers;
+    if (query.cache !== undefined) requestOptions.cache = query.cache;
+    return api.get<CompanySkillListItem[]>(
+      `/companies/${encodeURIComponent(companyId)}/skills${search ? `?${search}` : ""}`,
+      Object.keys(requestOptions).length > 0 ? requestOptions : undefined,
+    );
   },
   categories: (companyId: string) =>
     api.get<CompanySkillCategoryCount[]>(`/companies/${encodeURIComponent(companyId)}/skills/categories`),
-  detail: (companyId: string, skillId: string) =>
+  detail: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}`,
+      options,
     ),
-  versions: (companyId: string, skillId: string) =>
+  versions: (companyId: string, skillId: string, options?: RequestOptions) =>
     api.get<CompanySkillVersionSummary[]>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/versions`,
+      options,
     ),
   version: (companyId: string, skillId: string, versionId: string) =>
     api.get<CompanySkillVersion>(
@@ -196,9 +207,10 @@ export const companySkillsApi = {
     api.get<CompanySkillUpdateStatus>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/update-status`,
     ),
-  file: (companyId: string, skillId: string, relativePath: string) =>
+  file: (companyId: string, skillId: string, relativePath: string, options?: RequestOptions) =>
     api.get<CompanySkillFileDetail>(
       `/companies/${encodeURIComponent(companyId)}/skills/${encodeURIComponent(skillId)}/files?path=${encodeURIComponent(relativePath)}`,
+      options,
     ),
   updateFile: (companyId: string, skillId: string, path: string, content: string, format: Pick<CompanySkillFileDetail, "encoding" | "executable"> & { expectedVersionId?: string | null } = {}) =>
     api.patch<CompanySkillFileDetail>(

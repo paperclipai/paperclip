@@ -1,9 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlignLeft,
-  ArrowDownAZ,
-  ArrowUpAZ,
-  ArrowUpDown,
   ArrowUpRight,
   Bot,
   Braces,
@@ -19,26 +16,18 @@ import {
   Hash,
   Link2,
   List,
-  ListFilter,
   Mail,
   MoreHorizontal,
   Paperclip,
   Pencil,
-  Search,
   Type,
   Users,
-  X,
 } from "lucide-react";
 import type {
-  RecordColumn,
   RecordColumnKind,
   RecordDatabaseFolderNode,
-  RecordFilterClause,
-  RecordFilterOperator,
-  RecordSortClause,
 } from "@paperclipai/shared";
 import type { Breadcrumb } from "@/context/BreadcrumbContext";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { DialogFooter } from "@/components/ui/dialog";
 import {
@@ -47,13 +36,13 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { NativeSelect } from "@/components/ui/select";
 import { Link } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { recordOptionChipStyle, type IndexedRecordOption } from "./record-utils";
+import {
+  recordOptionChipStyle,
+  type IndexedRecordOption,
+} from "./record-utils";
 
 export function RecordColumnIcon({
   kind,
@@ -169,7 +158,7 @@ export function RecordBreadcrumbsNav({
   trailing?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className={cn("flex flex-wrap items-center justify-between gap-2", ANALYTICS_WORK_CONTENT_CLASS)}>
       <nav aria-label="Database breadcrumb" className="flex flex-wrap items-center gap-1.5 text-sm">
         {crumbs.map((crumb, idx) => {
           const isLast = idx === crumbs.length - 1;
@@ -378,12 +367,12 @@ export function RecordFolderTreeRail({
                   variant="ghost"
                   size="icon-xs"
                   aria-label={`Actions for folder ${node.path}`}
-                  className="shrink-0 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100"
+                  className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
                 >
                   <MoreHorizontal className="size-3.5" />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
                 <DropdownMenuItem onClick={() => onRenameFolder(node.path)}>
                   <Pencil className="size-3.5" />
                   Rename
@@ -405,7 +394,7 @@ export function RecordFolderTreeRail({
   return (
     <aside
       aria-label="Database folders"
-      className="w-full shrink-0 md:w-(--sz-folder-rail)"
+      className={cn("w-full shrink-0 md:w-(--sz-folder-rail)", ANALYTICS_WORK_CONTENT_CLASS)}
     >
       <ul className="space-y-0.5">
         <li>
@@ -429,454 +418,9 @@ export function RecordFolderTreeRail({
   );
 }
 
-const FILTER_OPERATOR_LABELS: Record<RecordFilterOperator, string> = {
-  eq: "equals",
-  neq: "not equals",
-  contains: "contains",
-  not_contains: "does not contain",
-  in: "in list",
-  not_in: "not in list",
-  gt: ">",
-  gte: ">=",
-  lt: "<",
-  lte: "<=",
-  is_empty: "is empty",
-  is_not_empty: "is not empty",
-};
-
-const INTERACTIVE_OPERATORS: RecordFilterOperator[] = [
-  "eq",
-  "neq",
-  "contains",
-  "gt",
-  "gte",
-  "lt",
-  "lte",
-  "is_empty",
-  "is_not_empty",
-];
-
-export interface RecordFilterSortToolbarProps {
-  columns: readonly RecordColumn[];
-  search: string;
-  onSearchChange: (value: string) => void;
-  filters: readonly RecordFilterClause[];
-  onFiltersChange: (next: RecordFilterClause[]) => void;
-  sorts: readonly RecordSortClause[];
-  onSortsChange: (next: RecordSortClause[]) => void;
-  filterOpen?: boolean;
-  onFilterOpenChange?: (open: boolean) => void;
-  sortOpen?: boolean;
-  onSortOpenChange?: (open: boolean) => void;
-}
-
-export function RecordViewToolbarActions({
-  columns,
-  search,
-  onSearchChange,
-  filters,
-  onFiltersChange,
-  sorts,
-  onSortsChange,
-  filterOpen: controlledFilterOpen,
-  onFilterOpenChange,
-  sortOpen: controlledSortOpen,
-  onSortOpenChange,
-}: RecordFilterSortToolbarProps) {
-  const [uncontrolledFilterOpen, setUncontrolledFilterOpen] = useState(false);
-  const [uncontrolledSortOpen, setUncontrolledSortOpen] = useState(false);
-  const [searchExpanded, setSearchExpanded] = useState(Boolean(search));
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-
-  const filterOpen = controlledFilterOpen ?? uncontrolledFilterOpen;
-  const setFilterOpen = onFilterOpenChange ?? setUncontrolledFilterOpen;
-  const sortOpen = controlledSortOpen ?? uncontrolledSortOpen;
-  const setSortOpen = onSortOpenChange ?? setUncontrolledSortOpen;
-
-  const [draftField, setDraftField] = useState("title");
-  const [draftOperator, setDraftOperator] = useState<RecordFilterOperator>("contains");
-  const [draftValue, setDraftValue] = useState("");
-
-  useEffect(() => {
-    if (search) setSearchExpanded(true);
-  }, [search]);
-
-  const activeSort = sorts[0] ?? { field: "position", direction: "asc" as const };
-  const hasCustomSort =
-    activeSort.field !== "position" || activeSort.direction !== "asc";
-  const selectedColumn = columns.find((c) => c.key === draftField || c.id === draftField);
-  const isUnary = draftOperator === "is_empty" || draftOperator === "is_not_empty";
-
-  const handleAddFilter = (event: FormEvent) => {
-    event.preventDefault();
-    if (!isUnary && !draftValue.trim() && draftField !== "hasLinkedTasks") return;
-
-    let coercedValue: unknown = draftValue.trim();
-    if (isUnary) {
-      coercedValue = undefined;
-    } else if (draftField === "hasLinkedTasks") {
-      coercedValue = draftValue !== "false";
-    } else if (selectedColumn?.kind === "number") {
-      const num = Number(draftValue);
-      if (!Number.isFinite(num)) return;
-      coercedValue = num;
-    } else if (selectedColumn?.kind === "boolean") {
-      coercedValue = draftValue === "true";
-    }
-
-    const nextClause: RecordFilterClause = isUnary
-      ? { field: draftField, operator: draftOperator }
-      : { field: draftField, operator: draftOperator, value: coercedValue };
-
-    onFiltersChange([...filters, nextClause]);
-    setDraftValue("");
-    setFilterOpen(false);
-  };
-
-  return (
-    <div className="flex items-center gap-1">
-      <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-        <PopoverTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Filter records"
-            title="Filter"
-            className={cn(
-              "text-muted-foreground hover:text-foreground",
-              (filterOpen || filters.length > 0) && "text-primary",
-            )}
-          >
-            <ListFilter className="size-3.5" />
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent
-          align="end"
-          className="w-72 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-3 overflow-y-auto p-3"
-        >
-          <form onSubmit={handleAddFilter} className="space-y-2.5">
-            <div className="space-y-1">
-              <Label htmlFor="record-filter-field" className="text-xs">
-                Property
-              </Label>
-              <NativeSelect
-                id="record-filter-field"
-                value={draftField}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setDraftField(next);
-                  const col = columns.find((c) => c.key === next);
-                  if (next === "hasLinkedTasks" || col?.kind === "boolean") {
-                    setDraftOperator("eq");
-                    setDraftValue("true");
-                  } else if (col?.kind === "select" || col?.kind === "status") {
-                    setDraftOperator("eq");
-                    setDraftValue(col.config?.options?.[0]?.key ?? "");
-                  } else if (col?.kind === "files") {
-                    setDraftOperator("is_not_empty");
-                    setDraftValue("");
-                  } else {
-                    setDraftOperator("contains");
-                    setDraftValue("");
-                  }
-                }}
-                className="h-8 text-base md:text-xs"
-              >
-                <option value="title">Title</option>
-                <option value="hasLinkedTasks">Has linked tasks</option>
-                {columns.map((col) => (
-                  <option key={col.id} value={col.key}>
-                    {col.name}
-                  </option>
-                ))}
-              </NativeSelect>
-            </div>
-
-            <div className="space-y-1">
-              <Label htmlFor="record-filter-op" className="text-xs">
-                Condition
-              </Label>
-              <NativeSelect
-                id="record-filter-op"
-                value={draftOperator}
-                onChange={(e) => setDraftOperator(e.target.value as RecordFilterOperator)}
-                className="h-8 text-base md:text-xs"
-              >
-                {INTERACTIVE_OPERATORS.map((op) => (
-                  <option key={op} value={op}>
-                    {FILTER_OPERATOR_LABELS[op]}
-                  </option>
-                ))}
-              </NativeSelect>
-            </div>
-
-            {!isUnary ? (
-              <div className="space-y-1">
-                <Label htmlFor="record-filter-val" className="text-xs">
-                  Value
-                </Label>
-                {draftField === "hasLinkedTasks" || selectedColumn?.kind === "boolean" ? (
-                  <NativeSelect
-                    id="record-filter-val"
-                    value={draftValue || "true"}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-base md:text-xs"
-                  >
-                    <option value="true">True</option>
-                    <option value="false">False</option>
-                  </NativeSelect>
-                ) : selectedColumn?.kind === "select" || selectedColumn?.kind === "status" ? (
-                  <NativeSelect
-                    id="record-filter-val"
-                    value={draftValue}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    className="h-8 text-base md:text-xs"
-                  >
-                    {(selectedColumn.config?.options ?? []).map((opt) => (
-                      <option key={opt.id} value={opt.key}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </NativeSelect>
-                ) : (
-                  <Input
-                    id="record-filter-val"
-                    type={selectedColumn?.kind === "number" ? "number" : "text"}
-                    value={draftValue}
-                    onChange={(e) => setDraftValue(e.target.value)}
-                    placeholder="Value…"
-                    className="h-8 text-base md:text-xs"
-                  />
-                )}
-              </div>
-            ) : null}
-
-            <div className="flex items-center justify-between pt-1">
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={() => setFilterOpen(false)}
-              >
-                Cancel
-              </Button>
-              <Button type="submit" size="xs">
-                Add filter
-              </Button>
-            </div>
-          </form>
-        </PopoverContent>
-      </Popover>
-
-      <Popover open={sortOpen} onOpenChange={setSortOpen}>
-        <PopoverTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Sort records"
-            title="Sort"
-            className={cn(
-              "text-muted-foreground hover:text-foreground",
-              (sortOpen || hasCustomSort) && "text-primary",
-            )}
-          >
-            <ArrowUpDown className="size-3.5" />
-          </Button>
-        </PopoverTrigger>
-        <PopoverContent align="end" className="w-64 max-w-(--sz-record-popover-max-w) space-y-2.5 p-3">
-          <div className="text-xs font-medium text-foreground">Sort by</div>
-          <div className="flex items-center gap-1.5">
-            <NativeSelect
-              aria-label="Sort records by"
-              value={activeSort.field}
-              onChange={(e) =>
-                onSortsChange([{ field: e.target.value, direction: activeSort.direction }])
-              }
-              className="h-8 flex-1 py-1 text-base md:text-xs"
-            >
-              <option value="position">Manual order</option>
-              <option value="title">Title</option>
-              <option value="updatedAt">Updated</option>
-              <option value="createdAt">Created</option>
-              {columns
-                .filter(
-                  (c) => c.kind !== "relation" && c.kind !== "json" && c.kind !== "files",
-                )
-                .map((col) => (
-                  <option key={col.id} value={col.key}>
-                    {col.name}
-                  </option>
-                ))}
-            </NativeSelect>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-xs"
-              aria-label={
-                activeSort.direction === "asc" ? "Sort descending" : "Sort ascending"
-              }
-              onClick={() =>
-                onSortsChange([
-                  {
-                    field: activeSort.field,
-                    direction: activeSort.direction === "asc" ? "desc" : "asc",
-                  },
-                ])
-              }
-            >
-              {activeSort.direction === "asc" ? (
-                <ArrowUpAZ className="size-3.5" />
-              ) : (
-                <ArrowDownAZ className="size-3.5" />
-              )}
-            </Button>
-          </div>
-          {hasCustomSort ? (
-            <div className="flex justify-end">
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={() => {
-                  onSortsChange([{ field: "position", direction: "asc" }]);
-                  setSortOpen(false);
-                }}
-              >
-                Reset sort
-              </Button>
-            </div>
-          ) : null}
-        </PopoverContent>
-      </Popover>
-
-      {searchExpanded ? (
-        <div className="relative flex items-center">
-          <Search
-            className="pointer-events-none absolute left-2 size-3.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <Input
-            ref={searchInputRef}
-            value={search}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onBlur={() => {
-              if (!search.trim()) setSearchExpanded(false);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                onSearchChange("");
-                setSearchExpanded(false);
-              }
-            }}
-            placeholder="Type to search…"
-            aria-label="Search records"
-            className="h-7 w-36 pr-6 pl-7 text-base sm:w-44 md:text-xs"
-          />
-          {search ? (
-            <button
-              type="button"
-              aria-label="Clear search"
-              onClick={() => {
-                onSearchChange("");
-                searchInputRef.current?.focus();
-              }}
-              className="absolute right-1.5 inline-flex size-4 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-            >
-              <X className="size-3" />
-            </button>
-          ) : null}
-        </div>
-      ) : (
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-xs"
-          aria-label="Toggle search records"
-          title="Search"
-          onClick={() => {
-            setSearchExpanded(true);
-            requestAnimationFrame(() => searchInputRef.current?.focus());
-          }}
-          className="text-muted-foreground hover:text-foreground"
-        >
-          <Search className="size-3.5" />
-        </Button>
-      )}
-    </div>
-  );
-}
-
-export function RecordActiveFiltersRow({
-  columns,
-  filters,
-  onFiltersChange,
-}: {
-  columns: readonly RecordColumn[];
-  filters: readonly RecordFilterClause[];
-  onFiltersChange: (next: RecordFilterClause[]) => void;
-}) {
-  if (filters.length === 0) return null;
-
-  const fieldLabel = (field: string): string => {
-    if (field === "title") return "Title";
-    if (field === "recordKey") return "Key";
-    if (field === "hasLinkedTasks") return "Has linked tasks";
-    if (field === "updatedAt") return "Updated";
-    if (field === "createdAt") return "Created";
-    const col = columns.find((c) => c.key === field || c.id === field);
-    return col?.name ?? field;
-  };
-
-  return (
-    <div className="flex flex-wrap items-center gap-1.5">
-      {filters.map((clause, idx) => (
-        <Badge
-          key={`${clause.field}-${clause.operator}-${idx}`}
-          variant="secondary"
-          className="gap-1.5 pr-1 text-xs font-normal"
-        >
-          <span>{fieldLabel(clause.field)}</span>
-          <span className="text-muted-foreground">
-            {FILTER_OPERATOR_LABELS[clause.operator]}
-          </span>
-          {clause.value !== undefined ? (
-            <span className="font-mono text-xs">{String(clause.value)}</span>
-          ) : null}
-          <button
-            type="button"
-            aria-label={`Remove filter on ${fieldLabel(clause.field)}`}
-            onClick={() => onFiltersChange(filters.filter((_, i) => i !== idx))}
-            className="inline-flex size-4 items-center justify-center rounded-full hover:bg-accent"
-          >
-            <X className="size-3" />
-          </button>
-        </Badge>
-      ))}
-      <Button
-        type="button"
-        variant="ghost"
-        size="xs"
-        onClick={() => onFiltersChange([])}
-      >
-        Reset
-      </Button>
-    </div>
-  );
-}
-
-/** Combined filter + sort toolbar wrapper. */
-export function RecordFilterSortBar(props: RecordFilterSortToolbarProps) {
-  return (
-    <div className="space-y-2">
-      <RecordViewToolbarActions {...props} />
-      <RecordActiveFiltersRow
-        columns={props.columns}
-        filters={props.filters}
-        onFiltersChange={props.onFiltersChange}
-      />
-    </div>
-  );
-}
+export {
+  RecordActiveFiltersRow,
+  RecordFilterSortBar,
+  RecordViewToolbarActions,
+  type RecordFilterSortToolbarProps,
+} from "./RecordFilterSortToolbar";

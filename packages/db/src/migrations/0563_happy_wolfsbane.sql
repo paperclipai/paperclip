@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_company_late_receipt_pending_idx" ON "heartbeat_runs" USING btree ("company_id","agent_id") WHERE ("heartbeat_runs"."usage_json"->>'accountingLateReceiptPending') = 'true';

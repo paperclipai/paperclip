@@ -11,7 +11,7 @@ import { routinesApi, type RestoreRoutineRevisionResponse } from "@/api/routines
 import { EmptyState } from "@/components/EmptyState";
 import { IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "@/components/RoutineRunVariablesDialog";
 import { RoutineEditDialog, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
@@ -45,12 +45,15 @@ import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useToastActions } from "@/context/ToastContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 /** Tasks shown per History page; "Load more" fetches the next page. */
@@ -85,9 +88,10 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const { setBreadcrumbs, setBreadcrumbToolbar } = useBreadcrumbs();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const options = useRoutineFormOptions(companyId);
-
   const [editOpen, setEditOpen] = useState(false);
+  const options = useRoutineFormOptions(companyId, {
+    includeSecrets: editOpen || view === "history",
+  });
   const [editInitial, setEditInitial] = useState<RoutineFormDraft | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -95,7 +99,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const [runOpen, setRunOpen] = useState(false);
   // A link to one instruction comment opens the whole text with its comments,
   // also when only the fragment changes on a routine already on screen.
-  const { hash: locationHash } = useLocation();
+  const location = useLocation();
+  const locationHash = location.hash;
   const [commentsOpen, setCommentsOpen] = useState(() => locationHash.startsWith("#document-description"));
   useEffect(() => {
     if (locationHash.startsWith("#document-description")) setCommentsOpen(true);
@@ -111,34 +116,46 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   editOpenRef.current = editOpen;
   const [webhookDialogOpen, setWebhookDialogOpen] = useState(false);
 
+  const getRoutineRequestSignal = useScopedRequestSignal(`${companyId}\0${routineId}`);
   const detailKey = queryKeys.routines.detail(routineId);
   const routineQuery = useQuery({
     queryKey: detailKey,
-    queryFn: () => routinesApi.get(routineId),
-    // Live webhook status while its dialog is open (test events, first delivery).
+    queryFn: () => routinesApi.get(routineId, { signal: getRoutineRequestSignal("detail") }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
   const routineView = useQueryView(routineQuery);
   const routine = routineView.data;
+  usePageContentReady(
+    isQueryViewSettled(routineView.kind),
+    null,
+    { enabled: Boolean(companyId && routineId && (view === "routine" || !routine)) },
+  );
   const routineRef = useRef(routine);
   routineRef.current = routine;
 
   const historyQuery = useInfiniteQuery({
     queryKey: routineHistoryQueryKey(companyId, routineId),
     queryFn: ({ pageParam }) =>
-      issuesApi.list(companyId, {
-        originKind: "routine_execution",
-        originId: routineId,
-        limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
-        offset: pageParam,
-        sortField: "created",
-        sortDir: "desc",
-      }),
+      issuesApi.list(
+        companyId,
+        {
+          originKind: "routine_execution",
+          originId: routineId,
+          limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
+          offset: pageParam,
+          sortField: "created",
+          sortDir: "desc",
+        },
+        { signal: getRoutineRequestSignal(`history:${pageParam}`) },
+      ),
     initialPageParam: 0,
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,
     enabled: view === "routine",
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(historyQuery);
   const history = useMemo(
@@ -151,6 +168,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
     enabled: options.responsibilitiesOn && !!userId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const linkEntries = linksQuery.data?.responsibilities;
   const linksView = useQueryView(linksQuery);
@@ -158,9 +177,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const annotationTarget = { kind: "routine" as const, routineId, documentKey: "description" as const };
   const annotationsQuery = useQuery({
     queryKey: queryKeys.routines.documentAnnotations(routineId, "description", "all"),
-    queryFn: () => documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) =>
+      documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }, { signal }),
     enabled: Boolean(routine?.descriptionDocument),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
@@ -437,19 +458,39 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const runPending = runRoutine.isPending;
   const actions = useMemo(
     () =>
-      hasRoutine && view === "routine" ? (
-        <RoutinePageActions
-          archived={archived}
-          runPending={runPending}
-          onEdit={() => handlers.current.edit()}
-          onRunNow={() => handlers.current.run()}
-          onOpenVersionHistory={() => handlers.current.versions()}
-          onOpenAuditLog={() => handlers.current.audit()}
-          onArchive={() => handlers.current.archive()}
-          onRestore={() => handlers.current.restore()}
-        />
+      hasRoutine && routine && view === "routine" ? (
+        <div className="flex items-center gap-1">
+          <MinichatTrigger
+            context={{
+              kind: "routine",
+              kindLabel: "Routine",
+              entityTitle: routine.title,
+              entityId: routine.id,
+              pageUrl: `${location.pathname}${location.search}`,
+              defaultAgentId: routine.assigneeAgentId ?? undefined,
+              defaultAgentReason: routine.assigneeAgentId ? "Routine owner" : undefined,
+              params: [
+                { label: "Routine", value: routine.title },
+                { label: "Status", value: routineAutomationState(routine) },
+                ...(routine.assigneeAgentId
+                  ? [{ label: "Assignee ID", value: routine.assigneeAgentId, mono: true }]
+                  : []),
+              ],
+            }}
+          />
+          <RoutinePageActions
+            archived={archived}
+            runPending={runPending}
+            onEdit={() => handlers.current.edit()}
+            onRunNow={() => handlers.current.run()}
+            onOpenVersionHistory={() => handlers.current.versions()}
+            onOpenAuditLog={() => handlers.current.audit()}
+            onArchive={() => handlers.current.archive()}
+            onRestore={() => handlers.current.restore()}
+          />
+        </div>
       ) : null,
-    [archived, hasRoutine, runPending, view],
+    [archived, hasRoutine, location.pathname, location.search, routine, runPending, view],
   );
   // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
   // the responsibilities flag so the form never opens on partial data.
@@ -662,6 +703,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
           projects={projects}
           people={options.people}
           secrets={options.secrets}
+          secretsLoading={options.secretsLoading}
           responsibilities={responsibilityOptions}
           mentions={options.mentions}
           canChangeResponsibleUser={routine.canChangeResponsibleUser !== false}

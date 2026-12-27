@@ -8,6 +8,7 @@ import type { Issue, Project } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { ProjectDetail } from "./ProjectDetail";
 import { ProjectRepositoryInput, PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS } from "@/components/ProjectRepositoryInput";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,6 +24,7 @@ const api = vi.hoisted(() => ({
   listCompactIssues: vi.fn(),
   listLabels: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
+  listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
   liveRuns: vi.fn(),
   experimentalSettings: vi.fn(),
@@ -53,7 +55,10 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 vi.mock("@/api/execution-workspaces", () => ({
-  executionWorkspacesApi: { list: api.listExecutionWorkspaces },
+  executionWorkspacesApi: {
+    list: api.listExecutionWorkspaces,
+    listSummaries: api.listExecutionWorkspaceSummaries,
+  },
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.listAgents } }));
 vi.mock("@/api/heartbeats", () => ({ heartbeatsApi: { liveRunsForCompany: api.liveRuns } }));
@@ -72,7 +77,10 @@ vi.mock("@/context/DialogContext", () => ({
 }));
 vi.mock("@/context/PanelContext", () => ({ usePanel: () => ({ closePanel: vi.fn() }) }));
 vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
-vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
+}));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
@@ -104,7 +112,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
   ProjectWorkspacesContent: () => <div data-project-workspaces />,
 }));
@@ -229,6 +236,7 @@ beforeEach(() => {
   api.listCompactIssues.mockResolvedValue([]);
   api.listLabels.mockResolvedValue([]);
   api.listExecutionWorkspaces.mockResolvedValue([]);
+  api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
   api.listAgents.mockResolvedValue([]);
   api.liveRuns.mockResolvedValue([]);
   api.experimentalSettings.mockResolvedValue({ enableIsolatedWorkspaces: false, enableExternalObjects: false });
@@ -257,7 +265,9 @@ describe("ProjectDetail board and repository query performance", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectDetail />
+          <TooltipProvider>
+            <ProjectDetail />
+          </TooltipProvider>
         </QueryClientProvider>,
       );
     });
@@ -318,7 +328,9 @@ describe("ProjectDetail board and repository query performance", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectDetail />
+          <TooltipProvider>
+            <ProjectDetail />
+          </TooltipProvider>
         </QueryClientProvider>,
       );
     });
@@ -336,7 +348,7 @@ describe("ProjectDetail board and repository query performance", () => {
     expect(container.querySelectorAll("[data-board-card]")).toHaveLength(2);
   });
 
-  it("falls back to per-column board queries when a project has 500 or more loaded tasks", async () => {
+  it("renders 500 loaded tasks on the unified board without firing per-column displayStatus queries", async () => {
     const fiveHundredIssues = Array.from({ length: 500 }, (_, i) => makeIssue(i));
     api.listAllIssues.mockResolvedValueOnce(fiveHundredIssues);
     localStorage.setItem(
@@ -347,7 +359,9 @@ describe("ProjectDetail board and repository query performance", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectDetail />
+          <TooltipProvider>
+            <ProjectDetail />
+          </TooltipProvider>
         </QueryClientProvider>,
       );
     });
@@ -356,14 +370,17 @@ describe("ProjectDetail board and repository query performance", () => {
     const displayStatusCalls = api.listCompactIssues.mock.calls.filter(
       ([, filters]) => typeof (filters as { displayStatus?: string } | undefined)?.displayStatus === "string",
     );
-    expect(displayStatusCalls.length).toBeGreaterThan(0);
+    expect(displayStatusCalls).toHaveLength(0);
+    expect(container.querySelectorAll("[data-board-card]")).toHaveLength(500);
   });
 
   it("keeps server search enabled when the user enters a search query in ProjectDetail", async () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectDetail />
+          <TooltipProvider>
+            <ProjectDetail />
+          </TooltipProvider>
         </QueryClientProvider>,
       );
     });
@@ -408,13 +425,22 @@ describe("ProjectDetail board and repository query performance", () => {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
-          <ProjectDetail />
+          <TooltipProvider>
+            <ProjectDetail />
+          </TooltipProvider>
         </QueryClientProvider>,
       );
     });
     await flush();
 
-    expect(api.budgetsOverview).toHaveBeenCalledWith(COMPANY_ID);
+    expect(api.budgetsOverview).toHaveBeenCalledWith(
+      COMPANY_ID,
+      expect.objectContaining({
+        scopeType: "project",
+        scopeId: PROJECT_ID,
+        signal: expect.any(AbortSignal),
+      }),
+    );
     expect(api.repositoryOptions).not.toHaveBeenCalled();
   });
 

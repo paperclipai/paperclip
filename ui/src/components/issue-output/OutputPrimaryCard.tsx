@@ -11,6 +11,7 @@ import {
 } from "@/lib/issue-output";
 import { OutputVideoPlayer } from "./OutputVideoPlayer";
 import { OutputFileTile } from "./OutputFileTile";
+import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { Card } from "@/components/ui/card";
 
 interface OutputPrimaryCardProps {
@@ -33,13 +34,17 @@ export function OutputPrimaryCard({ item, creatorName, onMediaClick }: OutputPri
     isVideoLikeOutput(contentType, meta.originalFilename)
   ));
   const isVideo = Boolean(meta && isVideoLikeOutput(contentType, meta.originalFilename));
+  const previewImageSrc =
+    meta && isImageContentType(contentType)
+      ? withArtifactThumbnailSize(meta.contentPath, 512) ?? meta.contentPath
+      : null;
 
   return (
     <Card className="block overflow-hidden py-0">
       {/* Media region */}
       {isVideo && meta ? (
         <OutputVideoPlayer src={meta.contentPath} title={filename} />
-      ) : meta && isImageContentType(contentType) ? (
+      ) : meta && previewImageSrc ? (
         onMediaClick ? (
           <button
             type="button"
@@ -47,7 +52,13 @@ export function OutputPrimaryCard({ item, creatorName, onMediaClick }: OutputPri
             aria-label={`Browse ${filename} in gallery`}
             onClick={() => onMediaClick(item)}
           >
-            <img src={meta.contentPath} alt={filename} className="h-full w-full object-contain" />
+            <img
+              src={previewImageSrc}
+              alt={filename}
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-contain"
+            />
           </button>
         ) : (
           <a
@@ -57,7 +68,13 @@ export function OutputPrimaryCard({ item, creatorName, onMediaClick }: OutputPri
             className="block aspect-video w-full overflow-hidden bg-black"
             aria-label={`Open ${filename}`}
           >
-            <img src={meta.contentPath} alt={filename} className="h-full w-full object-contain" />
+            <img
+              src={previewImageSrc}
+              alt={filename}
+              loading="lazy"
+              decoding="async"
+              className="h-full w-full object-contain"
+            />
           </a>
         )
       ) : (

@@ -33,17 +33,32 @@ const requestSchema = z.object({
   background: z.enum(["transparent", "paperclip-dark"]).default("transparent"),
 }).strict();
 
+export interface AgentAvatarRoutesOptions {
+  prewarmOnStartup?: boolean;
+}
+
 /**
  * Public preset artwork only. No agent lookup or tenant data is exposed.
  *
- * The service (and its worker pool) is created on the first request, so an
- * instance that never serves an avatar never starts a worker; `close` lets
- * the application's orderly shutdown end the pool instead of leaving renders
- * running past HTTP teardown.
+ * In non-test runtimes, startup prewarms one unref'd worker and the 18 canonical
+ * `rest.png` palettes at common UI sizes (~277 KiB total, sleep-safe one-shot)
+ * so first-batch avatar loads serve from L1 memory instead of cold-booting workers.
+ * In test runtimes, the service remains lazily created on first request unless
+ * `prewarmOnStartup: true` is passed. `close` lets orderly shutdown end the pool.
  */
-export function agentAvatarRoutes(injected?: ReturnType<typeof createAgentAvatarService>): { router: ReturnType<typeof Router>; close(): Promise<void> } {
+export function agentAvatarRoutes(
+  injected?: ReturnType<typeof createAgentAvatarService>,
+  options?: AgentAvatarRoutesOptions,
+): { router: ReturnType<typeof Router>; close(): Promise<void> } {
   const router = Router();
-  let service = injected;
+  const shouldPrewarmOnStartup =
+    !injected &&
+    (options?.prewarmOnStartup ?? (process.env.VITEST !== "true" && process.env.NODE_ENV !== "test"));
+  let service =
+    injected ??
+    (shouldPrewarmOnStartup
+      ? createAgentAvatarService(null, undefined, { prewarmWorker: true, prewarmCommonRest: true })
+      : undefined);
   router.get("/agent-avatars/:version/:palette/:file", async (req, res) => {
     const file = String(req.params.file);
     const parsed = requestSchema.safeParse({ ...req.query, version: req.params.version, palette: req.params.palette, pose: file.endsWith(".png") ? file.slice(0, -4) : file });

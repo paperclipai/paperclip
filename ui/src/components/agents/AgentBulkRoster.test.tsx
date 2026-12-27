@@ -136,7 +136,7 @@ describe("AgentBulkRoster column picker and Created by column", () => {
       .filter(Boolean);
   }
 
-  it("renders default columns including Created by with creator avatar and username", async () => {
+  it("renders default columns without Status or Last run, including Environment and Created by", async () => {
     await renderRoster([
       makeAgent({ id: "agent-1", name: "Alpha", createdByUserId: "user-alice" }),
       makeAgent({ id: "agent-2", name: "Beta", createdByUserId: "user-bob" }),
@@ -146,10 +146,10 @@ describe("AgentBulkRoster column picker and Created by column", () => {
 
     expect(columnHeaders()).toEqual([
       "4 agents",
-      "Status",
       "Harness",
       "Default model",
       "Connection",
+      "Environment",
       "Created by",
     ]);
 
@@ -161,6 +161,11 @@ describe("AgentBulkRoster column picker and Created by column", () => {
     expect(rows[1].querySelector("[data-slot='avatar-fallback']")?.textContent).toBe("BO");
     expect(rows[2].textContent).toContain("Former member");
     expect(rows[3].textContent).toContain("—");
+
+    // Checkboxes are hidden at rest until hover/focus/selection.
+    const rowCheckboxWrapper = rows[0].querySelector("td span")!;
+    expect(rowCheckboxWrapper.className).toContain("opacity-0");
+    expect(rowCheckboxWrapper.className).toContain("group-hover/agent-row:opacity-100");
   });
 
   it("toggles columns via the column picker, persists per company, and resets defaults", async () => {
@@ -169,6 +174,7 @@ describe("AgentBulkRoster column picker and Created by column", () => {
 
     const trigger = container.querySelector<HTMLButtonElement>("button[aria-label='Columns']");
     expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute("title")).toBe("Columns");
 
     // Open the Radix dropdown menu via pointerdown + click.
     await act(async () => {
@@ -182,13 +188,33 @@ describe("AgentBulkRoster column picker and Created by column", () => {
       "Harness",
       "Default model",
       "Connection",
+      "Environment",
+      "Last run",
       "Created by",
     ]);
-    expect(menuItems.every((el) => el.getAttribute("aria-checked") === "true")).toBe(true);
+    expect(
+      menuItems.map((el) => [el.textContent?.trim(), el.getAttribute("aria-checked")]),
+    ).toEqual([
+      ["Status", "false"],
+      ["Harness", "true"],
+      ["Default model", "true"],
+      ["Connection", "true"],
+      ["Environment", "true"],
+      ["Last run", "false"],
+      ["Created by", "true"],
+    ]);
 
-    // Hide "Harness" and "Created by".
+    // Enable "Status" and "Last run", and hide "Harness" and "Created by".
+    const statusItem = menuItems.find((el) => el.textContent?.trim() === "Status")!;
+    const lastRunItem = menuItems.find((el) => el.textContent?.trim() === "Last run")!;
     const harnessItem = menuItems.find((el) => el.textContent?.trim() === "Harness")!;
     const createdByItem = menuItems.find((el) => el.textContent?.trim() === "Created by")!;
+    await act(async () => {
+      statusItem.click();
+    });
+    await act(async () => {
+      lastRunItem.click();
+    });
     await act(async () => {
       harnessItem.click();
     });
@@ -201,6 +227,8 @@ describe("AgentBulkRoster column picker and Created by column", () => {
       "Status",
       "Default model",
       "Connection",
+      "Environment",
+      "Last run",
     ]);
 
     // Remount same company: preference persists.
@@ -213,16 +241,18 @@ describe("AgentBulkRoster column picker and Created by column", () => {
       "Status",
       "Default model",
       "Connection",
+      "Environment",
+      "Last run",
     ]);
 
     // Different company still has default columns.
     await renderRoster(agents, "company-2");
     expect(columnHeaders()).toEqual([
       "1 agent",
-      "Status",
       "Harness",
       "Default model",
       "Connection",
+      "Environment",
       "Created by",
     ]);
 
@@ -241,10 +271,10 @@ describe("AgentBulkRoster column picker and Created by column", () => {
 
     expect(columnHeaders()).toEqual([
       "1 agent",
-      "Status",
       "Harness",
       "Default model",
       "Connection",
+      "Environment",
       "Created by",
     ]);
   });

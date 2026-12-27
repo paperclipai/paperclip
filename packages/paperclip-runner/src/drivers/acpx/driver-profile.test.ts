@@ -7,11 +7,13 @@ import {
 } from "./driver-profile.js";
 
 describe("ACPX driver profile", () => {
-  it("enables only negotiated Pi controls and keeps the static profile conservative", () => {
+  it("enables only negotiated Pi and Claude controls and keeps the static profile conservative", () => {
     expect(acpxCapabilities("pi")).toMatchObject({ steering: false, queuedFollowUp: false });
     expect(acpxCapabilities("pi", { steering: true, queuedFollowUp: false })).toMatchObject({ steering: true, queuedFollowUp: false });
     expect(acpxCapabilities("pi", { steering: false, queuedFollowUp: true })).toMatchObject({ steering: false, queuedFollowUp: true });
-    for (const agent of ["cursor", "copilot", "codex", "claude"] as const) {
+    expect(acpxCapabilities("claude")).toMatchObject({ steering: false, queuedFollowUp: false });
+    expect(acpxCapabilities("claude", { steering: true, queuedFollowUp: true })).toMatchObject({ steering: true, queuedFollowUp: false });
+    for (const agent of ["cursor", "copilot", "codex"] as const) {
       expect(acpxCapabilities(agent, { steering: true, queuedFollowUp: true })).toMatchObject({ steering: false, queuedFollowUp: false });
     }
   });
@@ -27,6 +29,24 @@ describe("ACPX driver profile", () => {
         (family) => family.family === "plan",
       );
       expect(plan).toMatchObject({
+        availability,
+        detailLevel: availability === "available" ? "structured" : "summary",
+      });
+    },
+  );
+
+  it.each([
+    ["claude", "available"],
+    ["antigravity", "available"],
+    ["grok", "available"],
+    ["pi", "unsupported"],
+  ] as const)(
+    "advertises structured delegation for %s as %s",
+    (agent, availability) => {
+      const delegation = acpxCapabilities(agent).typedEventFamilies?.find(
+        (family) => family.family === "delegation",
+      );
+      expect(delegation).toMatchObject({
         availability,
         detailLevel: availability === "available" ? "structured" : "summary",
       });

@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { queryKeys } from "@/lib/queryKeys";
 import { pullRequestNeedsReview } from "@/lib/issue-pull-requests";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
+import { ArtifactsPanel } from "@/components/ArtifactsPanel";
+import { TaskAttachmentPanel } from "@/components/task-side-panel/TaskAttachmentPanel";
 import { useIssueWorkProducts } from "./useIssueWorkProducts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -196,4 +198,113 @@ it("uses a primitive id:updatedAt provider query key and skips provider refresh 
   await liveUpdate();
   await waitFor(() => expect(observed.data?.[0].metadata?.localOnly).toBe(true));
   expect(requests).toHaveLength(1);
+});
+
+it("deduplicates work-products and attachments across identifier-to-UUID transition via alias cache", async () => {
+  const canonicalUuid = "11111111-1111-4111-8111-111111111111";
+  const identifier = "ACME-77";
+  client.setQueryData(queryKeys.issues.detail(identifier), {
+    id: canonicalUuid,
+    identifier,
+  });
+
+  const fetchedPaths: string[] = [];
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    fetchedPaths.push(path);
+    if (path.includes("/attachments")) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => [] } as Response);
+    }
+    return Promise.resolve(response([product("art-1", { type: "artifact" })]));
+  }));
+
+  let currentRef = identifier;
+  function AliasHarness() {
+    observed = useIssueWorkProducts(currentRef, { enableProviderRefresh: false });
+    return (
+      <>
+        <TaskAttachmentPanel issueId={currentRef} attachmentId="att-1" />
+        <ArtifactsPanel taskId={currentRef} />
+      </>
+    );
+  }
+
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><AliasHarness /></QueryClientProvider>);
+  });
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-1"]));
+
+  currentRef = canonicalUuid;
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><AliasHarness /></QueryClientProvider>);
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+
+  const workProductFetches = fetchedPaths.filter((p) => p.includes("/work-products"));
+  const attachmentFetches = fetchedPaths.filter((p) => p.includes("/attachments"));
+  expect(workProductFetches).toHaveLength(1);
+  expect(workProductFetches[0]).toContain(canonicalUuid);
+  expect(attachmentFetches).toHaveLength(1);
+  expect(attachmentFetches[0]).toContain(canonicalUuid);
+});
+
+it("switches from identifier key to canonical UUID key when issues.detail resolves later", async () => {
+  const canonicalUuid = "22222222-2222-4222-8222-222222222222";
+  const identifier = "ACME-88";
+  const fetchedPaths: string[] = [];
+  vi.stubGlobal("fetch", vi.fn((path: string) => {
+    fetchedPaths.push(path);
+    return Promise.resolve(response([product("art-late", { type: "artifact" })]));
+  }));
+
+  function LateAliasHarness() {
+    observed = useIssueWorkProducts(identifier, { enableProviderRefresh: false });
+    return null;
+  }
+
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><LateAliasHarness /></QueryClientProvider>);
+  });
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-late"]));
+  expect(fetchedPaths).toHaveLength(1);
+  expect(fetchedPaths[0]).toContain(identifier);
+
+  client.setQueryData(queryKeys.issues.detail(identifier), { id: canonicalUuid, identifier });
+  client.setQueryData(queryKeys.issues.workProducts(canonicalUuid), [product("art-canonical", { type: "artifact" })]);
+  await act(async () => {
+    root.render(<QueryClientProvider client={client}><LateAliasHarness /></QueryClientProvider>);
+  });
+  await waitFor(() => expect(observed.data?.map((row) => row.id)).toEqual(["art-canonical"]));
+  expect(fetchedPaths).toHaveLength(1);
+});
+
+it("keeps unchanged PR enriched metadata while another PR refreshes from GitHub", async () => {
+  const pr1 = product("pr-1", { updatedAt: new Date("2026-10-06T12:00:00Z") });
+  const pr2 = product("pr-2", { updatedAt: new Date("2026-10-06T12:00:00Z") });
+  saved = [pr1, pr2];
+  await render();
+  await waitFor(() => expect(requests).toHaveLength(1));
+
+  await act(async () =>
+    requests[0].resolve([
+      { ...pr1, metadata: { state: "open", checksStatus: "passing" } },
+      { ...pr2, metadata: { state: "open", checksStatus: "pending" } },
+    ]),
+  );
+  await waitFor(() => expect(observed.data?.[0].metadata?.checksStatus).toBe("passing"));
+
+  // pr-2 updates its updatedAt, starting a new provider refresh; pr-1 must keep its enriched metadata.
+  const pr2Updated = { ...pr2, updatedAt: new Date("2026-10-06T12:05:00Z") };
+  saved = [pr1, pr2Updated];
+  await liveUpdate();
+  await waitFor(() => expect(requests).toHaveLength(2));
+
+  expect(observed.data?.[0].metadata?.checksStatus).toBe("passing");
+
+  await act(async () =>
+    requests[1].resolve([
+      { ...pr1, metadata: { state: "open", checksStatus: "passing" } },
+      { ...pr2Updated, metadata: { state: "open", checksStatus: "passing" } },
+    ]),
+  );
+  await waitFor(() => expect(observed.data?.[1].metadata?.checksStatus).toBe("passing"));
 });

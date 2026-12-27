@@ -262,6 +262,24 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     await expect(withDefaultProjectStorage(db, f.companyId, null, { environmentId: f.computer.id })).rejects.toMatchObject({ status: 409 });
   });
 
+  it("prefers active platform-managed plugin environments over legacy managed sandbox when instance default is unset under managed-only", async () => {
+    const f = await fixture();
+    await db.update(environments)
+      .set({ name: "Paperclip Sandbox (Legacy)", metadata: { managedByPaperclip: true, managedSandboxProvider: "daytona" } })
+      .where(eq(environments.id, f.sandbox.id));
+    await db.update(environments)
+      .set({
+        name: "Paperclip Computer",
+        metadata: { managedByPaperclip: true, managedPluginEnvironment: `${f.plugin.pluginKey}:tasks` },
+      })
+      .where(eq(environments.id, f.computer.id));
+    await db.update(instanceSettings).set({ defaultEnvironmentId: null, experimental: { enableManagedSandboxOnly: true } });
+    invalidateInstanceSettingsCache();
+    const options = await projectEnvironmentOptions(db, f.companyId);
+    expect(options.defaultEnvironmentId).toBe(f.computer.id);
+    expect(await withDefaultProjectStorage(db, f.companyId, null)).toMatchObject({ storageProviderPluginId: f.pluginId });
+  });
+
   it("exposes safe groups and saves a validated choice through the normal API", async () => {
     const f = await fixture();
     function app(actor: Express.Request["actor"]) {

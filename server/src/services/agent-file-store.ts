@@ -449,7 +449,7 @@ export function agentFileStore(db: Db) {
         }
         assertDirectorySize(total, finalEntries.size);
         const entryBefore = changed.includes(entryPath) ? await readInstructionBytes(root, entryPath) : null;
-        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root,
+        await mergeDirectoryWithBaseline({ ...input, baseline: applyBaseline, targetDir: root, checkRepositories: false,
           ...(input.checkpoint ? { snapshots: { source: incoming, current } } : {}) });
         // A run that changed the saved instruction entry saved it: name the entry
         // and its resulting bytes so instruction history can show this save.
