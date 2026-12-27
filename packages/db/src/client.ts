@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { connectPostgres as postgres } from "./postgres-connection.js";
 import { resolveProcessDatabasePoolBudget, resolveProcessDatabasePoolMax } from "./pool-budget.js";
 import { installDatabaseWorkSignals } from "./work-signals.js";
+import { trimWorkSignalStack } from "./work-signal-debug.js";
 import { installDatabaseResponseCapture } from "./response-capture.js";
 import { createPreparedQueryState, installPreparedQueries, preparedQueryStats, type PreparedQueryState, type PreparedQueryStats } from "./prepared-queries.js";
 import { drizzleWithLazyTransactionQueries } from "./lazy-transaction-queries.js";
@@ -379,8 +380,57 @@ export type DedicatedDbConnectionStats = { limit: number; inUse: number; peakInU
 const dedicatedConnectionSets = new WeakMap<object, DedicatedConnectionSet>();
 type DedicatedConnectionHold = { set: DedicatedConnectionSet; active: boolean };
 const heldDedicatedConnections = new AsyncLocalStorage<readonly DedicatedConnectionHold[]>();
-type OpenTransaction = { active: boolean; afterCommit: Array<() => void> };
+type OpenTransaction = { active: boolean; afterCommit: Array<() => void>; leakWarnMs: number };
 const openTransactions = new AsyncLocalStorage<OpenTransaction>();
+
+/**
+ * How long a drizzle transaction may stay open before the leak watch warns.
+ * The point is attribution: a hung `await` inside a `db.transaction()`
+ * callback keeps its reserved postgres.js connection idle in transaction
+ * (the 2026-12-27 leak shape), and the warning must reach the logs with the
+ * entry stack BEFORE the effective idle-in-transaction cutoff terminates the
+ * session (25P03) and settles the transaction — after which no warning could
+ * ever fire. So warn at half the cutoff, capped at 30s (default cutoff 60s →
+ * warn at 30s); with the cutoff disabled it still warns at 30s, and a floor
+ * of 1s keeps absurdly small cutoffs from spamming.
+ */
+export function openTransactionLeakWarnMs(idleInTransactionSessionTimeoutMs?: number): number {
+  const cutoff = idleInTransactionSessionTimeoutMs ?? DEFAULT_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS;
+  return cutoff > 0 ? Math.min(30_000, Math.max(1_000, cutoff / 2)) : 30_000;
+}
+
+const OPEN_TRANSACTION_STACK_LIMIT = 40;
+const OPEN_TRANSACTION_STACK_FRAMES = 12;
+
+/**
+ * Starts one leak watch for a single `db.transaction()` call: captures the
+ * entry stack cheaply (the stack is only formatted when the timer actually
+ * fires) and warns once if the transaction is still open past `leakWarnMs`.
+ * Returns the function that clears the watch; `runInOpenTransaction` calls it
+ * when the transaction settles. The stack capture and frame trimming follow
+ * the `work-signal-debug.ts` pattern.
+ */
+function startOpenTransactionLeakWatch(leakWarnMs: number, entry: Function): () => void {
+  const holder: { stack?: string } = {};
+  const savedLimit = Error.stackTraceLimit;
+  try {
+    Error.stackTraceLimit = OPEN_TRANSACTION_STACK_LIMIT;
+    Error.captureStackTrace(holder, entry);
+  } finally {
+    Error.stackTraceLimit = savedLimit;
+  }
+  const timer = setTimeout(() => {
+    const stack = trimWorkSignalStack(holder.stack, OPEN_TRANSACTION_STACK_FRAMES);
+    console.warn(
+      `[db] drizzle transaction still open after ${Math.round(leakWarnMs / 1000)}s — a hung or slow await inside`
+      + " a db.transaction() callback holds its reserved postgres.js connection idle in transaction"
+      + " (idle_in_transaction_session_timeout will terminate it with 25P03). Entry stack:"
+      + (stack.length ? `\n  ${stack.join("\n  ")}` : " (unavailable)"),
+    );
+  }, leakWarnMs);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
 
 function parseNonPooledPostgresUrl(candidateUrl: string | undefined): string | null {
   const trimmed = candidateUrl?.trim();
@@ -468,13 +518,15 @@ function runInOpenTransaction(
   fn: (tx: unknown) => Promise<unknown>,
   rest: unknown[],
   settle: (open: OpenTransaction) => void,
+  leakWarnMs: number,
 ) {
-  const open: OpenTransaction = { active: true, afterCommit: [] };
+  const open: OpenTransaction = { active: true, afterCommit: [], leakWarnMs };
+  const clearLeakWatch = startOpenTransactionLeakWatch(leakWarnMs, runInOpenTransaction);
   return transaction(async (tx: unknown) => {
     bufferSavepointCallbacks(tx);
     try { return await openTransactions.run(open, () => fn(tx)); }
     finally { open.active = false; }
-  }, ...rest).then((result) => {
+  }, ...rest).finally(clearLeakWatch).then((result) => {
     settle(open);
     return result;
   });
@@ -489,7 +541,7 @@ function bufferSavepointCallbacks(tx: unknown) {
     return runInOpenTransaction(savepoint, fn as (tx: unknown) => Promise<unknown>, rest, (open) => {
       if (parent?.active) parent.afterCommit.push(...open.afterCommit);
       else for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-    });
+    }, parent?.leakWarnMs ?? openTransactionLeakWarnMs());
   };
 }
 
@@ -504,7 +556,7 @@ function isLostConnectionBeforeTransactionStart(error: unknown): boolean {
   return false;
 }
 
-function markOpenTransactions(db: Db) {
+export function markOpenTransactions(db: Db, leakWarnMs: number = openTransactionLeakWarnMs()) {
   const transaction = db.transaction.bind(db) as (...args: unknown[]) => Promise<unknown>;
   db.transaction = (async (fn: (tx: unknown) => Promise<unknown>, ...rest: unknown[]) => {
     for (let attempt = 1; ; attempt += 1) {
@@ -515,7 +567,7 @@ function markOpenTransactions(db: Db) {
           return fn(tx);
         }, rest, (open) => {
           for (const callback of open.afterCommit) runAfterCommitCallback(callback);
-        });
+        }, leakWarnMs);
       } catch (error) {
         if (started || attempt >= TRANSACTION_START_ATTEMPTS || !isLostConnectionBeforeTransactionStart(error)) throw error;
         await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
@@ -777,7 +829,7 @@ function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: ob
   // that know the complete operation is idempotent.
   const db = installDatabaseWorkSignals(drizzleWithLazyTransactionQueries(sql, schema), owner);
   installDatabaseResponseCapture(db, schema);
-  markOpenTransactions(db);
+  markOpenTransactions(db, openTransactionLeakWarnMs(resolved.idleInTransactionSessionTimeoutMs));
   if (preparedState) preparedQueryStates.set(db, preparedState);
   const ownerSet = owner ? dedicatedConnectionSets.get(owner) : undefined;
   if (dedicatedSet) {
