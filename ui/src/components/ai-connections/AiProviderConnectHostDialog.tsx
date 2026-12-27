@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, CheckCircle2, Loader2, RotateCcw } from "lucide-react";
-import type { AiConnectionBinding } from "@paperclipai/shared";
+import {
+  AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+  type AiConnectionBinding,
+  type Issue,
+} from "@paperclipai/shared";
 import { adapterAvailabilityQueryOptions } from "@/adapters/adapters-query";
 import { agentsApi } from "@/api/agents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { describeError } from "@/api/errors";
+import { issuesApi } from "@/api/issues";
 import { useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
 import {
@@ -20,6 +25,7 @@ import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
+import { createUuid } from "@/lib/uuid";
 import { cn } from "@/lib/utils";
 import { buildAgentUpdateForAiBinding } from "../new-agent/agent-basics-config";
 import {
@@ -79,6 +85,47 @@ export interface ConnectAiProviderEventDetail {
 
 type DialogPhase = "connect" | "applying" | "done" | "error";
 
+function isAutoRetryableAiInterruption(
+  interruption: Issue["interruption"],
+): interruption is NonNullable<Issue["interruption"]> & { observedRunId: string } {
+  if (
+    !interruption ||
+    !interruption.observedRunId ||
+    interruption.state === "working" ||
+    interruption.state === "retry_scheduled"
+  ) {
+    return false;
+  }
+  if (interruption.userAction === "reconnect") {
+    return !interruption.retryWait;
+  }
+  if (!interruption.canRetry) {
+    return false;
+  }
+  if (interruption.userAction === "provider_billing") {
+    return true;
+  }
+  return (
+    interruption.state === "failed" &&
+    interruption.retryWait?.reason === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
+  );
+}
+
+function invalidateAfterProviderConnect(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+  void queryClient.invalidateQueries({ queryKey: ["agents"] });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
+  void queryClient.invalidateQueries({ queryKey: ["issues", "detail"] });
+  void queryClient.invalidateQueries({ queryKey: ["issues", "runs"] });
+  void queryClient.invalidateQueries({ queryKey: ["issues", "live-runs"] });
+  void queryClient.invalidateQueries({ queryKey: ["issues", "active-run"] });
+  void queryClient.invalidateQueries({ queryKey: ["issues", "interactions"] });
+}
+
 function readAgentConnectionId(runtimeConfig: unknown): string | null {
   if (!runtimeConfig || typeof runtimeConfig !== "object" || Array.isArray(runtimeConfig)) {
     return null;
@@ -99,6 +146,7 @@ async function applyBindingToAgents(input: {
   binding: ConnectableAiBinding;
   onlyIfConnectionId?: string;
   antigravityCandidateModel?: string;
+  queryClient: ReturnType<typeof useQueryClient>;
 }): Promise<ApplyAiProviderAgentsResult> {
   const requestedIds = new Set(input.agentIds);
   if (requestedIds.size === 0) {
@@ -148,6 +196,21 @@ async function applyBindingToAgents(input: {
 
   for (const agent of currentTargets) {
     try {
+      const interruptedIssues = await issuesApi
+        .listAll(input.companyId, {
+          assigneeAgentId: agent.id,
+          status: "todo,in_progress,in_review,blocked",
+          projection: "rows",
+        })
+        .then((issues) =>
+          issues
+            .filter((issue) => isAutoRetryableAiInterruption(issue.interruption))
+            .map((issue) => ({
+              id: issue.id,
+              observedRunId: issue.interruption!.observedRunId,
+            })),
+        )
+        .catch(() => [] as Array<{ id: string; observedRunId: string }>);
       const patch = await buildAgentUpdateForAiBinding({
         companyId: input.companyId,
         agent,
@@ -159,6 +222,29 @@ async function applyBindingToAgents(input: {
       migratedCount += 1;
       migratedAgentNames.push(agent.name);
       await agentsApi.resetSession(agent.id, null, input.companyId).catch(() => undefined);
+      if (interruptedIssues.length > 0) {
+        const retryResults = await Promise.allSettled(
+          interruptedIssues.map(async (issue) => ({
+            issueId: issue.id,
+            result: await issuesApi.retryTask(issue.id, {
+              idempotencyKey: createUuid(),
+              observedRunId: issue.observedRunId,
+            }),
+          })),
+        );
+        for (const settled of retryResults) {
+          if (settled.status === "fulfilled" && settled.value.result.accepted) {
+            const { issueId, result } = settled.value;
+            input.queryClient.setQueriesData<Issue>(
+              { queryKey: ["issues", "detail"] },
+              (current) =>
+                current && current.id === issueId
+                  ? { ...current, interruption: result.presentation }
+                  : current,
+            );
+          }
+        }
+      }
     } catch (error) {
       const described = describeError(error);
       failedAgents.push({
@@ -465,8 +551,7 @@ export function AiProviderConnectHostDialog() {
       antigravityCandidateModel: context.antigravityCandidateModel,
       priorApplyResult: context.priorApplyResult,
     });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
-    void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+    invalidateAfterProviderConnect(queryClient, companyId);
 
     const shouldApplyToAgents =
       activeRequest.applyToAgents === true && Boolean(activeRequest.agentIds?.length);
@@ -486,6 +571,7 @@ export function AiProviderConnectHostDialog() {
           binding,
           onlyIfConnectionId: activeRequest.onlyIfConnectionId,
           antigravityCandidateModel: context.antigravityCandidateModel,
+          queryClient,
         });
         if (requestIdRef.current !== expectedRequestId) return;
         setLastBinding({
@@ -515,8 +601,7 @@ export function AiProviderConnectHostDialog() {
             }
           : undefined;
       if (requestIdRef.current !== expectedRequestId) return;
-      void queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
+      invalidateAfterProviderConnect(queryClient, companyId);
       if (result && (result.title || result.description)) {
         setCompletion(result);
         setPhase("done");
