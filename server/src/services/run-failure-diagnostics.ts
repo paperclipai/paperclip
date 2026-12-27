@@ -372,8 +372,6 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
     if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
   }
-  // An exact resume refused as checkpoint_status_unconfirmed: which part of
-  // the predecessor's status attestation was missing.
   const checkpointStatus = readUnconfirmedPluginCheckpointStatus(options.error) ??
     readPluginTaskCheckpointStatus(read(result, "pluginTaskCheckpointStatus"));
   if (checkpointStatus) {

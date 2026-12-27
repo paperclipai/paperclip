@@ -329,8 +329,6 @@ describe("run failure diagnostics", () => {
   });
 
   it("exports which part of the predecessor status left an exact resume checkpoint unconfirmed", () => {
-    // PAPERCLIP-BACKEND-C7: the refusal alone cannot say whether the retained
-    // task was still running or stopped without reporting its session state.
     const running = createUnconfirmedPluginCheckpointError({ executionStopped: false, phase: "running" });
     expect(collect(Object.assign(new Error("exact resume failed"), { cause: running })).execution).toMatchObject({
       pluginCheckpointExecutionStopped: false, pluginCheckpointSessionStateAvailable: "unreported", pluginCheckpointPhase: "running",
@@ -341,13 +339,11 @@ describe("run failure diagnostics", () => {
     });
     const notStatus = createUnconfirmedPluginCheckpointError({ executionStopped: false });
     expect(collect(notStatus).execution).toMatchObject({ pluginCheckpointExecutionStopped: false, pluginCheckpointPhase: "not_status" });
-    // The run result keeps the same closed values when the error is gone.
     expect(collectRunFailureDiagnostics(run({ resultJson: { pluginTaskCheckpointStatus: {
       executionStopped: true, sessionStateAvailable: true, phase: "failed",
     } } }), {}).execution).toMatchObject({
       pluginCheckpointExecutionStopped: true, pluginCheckpointSessionStateAvailable: true, pluginCheckpointPhase: "failed",
     });
-    // Forged or unknown values are dropped rather than exported.
     const forged = Object.assign(new Error("refused"), { pluginTaskCheckpointStatus: {
       executionStopped: "yes", sessionStateAvailable: true, phase: "running" } });
     expect(collect(forged).execution.pluginCheckpointExecutionStopped).toBeUndefined();
