@@ -75,6 +75,53 @@ describe("chat share thread", () => {
     expect(view.querySelectorAll("[role=checkbox]")).toHaveLength(0);
   });
 
+  it("answers row membership without scanning the thread, at a long chat's size", () => {
+    const many: TaskChatItem[] = Array.from({ length: 800 }, (_, index) => ({
+      id: `${String(index).padStart(8, "0")}-1111-4111-8111-111111111111`,
+      kind: "message",
+      author: "agent",
+      authorName: "Agent",
+      text: `Message ${index}`,
+    }));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        <ChatShareSelectionProvider items={many}>
+          <ChatShareSelectionHeader />
+          {many.map((item) => (
+            <ChatShareRow key={item.id} item={item}>
+              <ChatShareMessageButton itemId={item.id} />
+            </ChatShareRow>
+          ))}
+        </ChatShareSelectionProvider>,
+      ),
+    );
+    click(container.querySelectorAll('button[aria-label="Share message"]')[400]);
+
+    // Every row re-renders on a toggle. A scan per row would walk the whole
+    // thread 800 times; a set lookup walks it not at all.
+    const scans = { count: 0 };
+    const methods = ["some", "includes", "indexOf", "find", "findIndex"] as const;
+    const originals = methods.map((name) => Array.prototype[name]);
+    methods.forEach((name, index) => {
+      (Array.prototype as unknown as Record<string, unknown>)[name] = function (this: unknown[], ...args: unknown[]) {
+        if (this.length >= many.length) scans.count += 1;
+        return (originals[index] as (...inner: unknown[]) => unknown).apply(this, args);
+      };
+    });
+    try {
+      click(container.querySelectorAll("[role=checkbox]")[10]);
+    } finally {
+      methods.forEach((name, index) => {
+        (Array.prototype as unknown as Record<string, unknown>)[name] = originals[index];
+      });
+    }
+    expect(container.querySelectorAll('[role=checkbox][aria-checked="true"]')).toHaveLength(2);
+    expect(scans.count).toBeLessThan(10);
+  });
+
   it("picks the range between two rows on shift-click and copies it as text", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });

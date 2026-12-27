@@ -19,7 +19,9 @@ import {
   projects,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
+import { chatShareService } from "../services/chat-shares.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -242,6 +244,40 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const blocked = (await ctx.as(ctx.sender).post(base).send({ issueId: closed.issue.id, recipients })).body.blocked;
     expect(blocked).toHaveLength(1);
     expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
+  });
+
+  it("reads access for a page of shares in a fixed number of statements, whatever the number of tasks", async () => {
+    const ctx = await seed();
+    const svc = chatShareService(db);
+    const actor = boardActor(ctx.companyId, ctx.sender);
+    const share = async () => {
+      const { issue, comment } = await ctx.task("open");
+      await svc.create(ctx.companyId, actor, ctx.sender, {
+        issueId: issue.id,
+        items: [{ type: "comment", id: comment.id }],
+        recipients: [{ type: "user", id: ctx.recipient }],
+      });
+    };
+    const metered = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(metered, tempDb!.connectionString);
+    const reader = boardActor(ctx.companyId, ctx.recipient);
+    const listed = async () => {
+      await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+      const before = meter.read().statements;
+      const page = await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+      return { statements: meter.read().statements - before, shares: page.shares.length };
+    };
+
+    for (let index = 0; index < 2; index += 1) await share();
+    const few = await listed();
+    for (let index = 0; index < 20; index += 1) await share();
+    const many = await listed();
+
+    expect(few.shares).toBe(2);
+    expect(many.shares).toBe(22);
+    expect(many.statements).toBe(few.statements);
+    expect(many.statements).toBeLessThanOrEqual(8);
+    meter.uninstall();
   });
 
   it("answers 404 while the experimental setting is off", async () => {
