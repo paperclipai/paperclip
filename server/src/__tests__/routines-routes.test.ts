@@ -367,7 +367,9 @@ describe("routine routes", () => {
 
   it("returns an identical 404 body for missing and cross-tenant triggers on rotate-public-id", async () => {
     const app = await createApp({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: ["99999999-9999-7cd5-93a1-f3f01220e553"] });
+    mockRoutineService.getTrigger.mockResolvedValueOnce(null);
     const missing = await request(app).post(`/api/routine-triggers/${crypto.randomUUID()}/rotate-public-id`).send({});
+    expect(missing.status).toBe(404);
     const crossTenant = await request(app).post(`/api/routine-triggers/${trigger.id}/rotate-public-id`).send({});
     expect(crossTenant.status).toBe(404);
     expect(crossTenant.body).toEqual(missing.body);

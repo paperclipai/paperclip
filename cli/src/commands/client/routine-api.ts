@@ -77,7 +77,25 @@ export function registerRoutineApiCommands(program: Command): void {
   addIdPatch(routine, "trigger:update", "Update a routine trigger", "routine-triggers");
   addIdDelete(routine, "trigger:delete", "Delete a routine trigger", "routine-triggers");
   addIdPost(routine, "trigger:rotate-secret", "Rotate a routine trigger secret", "routine-triggers", "rotate-secret");
-  addIdPost(routine, "trigger:rotate-public-id", "Rotate a routine trigger URL", "routine-triggers", "rotate-public-id");
+  addCommonClientOptions(
+    routine
+      .command("trigger:rotate-public-id")
+      .description("Rotate a routine trigger URL")
+      .argument("<id>", "ID")
+      .action(async (id: string, opts: JsonOptions) => {
+        try {
+          const ctx = resolveCommandContext(opts);
+          const response = await ctx.api.post<Record<string, unknown>>(`/api/routine-triggers/${encodeURIComponent(id)}/rotate-public-id`, {});
+          // The new URL is a credential for signingMode none and is revealed once in the
+          // app, so captured CLI output stays credential-free.
+          const credentialFree: Record<string, unknown> = { ...response };
+          delete credentialFree.secretMaterial;
+          printOutput(credentialFree, { json: ctx.json });
+        } catch (err) {
+          handleCommandError(err);
+        }
+      }),
+  );
   addCommonClientOptions(
     routine
       .command("trigger:fire")

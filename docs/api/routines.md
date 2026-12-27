@@ -209,6 +209,18 @@ POST /api/routine-triggers/{triggerId}/rotate-secret
 
 Generates a new signing secret for webhook triggers. The previous secret is immediately invalidated.
 
+## Rotate Trigger URL
+
+```
+POST /api/routine-triggers/{triggerId}/rotate-public-id
+```
+
+Generates a new server-generated `publicId` for webhook triggers that have one. New requests to the old URL return `404`, but deliveries that matched the old URL before the rotation committed may still complete; `lastWebhookDelivery` is cleared. The signing key is unchanged.
+
+The response carries `secretMaterial.webhookUrl` exactly once — for `signingMode: none` the URL is the credential, so treat it like a key and never write it in chat. The URL is never recorded in activity rows, audit logs, or CLI output.
+
+Board and agent callers with routine-manage access may call it; support sessions are refused (`403`) because rotation mints a lasting credential.
+
 ## Manual Run
 
 ```

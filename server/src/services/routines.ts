@@ -3858,6 +3858,8 @@ export function routineService(
               })
               .where(eq(routineTriggers.id, id))
               .returning();
+            // The trigger can be deleted between the pre-check read and this lock; never rotate a ghost.
+            if (!updated) throw notFound("Routine trigger not found");
             const routine = await txDb
               .select()
               .from(routines)
