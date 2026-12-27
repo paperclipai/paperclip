@@ -168,6 +168,49 @@ secret values, so do not copy printed tokens into comments or config. Use
 multiline comments or status updates, preserve newlines with a heredoc plus
 `jq --arg`.
 
+#### Shared-runtime compatibility for `hermes_local`
+
+Starting with Hermes Agent v0.22.4, `hermes chat` can attach to a long-lived
+gateway. Paperclip supplies fresh credentials to each CLI invocation, but
+terminal tools run in the gateway. A shared gateway can retain a previous
+invocation's credentials or lack Paperclip credentials altogether. The API can
+reject a write while Hermes exits with status 0 and Paperclip reports the run
+as succeeded.
+
+Before relying on `hermes_local` with a shared gateway, verify that two
+overlapping runs can each make an authenticated Paperclip write using their own
+run identity. Check the resulting writes and their attribution in Paperclip.
+Track run-scoped credential support in
+[Paperclip #17186](https://github.com/paperclipai/paperclip/issues/17186).
+
+#### Run-scoped gateways on a Unix host
+
+Enable `managedGateway: true` in the `hermes_local` adapter configuration and
+set `env.HERMES_HOME` to an absolute path reserved for this Paperclip company
+and agent. Use a Hermes version that supports foreground sessions-only
+gateways, such as v1.1.1.
+
+Provision the home as a standalone Hermes home owned by the Paperclip service
+user with mode `0700`. Configure model access in that home and leave Hermes Web
+Access disabled. Keep this home outside any shared install's `profiles`
+directory. Create `paperclip-gateway-owner.json` inside it with the agent's
+Paperclip IDs:
+
+```json
+{"companyId":"<company ID>","agentId":"<agent ID>"}
+```
+
+Paperclip starts and stops a fresh foreground gateway for each run. The same
+home retains the agent's session history across runs. Start a new Paperclip
+session when moving an agent from a different Hermes home. Runs using different
+homes can overlap. A second run using a busy home fails before it launches a
+gateway or edits that home's skills.
+
+If Paperclip is forcibly terminated during a run, verify that the dedicated
+gateway and its chat process have stopped before clearing any leftover
+`.paperclip-gateway.lock`. Hermes gateway logs in the dedicated home retain
+startup and shutdown diagnostics.
+
 ### Hermes-originated Paperclip tasks
 
 The package includes a Hermes skill/helper for the reverse direction: a user
@@ -239,6 +282,7 @@ Available toolsets: `terminal`, `file`, `web`, `browser`, `code_execution`, `vis
 |-------|------|---------|-------------|
 | `cwd` | string | *(assigned task workspace)* | Absolute working directory override. Without an override, use Paperclip's resolved task workspace. |
 | `persistSession` | boolean | `true` | Resume sessions across heartbeats |
+| `managedGateway` | boolean | `false` | Start a dedicated gateway for each run from the provisioned agent home |
 | `worktreeMode` | boolean | `false` | Git worktree isolation |
 | `checkpoints` | boolean | `false` | Enable filesystem checkpoints for rollback |
 

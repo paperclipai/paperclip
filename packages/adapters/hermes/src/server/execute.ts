@@ -20,6 +20,7 @@
 
 import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import fs from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 import type {
@@ -347,12 +348,68 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
 // Main execute
 // ---------------------------------------------------------------------------
 
-export async function execute(
-  ctx: AdapterExecutionContext,
-): Promise<AdapterExecutionResult> {
+export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const config = (ctx.config ?? ctx.agent?.adapterConfig ?? {}) as Record<string, unknown>;
+  if (config.managedGateway !== true) return executeHermes(ctx, config);
 
-  // ── Resolve configuration ──────────────────────────────────────────────
+  let home: string;
+  let lock: string;
+  try {
+    if (config.managedAiRouting) {
+      throw new Error("Configure model access directly in the dedicated Hermes home.");
+    }
+    if (process.platform === "win32") throw new Error("Managed Hermes gateways require a Unix host.");
+    const configuredHome = cfgEnvString((config.env as Record<string, unknown> | undefined)?.HERMES_HOME);
+    if (!configuredHome || !path.isAbsolute(configuredHome)) {
+      throw new Error("Managed Hermes gateways require an absolute HERMES_HOME in adapter config.");
+    }
+    if (cfgStringArray(config.extraArgs)?.some((arg) => /^-p|^--profile(?:=|$)/.test(arg))) {
+      throw new Error("Managed Hermes gateways use the default profile of their dedicated home.");
+    }
+    home = await fs.realpath(configuredHome);
+    const stat = await fs.stat(home);
+    if (
+      !stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0
+      || path.basename(path.dirname(home)) === "profiles"
+    ) {
+      throw new Error("The dedicated Hermes home must be a private standalone directory owned by Paperclip.");
+    }
+    const owner = JSON.parse(await fs.readFile(path.join(home, "paperclip-gateway-owner.json"), "utf8"));
+    if (owner?.companyId !== ctx.agent.companyId || owner?.agentId !== ctx.agent.id) {
+      throw new Error("The dedicated Hermes home is not provisioned for this Paperclip company and agent.");
+    }
+    lock = path.join(home, ".paperclip-gateway.lock");
+    await fs.mkdir(lock, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+      throw new Error("The dedicated Hermes home already has a Paperclip run or needs crash recovery.");
+    });
+  } catch (error) {
+    return {
+      exitCode: 1,
+      signal: null,
+      timedOut: false,
+      provider: cfgString(config.provider) || null,
+      model: cfgString(config.model) || DEFAULT_MODEL,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    };
+  }
+
+  try {
+    return await executeHermes(ctx, {
+      ...config,
+      env: { ...config.env as Record<string, unknown>, HERMES_HOME: home },
+    }, home);
+  } finally {
+    await fs.rmdir(lock);
+  }
+}
+
+async function executeHermes(
+  ctx: AdapterExecutionContext,
+  config: Record<string, unknown>,
+  managedHome?: string,
+): Promise<AdapterExecutionResult> {
   const hermesCmd = resolveHermesCommand(config);
   const model = cfgString(config.model) || DEFAULT_MODEL;
   const timeoutSec = cfgNumber(config.timeoutSec) || DEFAULT_TIMEOUT_SEC;
@@ -409,7 +466,7 @@ export async function execute(
 
   if (!explicitProvider) {
     try {
-      detectedConfig = await detectModel();
+      detectedConfig = await detectModel(managedHome ? path.join(managedHome, "config.yaml") : undefined);
     } catch {
       // Non-fatal — detection failure shouldn't block execution
     }
@@ -511,7 +568,7 @@ export async function execute(
   // ── Build environment ──────────────────────────────────────────────────
   const userEnv = config.env as Record<string, string> | undefined;
   const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+    ...(!managedHome ? process.env as Record<string, string> : {}),
     ...(userEnv && typeof userEnv === "object" ? userEnv : {}),
     ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
@@ -528,6 +585,7 @@ export async function execute(
     }),
   ]);
 
+  if (managedHome) env.HERMES_HOME = managedHome;
   if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
 
   // PAPERCLIP_API_KEY is never accepted from config — the harness-minted run
@@ -595,7 +653,11 @@ export async function execute(
     return ctx.onLog(stream, chunk);
   };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
+  const command = managedHome ? process.execPath : hermesCmd;
+  const commandArgs = managedHome
+    ? [fileURLToPath(new URL("../../managed-gateway.mjs", import.meta.url)), hermesCmd, ...args]
+    : args;
+  const result = await runChildProcess(ctx.runId, command, commandArgs, {
     cwd,
     env,
     timeoutSec,

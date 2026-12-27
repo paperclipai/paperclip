@@ -14,6 +14,7 @@ import type {
 import { HOST_PROCESS_RESTRICTED_CODE, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 
 import { HERMES_CLI, DEFAULT_MODEL, ADAPTER_TYPE, VALID_PROVIDERS } from "../shared/constants.js";
@@ -153,6 +154,7 @@ function isLoopbackBaseUrl(baseUrl: string): boolean {
 async function checkApiKeys(
   config: Record<string, unknown>,
   detectedConfig: Awaited<ReturnType<typeof detectModel>> | null,
+  managedHome?: string,
 ): Promise<AdapterEnvironmentCheck | null> {
   // The server resolves secret refs into config.env before calling testEnvironment,
   // so we check config.env first (adapter-configured secrets), then fall back to
@@ -170,7 +172,7 @@ async function checkApiKeys(
   const hermesEnvKeys: Record<string, string> = {};
   try {
     const homeDir = process.env.HOME || process.env.USERPROFILE || "/root";
-    const hermesEnvPath = `${homeDir}/.hermes/.env`;
+    const hermesEnvPath = path.join(managedHome ?? path.join(homeDir, ".hermes"), ".env");
     const content = readFileSync(hermesEnvPath, "utf-8");
     for (const line of content.split("\n")) {
       const trimmed = line.trim();
@@ -358,9 +360,21 @@ export async function testEnvironment(
   const config = (ctx.config ?? {}) as Record<string, unknown>;
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
+  const managedHome = config.managedGateway === true
+    ? asString((config.env as Record<string, unknown> | undefined)?.HERMES_HOME)
+    : undefined;
 
   if (await hostProcessesRestricted()) {
     checks.push({ level: "error", code: HOST_PROCESS_RESTRICTED_CODE, message: "This instance runs agents only in the managed sandbox, which Hermes does not support." });
+    return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
+  }
+
+  if (config.managedGateway === true && config.managedAiRouting) {
+    checks.push({
+      level: "error",
+      code: "hermes_managed_gateway_connection_unsupported",
+      message: "Configure model access directly in the dedicated Hermes home.",
+    });
     return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
   }
 
@@ -421,13 +435,13 @@ export async function testEnvironment(
   // 5. Detect Hermes config once for the remaining checks.
   let detectedConfig: Awaited<ReturnType<typeof detectModel>> | null = null;
   try {
-    detectedConfig = await detectModel();
+    detectedConfig = await detectModel(managedHome ? path.join(managedHome, "config.yaml") : undefined);
   } catch {
     // Non-fatal
   }
 
   // 6. API keys (check config.env — server resolves secrets before calling us)
-  const apiKeyCheck = await checkApiKeys(config, detectedConfig);
+  const apiKeyCheck = await checkApiKeys(config, detectedConfig, managedHome);
   if (apiKeyCheck) checks.push(apiKeyCheck);
 
   // 7. Provider/model consistency

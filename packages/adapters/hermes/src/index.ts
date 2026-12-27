@@ -101,6 +101,7 @@ tools, persistent memory, session persistence, skills, and MCP support.
 |-------|------|---------|-------------|
 | cwd | string | (assigned task workspace) | Absolute working directory override; otherwise use Paperclip's resolved task workspace |
 | persistSession | boolean | true | Resume sessions across heartbeats |
+| managedGateway | boolean | false | Start a dedicated gateway for each run from the provisioned agent HERMES_HOME |
 | worktreeMode | boolean | false | Use git worktree for isolated changes |
 | checkpoints | boolean | false | Enable filesystem checkpoints |
 

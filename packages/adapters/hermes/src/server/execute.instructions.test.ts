@@ -90,6 +90,81 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     return invocation.args[invocation.args.indexOf("-q") + 1];
   }
 
+  it("starts a dedicated gateway per run and preserves the session between launches", async () => {
+    const home = path.join(dir, "runtime");
+    await fs.mkdir(home, { mode: 0o700 });
+    await fs.writeFile(path.join(home, "paperclip-gateway-owner.json"), JSON.stringify({
+      companyId: "company-synthetic", agentId: "agent-synthetic",
+    }));
+    await fs.writeFile(command, `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const home = process.env.HERMES_HOME;
+const state = path.join(home, "gateway_state.json");
+const args = process.argv.slice(2);
+if (args.includes("gateway")) {
+  if (process.env.PAPERCLIP_AGENT_JWT_SECRET || process.env.BETTER_AUTH_SECRET) process.exit(1);
+  fs.writeFileSync(state, JSON.stringify({
+    hermes_home: home, pid: process.pid, gateway_state: "running",
+    fixtureRunId: process.env.PAPERCLIP_RUN_ID,
+  }));
+  process.on("SIGTERM", () => {
+    fs.unlinkSync(state);
+    process.exit(0);
+  });
+  setInterval(() => {}, 1000);
+} else {
+  const gateway = JSON.parse(fs.readFileSync(state, "utf8"));
+  if (gateway.fixtureRunId !== process.env.PAPERCLIP_RUN_ID) process.exit(1);
+  fs.appendFileSync(process.env.CAPTURE_PATH, JSON.stringify({ args, pid: gateway.pid }) + "\\n");
+  if (process.env.BLOCK_TURN) setInterval(() => {}, 1000);
+  else console.log("session_id: ${SESSION_ID}");
+}
+`);
+    const first = context();
+    first.config = {
+      ...first.config, managedGateway: true,
+      env: { CAPTURE_PATH: capturePath, HERMES_HOME: home,
+        PAPERCLIP_AGENT_JWT_SECRET: "fixture-signing-key", BETTER_AUTH_SECRET: "fixture-auth-key" },
+    };
+
+    let checkedContention = false;
+    first.onLog = async (_stream, message) => {
+      if (!message.startsWith("[hermes] Starting Hermes Agent")) return;
+      const contender = await execute({ ...first, runId: "overlap" });
+      expect(contender.errorMessage).toContain("already has a Paperclip run");
+      checkedContention = true;
+    };
+    const result = await execute(first);
+    expect(checkedContention).toBe(true);
+    expect(result.exitCode).toBe(0);
+    expect(result.sessionParams).toEqual({ sessionId: SESSION_ID });
+    await expect(fs.stat(path.join(home, "gateway_state.json"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const second = await execute({
+      ...first, runId: "run-resume", onLog: async () => {},
+      runtime: { ...first.runtime, sessionParams: result.sessionParams ?? null },
+    });
+    expect(second.exitCode).toBe(0);
+    const [started, resumed] = (await fs.readFile(capturePath, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    expect(started.pid).not.toBe(resumed.pid);
+    expect(resumed.args).toContain(SESSION_ID);
+
+    const timedOut = await execute({
+      ...first, runId: "run-timeout", onLog: async () => {},
+      config: { ...first.config, timeoutSec: 1, graceSec: 5, env: { ...first.config.env as object, BLOCK_TURN: "1" } },
+    });
+    expect(timedOut.timedOut).toBe(true);
+    for (const removed of ["gateway_state.json", ".paperclip-gateway.lock"]) {
+      await expect(fs.stat(path.join(home, removed))).rejects.toMatchObject({ code: "ENOENT" });
+    }
+
+    const otherCompany = await execute({
+      ...first, agent: { ...first.agent, companyId: "different-company" }, onLog: async () => {},
+    });
+    expect(otherCompany.errorMessage).toContain("not provisioned");
+  });
+
   it.each([false, true])("keeps instructions out of fresh and resumed user turns (conversation=%s)", async (conversationMode) => {
     const fresh = context();
     fresh.context.conversationMode = conversationMode;
