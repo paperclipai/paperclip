@@ -384,7 +384,7 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     expect(container.textContent).toContain("Send /new to start a fresh session");
   });
 
-  it("keeps the expanded assignee trigger mounted and opens the picker when clicking assignee blurs the editor with null relatedTarget", () => {
+  it("keeps the expanded assignee trigger mounted and opens the picker when clicking assignee blurs the editor with null relatedTarget", async () => {
     renderCompact({ currentAssigneeValue: "" });
 
     const inputWrap = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"]')!;
@@ -431,11 +431,36 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-composer-assignee-label"]')?.textContent).toBe("Mayer");
 
-    // Clicking outside the expanded empty composer still collapses it back to compact.
-    act(() => {
-      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    // Wait for the pointer-inside reset timer after mouseup, then verify
+    // keyboard focus leaving the composer collapses it via onBlurCapture.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+    const outsideButton = document.createElement("button");
+    document.body.appendChild(outsideButton);
+    try {
+      act(() => {
+        editor.focus();
+        editor.dispatchEvent(new FocusEvent("blur", { bubbles: false, relatedTarget: outsideButton }));
+        editor.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: outsideButton }));
+      });
+      expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+      // Re-expand and verify clicking outside also collapses the empty composer.
+      act(() => {
+        inputWrap.click();
+        editor.focus();
+      });
+      expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+
+      act(() => {
+        document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      });
+      expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+    } finally {
+      outsideButton.remove();
+    }
   });
 
   it("renders a visible unassigned icon inside the compact assignee trigger when the task has no assignee", () => {
