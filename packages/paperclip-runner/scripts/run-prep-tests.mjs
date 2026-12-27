@@ -6,6 +6,7 @@ export const PREP_TEST_FILES = [
   "test/protocol-contract.test.mjs",
   "test/acpx-sidecar-contract.test.mjs",
   "test/acpx-codex-package-contract.test.mjs",
+  "test/acpx-codex-prompt-usage.test.mjs",
   "test/acpx-model-selection-package-contract.test.mjs",
   "test/acpx-session-carry-forward-package-contract.test.mjs",
   "test/acpx-message-boundaries-package-contract.test.mjs",

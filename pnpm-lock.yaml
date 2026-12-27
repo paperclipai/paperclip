@@ -42,7 +42,7 @@ patchedDependencies:
     hash: bbjjj7n3fbmhr65dn5jaoztolu
     path: patches/@agentclientprotocol__claude-agent-acp@0.73.0.patch
   '@agentclientprotocol/codex-acp@1.6.2':
-    hash: bvbb42pki4fievxllq5kgmahxa
+    hash: w3fxpyt6a33fnmex5amzvihceu
     path: patches/@agentclientprotocol__codex-acp@1.6.2.patch
   '@chat-adapter/discord@4.39.0':
     hash: nywlhls7dd4npegrgax7jqdbxa
@@ -243,7 +243,7 @@ importers:
     dependencies:
       '@agentclientprotocol/codex-acp':
         specifier: ^1.6.2
-        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+        version: 1.6.2(patch_hash=w3fxpyt6a33fnmex5amzvihceu)
       '@paperclipai/adapter-utils':
         specifier: workspace:*
         version: link:../../adapter-utils
@@ -546,7 +546,7 @@ importers:
         version: 0.73.0(patch_hash=bbjjj7n3fbmhr65dn5jaoztolu)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/codex-acp':
         specifier: 1.6.2
-        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+        version: 1.6.2(patch_hash=w3fxpyt6a33fnmex5amzvihceu)
       '@agentclientprotocol/sdk':
         specifier: 1.9.0
         version: 1.9.0(zod@4.6.7)
@@ -948,7 +948,7 @@ importers:
         version: 0.73.0(patch_hash=bbjjj7n3fbmhr65dn5jaoztolu)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@agentclientprotocol/codex-acp':
         specifier: 1.6.2
-        version: 1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)
+        version: 1.6.2(patch_hash=w3fxpyt6a33fnmex5amzvihceu)
       '@agentclientprotocol/sdk':
         specifier: 1.9.0
         version: 1.9.0(zod@4.6.7)
@@ -9306,7 +9306,7 @@ snapshots:
       - '@anthropic-ai/sdk'
       - '@modelcontextprotocol/sdk'
 
-  '@agentclientprotocol/codex-acp@1.6.2(patch_hash=bvbb42pki4fievxllq5kgmahxa)':
+  '@agentclientprotocol/codex-acp@1.6.2(patch_hash=w3fxpyt6a33fnmex5amzvihceu)':
     dependencies:
       '@agentclientprotocol/sdk': 1.4.0(zod@4.6.7)
       '@openai/codex': 0.177.4

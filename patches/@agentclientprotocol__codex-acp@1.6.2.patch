@@ -1,19 +1,107 @@
-diff --git a/package.json b/package.json
---- a/package.json
-+++ b/package.json
-@@ -65,7 +65,7 @@
-   },
-   "dependencies": {
-     "@agentclientprotocol/sdk": "^1.3.0",
--    "@openai/codex": "^0.148.0",
-+    "@openai/codex": "0.177.4",
-     "diff": "^9.0.0",
-     "open": "^11.0.0",
-     "vscode-jsonrpc": "^9.0.1",
 diff --git a/dist/index.js b/dist/index.js
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -25341,7 +25341,7 @@
+@@ -22137,6 +22137,61 @@ function toPromptUsage(tokenCount) {
+     thoughtTokens: tokenCount.reasoningOutputTokens
+   };
+ }
++// Paperclip backport of codex-acp 2.18.0 PromptTokenUsage: a prompt reports all of its model calls, not only the last.
++var ZERO_TOKEN_COUNT = Object.freeze({
++  totalTokens: 0,
++  inputTokens: 0,
++  cachedInputTokens: 0,
++  outputTokens: 0,
++  reasoningOutputTokens: 0
++});
++var TOKEN_COUNT_FIELDS = Object.keys(ZERO_TOKEN_COUNT);
++function combine(a, b, op) {
++  const result = {};
++  for (const field of TOKEN_COUNT_FIELDS) result[field] = op(a[field], b[field]);
++  return result;
++}
++var ThreadTokenUsage = class {
++  constructor(previousTotal) {
++    this.previousTotal = previousTotal;
++  }
++  previousTotal;
++  modelOutputSeen = false;
++  observeModelOutput() {
++    this.modelOutputSeen = true;
++  }
++  /** Returns true for a new call, even when it has the same breakdown as the previous one. */
++  observe(total, last, prompt) {
++    const previous = this.previousTotal;
++    this.previousTotal = total;
++    if (previous === null && !this.modelOutputSeen) return false;
++    if (previous && TOKEN_COUNT_FIELDS.every((field) => total[field] === previous[field])) return false;
++    prompt?.observe(previous, total, last);
++    return true;
++  }
++};
++var PromptTokenUsage = class {
++  startTotal = null;
++  latestTotal = null;
++  summedLast = null;
++  observe(previous, total, last) {
++    if (this.latestTotal === null) this.startTotal = previous;
++    if (previous && TOKEN_COUNT_FIELDS.some((field) => total[field] < previous[field])) this.startTotal = null;
++    this.summedLast = this.summedLast ? combine(this.summedLast, last, (x, y) => x + y) : last;
++    this.latestTotal = total;
++  }
++  /** The usage of the prompt so far, or null when Codex reported none. */
++  usage() {
++    return this.startTotal && this.latestTotal ? combine(this.latestTotal, this.startTotal, (x, y) => x - y) : this.summedLast;
++  }
++};
++var NON_MODEL_OUTPUT_ITEM_TYPES = /* @__PURE__ */ new Set([
++  "userMessage",
++  "hookPrompt",
++  "enteredReviewMode",
++  "subAgentActivity",
++  "contextCompaction"
++]);
+ 
+ // node_modules/diff/libesm/util/string.js
+ function hasOnlyWinLineEndings(string4) {
+@@ -23835,6 +23890,9 @@ var CodexEventHandler = class _CodexEventHandler {
+     return plan;
+   }
+   async handleNotification(notification) {
++    if (notification.method === "item/started" && !NON_MODEL_OUTPUT_ITEM_TYPES.has(notification.params.item.type)) {
++      this.threadTokenUsage(notification.params.threadId)?.observeModelOutput();
++    }
+     await this.flushPendingErrors();
+     const updateEvent = await this.createUpdateEvent(notification);
+     if (updateEvent) {
+@@ -24598,10 +24656,25 @@ ${event.stdin}
+     }
+     return data;
+   }
++  threadTokenUsage(threadId) {
++    const state = this.sessionState;
++    const root = threadId === state.sessionId;
++    if (!root) return null;
++    let tracker = state.tokenUsageByThread.get(threadId);
++    if (!tracker) {
++      tracker = new ThreadTokenUsage(root && !state.threadHasHistory ? ZERO_TOKEN_COUNT : null);
++      state.tokenUsageByThread.set(threadId, tracker);
++    }
++    return tracker;
++  }
+   handleTokenUsageUpdated(params) {
+-    this.sessionState.lastTokenUsage = toTokenCount(params.tokenUsage.last);
+-    this.sessionState.totalTokenUsage = toTokenCount(params.tokenUsage.total);
++    const tracker = this.threadTokenUsage(params.threadId);
++    const total = toTokenCount(params.tokenUsage.total);
++    const count = toTokenCount(params.tokenUsage.last);
++    this.sessionState.lastTokenUsage = count;
++    this.sessionState.totalTokenUsage = total;
+     this.sessionState.modelContextWindow = params.tokenUsage.modelContextWindow;
++    tracker?.observe(total, count, this.sessionState.promptTokenUsage);
+   }
+   createUsageUpdate(params) {
+     this.handleTokenUsageUpdated(params);
+@@ -25341,7 +25414,7 @@ var CodexElicitationHandler = class {
    async handleElicitation(params) {
      try {
        const context = this.createMcpElicitationContext(params);
@@ -22,7 +110,7 @@ diff --git a/dist/index.js b/dist/index.js
          const response2 = await this.connection.request(
            methods.client.elicitation.create,
            this.buildElicitationRequest(params, context),
-@@ -25563,7 +25563,7 @@
+@@ -25563,9 +25636,9 @@ var CodexElicitationHandler = class {
              toolCall: {
                toolCallId: context.correlatedCallId,
                kind: "execute",
@@ -32,7 +120,11 @@ diff --git a/dist/index.js b/dist/index.js
                // content: [messageContent],   — omitted: already rendered via item/started
 -              // rawInput: { ... }            — omitted: same reason
              },
-@@ -26988,4 +26988,18 @@
+             _meta: { is_mcp_tool_approval: true },
+             options
+@@ -26986,6 +27059,20 @@ var DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
+ var SUPPORTED_GATEWAY_PROTOCOLS = {
+   openai: "responses"
  };
 +function paperclipBaseInstructions(request) {
 +  if (process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT !== "1" && process.env.PAPERCLIP_RUNNER_HOME_MODE !== "preconfigured") return void 0;
@@ -51,7 +143,7 @@ diff --git a/dist/index.js b/dist/index.js
  var CodexAcpClient = class {
    codexClient;
    config;
-@@ -27288,6 +27297,7 @@
+@@ -27288,6 +27375,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadResume({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
        cwd: request.cwd,
@@ -59,7 +151,7 @@ diff --git a/dist/index.js b/dist/index.js
        modelProvider: await this.getResumeModelProvider(),
        threadId: request.sessionId
      });
-@@ -27310,6 +27320,7 @@
+@@ -27310,6 +27398,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadResume({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers ?? []),
        cwd: request.cwd,
@@ -67,14 +159,16 @@ diff --git a/dist/index.js b/dist/index.js
        modelProvider: await this.getResumeModelProvider(),
        threadId: request.sessionId
      });
-@@ -27337,5 +27348,6 @@
+@@ -27337,6 +27426,7 @@ var CodexAcpClient = class {
      const response = await this.codexClient.threadStart({
        config: await this.createSessionConfig(request.cwd, additionalDirectories, request.mcpServers),
        modelProvider: this.getModelProvider(),
 +      baseInstructions: paperclipBaseInstructions(request),
        cwd: request.cwd
      });
-@@ -27437,5 +27449,12 @@
+     const codexModels = await this.fetchAvailableModels();
+@@ -27436,6 +27526,13 @@ var CodexAcpClient = class {
+     });
      const mergedConfig = {
        ...mergeGatewayConfig(this.config, this.gatewayConfig),
 +      ...(process.env.PAPERCLIP_ACPX_ISOLATED_CONTEXT === "1" ? {
@@ -87,7 +181,7 @@ diff --git a/dist/index.js b/dist/index.js
        projects: Object.fromEntries(sessionRoots.map((root) => [root, {
          trust_level: "trusted"
        }]))
-@@ -27449,7 +27468,7 @@
+@@ -27449,7 +27546,7 @@ var CodexAcpClient = class {
        server: mcp
      }));
      let serversToConfigure = requestedServers;
@@ -96,8 +190,7 @@ diff --git a/dist/index.js b/dist/index.js
        const existingNames = await this.getConfigMcpServerNames(projectPath);
        serversToConfigure = requestedServers.filter((mcp) => !existingNames.has(mcp.name));
      }
-@@ -27483,14 +27502,15 @@
-   async refreshSkills(cwd, additionalRoots) {
+@@ -27484,13 +27581,14 @@ var CodexAcpClient = class {
      if (!cwd) {
        return;
      }
@@ -114,7 +207,7 @@ diff --git a/dist/index.js b/dist/index.js
        forceReload: true
      });
    }
-@@ -27600,7 +27624,7 @@
+@@ -27599,7 +27697,7 @@ var CodexAcpClient = class {
        threadId: request.sessionId,
        input,
        approvalPolicy: agentMode.approvalPolicy,
@@ -123,7 +216,7 @@ diff --git a/dist/index.js b/dist/index.js
        summary: disableSummary ? "none" : "auto",
        effort,
        model: modelId.model,
-@@ -30595,6 +30614,9 @@
+@@ -30613,6 +30711,9 @@ var CodexAcpServer = class _CodexAcpServer {
                updatedGoal
              );
            }
@@ -133,3 +226,99 @@ diff --git a/dist/index.js b/dist/index.js
          } else if (methodRequest.params.action === "pause") {
            const goal = await this.runWithProcessCheck(() => this.codexAcpClient.setGoalStatus(sessionState.sessionId, "paused"));
            if (this.goalPublishIsCurrent(sessionState, sessionGeneration)) {
+@@ -30802,6 +30903,9 @@ Check ${configPath} and project .codex directories, especially their config.toml
+       currentTurnId: null,
+       lastTokenUsage: null,
+       totalTokenUsage: null,
++      threadHasHistory: "sessionId" in request,
++      tokenUsageByThread: /* @__PURE__ */ new Map(),
++      promptTokenUsage: null,
+       modelContextWindow: null,
+       rateLimits: null,
+       account: authState.account,
+@@ -31625,6 +31729,9 @@ Check ${configPath} and project .codex directories, especially their config.toml
+       currentTurnId: null,
+       lastTokenUsage: null,
+       totalTokenUsage: null,
++      threadHasHistory: true,
++      tokenUsageByThread: /* @__PURE__ */ new Map(),
++      promptTokenUsage: null,
+       modelContextWindow: null,
+       rateLimits: null,
+       account: authState.account,
+@@ -32148,10 +32255,12 @@ Check ${configPath} and project .codex directories, especially their config.toml
+     let recoverableSessionFailure = sessionState.sessionFailure;
+     sessionState.currentTurnId = null;
+     sessionState.lastTokenUsage = null;
++    sessionState.promptTokenUsage = null;
+     const activePrompt = this.trackActivePrompt(params.sessionId);
+     let pendingTurnStart = null;
+     const ensurePendingTurnStart = () => {
+       if (pendingTurnStart === null) {
++        sessionState.promptTokenUsage = new PromptTokenUsage();
+         pendingTurnStart = this.createPendingTurnStart();
+         this.pendingTurnStarts.set(params.sessionId, pendingTurnStart);
+       }
+@@ -32281,7 +32390,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+         await clearRecoveredSessionFailure(eventHandler);
+         return {
+           stopReason: "end_turn",
+-          usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++          usage: this.buildPromptUsage(sessionState.promptTokenUsage?.usage() ?? null),
+           _meta: this.buildQuotaMeta(sessionState)
+         };
+       }
+@@ -32455,7 +32564,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+       );
+       return {
+         stopReason: "end_turn",
+-        usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++        usage: this.buildPromptUsage(sessionState.promptTokenUsage?.usage() ?? null),
+         _meta: this.buildQuotaMeta(sessionState)
+       };
+     } catch (err) {
+@@ -32560,7 +32669,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+   cancelledPromptResponse(sessionState) {
+     return {
+       stopReason: "cancelled",
+-      usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++      usage: this.buildPromptUsage(sessionState.promptTokenUsage?.usage() ?? null),
+       _meta: this.buildQuotaMeta(sessionState)
+     };
+   }
+@@ -32571,7 +32680,7 @@ Check ${configPath} and project .codex directories, especially their config.toml
+     }
+     return {
+       stopReason: "end_turn",
+-      usage: this.buildPromptUsage(sessionState.lastTokenUsage),
++      usage: this.buildPromptUsage(sessionState.promptTokenUsage?.usage() ?? null),
+       _meta: {
+         ...this.buildQuotaMeta(sessionState),
+         ...failureMeta
+@@ -32579,12 +32688,12 @@ Check ${configPath} and project .codex directories, especially their config.toml
+     };
+   }
+   buildQuotaMeta(sessionState) {
+-    const lastTokenUsage = sessionState.lastTokenUsage;
++    const lastTokenUsage = sessionState.promptTokenUsage?.usage() ?? null;
+     const modelName = sessionState.currentModelId.replace(/\[.*?]$/, "");
+     const modelUsage = lastTokenUsage != null ? [{ model: modelName, token_count: lastTokenUsage }] : [];
+     return {
+       quota: {
+-        token_count: sessionState.lastTokenUsage,
++        token_count: lastTokenUsage,
+         model_usage: modelUsage
+       }
+     };
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -65,7 +65,7 @@
+   },
+   "dependencies": {
+     "@agentclientprotocol/sdk": "^1.3.0",
+-    "@openai/codex": "^0.148.0",
++    "@openai/codex": "0.177.4",
+     "diff": "^9.0.0",
+     "open": "^11.0.0",
+     "vscode-jsonrpc": "^9.0.1",
