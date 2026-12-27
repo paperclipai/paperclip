@@ -320,6 +320,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableThreeColumnDecisionInbox: {
+    title: "3-column decision inbox",
+    description: "Show navigation, the decision list and the selected card side by side. On smaller screens, open one decision at a time.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableInteractiveDecisionViews: {
     title: "Interactive Decision Views (compatibility)",
     description:

@@ -25,6 +25,12 @@ Tokens are either:
 - **Agent run JWTs** — short-lived tokens injected during heartbeats (`PAPERCLIP_API_KEY`)
 - **User session cookies** — for users using the web UI
 
+## Experimental inbox access
+
+The instance settings and experimental settings responses include `canUseThreeColumnDecisionInbox: true` only for eligible employee sessions. All other callers see `enableThreeColumnDecisionInbox` as false, even when the instance has enabled the experiment. A PATCH that includes this switch requires both employee access and permission to manage experimental settings. The server ignores any client-supplied eligibility field.
+
+The server recognizes verified Cloud staff support sessions. For employees who sign in directly, set `PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS` to a comma-separated list of their verified board user IDs. Do not list an impersonated workspace owner. The local shared user and API keys cannot access the experiment.
+
 ## Request Format
 
 - All request bodies are JSON with `Content-Type: application/json`

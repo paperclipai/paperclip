@@ -291,6 +291,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
       enableRecords: parsed.data.enableRecords ?? false,
+      enableThreeColumnDecisionInbox: parsed.data.enableThreeColumnDecisionInbox ?? false,
       enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
       enableFastResponses: true,
@@ -360,6 +361,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableStatusCards: false,
     enableResponsibilities: false,
     enableRecords: false,
+    enableThreeColumnDecisionInbox: false,
     enableInstallableRoutines: false,
     enableFastResponses: true,
     enableDecisionPrioritization: false,

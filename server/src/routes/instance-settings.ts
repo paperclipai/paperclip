@@ -4,6 +4,7 @@ import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
+  type InstanceExperimentalSettingsWithManaged,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
@@ -17,6 +18,7 @@ import {
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -97,6 +99,21 @@ function assertCanManageInstanceSettings(req: Request) {
   throw forbidden("Instance admin access required");
 }
 
+function canUseThreeColumnDecisionInbox(req: Request): boolean {
+  const actor = req.actor;
+  if (isCloudSupportSession(actor)) return true;
+  if (actor.type !== "board" || !actor.userId ||
+      (actor.source !== "session" && actor.source !== "cloud_tenant")) return false;
+  return (process.env.PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS ?? "")
+    .split(",").some(id => id.trim() === actor.userId);
+}
+
+function experimentalForViewer(req: Request, settings: InstanceExperimentalSettingsWithManaged) {
+  if (canUseThreeColumnDecisionInbox(req)) return { ...settings, canUseThreeColumnDecisionInbox: true };
+  if (!settings.enableThreeColumnDecisionInbox) return settings;
+  return { ...settings, enableThreeColumnDecisionInbox: false };
+}
+
 function assertCanManageExperimentalSettings(req: Request) {
   if (
     req.actor.type === "board"
@@ -147,7 +164,9 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.get());
+    const settings = await svc.get();
+    res.set("Cache-Control", "private, no-store");
+    res.json({ ...settings, experimental: experimentalForViewer(req, settings.experimental) });
   });
 
   router.patch(
@@ -191,7 +210,7 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated);
+      res.json({ ...updated, experimental: experimentalForViewer(req, updated.experimental) });
     },
   );
 
@@ -259,7 +278,8 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings/experimental", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.getExperimental());
+    res.set("Cache-Control", "private, no-store");
+    res.json(experimentalForViewer(req, await svc.getExperimental()));
   });
 
   router.patch(
@@ -267,6 +287,9 @@ export function instanceSettingsRoutes(
     validate(patchInstanceExperimentalSettingsSchema),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
+      if ("enableThreeColumnDecisionInbox" in req.body && !canUseThreeColumnDecisionInbox(req)) {
+        throw forbidden("The 3-column decision inbox is restricted to Paperclip employees.");
+      }
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();
@@ -300,7 +323,7 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated.experimental);
+      res.json(experimentalForViewer(req, updated.experimental));
     },
   );
 

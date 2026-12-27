@@ -260,6 +260,60 @@ describe("instance settings routes", () => {
     });
   });
 
+  describe("3-column decision inbox access", () => {
+    const path = "/api/instance/settings/experimental";
+    const enabled = { enableThreeColumnDecisionInbox: true };
+    const cloudAdmin = { ...localAdminActor(), userId: "owner", source: "cloud_tenant", canManageExperimentalSettings: true };
+    beforeEach(() => {
+      vi.stubEnv("PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS", "employee");
+      mockInstanceSettingsService.getExperimental.mockResolvedValue(enabled);
+      mockInstanceSettingsService.get.mockResolvedValue({ experimental: enabled });
+      mockInstanceSettingsService.updateExperimental.mockImplementation(async patch => ({
+        id: "instance", experimental: { ...enabled, ...patch },
+      }));
+    });
+    afterEach(() => vi.unstubAllEnvs());
+
+    it.each([
+      localAdminActor(),
+      cloudAdmin,
+      { ...localAdminActor(), source: "session", userId: "other", userEmail: "employee@paperclip.ing" },
+      { ...localAdminActor(), source: "board_key", userId: "employee" },
+    ])("keeps the experiment off for an unverified $source actor", async actor => {
+      const app = createApp(actor);
+      const read = await request(app).get(path).set("x-paperclip-cloud-support-session", "1").expect(200);
+      expect(read.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(read.body.canUseThreeColumnDecisionInbox).toBeUndefined();
+      expect((await request(app).get("/api/instance/settings")).body.experimental.enableThreeColumnDecisionInbox).toBe(false);
+      await request(app).patch(path).send({ ...enabled, canUseThreeColumnDecisionInbox: true }).expect(403);
+      await request(app).patch(path).send({ enableThreeColumnDecisionInbox: false }).expect(403);
+      const other = await request(app).patch(path).send({ enableGoalsSidebarLink: true }).expect(200);
+      expect(other.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { ...cloudAdmin, supportSession: true },
+      { ...localAdminActor(), source: "session", userId: "employee" },
+    ])("recognizes employees in a $source session without changing other readers", async actor => {
+      const app = createApp(actor);
+      const allowed = { ...enabled, canUseThreeColumnDecisionInbox: true };
+      expect((await request(app).get(path)).body).toEqual(allowed);
+      expect((await request(app).get("/api/instance/settings")).body.experimental).toEqual(allowed);
+      expect((await request(app).patch(path).send(enabled).expect(200)).body).toEqual(allowed);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith(enabled);
+      const other = await request(createApp(cloudAdmin)).get(path);
+      expect(other.body.enableThreeColumnDecisionInbox).toBe(false);
+      expect(enabled.enableThreeColumnDecisionInbox).toBe(true);
+    });
+
+    it("does not grant employee users permission to manage other settings", async () => {
+      const app = createApp({ ...localAdminActor(), source: "session", userId: "employee", isInstanceAdmin: false });
+      await request(app).patch(path).send(enabled).expect(403);
+      expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
+    });
+  });
+
   it("allows local board users to read and update experimental settings", async () => {
     const app = await createApp(localAdminActor());
 
