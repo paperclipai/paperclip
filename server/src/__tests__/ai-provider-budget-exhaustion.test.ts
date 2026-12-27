@@ -3,6 +3,7 @@ import {
   AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   aiProviderCatalogResultSchema,
   aiProviderPluginManagedHarnessSchema,
+  readProviderFailure,
 } from "@paperclipai/shared";
 import {
   AiProviderBudgetExhaustedError,
@@ -509,7 +510,16 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     };
 
     // Exhausted plugin AI provider must not present as "Sign-in required" even
-    // if a raw mid-run authentication providerFailure was attached.
+    // if a valid mid-run authentication providerFailure was attached.
+    const rawMidRunAuthFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "openai",
+      category: "authentication",
+      retryability: "requires_action",
+      phase: "turn",
+      message: "402 key limit exceeded",
+    };
+    expect(readProviderFailure(rawMidRunAuthFailure)).not.toBeNull();
     const exhaustedPresentation = projectTaskInterruption(issue, {
       run: {
         id: "run-budget-1",
@@ -523,14 +533,7 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
             pluginKey: "example.starter-ai",
             connectionId: "conn-starter",
           },
-          providerFailure: {
-            schema: "paperclip.provider_failure.v1",
-            provider: "openai",
-            category: "authentication",
-            retryability: "requires_action",
-            phase: "turn",
-            message: "402 key limit exceeded",
-          },
+          providerFailure: rawMidRunAuthFailure,
         },
       },
       agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-starter" },
@@ -547,6 +550,52 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
       },
     });
     expect(exhaustedPresentation?.providerFailure).toBeUndefined();
+
+    // Unchanged connection pool runs (where aiConnectionId resolves to the pool ID
+    // from contextSnapshot.aiRouterSelection.poolId) must preserve reconnect prompts
+    // and providerFailure details until the agent switches away from that pool.
+    const pooledAuthRun = {
+      id: "run-pool-auth",
+      agentId: "agent-1",
+      status: "failed",
+      scheduledRetryAt: null,
+      errorCode: "acpx_auth_required",
+      livenessState: "failed",
+      aiConnectionId: "pool-1",
+      resultJson: {
+        providerFailure: rawMidRunAuthFailure,
+      },
+    };
+    const unchangedPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "pool-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(unchangedPoolPresentation).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      canRetry: true,
+    });
+    expect(unchangedPoolPresentation?.providerFailure).toMatchObject({
+      provider: "openai",
+      category: "authentication",
+    });
+
+    const switchedFromPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(switchedFromPoolPresentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(switchedFromPoolPresentation?.providerFailure).toBeUndefined();
 
     // Once the agent switches to a new AI connection, both a legacy
     // configuration_incomplete ("Sign-in required") failure and an exhausted

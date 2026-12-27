@@ -283,16 +283,22 @@ function readFailedRunAiConnectionId(run: ProjectionRun): string | null {
     const cid = (selectionFailure as Record<string, unknown>).connectionId;
     if (typeof cid === "string" && cid.trim()) return cid.trim();
   }
-  if (typeof record.fingerprint === "string" && record.fingerprint.startsWith("ai:")) {
-    const jsonStart = record.fingerprint.indexOf("{");
-    if (jsonStart !== -1) {
-      try {
-        const parsed = JSON.parse(record.fingerprint.slice(jsonStart)) as Record<string, unknown>;
-        if (typeof parsed.connectionId === "string" && parsed.connectionId.trim()) {
-          return parsed.connectionId.trim();
+  if (typeof record.fingerprint === "string") {
+    if (record.fingerprint.startsWith("ai-router:")) {
+      const poolId = record.fingerprint.slice("ai-router:".length).trim();
+      if (poolId) return poolId;
+    }
+    if (record.fingerprint.startsWith("ai:")) {
+      const jsonStart = record.fingerprint.indexOf("{");
+      if (jsonStart !== -1) {
+        try {
+          const parsed = JSON.parse(record.fingerprint.slice(jsonStart)) as Record<string, unknown>;
+          if (typeof parsed.connectionId === "string" && parsed.connectionId.trim()) {
+            return parsed.connectionId.trim();
+          }
+        } catch {
+          // Ignore malformed historical fingerprints.
         }
-      } catch {
-        // Ignore malformed historical fingerprints.
       }
     }
   }

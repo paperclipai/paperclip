@@ -20,7 +20,7 @@ const mockAgentsList = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsAdapterModels = vi.fn();
-const mockIssuesList = vi.fn();
+const mockIssuesListAll = vi.fn();
 const mockIssuesRetryTask = vi.fn();
 
 vi.mock("@/api/adapters", () => ({
@@ -46,7 +46,7 @@ vi.mock("@/api/agents", () => ({
 
 vi.mock("@/api/issues", () => ({
   issuesApi: {
-    list: (...args: unknown[]) => mockIssuesList(...args),
+    listAll: (...args: unknown[]) => mockIssuesListAll(...args),
     retryTask: (...args: unknown[]) => mockIssuesRetryTask(...args),
   },
 }));
@@ -130,7 +130,7 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
       connections: [],
       pluginProviders: [],
     });
-    mockIssuesList.mockResolvedValue([]);
+    mockIssuesListAll.mockResolvedValue([]);
     mockIssuesRetryTask.mockResolvedValue({
       requestId: "retry-req-1",
       accepted: true,
@@ -256,7 +256,7 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
       };
     });
 
-    mockIssuesList.mockResolvedValue([
+    mockIssuesListAll.mockResolvedValue([
       {
         id: "issue-reconnect",
         interruption: {
@@ -264,6 +264,15 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
           userAction: "reconnect",
           canRetry: true,
           observedRunId: "run-reconnect",
+        },
+      },
+      {
+        id: "issue-blocked-reconnect",
+        interruption: {
+          state: "waiting_for_user",
+          userAction: "reconnect",
+          canRetry: false,
+          observedRunId: "run-blocked-reconnect",
         },
       },
       {
@@ -299,10 +308,10 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
         },
       },
       {
-        id: "issue-cannot-retry",
+        id: "issue-billing-cannot-retry",
         interruption: {
           state: "waiting_for_user",
-          userAction: "reconnect",
+          userAction: "provider_billing",
           canRetry: false,
           observedRunId: "run-no-retry",
         },
@@ -321,17 +330,19 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     await openAndCompleteClaudeConnect();
 
-    expect(mockIssuesList).toHaveBeenCalledWith("company-1", {
+    expect(mockIssuesListAll).toHaveBeenCalledWith("company-1", {
       assigneeAgentId: "agent-1",
       status: "todo,in_progress,in_review,blocked",
-      sortField: "updated",
-      sortDir: "desc",
-      limit: 50,
+      projection: "rows",
     });
-    expect(mockIssuesRetryTask).toHaveBeenCalledTimes(3);
+    expect(mockIssuesRetryTask).toHaveBeenCalledTimes(4);
     expect(mockIssuesRetryTask).toHaveBeenCalledWith("issue-reconnect", {
       idempotencyKey: expect.any(String),
       observedRunId: "run-reconnect",
+    });
+    expect(mockIssuesRetryTask).toHaveBeenCalledWith("issue-blocked-reconnect", {
+      idempotencyKey: expect.any(String),
+      observedRunId: "run-blocked-reconnect",
     });
     expect(mockIssuesRetryTask).toHaveBeenCalledWith("issue-budget", {
       idempotencyKey: expect.any(String),
@@ -346,6 +357,7 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
     expect(callOrder.slice(2)).toEqual(
       expect.arrayContaining([
         "issues.retryTask:issue-reconnect",
+        "issues.retryTask:issue-blocked-reconnect",
         "issues.retryTask:issue-budget",
         "issues.retryTask:issue-billing",
       ]),
@@ -369,7 +381,7 @@ describe("AiProviderConnectHostDialog auto-retry", () => {
   });
 
   it("still finishes agent migration when listing or retrying interrupted issues fails", async () => {
-    mockIssuesList.mockRejectedValueOnce(new Error("Issues list unavailable"));
+    mockIssuesListAll.mockRejectedValueOnce(new Error("Issues list unavailable"));
 
     await openAndCompleteClaudeConnect();
 

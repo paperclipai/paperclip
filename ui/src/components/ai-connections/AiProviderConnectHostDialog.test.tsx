@@ -16,7 +16,7 @@ const mockAgentsList = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsAdapterModels = vi.fn();
-const mockIssuesList = vi.fn();
+const mockIssuesListAll = vi.fn();
 const mockIssuesRetryTask = vi.fn();
 
 let mockIsCloud = false;
@@ -46,7 +46,7 @@ vi.mock("@/api/agents", () => ({
 
 vi.mock("@/api/issues", () => ({
   issuesApi: {
-    list: (...args: unknown[]) => mockIssuesList(...args),
+    listAll: (...args: unknown[]) => mockIssuesListAll(...args),
     retryTask: (...args: unknown[]) => mockIssuesRetryTask(...args),
   },
 }));
@@ -180,7 +180,7 @@ describe("AiProviderConnectHostDialog", () => {
     ]);
     mockAgentsUpdate.mockResolvedValue({ id: "agent-1" });
     mockAgentsResetSession.mockResolvedValue(undefined);
-    mockIssuesList.mockResolvedValue([]);
+    mockIssuesListAll.mockResolvedValue([]);
     mockIssuesRetryTask.mockResolvedValue({
       requestId: "req-1",
       accepted: true,

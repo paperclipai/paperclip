@@ -91,17 +91,19 @@ function isAutoRetryableAiInterruption(
 ): interruption is NonNullable<Issue["interruption"]> & { observedRunId: string } {
   if (
     !interruption ||
-    !interruption.canRetry ||
     !interruption.observedRunId ||
     interruption.state === "working" ||
     interruption.state === "retry_scheduled"
   ) {
     return false;
   }
-  if (
-    interruption.userAction === "reconnect" ||
-    interruption.userAction === "provider_billing"
-  ) {
+  if (interruption.userAction === "reconnect") {
+    return !interruption.retryWait;
+  }
+  if (!interruption.canRetry) {
+    return false;
+  }
+  if (interruption.userAction === "provider_billing") {
     return true;
   }
   return (
@@ -196,12 +198,10 @@ async function applyBindingToAgents(input: {
   for (const agent of currentTargets) {
     try {
       const interruptedIssues = await issuesApi
-        .list(input.companyId, {
+        .listAll(input.companyId, {
           assigneeAgentId: agent.id,
           status: "todo,in_progress,in_review,blocked",
-          sortField: "updated",
-          sortDir: "desc",
-          limit: 50,
+          projection: "rows",
         })
         .then((issues) =>
           issues
