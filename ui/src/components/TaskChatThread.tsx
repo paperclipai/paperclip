@@ -103,6 +103,7 @@ import {
   reconcileSegmentRuntimeRequests,
   type SettledTurnMergeMeta,
 } from "@/components/task-chat/transcript-adapter";
+import { withNewestRuntime } from "@/components/task-chat/newest-runtime";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
 import {
   TaskChatLiveRunPill,
@@ -385,6 +386,10 @@ function isNativePaperclipRunnerRun(
   return (
     run?.runtimeMode === "native" && run.adapterType === "paperclip_runner"
   );
+}
+
+function endedRunStatus(entries: readonly TranscriptEntry[]) {
+  return entries.findLast(entry => entry.kind === "run_terminal")?.runState;
 }
 
 function acceptedSemanticResult(
@@ -764,8 +769,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     emptyMessage = "No messages yet.",
     companyId,
     linkedRuns: savedLinkedRuns,
-    liveRuns,
-    activeRun,
+    liveRuns: reportedLiveRuns,
+    activeRun: reportedActiveRun,
     onAttachImage,
     imageUploadHandler,
     mentions,
@@ -828,6 +833,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
   const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
+  const [liveRuns, activeRun] = useMemo(() => withNewestRuntime(savedLinkedRuns, reportedLiveRuns, reportedActiveRun),
+    [savedLinkedRuns, reportedLiveRuns, reportedActiveRun]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
@@ -1999,10 +2006,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // coalesce into one "Worked" row in the final pass (PAP-362).
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
-    for (const source of runs) {
+    for (const listedRun of runs) {
+      if (liveRun && listedRun.id === liveRun.id) continue;
+      const entries = transcriptByRun.get(listedRun.id) ?? [];
+      const source = isTerminalRunStatus(listedRun.status) || !liveRun
+        ? listedRun : { ...listedRun, status: endedRunStatus(entries) ?? listedRun.status };
       if (!isTerminalRunStatus(source.status)) continue;
-      if (liveRun && source.id === liveRun.id) continue;
-      const entries = transcriptByRun.get(source.id) ?? [];
       const meta = linkedRunMetaById.get(source.id);
       const credentialAccess = credentialAccessNotice(meta ? {
         ...meta,
