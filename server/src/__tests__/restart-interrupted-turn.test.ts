@@ -26,6 +26,7 @@ const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : 
 
 const RESUME_EXPIRED = "native_remote_recovery_lease_mismatch: stage=environment_resume field=lease_expired";
 const ACQUIRE_EXPIRED = "native_remote_recovery_lease_mismatch: stage=environment_acquire field=lease_expired";
+const RESUME_SENTINEL = "native_remote_recovery_lease_mismatch: stage=environment_resume field=workspace_sentinel";
 
 describeEmbeddedPostgres("restart interrupted turn retry proofs", () => {
   let db!: ReturnType<typeof createDb>;
@@ -158,6 +159,12 @@ describeEmbeddedPostgres("restart interrupted turn retry proofs", () => {
   it("does not treat a stale acquire-stage lease row as Runner-exit proof", async () => {
     const fixture = await seedFixture();
     const runId = await insertFailedRun(fixture, { error: ACQUIRE_EXPIRED });
+    expect(await requestInterruptedNativeTurnRetry(db, runId)).toMatchObject({ requested: false, reason: "not_user_request" });
+  });
+
+  it("does not treat a resume-stage workspace-sentinel mismatch as Runner-exit proof", async () => {
+    const fixture = await seedFixture();
+    const runId = await insertFailedRun(fixture, { error: RESUME_SENTINEL });
     expect(await requestInterruptedNativeTurnRetry(db, runId)).toMatchObject({ requested: false, reason: "not_user_request" });
   });
 
