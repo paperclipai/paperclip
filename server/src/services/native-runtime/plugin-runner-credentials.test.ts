@@ -29,6 +29,20 @@ describe("plugin Runner selected credentials", () => {
     expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
+  it("transfers routed Codex auth.json with paperclip_routing verbatim and without writeback", async () => {
+    const routedAuth = {
+      OPENAI_API_KEY: "pcfoundry_v1.fixture-proxy-jwt",
+      paperclip_routing: {
+        base_url: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+        auth: "bearer",
+        openrouter: false,
+      },
+    };
+    const directory = await home(routedAuth);
+    const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
+    expect(transfer.writeback).toBeUndefined();
+    expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify(routedAuth) });
+  });
   it("throws typed codex_auth_required without leaking host paths when codex auth.json is missing", async () => {
     const emptyHome = await mkdtemp(join(tmpdir(), "plugin-runner-codex-empty-"));
     homes.push(emptyHome);

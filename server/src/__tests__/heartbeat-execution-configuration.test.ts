@@ -37,7 +37,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as assignedMcp from "../services/native-runtime/assigned-mcp-tools.js";
-import * as sentry from "../sentry.js";
+import * as errorReporter from "../error-reporter.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
@@ -1194,7 +1194,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
     const f = await seed(true);
     skillFailures.set(f.companyId, `Invalid fixture skill configuration: ${f.credential}`);
-    const capturedFailure = vi.spyOn(sentry, "captureRunFailure").mockImplementation(() => false);
+    const capturedFailure = vi.spyOn(errorReporter, "reportServerRunFailure").mockImplementation(() => false);
     const prepare = aiRuntime.prepareManagedAiRuntime;
     let acquiredHome: string | undefined;
     vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (...args) => {

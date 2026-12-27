@@ -108,6 +108,7 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  enableThreeColumnDecisionInbox: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
   enableInstallableRoutines: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */
@@ -126,10 +127,10 @@ export interface InstanceExperimentalSettings {
    */
   enableSimplifiedEnglishInteractions: boolean;
   /**
-   * Experimental Paperclip Cloud onboarding starter inference: provides a
-   * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
-   * the tenant server proxy so the user's first agent works out of the box,
-   * then prompts to connect their own subscription when exhausted.
+   * Experimental starter inference: provides a hosted starter allowance
+   * supplied by an authorized `ai.trial.provide` plugin via the tenant server
+   * proxy so the user's first agent works out of the box, then prompts to
+   * connect their own model provider when exhausted.
    */
   enableCloudTrialInference: boolean;
   autoRestartDevServerWhenIdle: boolean;
@@ -182,6 +183,12 @@ export interface InstanceExperimentalSettings {
    */
   enableCodeMode: boolean;
   /**
+   * Render tasks opened in the right side panel using the full task view
+   * (header, conversation thread, bottom-aligned composer) with a top Open task
+   * link and breadcrumb drill-down for nested side-panel views.
+   */
+  enableDottasRightTask: boolean;
+  /**
    * Show the experimental Teams management UI (/company/settings/teams) and
    * unified Person, Agent, or Team sharing controls across private resources.
    * Core Teams APIs and security boundary enforcement remain active when hidden.
@@ -224,6 +231,7 @@ export interface ManagedSettingMetadata {
  * whose value is overlaid by the harness; self-hosted responses omit it.
  */
 export interface InstanceExperimentalSettingsWithManaged extends InstanceExperimentalSettings {
+  canUseThreeColumnDecisionInbox?: true;
   managedKeys?: Partial<Record<ManagedExperimentalFeatureKey, ManagedSettingMetadata>>;
 }
 

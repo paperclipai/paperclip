@@ -192,6 +192,8 @@ export const sourceRunKey = (runId: SQL) => canonicalExecutionUuid(sql`(${runId}
 export const FRESH_CONTINUATION_CHECK_KEY = "freshContinuationCheck" as const;
 /** Reason returned once consecutive non-progressing fresh continuations hit the circuit-breaker cap. */
 export const FRESH_CONTINUATION_LIMIT_REACHED_REASON = "fresh_continuation_limit_reached" as const;
+/** Cause of the hold a task gets when it used up its unattended work (recovery/unattended-work-limit.ts). */
+export const UNATTENDED_WORK_LIMIT_REACHED_REASON = "unattended_work_limit_reached" as const;
 
 export async function rearmLimitReachedFreshContinuationChecks(
   tx: Db,
@@ -200,7 +202,7 @@ export async function rearmLimitReachedFreshContinuationChecks(
 ) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
   const rearmMatch = sql`(${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' IS NULL)`;
-  const resolveMatch = sql`(${issueRecoveryActions.cause} = ${FRESH_CONTINUATION_LIMIT_REACHED_REASON} AND ${issueRecoveryActions.status} IN ('active', 'escalated'))`;
+  const resolveMatch = sql`(${issueRecoveryActions.cause} IN (${FRESH_CONTINUATION_LIMIT_REACHED_REASON}, ${UNATTENDED_WORK_LIMIT_REACHED_REASON}) AND ${issueRecoveryActions.status} IN ('active', 'escalated'))`;
   const nowIso = now.toISOString();
   await tx.execute(sql`
     UPDATE ${issueRecoveryActions}

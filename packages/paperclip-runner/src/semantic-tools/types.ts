@@ -73,6 +73,7 @@ export type CapabilitySemanticOperationId =
   | "search_routine_templates"
   | "get_routine_template"
   | "recommend_routine_template"
+  | "create_routine_template"
   | "update_skill_details"
   | "list_record_databases"
   | "get_record_database"

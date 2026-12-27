@@ -11,8 +11,6 @@ import {
   isAgentUsingCloudTrialInference,
   migrationTargetOverridesFromOptions,
   resolveCloudTrialModel,
-  type AiProvider,
-  type CloudTrialMigrationTarget,
   type CloudTrialMigrationTargetOverrides,
   type MigrateCloudTrialAgentsInput,
   type MigrateCloudTrialAgentsResult,
@@ -48,29 +46,20 @@ export interface CloudTrialMigrationPluginPolicy {
 }
 
 export function resolveEffectiveMigrationTargets(
-  state: CloudTrialState,
   pluginPolicy?: CloudTrialMigrationPluginPolicy,
 ): CloudTrialMigrationTargetOverrides {
   const pluginOverrides = migrationTargetOverridesFromOptions(
     pluginPolicy?.migrationTargetModels,
   );
   if (!pluginOverrides.openrouter && pluginPolicy?.defaultModel?.trim()) {
-    pluginOverrides.openrouter = {
-      model: resolveCloudTrialModel(pluginPolicy.defaultModel),
-    };
+    const normalizedDefaultModel = resolveCloudTrialModel(pluginPolicy.defaultModel);
+    if (normalizedDefaultModel) {
+      pluginOverrides.openrouter = {
+        model: normalizedDefaultModel,
+      };
+    }
   }
-  const envOverrides = state.configuredMigrationTargets();
-  const merged: CloudTrialMigrationTargetOverrides = { ...pluginOverrides };
-  for (const [provider, override] of Object.entries(envOverrides) as Array<
-    [AiProvider, Partial<CloudTrialMigrationTarget> | undefined]
-  >) {
-    if (!override) continue;
-    merged[provider] = {
-      ...merged[provider],
-      ...override,
-    };
-  }
-  return merged;
+  return pluginOverrides;
 }
 
 /**
@@ -154,6 +143,19 @@ export async function migrateCloudTrialAgents(
     }
   }
 
+  const targetSpec = defaultMigrationTargetForProvider(
+    input.provider,
+    input.method,
+    input.model,
+    resolveEffectiveMigrationTargets(pluginPolicy),
+  );
+  if (!targetSpec) {
+    throw badRequest(
+      `No migration target model is configured for provider "${input.provider}". Provide a model or supply migrationTargetModels from the trial inference plugin.`,
+      { code: "cloud_trial_migration_model_required", provider: input.provider },
+    );
+  }
+
   // 3. Check & add missing connection install access atomically under the
   // connection write lock so concurrent access changes are never overwritten.
   if (targets.length > 0) {
@@ -205,12 +207,6 @@ export async function migrateCloudTrialAgents(
     }
   }
 
-  const targetSpec = defaultMigrationTargetForProvider(
-    input.provider,
-    input.method,
-    input.model,
-    resolveEffectiveMigrationTargets(state, pluginPolicy),
-  );
   const binding = {
     provider: input.provider,
     method: input.method,

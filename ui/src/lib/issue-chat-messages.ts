@@ -67,6 +67,7 @@ export interface IssueChatLinkedRun {
   scheduledRetryAt?: string | null;
   nextAction?: string | null;
   resultJson?: Record<string, unknown> | null;
+  undoneFrom?: string | null;
 }
 
 export interface IssueChatTranscriptEntry {

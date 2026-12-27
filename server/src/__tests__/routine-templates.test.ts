@@ -647,4 +647,72 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       .where(eq(routines.id, selfInstall.body.routine.id));
     expect(createdSelfRoutine?.assigneeAgentId).toBe(generalAgent.id);
   });
+
+  it("allows agents to add custom templates to the directory, filters by creator, and reports installedBy social proof", async () => {
+    const { company, generalAgent } = await seedCompany();
+    const agentApp = createApp(agentActor(company.id, generalAgent.id));
+    const boardApp = createApp(boardActor());
+
+    // Agent creates a custom template
+    const createRes = await request(agentApp)
+      .post(`/api/companies/${company.id}/routine-templates`)
+      .send({
+        name: "Weekly Release Notes",
+        tagline: "Summarizes merged PRs every Friday.",
+        instructions: "## Release Notes\nSummarize merged PRs.",
+        category: "engineering",
+        icon: "file-text",
+        defaultSchedule: { frequency: "weekly", dayOfWeek: "friday", hour: 9, minute: 0 },
+      });
+    expect(createRes.status).toBe(201);
+    expect(createRes.body).toMatchObject({
+      key: "company/weekly-release-notes",
+      slug: "weekly-release-notes",
+      name: "Weekly Release Notes",
+      defaultCadenceLabel: "Fridays at 9:00 AM",
+      creator: {
+        kind: "agent",
+        id: generalAgent.id,
+        name: generalAgent.name,
+      },
+    });
+
+    // Duplicate explicit slug returns 409
+    const dupRes = await request(agentApp)
+      .post(`/api/companies/${company.id}/routine-templates`)
+      .send({
+        name: "Duplicate",
+        slug: "weekly-release-notes",
+        tagline: "Duplicate slug.",
+        instructions: "Test.",
+        defaultSchedule: { frequency: "daily", hour: 9, minute: 0 },
+      });
+    expect(dupRes.status).toBe(409);
+
+    // Filter by creator (agent id) returns only the agent's template
+    const byAgent = await request(boardApp)
+      .get(`/api/companies/${company.id}/routine-templates?creator=${encodeURIComponent(generalAgent.id)}`);
+    expect(byAgent.status).toBe(200);
+    expect(byAgent.body.map((t: { slug: string }) => t.slug)).toEqual(["weekly-release-notes"]);
+
+    // Filter by creator=paperclip excludes the agent's template
+    const byPaperclip = await request(boardApp)
+      .get(`/api/companies/${company.id}/routine-templates?creator=paperclip`);
+    expect(byPaperclip.status).toBe(200);
+    expect(byPaperclip.body.some((t: { slug: string }) => t.slug === "weekly-release-notes")).toBe(false);
+    expect(byPaperclip.body.every((t: { creator: { kind: string } }) => t.creator.kind === "paperclip")).toBe(true);
+
+    // Install the custom template as board user and check installedBy social proof
+    const installRes = await request(boardApp)
+      .post(`/api/companies/${company.id}/routine-templates/weekly-release-notes/install`)
+      .send({ assigneeAgentId: generalAgent.id });
+    expect(installRes.status).toBe(201);
+
+    const detailRes = await request(boardApp)
+      .get(`/api/companies/${company.id}/routine-templates/weekly-release-notes`);
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.body.alreadyInstalled).toBe(true);
+    expect(detailRes.body.installedBy).toHaveLength(1);
+    expect(detailRes.body.installedBy[0]).toMatchObject({ kind: "user" });
+  });
 });

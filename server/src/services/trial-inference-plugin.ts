@@ -26,7 +26,6 @@ import {
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import {
-  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
   guardedTrialInferenceFetch,
   validateTrialInferenceBaseUrl,
   validateTrialInferenceHeaders,
@@ -35,7 +34,6 @@ import {
 } from "./trial-inference-http-guard.js";
 
 export {
-  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
   guardedTrialInferenceFetch,
   validateTrialInferenceBaseUrl,
   validateTrialInferenceHeaders,
@@ -293,13 +291,14 @@ export function validateTrialInferenceCredentials(
     baseUrl = validatedUpstreamBaseUrl;
   } else if (validatedBaseUrl !== undefined) {
     baseUrl = validatedBaseUrl;
-  } else if (raw.upstreamBaseUrl === undefined && raw.baseUrl === undefined) {
-    baseUrl = validateTrialInferenceBaseUrl(
-      options.fallbackBaseUrl ?? DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
-      options,
-    );
+  } else if (
+    raw.upstreamBaseUrl === undefined
+    && raw.baseUrl === undefined
+    && options.fallbackBaseUrl !== undefined
+  ) {
+    baseUrl = validateTrialInferenceBaseUrl(options.fallbackBaseUrl, options);
   } else {
-    throw new Error("Trial inference plugin returned an invalid baseUrl");
+    throw new Error("Trial inference plugin returned a missing or invalid baseUrl");
   }
 
   const apiKey = typeof raw.apiKey === "string" ? raw.apiKey.trim() : "";

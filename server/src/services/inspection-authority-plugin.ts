@@ -498,9 +498,9 @@ async function loadPluginsDisabledForAnyCompany(
  * - If a configured operator-trusted plugin declares `"inspection.authority.provide"`
  *   but is in `"error"`, `"installed"`, or `"upgrade_pending"` state, or is `"ready"`
  *   with a non-running worker, returns `{ status: "unavailable" }` so the caller
- *   fails closed instead of downgrading to legacy env verification.
+ *   fails closed (503).
  * - If a configured operator-trusted plugin is in `"disabled"` state, returns
- *   `{ status: "excluded" }` so the caller fails closed instead of downgrading.
+ *   `{ status: "excluded" }` so the caller fails closed (403).
  * - If a ready running worker explicitly omits `method` from `supportedMethods`,
  *   it does not claim that endpoint and returns `{ status: "none" }`.
  */

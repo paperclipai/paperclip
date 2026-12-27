@@ -1,19 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, FlaskConical, Plus, Repeat } from "lucide-react";
+import { ArrowUpRight, FlaskConical, Repeat } from "lucide-react";
 import type { InstallRoutineTemplateInput } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { routineTemplatesApi } from "@/api/routine-templates";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
-import { RoutineCreateDialog } from "@/components/routine-page/RoutineCreateDialog";
 import { routineListQueryOptions } from "@/components/routine-page/routine-query-options";
 import { RoutineTemplateDirectory } from "@/components/routines/RoutineTemplateDirectory";
 import { RoutinesViewSwitch } from "@/components/routines/RoutinesViewSwitch";
 import { Button } from "@/components/ui/button";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
+import { usePrimaryAgent } from "@/hooks/usePrimaryAgent";
 import { useToastActions } from "@/context/ToastContext";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
@@ -28,11 +28,11 @@ import { experimentalSettingsQueryOptions } from "@/pages/records/records-querie
 
 export function RoutinesDirectory() {
   const { selectedCompanyId } = useCompany();
+  const primary = usePrimaryAgent(selectedCompanyId);
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [composerOpen, setComposerOpen] = useState(false);
 
   const selectedSlug = searchParams.get("template");
   function setSelectedSlug(next: string | null) {
@@ -118,6 +118,7 @@ export function RoutinesDirectory() {
           title: agent.title,
           icon: agent.icon,
           avatarUrl: agent.avatarUrl,
+          appearance: agent.appearance,
         })),
     [agentsQuery.data],
   );
@@ -127,6 +128,7 @@ export function RoutinesDirectory() {
       (projectsQuery.data ?? []).map((project) => ({
         id: project.id,
         name: project.name,
+        color: project.color,
       })),
     [projectsQuery.data],
   );
@@ -211,26 +213,14 @@ export function RoutinesDirectory() {
     <div className="min-w-0 max-w-full space-y-6">
       <h1 className="sr-only">Routines Directory</h1>
 
-      {/* Top toolbar: My routines | Directory switch + New routine */}
+      {/* Top toolbar: My routines | Directory switch */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <RoutinesViewSwitch
           activeView="directory"
           myRoutinesCount={routinesQuery.data?.length}
           directoryCount={templatesQuery.data?.length}
         />
-
-        <Button type="button" size="sm" onClick={() => setComposerOpen(true)}>
-          <Plus className="size-3.5" aria-hidden="true" />
-          New routine
-        </Button>
       </div>
-
-      <RoutineCreateDialog
-        key={selectedCompanyId}
-        companyId={selectedCompanyId}
-        open={composerOpen}
-        onOpenChange={setComposerOpen}
-      />
 
       {templatesView.kind === "error" ? (
         <QueryErrorState
@@ -245,6 +235,7 @@ export function RoutinesDirectory() {
           templates={templatesQuery.data ?? []}
           agents={agentOptions}
           projects={projectOptions}
+          primaryAgentId={primary.data?.primaryAgentId ?? null}
           selectedSlug={selectedSlug}
           onSelectedSlugChange={setSelectedSlug}
           selectedDetail={selectedDetailQuery.data ?? null}

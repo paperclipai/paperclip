@@ -320,6 +320,131 @@ describe("@paperclipai/plugin-azure-foundry config & wire contracts", () => {
     expect((driver?.configSchema as { properties?: Record<string, unknown> })?.properties?.idleTimeoutSeconds).toBeUndefined();
     expect(plugin.definition.onEnvironmentTask).toBeUndefined();
   });
+
+  it("allows connectionId-linked persistence validation without duplicating clientSecret/apiKey while failing closed on unverified or runtime unhydrated configs", async () => {
+    const connId = "11111111-1111-4111-8111-111111111111";
+    const tenantId = "22222222-2222-4222-8222-222222222222";
+    const clientId = "33333333-3333-4333-8333-333333333333";
+    const secretId = "44444444-4444-4444-8444-444444444444";
+    const projectEndpoint = "https://myacct.services.ai.azure.com/api/projects/myproj";
+
+    // 1. Host-verified persistence validation (resolvedConnection.credentialBound === true) succeeds
+    //    for both entra_service_principal and api_key without persisting clientSecret / apiKey.
+    const entraPersistedVal = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "azure-foundry",
+      config: {
+        mode: "sandbox",
+        connectionId: connId,
+        projectEndpoint,
+        hostedAgentName: "paperclip-foundry-runner",
+        authMode: "entra_service_principal",
+        tenantId,
+        clientId,
+        resolvedConnection: { credentialBound: true },
+      },
+    });
+    expect(entraPersistedVal.ok).toBe(true);
+    expect(entraPersistedVal.normalizedConfig).toBeDefined();
+    expect(entraPersistedVal.normalizedConfig).not.toHaveProperty("clientSecret");
+    expect(entraPersistedVal.normalizedConfig).not.toHaveProperty("apiKey");
+    expect(entraPersistedVal.normalizedConfig).not.toHaveProperty("resolvedConnection");
+    expect(entraPersistedVal.normalizedConfig?.connectionId).toBe(connId);
+
+    const apiKeyPersistedVal = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "azure-foundry",
+      config: {
+        mode: "computer",
+        connectionId: connId,
+        projectEndpoint,
+        hostedAgentName: "paperclip-foundry-runner",
+        authMode: "api_key",
+        resolvedConnection: { credentialBound: true },
+      },
+    });
+    expect(apiKeyPersistedVal.ok).toBe(true);
+    expect(apiKeyPersistedVal.normalizedConfig).not.toHaveProperty("apiKey");
+    expect(apiKeyPersistedVal.normalizedConfig).not.toHaveProperty("clientSecret");
+
+    // 2. Without host-verified resolvedConnection.credentialBound, omitting clientSecret still fails validation!
+    const unverifiedVal = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "azure-foundry",
+      config: {
+        mode: "sandbox",
+        connectionId: connId,
+        projectEndpoint,
+        hostedAgentName: "paperclip-foundry-runner",
+        authMode: "entra_service_principal",
+        tenantId,
+        clientId,
+      },
+    });
+    expect(unverifiedVal.ok).toBe(false);
+    expect(unverifiedVal.errors).toContain(
+      "clientSecret is required for entra_service_principal authentication.",
+    );
+
+    // 3. Direct secret_ref binding objects on secret-ref fields canonicalize to bare UUIDs (and pinned versions reject).
+    const secretRefVal = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "azure-foundry",
+      config: {
+        mode: "sandbox",
+        projectEndpoint,
+        authMode: "entra_service_principal",
+        tenantId,
+        clientId,
+        clientSecret: { type: "secret_ref", secretId, version: "latest" },
+      },
+    });
+    expect(secretRefVal.ok).toBe(true);
+    expect(secretRefVal.normalizedConfig?.clientSecret).toBe(secretId);
+
+    const pinnedRefVal = await plugin.definition.onEnvironmentValidateConfig!({
+      driverKey: "azure-foundry",
+      config: {
+        mode: "sandbox",
+        projectEndpoint,
+        authMode: "entra_service_principal",
+        tenantId,
+        clientId,
+        clientSecret: { type: "secret_ref", secretId, version: 2 },
+      },
+    });
+    expect(pinnedRefVal.ok).toBe(false);
+    expect(pinnedRefVal.errors?.[0]).toMatch(/pins version 2/);
+
+    // 4. Runtime probe & lease acquisition fail closed if connection credentials were not hydrated!
+    const unhydratedRuntimeCfg = entraPersistedVal.normalizedConfig!;
+    const unhydratedProbe = await plugin.definition.onEnvironmentProbe!({
+      driverKey: "azure-foundry",
+      companyId: "comp-1",
+      environmentId: "env-1",
+      config: unhydratedRuntimeCfg,
+    });
+    expect(unhydratedProbe.ok).toBe(false);
+    expect(unhydratedProbe.summary).toContain(
+      "clientSecret is required for entra_service_principal authentication.",
+    );
+
+    await expect(
+      plugin.definition.onEnvironmentAcquireLease!({
+        driverKey: "azure-foundry",
+        companyId: "comp-1",
+        environmentId: "env-1",
+        runId: "run-1",
+        config: unhydratedRuntimeCfg,
+      }),
+    ).rejects.toThrow(/clientSecret|incomplete/);
+
+    await expect(
+      plugin.definition.onEnvironmentAcquireLease!({
+        driverKey: "azure-foundry",
+        companyId: "comp-1",
+        environmentId: "env-1",
+        runId: "run-2",
+        config: apiKeyPersistedVal.normalizedConfig!,
+      }),
+    ).rejects.toThrow(/apiKey is required/);
+  });
 });
 
 describe("EntraTokenCache (0ms hot path & dual Foundry + Storage scopes)", () => {

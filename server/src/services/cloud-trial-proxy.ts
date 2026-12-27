@@ -30,7 +30,6 @@ import {
   type PluginProxyTokenContext,
 } from "./cloud-trial-plugin-proxy.js";
 import {
-  DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL,
   guardedTrialInferenceFetch,
 } from "./trial-inference-plugin.js";
 import { resolveHeldTrialIssues } from "./cloud-trial-status.js";
@@ -62,7 +61,6 @@ export interface PreparedCloudTrialFastResponse {
 
 function deriveProxyTokenSigningKey(env: CloudTrialState["env"]): Buffer {
   const seed =
-    env.PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY?.trim() ||
     env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN?.trim() ||
     env.PAPERCLIP_AGENT_JWT_SECRET?.trim() ||
     env.BETTER_AUTH_SECRET?.trim();
@@ -344,8 +342,20 @@ export function createCloudTrialProxy(
     const upstreamBaseUrl =
       pluginResolution.upstream.upstreamBaseUrl
       ?? pluginResolution.upstream.baseUrl
-      ?? pluginProxy.getCachedUpstreamBaseUrl(tokenRecord.companyId)
-      ?? DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL;
+      ?? pluginProxy.getCachedUpstreamBaseUrl(tokenRecord.companyId);
+    if (!upstreamBaseUrl) {
+      res.statusCode = 502;
+      res.setHeader("content-type", "application/json");
+      res.end(
+        JSON.stringify({
+          error: {
+            code: "upstream_unavailable",
+            message: "Trial inference provider did not supply an upstream base URL",
+          },
+        }),
+      );
+      return;
+    }
     const upstreamApiKey = pluginResolution.upstream.apiKey;
     const currentAllowedModel = stripOpenRouterPrefix(pluginResolution.upstream.model);
     const extraUpstreamHeaders = pluginResolution.upstream.headers;

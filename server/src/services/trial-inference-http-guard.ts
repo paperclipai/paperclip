@@ -4,8 +4,6 @@ import { isLoopbackHost } from "../url-utils.js";
 import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 
-export const DEFAULT_TRIAL_INFERENCE_UPSTREAM_BASE_URL = "https://openrouter.ai/api/v1" as const;
-
 const DEFAULT_TRIAL_DNS_LOOKUP_TIMEOUT_MS = 5_000;
 
 const FORBIDDEN_TRIAL_UPSTREAM_HEADERS = new Set([

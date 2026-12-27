@@ -206,11 +206,11 @@ describe("instanceSettingsService managed overlay", () => {
     expect(updated.experimental).toMatchObject({ enablePublicMcp: true, enablePaperclipNotebook: true });
   });
 
-  it("keeps sandbox policy enforced on staging after a tenant tries to disable it", async () => {
+  it("keeps sandbox policy enforced when visible experimental overrides are configured", async () => {
     const row = settingsRow({ enableManagedSandboxOnly: false });
     const { db, persistedSets } = stubDb(row);
     const runtimeEnv = {
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableChatConnectors,enableManagedSandboxOnly",
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
         features: { enableManagedSandboxOnly: true }, plugins: { autoInstall: [] },
@@ -232,7 +232,7 @@ describe("instanceSettingsService managed overlay", () => {
     }
   });
 
-  it("lets staging override disabled defaults while keeping Cloud-enabled features managed", async () => {
+  it("lets explicit visible experimental settings override disabled defaults while keeping enabled features managed", async () => {
     const row = settingsRow({});
     const { db, persistedSets } = stubDb(row);
     const runtimeEnv = {
@@ -241,7 +241,7 @@ describe("instanceSettingsService managed overlay", () => {
         features: { enableRecords: true, enableChatConnectors: false, enableIsolatedWorkspaces: true },
         plugins: { autoInstall: [] },
       })),
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableRecords,enableChatConnectors,enableIsolatedWorkspaces",
     };
     const service = instanceSettingsService(db, { runtimeEnv });
     const managedKeys = {
@@ -280,7 +280,7 @@ describe("instanceSettingsService managed overlay", () => {
       enableRecords: false, enableChatConnectors: true, enableIsolatedWorkspaces: true,
     });
 
-    const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_PRIMARY_HOST: "team.paperclip.app" } });
+    const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: undefined } });
     expect(await production.getExperimental()).toMatchObject({
       enableChatConnectors: false, enableIsolatedWorkspaces: true,
       managedKeys: { enableChatConnectors: { managed: true }, enableIsolatedWorkspaces: { managed: true } },
@@ -309,10 +309,10 @@ describe("instanceSettingsService managed overlay", () => {
     expect(updated.experimental.enableEnvironments).toBe(true);
   });
 
-  it("preserves Cloud owner access policy on staging", async () => {
+  it("preserves enabled owner access policy even when listed in visible experimental settings", async () => {
     const { db } = stubDb(settingsRow({ enableOwnerInstanceAdmin: false }));
     const service = instanceSettingsService(db, { runtimeEnv: {
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableOwnerInstanceAdmin",
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
         features: { enableOwnerInstanceAdmin: true }, plugins: { autoInstall: [] },
