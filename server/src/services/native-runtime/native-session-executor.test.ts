@@ -24218,8 +24218,8 @@ describe("runnerd provider runtime wiring", () => {
     const nativeIdentity = { ...current.binding, sessionId: current.session.normalizedSessionId! };
     const openSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
     const freshOpenSession = vi.fn(async () => ({ close: async () => undefined, identity: () => nativeIdentity }));
-    state.createBackend.mockReturnValueOnce({ kind: "test", openSession, descriptor: () => ({ name: "reattached" }) } as never)
-      .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, descriptor: () => ({ name: "replacement" }) } as never);
+    state.createBackend.mockReturnValueOnce({ kind: "test", openSession, preparedTaskConstraints: ["reattached rules"], descriptor: () => ({ name: "reattached" }) } as never)
+      .mockReturnValueOnce({ kind: "test", openSession: freshOpenSession, preparedTaskConstraints: ["replacement rules"], descriptor: () => ({ name: "replacement" }) } as never);
     const backend = await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
       runnerIngressAuthorized: true,
       controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
@@ -24236,6 +24236,7 @@ describe("runnerd provider runtime wiring", () => {
     expect(state.createTransport.mock.calls.at(-1)![0]).toMatchObject({ prpIdentity: identity, adoptExistingRunner: { pid: 123 } });
     const spawnedBefore = driver.mock.calls.at(-1)![0].processStarted;
     expect(backend.descriptor()).toEqual({ name: "reattached" });
+    expect(backend.preparedTaskConstraints).toEqual(["reattached rules"]);
     const replaced = await backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never);
     expect(runnerStopped).toBe(true);
     const signalIndex = execute.mock.calls.findIndex(([request]) => request.args[1]?.includes('kill -"$6"'));
@@ -24243,6 +24244,7 @@ describe("runnerd provider runtime wiring", () => {
     expect(signalIndex).toBeGreaterThanOrEqual(0);
     expect(signalIndex).toBeLessThan(archiveIndex);
     expect(backend.descriptor()).toEqual({ name: "replacement" });
+    expect(backend.preparedTaskConstraints).toEqual(["replacement rules"]);
     expect(backend.bindManagedSession(replaced)).toBe(replaced);
     expect(openSession).not.toHaveBeenCalled();
     expect(freshOpenSession).toHaveBeenCalledOnce();
