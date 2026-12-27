@@ -408,15 +408,21 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     const [run] = await db.select(responseRunColumns).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
     if (!run || boundRunIssueId(run) !== input.issueId) throw forbidden("GitHub run has no request binding");
     const originMessageId = await chatRunSourceMessageId(db, run, { allowLegacyWakeComment: true, provider: "github" });
-    const ids = [...new Set([originMessageId, run.contextSnapshot?.wakeCommentId, ...(Array.isArray(run.contextSnapshot?.wakeCommentIds) ? run.contextSnapshot.wakeCommentIds : []),
-      runObjectiveCommentId(run.contextSnapshot)].filter((id): id is string => typeof id === "string"))];
+    const wokeIds = [originMessageId, run.contextSnapshot?.wakeCommentId, ...(Array.isArray(run.contextSnapshot?.wakeCommentIds) ? run.contextSnapshot.wakeCommentIds : [])]
+      .filter((id): id is string => typeof id === "string");
+    const objectiveId = runObjectiveCommentId(run.contextSnapshot);
+    const ids = [...new Set([...wokeIds, ...(objectiveId ? [objectiveId] : [])])];
     if (!ids.length) throw forbidden("GitHub run has no request binding");
-    const links = await db.select({ deliveryId: chatMessageLinks.deliveryId }).from(chatMessageLinks)
+    const rows = await db.select({ deliveryId: chatMessageLinks.deliveryId, commentId: chatMessageLinks.commentId }).from(chatMessageLinks)
       .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId), eq(chatConversations.companyId, input.companyId),
         eq(chatConversations.endpointId, input.endpointId), eq(chatConversations.issueId, input.issueId)))
       .where(and(eq(chatMessageLinks.companyId, input.companyId), eq(chatMessageLinks.endpointId, input.endpointId),
         inArray(chatMessageLinks.commentId, ids), eq(chatMessageLinks.direction, "inbound")))
       .orderBy(asc(chatMessageLinks.createdAt));
+    // A request reached only as the run's objective can be on another thread
+    // of the task, such as a reply to an inline finding.
+    const links = rows.map(row => ({ deliveryId: row.deliveryId,
+      objectiveOnly: row.commentId === objectiveId && !wokeIds.includes(row.commentId) }));
     return { run, links };
   }
   async function finishRun(input: { companyId: string; endpointId: string; issueId: string; runId: string; closePrimary?: boolean },
@@ -426,8 +432,12 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     for (const link of links) {
       if (!link.deliveryId || (link.deliveryId === primary.delivery.id && !input.closePrimary)) continue;
       const sibling = await context(link.deliveryId);
-      if (sibling.endpoint.id !== primary.endpoint.id || sibling.number !== primary.number || sibling.replyId !== primary.replyId || sibling.conversation.id !== primary.conversation.id)
+      if (sibling.endpoint.id !== primary.endpoint.id || sibling.number !== primary.number || sibling.replyId !== primary.replyId || sibling.conversation.id !== primary.conversation.id) {
+        // This response does not answer another thread's objective request.
+        // Leave it to settle in its own thread instead of stopping publication.
+        if (link.objectiveOnly) continue;
         throw forbidden("Coalesced GitHub response belongs to another conversation");
+      }
       const [response] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, link.deliveryId), eq(chatActions.kind, "github_response_comment")));
       if (!response || response.result?.final === true) continue;
       if (isMainPullResponse(primary) && !input.closePrimary) {
