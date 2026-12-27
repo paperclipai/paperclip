@@ -237,6 +237,24 @@ describe("ProjectProperties general configuration", () => {
     expect(onFieldUpdate).toHaveBeenCalledWith("visibility", { visibility: "private" });
   });
 
+  it("dismisses a pending privacy confirmation when navigating to a different project", async () => {
+    const onFieldUpdateB = vi.fn();
+    await renderGeneral(makeProject({ id: "project-b", name: "Project B", visibility: "open" }), onFieldUpdateB);
+
+    const toggle = container.querySelector('[data-testid="project-privacy-toggle"]') as HTMLButtonElement;
+    await act(async () => {
+      toggle.click();
+    });
+    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+    const onFieldUpdateA = vi.fn();
+    await renderGeneral(makeProject({ id: "project-a", name: "Project A", visibility: "open" }), onFieldUpdateA);
+
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+    expect(onFieldUpdateA).not.toHaveBeenCalled();
+    expect(onFieldUpdateB).not.toHaveBeenCalled();
+  });
+
   it("renders a clickable locked icon button for private projects that prompts before opening to company", async () => {
     const onFieldUpdate = vi.fn();
     await renderGeneral(makeProject({ visibility: "private" }), onFieldUpdate);

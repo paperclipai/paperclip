@@ -296,8 +296,10 @@ export function ProjectProperties({
     privacyAccess,
   );
   const queryClient = useQueryClient();
-  const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
-  const [privateProjectConfirmation, setPrivateProjectConfirmation] = useState(false);
+  const [openProjectConfirmationProjectId, setOpenProjectConfirmationProjectId] = useState<string | null>(null);
+  const [privateProjectConfirmationProjectId, setPrivateProjectConfirmationProjectId] = useState<string | null>(null);
+  const openProjectConfirmation = openProjectConfirmationProjectId === project.id;
+  const privateProjectConfirmation = privateProjectConfirmationProjectId === project.id;
   const [executionWorkspaceAdvancedOpen, setExecutionWorkspaceAdvancedOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<"local" | null>(null);
   const [workspaceCwd, setWorkspaceCwd] = useState("");
@@ -511,7 +513,10 @@ export function ProjectProperties({
     <div className="space-y-8">
       {showGeneral && (
         <>
-          <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
+          <AlertDialog
+            open={openProjectConfirmation}
+            onOpenChange={(open) => setOpenProjectConfirmationProjectId(open ? project.id : null)}
+          >
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
@@ -523,14 +528,23 @@ export function ProjectProperties({
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Keep private</AlertDialogCancel>
-                <AlertDialogAction onClick={() => commitField("visibility", { visibility: "open" })}>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (openProjectConfirmationProjectId !== project.id) return;
+                    setOpenProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "open" });
+                  }}
+                >
                   Open to company
                 </AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>
 
-          <AlertDialog open={privateProjectConfirmation} onOpenChange={setPrivateProjectConfirmation}>
+          <AlertDialog
+            open={privateProjectConfirmation}
+            onOpenChange={(open) => setPrivateProjectConfirmationProjectId(open ? project.id : null)}
+          >
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>Make this project private?</AlertDialogTitle>
@@ -542,7 +556,13 @@ export function ProjectProperties({
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Keep open</AlertDialogCancel>
-                <AlertDialogAction onClick={() => commitField("visibility", { visibility: "private" })}>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (privateProjectConfirmationProjectId !== project.id) return;
+                    setPrivateProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "private" });
+                  }}
+                >
                   Make private
                 </AlertDialogAction>
               </AlertDialogFooter>
@@ -615,10 +635,10 @@ export function ProjectProperties({
                       disabled={!canManagePrivacy || !canEdit}
                       onClick={() => {
                         if (project.visibility === "private") {
-                          setOpenProjectConfirmation(true);
+                          setOpenProjectConfirmationProjectId(project.id);
                           return;
                         }
-                        setPrivateProjectConfirmation(true);
+                        setPrivateProjectConfirmationProjectId(project.id);
                       }}
                     >
                       {project.visibility === "private" ? (
