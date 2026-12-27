@@ -351,6 +351,7 @@ function isRunnerResponseComment(params: {
 // off to (e.g. a stopped run with no tool activity). Normal completions hand off
 // well within this as soon as the settled turn/comment lands.
 const SETTLING_TAIL_MAX_MS = 15_000;
+const SETTLING_ANSWER_REFRESH_MS = [1_500, 4_000, 9_000, 15_000, 30_000, 60_000];
 const INITIAL_HISTORY_REVEAL_TIMEOUT_MS = 15_000;
 // Once saved history is ready, a run transcript may hold the first reveal only
 // this long. A slow run-log read must not hide saved messages and the composer.
@@ -2847,18 +2848,31 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // second activity tail just because that fetch is slower.
           settledReplyRunIds.has(settlingRun.id))
       : settlingHasComment || settledRunIds.has(settlingRun.id));
+  const settlingAnswerUnsaved = settlingRun != null && !settledRunRendered && !settlingRunStopped &&
+    (transcriptByRun.get(settlingRun.id) ?? []).some((entry) => entry.kind === "assistant" && entry.text.trim());
+  const refreshLatestCommentsRef = useRef(props.onRefreshLatestComments);
+  useLayoutEffect(() => { refreshLatestCommentsRef.current = props.onRefreshLatestComments; }, [props.onRefreshLatestComments]);
+  const settlingRunId = settlingRun?.id;
+  useEffect(() => {
+    if (!settlingRunId || !settlingAnswerUnsaved) return;
+    const timers = SETTLING_ANSWER_REFRESH_MS.map((delay) => window.setTimeout(() => {
+      void Promise.resolve(refreshLatestCommentsRef.current?.()).catch(() => undefined);
+    }, delay));
+    return () => { for (const timer of timers) window.clearTimeout(timer); };
+  }, [settlingRunId, settlingAnswerUnsaved]);
   useLayoutEffect(() => {
     if (!settlingRun) return;
     if (settledRunRendered) {
       setLastLive(null);
       return;
     }
+    if (settlingAnswerUnsaved) return;
     const timer = window.setTimeout(
       () => setLastLive(null),
       SETTLING_TAIL_MAX_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [settlingRun, settledRunRendered]);
+  }, [settlingRun, settledRunRendered, settlingAnswerUnsaved]);
 
   // The tail streams the live run, or — through the settle gap — the last run's
   // now-static transcript until its settled form renders (PAP-462 B4).

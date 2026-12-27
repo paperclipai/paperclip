@@ -3918,6 +3918,39 @@ describe("TaskChatThread runtime transcript selection", () => {
     show([completed, accepted], "saved");
   });
 
+  it.each([[true, "final"], [false, "final"], [false, "unknown"]] as const)("keeps a streamed answer on screen until its late saved copy arrives (task finished=%s, channel=%s)", async (finished, channel) => {
+    vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
+    try {
+      const runId = "native-late-answer", reply = "VEGA";
+      const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+      nativeTranscriptState.transcriptByRun.set(runId, [assistantEntry(at(2), reply, channel)]);
+      const run = { runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: at(0), startedAt: at(0) };
+      const onRefreshLatestComments = vi.fn(async () => {});
+      const show = (phase: "live" | "ended" | "saved") => renderThread({
+        comments: phase === "saved" ? [{ id: "saved", companyId: "company", issueId: "issue", authorType: "agent" as const, authorAgentId: "agent-1",
+          authorUserId: null, body: reply, runId, presentation: null, metadata: null, createdAt: new Date(at(5)), updatedAt: new Date(at(5)) }] : [],
+        onAdd: async () => {}, onRefreshLatestComments,
+        issueStatus: phase !== "live" && finished ? "done" : "in_progress",
+        activeRun: phase === "live" ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: phase === "saved" ? [{ ...run, runId, status: "succeeded", finishedAt: at(3), resultJson: {} }] : [],
+      });
+      const answers = () => container.textContent!.split(reply).length - 1;
+      show("live");
+      show("ended");
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(onRefreshLatestComments).toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(answers()).toBe(1);
+      const reads = onRefreshLatestComments.mock.calls.length;
+      show("saved");
+      expect(answers()).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(onRefreshLatestComments).toHaveBeenCalledTimes(reads);
+      expect(answers()).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("labels the live tail as a continuation after the steering bubble", () => {
     nativeTranscriptState.transcriptByRun.set("native-live-steered", [
       assistantEntry("2026-08-25T18:00:01.000Z", "Work before steering.", "progress"),
