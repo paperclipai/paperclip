@@ -237,8 +237,8 @@ describeEmbeddedPostgres(
       };
     }
 
-    it("publishes a larger Slack choice as an inline selection backed by durable answer tokens", async () => {
-      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
+    it("publishes a larger Slack or Teams choice as an inline selection backed by durable answer tokens", async () => {
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams", "discord"]);
       const interaction = await issueThreadInteractionService(db).create(
         { id: fixture.issueId, companyId: fixture.companyId },
         { kind: "ask_user_questions", payload: { version: 1, questions: [{
@@ -246,13 +246,16 @@ describeEmbeddedPostgres(
         }] } }, { agentId: fixture.agentId },
       );
       const publications = await publicationsForInteraction(fixture.companyId, interaction.id);
-      const native = publications.find(row => row.payload.card?.selection);
-      expect(native?.payload.card?.selection?.options).toHaveLength(13);
-      expect(native?.payload.card?.actions).toBeUndefined();
-      expect(native?.payload.card?.body).not.toContain("- Fixture");
-      const tokens = await db.select().from(chatActions).where(eq(chatActions.endpointId, native!.endpointId));
-      expect(tokens.filter(token => token.kind === "question_answer")).toHaveLength(13);
-      expect(publications.find(row => row.id !== native!.id)?.payload.card?.actions).toEqual([expect.objectContaining({ label: "Respond" })]);
+      const nativePublications = publications.filter(row => row.payload.card?.selection);
+      expect(nativePublications).toHaveLength(2);
+      for (const native of nativePublications) {
+        expect(native.payload.card?.selection?.options).toHaveLength(13);
+        expect(native.payload.card?.actions).toBeUndefined();
+        expect(native.payload.card?.body).not.toContain("- Fixture");
+        const tokens = await db.select().from(chatActions).where(eq(chatActions.endpointId, native.endpointId));
+        expect(tokens.filter(token => token.kind === "question_answer")).toHaveLength(13);
+      }
+      expect(publications.find(row => row.endpointId === fixture.endpointIds.discord)?.payload.card?.actions).toEqual([expect.objectContaining({ label: "Respond" })]);
     });
 
     it("shows the free-text question and context alongside Respond", async () => {
@@ -486,8 +489,8 @@ describeEmbeddedPostgres(
       expect(await publicationsForInteraction(fixture.companyId, interaction.id)).toEqual([]);
     });
 
-    it("delivers native checkbox reviews in Slack", async () => {
-      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
+    it("delivers native checkbox reviews in Slack and Microsoft Teams", async () => {
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams", "discord"]);
       const interaction = await issueThreadInteractionService(db).create(
         { id: fixture.issueId, companyId: fixture.companyId },
         {
@@ -502,35 +505,47 @@ describeEmbeddedPostgres(
       );
 
       const publications = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(publications).toHaveLength(1);
-      expect(publications[0].endpointId).toBe(fixture.endpointIds.slack);
-      expect(publications[0].payload.card).toMatchObject({
-        selection: { multiple: true, options: [{ label: "US" }] },
-        actions: [{ type: "callback", label: "Reject" }],
-      });
+      expect(publications).toHaveLength(2);
+      expect(publications.map(row => row.endpointId).sort()).toEqual(
+        [fixture.endpointIds.slack, fixture.endpointIds["microsoft-teams"]].sort(),
+      );
+      for (const publication of publications) {
+        expect(publication.payload.card).toMatchObject({
+          selection: { multiple: true, options: [{ label: "US" }] },
+          actions: [{ type: "callback", label: "Reject" }],
+        });
+      }
       await markInteractionCardsPublished(fixture.companyId, interaction.id);
       await issueThreadInteractionService(db).rejectInteraction(
         { id: fixture.issueId, companyId: fixture.companyId }, interaction.id, {}, { userId: "board-user" },
       );
       const settled = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(settled).toHaveLength(2);
-      expect(settled.find(row => row.id !== publications[0].id)?.payload.card?.body).toBe("Rejected");
-      expect(settled.find(row => row.id !== publications[0].id)?.payload.card?.actions).toBeUndefined();
+      expect(settled).toHaveLength(4);
+      const originals = new Set(publications.map(row => row.id));
+      for (const row of settled.filter(item => !originals.has(item.id))) {
+        expect(row.payload.card?.body).toBe("Rejected");
+        expect(row.payload.card?.actions).toBeUndefined();
+      }
     });
 
     it.each([
       { kind: "suggest_tasks" as const, payload: { version: 1 as const, tasks: [{ clientKey: "docs", title: "Review the migration", description: "Verify preserved configuration" }] }, expected: "Review the migration" },
       { kind: "request_item_verdicts" as const, payload: { version: 1 as const, prompt: "Review each change", items: [{ id: "docs", label: "Migration notes", description: "Verify preserved configuration" }] }, expected: "Migration notes" },
-    ])("delivers and settles $kind reviews in Slack", async ({ kind, payload, expected }) => {
-      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
+    ])("delivers and settles $kind reviews in Slack and Microsoft Teams", async ({ kind, payload, expected }) => {
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams", "discord"]);
       const service = issueThreadInteractionService(db);
       const issue = { id: fixture.issueId, companyId: fixture.companyId };
       const interaction = await service.create(issue, { kind, payload } as Parameters<typeof service.create>[1], { agentId: fixture.agentId });
-      const [original] = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(original?.endpointId).toBe(fixture.endpointIds.slack);
-      expect(original?.payload.card?.body).toContain(expected);
-      expect(original?.payload.card?.body).toContain("Verify preserved configuration");
-      expect(original?.payload.card?.actions).toEqual(kind === "request_item_verdicts" ? [{ type: "callback", actionId: expect.any(String), label: "Review decisions", style: "primary" }] : [{ type: "callback", actionId: expect.any(String), label: "Create task", style: "primary" }, { type: "callback", actionId: expect.any(String), label: "Dismiss", style: "default" }, { type: "link", label: "Revise in Paperclip", url: expect.stringContaining(fixture.issueId) }]);
+      const originals = await publicationsForInteraction(fixture.companyId, interaction.id);
+      expect(originals).toHaveLength(2);
+      expect(originals.map(row => row.endpointId).sort()).toEqual(
+        [fixture.endpointIds.slack, fixture.endpointIds["microsoft-teams"]].sort(),
+      );
+      for (const original of originals) {
+        expect(original.payload.card?.body).toContain(expected);
+        expect(original.payload.card?.body).toContain("Verify preserved configuration");
+        expect(original.payload.card?.actions).toEqual(kind === "request_item_verdicts" ? [{ type: "callback", actionId: expect.any(String), label: "Review decisions", style: "primary" }] : [{ type: "callback", actionId: expect.any(String), label: "Create task", style: "primary" }, { type: "callback", actionId: expect.any(String), label: "Dismiss", style: "default" }, { type: "link", label: "Revise in Paperclip", url: expect.stringContaining(fixture.issueId) }]);
+      }
       await markInteractionCardsPublished(fixture.companyId, interaction.id);
       if (kind === "request_item_verdicts") {
         await service.submitItemVerdicts(issue, interaction.id, { verdicts: [{ id: "docs", verdict: "approve" }] }, { userId: "board-user" });
@@ -538,9 +553,12 @@ describeEmbeddedPostgres(
         await service.rejectInteraction(issue, interaction.id, {}, { userId: "board-user" });
       }
       const settled = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(settled).toHaveLength(2);
-      expect(settled.find(row => row.id !== original.id)?.payload.card?.body).toBe(kind === "request_item_verdicts" ? "Migration notes: approve" : "Dismissed — no tasks created.");
-      expect(settled.find(row => row.id !== original.id)?.payload.card?.actions).toBeUndefined();
+      expect(settled).toHaveLength(4);
+      const originalIds = new Set(originals.map(row => row.id));
+      for (const row of settled.filter(item => !originalIds.has(item.id))) {
+        expect(row.payload.card?.body).toBe(kind === "request_item_verdicts" ? "Migration notes: approve" : "Dismissed — no tasks created.");
+        expect(row.payload.card?.actions).toBeUndefined();
+      }
     });
 
     it("settles an item review superseded by a historical human comment", async () => {
@@ -559,7 +577,7 @@ describeEmbeddedPostgres(
     });
 
     it.each(["decline", "reassign"] as const)("delivers, deduplicates and settles an addressed connection request on %s without a second wake owner", async outcome => {
-      const fixture = await seedBoundIssue(["slack", "microsoft-teams"]);
+      const fixture = await seedBoundIssue(["slack", "microsoft-teams", "discord"]);
       const sourceRunId = randomUUID();
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId: fixture.companyId, agentId: fixture.agentId, status: "running", responsibleUserId: "board-user", contextSnapshot: { issueId: fixture.issueId } });
       const service = issueThreadInteractionService(db);
@@ -567,17 +585,22 @@ describeEmbeddedPostgres(
       const input = { sourceRunId, addresseeUserId: "board-user", idempotencyKey: "connection-slack", payload: { version: 1 as const, serviceSlug: "notion", serviceName: "Notion", requestingAgentId: fixture.agentId, requestingAgentName: "Codie", phase: "requested" as const } };
       const interaction = await service.createConnectionIntent(issue, input);
       await service.createConnectionIntent(issue, input);
-      const [original] = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(original?.payload.card?.body).toContain("Codie needs Notion");
-      expect(original?.payload.card?.actions).toEqual([{ type: "link", label: "Review connection", url: expect.stringContaining(fixture.issueId) }, { type: "callback", actionId: expect.any(String), label: "Not now", style: "default" }]);
-      expect(await publicationsForInteraction(fixture.companyId, interaction.id)).toHaveLength(1);
+      const originals = await publicationsForInteraction(fixture.companyId, interaction.id);
+      expect(originals).toHaveLength(2);
+      for (const original of originals) {
+        expect(original.payload.card?.body).toContain("Codie needs Notion");
+        expect(original.payload.card?.actions).toEqual([{ type: "link", label: "Review connection", url: expect.stringContaining(fixture.issueId) }, { type: "callback", actionId: expect.any(String), label: "Not now", style: "default" }]);
+      }
       await markInteractionCardsPublished(fixture.companyId, interaction.id);
       await expect(service.resolveConnectionIntent(issue, interaction.id, { version: 1, outcome: "declined" }, { userId: "different-user" })).rejects.toMatchObject({ status: 403 });
       if (outcome === "decline") await service.resolveConnectionIntent(issue, interaction.id, { version: 1, outcome: "declined" }, { userId: "board-user" });
       else await db.transaction(async tx => issueThreadInteractionService(tx as unknown as typeof db).expireConnectionIntentsForOwnershipChange(issue));
       const settled = await publicationsForInteraction(fixture.companyId, interaction.id);
-      expect(settled).toHaveLength(2);
-      expect(settled.find(row => row.id !== original.id)?.payload.card?.body).toBe(outcome === "decline" ? "Declined: Notion. No access was granted." : "Expired in Paperclip");
+      expect(settled).toHaveLength(4);
+      const originalIds = new Set(originals.map(row => row.id));
+      for (const row of settled.filter(item => !originalIds.has(item.id))) {
+        expect(row.payload.card?.body).toBe(outcome === "decline" ? "Declined: Notion. No access was granted." : "Expired in Paperclip");
+      }
       expect((await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId))).filter(action => action.kind === "interaction_wakeup")).toEqual([]);
     });
 

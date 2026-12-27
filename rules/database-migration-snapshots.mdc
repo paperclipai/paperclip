@@ -1,6 +1,6 @@
 ---
-description: Keep the five newest Drizzle schema snapshots and preserve executable migration history.
-globs: "packages/db/src/schema/**,packages/db/src/migrations/**,packages/db/package.json,packages/db/drizzle.config.ts"
+description: Keep the five newest Drizzle schema snapshots, preserve executable migration history, and design migrations and indexes for online concurrent traffic and shared-table queries.
+globs: "packages/db/src/schema/**,packages/db/src/migrations/**,packages/db/src/client.ts,packages/db/package.json,packages/db/drizzle.config.ts"
 alwaysApply: false
 ---
 
@@ -38,6 +38,16 @@ They are not database backups or the executable migration history.
   `pnpm --filter @paperclipai/db check:migrations`. Verify the retained snapshot
   names separately: the numbering check validates SQL files and journal entries,
   but does not enforce snapshot retention.
+- Design migrations and indexes for live concurrent traffic and shared tables:
+  - Migrations apply while the previous release is still serving traffic. Keep
+    DDL on existing tables non-blocking (`online_compatible`, using
+    expand-and-contract across releases unless a maintenance-deploy override is
+    explicitly justified per "Migration compatibility with the running release"
+    in `doc/DATABASE.md`), and keep top-level non-transactional migration
+    statements idempotent across retries after partial failure.
+  - An index is shared by every query on its table. Choose leading composite
+    columns, predicates, and null-sort ordering so a narrow optimization matches
+    its callers without hijacking or degrading broader queries on that table.
 
 ## Examples and exceptions
 
@@ -56,4 +66,6 @@ only its additions. Flag more than five snapshots, deletion of a snapshot that
 belongs in the newest five, restoration of pruned snapshots, or removal of SQL
 files or journal entries as part of pruning. Check again after rebases and
 conflict resolution. The pruning command in `packages/db/package.json` remains
-the implementation of the retention policy.
+the implementation of the retention policy. Also flag blocking DDL on existing
+tables, non-idempotent concurrent migrations, or new composite indexes whose
+leading prefix or predicate can degrade existing queries on the same table.

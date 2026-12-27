@@ -90,4 +90,32 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
       /\[data-size="icon-sm"\][^}]*\{\s*min-height:\s*0;\s*\}/,
     );
   });
+
+  it("overlays the mobile task-chat composer dock and hides it with compositor-only transform so main content never reflows or jumps", () => {
+    // Neither #main-content padding-bottom nor composer dock margin-bottom may
+    // animate or change when data-mobile-nav toggles on mobile chat layouts.
+    expect(css).not.toMatch(/\[data-layout-chat\]\s+#main-content\s*\{[^}]*transition:\s*padding-bottom/s);
+    expect(css).not.toMatch(/\[data-testid="task-chat-composer-dock"\]\s*\{[^}]*transition:[^}]*margin-bottom/s);
+    expect(css).not.toMatch(/\[data-mobile-nav="hidden"\][^}]*\[data-testid="task-chat-composer-dock"\]\s*\{[^}]*margin-bottom:\s*calc\(-1/s);
+
+    // #main-content keeps invariant zero bottom padding on mobile chat layouts.
+    expect(css).toMatch(
+      /\.paperclip-app-shell\[data-mobile="true"\]\[data-layout-chat\]\s+#main-content\s*\{[^}]*padding-bottom:\s*0;/s,
+    );
+
+    // Composer dock overlays the scroller via position: absolute and translates
+    // off-screen with transform on hide without resizing the scroller.
+    expect(css).toMatch(
+      /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-composer-dock"\]\s*\{[^}]*position:\s*absolute;[^}]*inset-inline:\s*0;[^}]*transform:\s*translateY\(0\);[^}]*will-change:\s*transform;/s,
+    );
+    expect(css).toMatch(
+      /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\[data-mobile-nav="hidden"\]\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-composer-dock"\]\s*\{[^}]*transform:\s*translateY\([^;]+\);[^}]*visibility:\s*hidden;[^}]*pointer-events:\s*none;/s,
+    );
+
+    // Thread content reserves invariant resting bottom padding for the overlaid
+    // dock and bottom nav so the latest message stays clear of both bars.
+    expect(css).toMatch(
+      /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-scroller"\]\s*>\s*\.paperclip-mobile-thread[^{]*\{[^}]*padding-bottom:\s*calc\([^;]*--task-composer-dock-height[^;]*\);/s,
+    );
+  });
 });

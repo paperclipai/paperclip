@@ -173,7 +173,7 @@ function AgentAccessSection({
               {
                 value: "all",
                 title: "Any agent",
-                description: "Available across your company.",
+                description: "Available to standard agents. Low-trust agents need a dedicated connection.",
               },
             ]}
           />
@@ -197,7 +197,7 @@ function AgentAccessSection({
           ) : null}
         </div>
       ) : access.mode === "all" ? (
-        <p className={NOTE}>Any agent can use this connection.</p>
+        <p className={NOTE}>Any standard agent can use this connection. Low-trust agents need a dedicated connection.</p>
       ) : selectedAgents.length === 0 ? (
         <p className={NOTE}>No agents can use this connection.</p>
       ) : (

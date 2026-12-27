@@ -134,8 +134,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const isPinned = useCallback(() => {
     const el = ref.current;
     if (!el) return true;
+    if (navigation.startAtTitle && el.scrollTop === 0) return el.scrollHeight <= el.clientHeight;
     return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
-  }, []);
+  }, [navigation.startAtTitle]);
 
   const scrollToBottom = useCallback(() => {
     const el = ref.current;
@@ -335,13 +336,14 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (top !== null) {
         el.scrollTop = top;
         pinnedRef.current = isPinned();
+        if (navigation.startAtTitle && !pinnedRef.current) showPill();
         rememberAnchor();
         pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
     }
     reconcileContent();
-  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready, navigation.startAtTitle, isPinned, showPill]);
 
   useLayoutEffect(() => {
     const el = ref.current;

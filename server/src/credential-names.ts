@@ -13,7 +13,7 @@ const CREDENTIAL_NAME_SUBSTRINGS = [
   "verifier",
 ] as const;
 
-const CREDENTIAL_NAME_SEGMENTS = new Set(["auth", "key", "jwt", "bearer", "nonce", "sig"]);
+const CREDENTIAL_NAME_SEGMENTS = new Set(["auth", "key", "jwt", "bearer", "nonce", "sig", "permit"]);
 
 const OAUTH_QUERY_PARAMETER_NAMES = new Set(["code", "state", "claim_id", "ticket"]);
 
@@ -59,10 +59,15 @@ export function redactCredentialQueryParameters(text: string, replacement = "[RE
 export function stripSecretBearingUrlParts(value: string): string {
   const suffixStart = value.search(/[?#]/);
   const withoutQueryOrFragment =
-    (suffixStart === -1 ? value : value.slice(0, suffixStart)).replace(
-      /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:(?:api\/)?invites\/(?![^/]+\/revoke(?:\/|$))|invite\/))[^/]+/i,
-      "$1$2[REDACTED]",
-    );
+    (suffixStart === -1 ? value : value.slice(0, suffixStart))
+      .replace(
+        /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:(?:api\/)?invites\/(?![^/]+\/revoke(?:\/|$))|invite\/))[^/]+/i,
+        "$1$2[REDACTED]",
+      )
+      .replace(
+        /(^|^[a-z][a-z\d+.-]*:\/\/[^/]*)(\/(?:api\/)?mcp\/foundry-runs\/)(?![0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/|$))[^/]+/i,
+        "$1$2[REDACTED]",
+      );
 
   if (!withoutQueryOrFragment.includes("@")) return withoutQueryOrFragment;
   try {

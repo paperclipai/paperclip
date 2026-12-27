@@ -342,6 +342,7 @@ export function environmentRunOrchestrator(
     configuredEnvironment?: Environment;
     issueId: string | null;
     agentId: string;
+    actingUserId?: string | null;
     heartbeatRunId: string;
     persistedExecutionWorkspace: Pick<ExecutionWorkspace, "id" | "mode"> | null;
     executionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
@@ -426,6 +427,7 @@ export function environmentRunOrchestrator(
     issueId: string | null;
     heartbeatRunId: string;
     agentId: string;
+    actingUserId?: string | null;
     persistedExecutionWorkspace: Pick<ExecutionWorkspace, "id" | "mode"> | null;
     executionWorkspaceSettings: IssueExecutionWorkspaceSettings | null;
     runnerTaskProjectIds?: readonly string[];
@@ -445,6 +447,12 @@ export function environmentRunOrchestrator(
       selectedEnvironmentId: input.selectedEnvironmentId,
       localEnvironmentId: input.localEnvironmentId,
     }));
+
+    // Enforce team/subject environment access control (agent ∩ responsibleUser).
+    await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+      agentId: input.agentId,
+      responsibleUserId: input.actingUserId ?? null,
+    });
 
     // The remote-sandbox warm default needs a provider that keeps reusable
     // leases. Probe it only for a run the default can apply to; every other
@@ -506,6 +514,7 @@ export function environmentRunOrchestrator(
       configuredEnvironment: selectedEnvironment,
       issueId: input.issueId,
       agentId: input.agentId,
+      actingUserId: input.actingUserId ?? null,
       heartbeatRunId: input.heartbeatRunId,
       persistedExecutionWorkspace: input.persistedExecutionWorkspace,
       executionWorkspaceSettings: input.executionWorkspaceSettings,

@@ -97,8 +97,21 @@ const delay = DEFAULT_DECISION_ARCHIVE_DAYS * 86_400_000;
     const reads = vi.spyOn(db, "select");
     await vi.advanceTimersByTimeAsync(quietWindow);
     expect(reads).not.toHaveBeenCalled(); reads.mockRestore();
-    await vi.advanceTimersByTimeAsync(60_000);
-    await archived(row.id); await quiet();
+    const archiveEvents: string[] = [];
+    const unsubscribeArchive = subscribeDatabaseWork(db, DELIVERY_QUEUES.approvalRetention, (event) => {
+      if (event === "settled") archiveEvents.push(event);
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      await vi.waitFor(async () => {
+        expect((await state(row.id))?.archivedAt).toBeInstanceOf(Date);
+        expect(idleWorkSnapshot().active).toBe(0);
+      }, { timeout: 5_000 });
+      expect(archiveEvents).toEqual([]);
+    } finally {
+      unsubscribeArchive();
+    }
+    await quiet();
     expect((await db.select().from(approvals).where(eq(approvals.id, row.id)))[0].status).toBe("pending");
   });
 

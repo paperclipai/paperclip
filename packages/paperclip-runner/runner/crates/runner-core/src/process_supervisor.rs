@@ -32,7 +32,8 @@ const PROCESS_OUTPUT_QUEUE_CAPACITY: usize = 256;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const LINEAGE_KILL_PROOF_WINDOW: Duration = Duration::from_secs(5);
 const VERIFIED_RUNTIME_EXECUTABLE_ENV: &str = "PAPERCLIP_VERIFIED_RUNTIME_EXECUTABLE";
-const VERIFIED_COMMONJS_ARTIFACT_LOADER: &str = r#"const fs=require("node:fs");const Module=require("node:module");const filename=process.argv[1];const source=fs.readFileSync(filename,"utf8").replace(/^#![^\r\n]*(?:\r?\n|$)/,"");const artifact=new Module(filename);artifact.filename=filename;artifact.paths=[];artifact._compile(source,filename);"#;
+const TRUSTED_LAUNCH_ROOT_ENV: &str = "PAPERCLIP_TRUSTED_LAUNCH_ROOT";
+const VERIFIED_COMMONJS_ARTIFACT_LOADER: &str = r#"const fs=require("node:fs");const Module=require("node:module");const filename=process.argv[1];const fd=fs.openSync(filename,"r");const bytes=Buffer.alloc(fs.fstatSync(fd).size);let at=0;while(at<bytes.length){const read=fs.readSync(fd,bytes,at,bytes.length-at,at);if(read===0)throw new Error("verified artifact ended early");at+=read;}fs.closeSync(fd);const source=bytes.toString("utf8").replace(/^#![^\r\n]*(?:\r?\n|$)/,"");const artifact=new Module(filename);artifact.filename=filename;artifact.paths=[];artifact._compile(source,filename);"#;
 
 pub(crate) fn is_node_interpreter(path: &Path) -> bool {
     path.file_name()
@@ -992,6 +993,7 @@ impl SupervisedProcess {
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            &[],
             None,
             None,
         )
@@ -1005,12 +1007,33 @@ impl SupervisedProcess {
         additional_environment_keys: &[&str],
         cwd: &Path,
     ) -> Result<Self, LocalRunnerError> {
+        Self::spawn_in_directory_with_environment_overrides(
+            program,
+            args,
+            shutdown_grace,
+            max_line_bytes,
+            additional_environment_keys,
+            &[],
+            cwd,
+        )
+    }
+
+    pub fn spawn_in_directory_with_environment_overrides(
+        program: &Path,
+        args: &[String],
+        shutdown_grace: Duration,
+        max_line_bytes: usize,
+        additional_environment_keys: &[&str],
+        extra_environment: &[(&str, &str)],
+        cwd: &Path,
+    ) -> Result<Self, LocalRunnerError> {
         Self::spawn_command(
             program,
             args,
             shutdown_grace,
             max_line_bytes,
             additional_environment_keys,
+            extra_environment,
             None,
             Some(cwd),
         )
@@ -1031,6 +1054,7 @@ impl SupervisedProcess {
                 shutdown_grace,
                 max_line_bytes,
                 additional_environment_keys,
+                &[],
                 launch
                     .inherit_runtime_executable
                     .then_some(inherited.program.as_path()),
@@ -1059,12 +1083,14 @@ impl SupervisedProcess {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_command(
         program: &Path,
         args: &[String],
         shutdown_grace: Duration,
         max_line_bytes: usize,
         additional_environment_keys: &[&str],
+        extra_environment: &[(&str, &str)],
         verified_runtime_executable: Option<&Path>,
         cwd: Option<&Path>,
     ) -> Result<Self, LocalRunnerError> {
@@ -1113,12 +1139,19 @@ impl SupervisedProcess {
         crate::configured_environment::apply_configured_environment(&mut command, |key| {
             std::env::var(key).ok()
         })?;
+        for &(key, value) in extra_environment {
+            command.env(key, value);
+        }
+        command.env_remove(TRUSTED_LAUNCH_ROOT_ENV);
         if let Some(executable) = verified_runtime_executable {
             // Node reports a sealed memfd launch as `/memfd:... (deleted)` via
             // process.execPath. Give descriptor-loaded runtimes the inherited,
             // authenticated executable path so their governed child launches
             // can reopen the same immutable image instead of that dead alias.
             command.env(VERIFIED_RUNTIME_EXECUTABLE_ENV, executable);
+            if let Some(trusted_root) = crate::qualified_launch::trusted_launch_root_path() {
+                command.env(TRUSTED_LAUNCH_ROOT_ENV, trusted_root);
+            }
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -2065,6 +2098,33 @@ mod tests {
         assert!(inherited.args[2].starts_with("/proc/self/fd/"));
         #[cfg(target_os = "macos")]
         assert!(inherited.args[2].starts_with("/dev/fd/"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_commonjs_artifact_runs_again_on_every_launch() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-commonjs-relaunch-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let program = verified_artifact(&directory.join("node"), b"node");
+        let script = verified_artifact(
+            &directory.join("sidecar.cjs"),
+            b"#!/usr/bin/env node\nprocess.stdout.write(\"ran\");\n",
+        );
+        let launch = VerifiedProcessLaunch::new(
+            program,
+            vec![VerifiedProcessArgument::CommonJsArtifact(script)],
+        );
+        for _ in 0..3 {
+            let inherited = launch.inherited_command().unwrap();
+            let output = Command::new("node").args(&inherited.args).output().unwrap();
+            drop(inherited);
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"ran");
+        }
         fs::remove_dir_all(directory).unwrap();
     }
 

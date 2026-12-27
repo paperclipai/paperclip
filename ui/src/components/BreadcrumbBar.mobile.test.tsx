@@ -13,6 +13,7 @@ const mockState = vi.hoisted(() => ({
   toggleSidebar: vi.fn(),
   panelVisible: false,
   togglePanelVisible: vi.fn(),
+  globalToolbarSlots: [] as { id: string }[],
 }));
 
 vi.mock("../context/SidebarContext", () => ({
@@ -37,8 +38,9 @@ vi.mock("../context/CompanyContext", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
-  PluginSlotOutlet: () => null,
+  usePluginSlots: () => ({ slots: mockState.globalToolbarSlots }),
+  PluginSlotOutlet: ({ slotTypes }: { slotTypes?: string[] }) =>
+    slotTypes?.includes("globalToolbarButton") ? <button type="button">Support</button> : null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
@@ -63,15 +65,18 @@ vi.mock("@/lib/router", async () => {
 function SeedBreadcrumbs({
   crumbs,
   panelControl = null,
+  mobileToolbar = null,
 }: {
   crumbs: Breadcrumb[];
   panelControl?: BreadcrumbPanelControl | null;
+  mobileToolbar?: ReactNode | null;
 }) {
-  const { setBreadcrumbs, setBreadcrumbPanelControl } = useBreadcrumbs();
+  const { setBreadcrumbs, setBreadcrumbPanelControl, setMobileToolbar } = useBreadcrumbs();
   useEffect(() => {
     setBreadcrumbs(crumbs);
     setBreadcrumbPanelControl(panelControl);
-  }, [crumbs, panelControl, setBreadcrumbs, setBreadcrumbPanelControl]);
+    setMobileToolbar(mobileToolbar);
+  }, [crumbs, panelControl, mobileToolbar, setBreadcrumbs, setBreadcrumbPanelControl, setMobileToolbar]);
   return null;
 }
 
@@ -82,6 +87,7 @@ describe("BreadcrumbBar mobile behavior", () => {
   beforeEach(() => {
     mockState.isMobile = true;
     mockState.panelVisible = false;
+    mockState.globalToolbarSlots = [];
     mockState.toggleSidebar.mockReset();
     mockState.togglePanelVisible.mockReset();
     container = document.createElement("div");
@@ -185,5 +191,66 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(items[1]!.textContent).toBe("Identity");
     expect(items[1]!.className).toContain("flex-1");
     expect(items[1]!.className).toContain("min-w-0");
+  });
+
+  it("preserves the Open sidebar menu button when a custom mobileToolbar is rendered in BreadcrumbBar", () => {
+      act(() => {
+        root.render(
+          <MemoryRouter>
+            <BreadcrumbProvider>
+              <SeedBreadcrumbs
+                crumbs={[{ label: "Task" }]}
+                mobileToolbar={<div data-testid="custom-mobile-toolbar">Back to inbox</div>}
+              />
+              <BreadcrumbBar />
+            </BreadcrumbProvider>
+          </MemoryRouter>,
+        );
+      });
+
+      const menuButton = container.querySelector<HTMLButtonElement>('button[aria-label="Open sidebar"]');
+      expect(menuButton).not.toBeNull();
+      expect(container.querySelector('[data-testid="custom-mobile-toolbar"]')).not.toBeNull();
+
+      act(() => {
+        menuButton!.click();
+      });
+      expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
+    });
+
+  it("matches single-crumb section heading typography with titleAddon and places toolbarAction to the left of Support", () => {
+    mockState.isMobile = false;
+    mockState.globalToolbarSlots = [{ id: "support" }];
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <BreadcrumbProvider>
+            <SeedBreadcrumbs crumbs={[{ label: "Chat" }]} />
+            <BreadcrumbBar
+              titleAddon={<button type="button">Mayer</button>}
+              toolbarAction={<button type="button" aria-label="More actions for Mayer">...</button>}
+            />
+          </BreadcrumbProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe("Chat");
+    expect(heading?.className).toContain("text-section");
+    expect(heading?.className).toContain("font-semibold");
+    expect(heading?.className).toContain("tracking-title");
+    expect(heading?.className).toContain("text-foreground");
+    expect(heading?.className).not.toContain("text-muted-foreground");
+
+    const moreActions = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Mayer"]');
+    const support = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === "Support",
+    );
+    expect(moreActions).not.toBeNull();
+    expect(support).not.toBeNull();
+    expect(
+      Boolean(moreActions!.compareDocumentPosition(support!) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
   });
 });

@@ -1248,6 +1248,7 @@ export const providerDescriptorSchema = {
         "opencode",
         "claude_managed",
         "aws_agentcore",
+        "azure_foundry",
         "acpx",
         "openai_dot",
         "grok_bot",
@@ -1261,6 +1262,7 @@ export const providerDescriptorSchema = {
         "opencode_server",
         "claude_managed_agents_api",
         "aws_agentcore_harness_api",
+        "azure_foundry_agent_api",
         "acpx_runtime",
         "openai_dot_mcp",
         "grok_bot_mcp",
@@ -1290,6 +1292,7 @@ export const providerDescriptorSchema = {
       "enum": [
         "anthropic_managed_agents",
         "aws_bedrock_agentcore_harness",
+        "azure_foundry_agent",
         "openai_dot",
         "grok_bot",
         "muse"
@@ -1513,6 +1516,19 @@ export const providerDescriptorSchema = {
         {
           "properties": {
             "provider": {
+              "const": "azure_foundry"
+            },
+            "driver": {
+              "const": "azure_foundry_agent_api"
+            },
+            "executionKind": {
+              "const": "remote_service"
+            }
+          }
+        },
+        {
+          "properties": {
+            "provider": {
               "const": "acpx"
             },
             "driver": {
@@ -1655,6 +1671,28 @@ export const providerDescriptorSchema = {
           "endpointQualifier",
           "memoryId",
           "eventExpiryDays"
+        ]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "provider": {
+            "const": "azure_foundry"
+          }
+        },
+        "required": [
+          "provider"
+        ]
+      },
+      "then": {
+        "properties": {
+          "service": {
+            "const": "azure_foundry_agent"
+          }
+        },
+        "required": [
+          "service"
         ]
       }
     },

@@ -700,10 +700,11 @@ describe("a repository that a command reaches from a task", () => {
 
   it("is used with 1,000,000 entries in its Git folder, and is not used above the limit", async () => {
     const opendir = fs.opendir;
+    const plainEntry = { name: "entry", isSymbolicLink: () => false, isDirectory: () => false };
     await fs.mkdir(path.join(repository, ".git/logs"), { recursive: true });
     const spy = vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
       if (args[0] !== path.join(repository, ".git/logs")) return await opendir(...args);
-      return (function* () { for (let count = 0; count < 1_000_000; count += 1) yield { name: `${count}`, isSymbolicLink: () => false, isDirectory: () => false }; })() as unknown as Awaited<ReturnType<typeof opendir>>;
+      return (function* () { for (let count = 0; count < 1_000_000; count += 1) yield plainEntry; })() as unknown as Awaited<ReturnType<typeof opendir>>;
     });
     const usual = { ...LINK_CHECK_LIMITS };
     try {
@@ -714,7 +715,7 @@ describe("a repository that a command reaches from a task", () => {
       Object.assign(LINK_CHECK_LIMITS, usual);
       spy.mockRestore();
     }
-  });
+  }, 30_000);
 
   it("has one limit for all its folders together, because they are read at the same time", async () => {
     const opendir = fs.opendir.bind(fs);

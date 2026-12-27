@@ -806,6 +806,8 @@ export async function listRecordHistory(
       return diff;
     });
 
+    const finalChanges = sanitizedChanges;
+
     return {
       id: change.id,
       companyId: change.companyId,
@@ -818,7 +820,7 @@ export async function listRecordHistory(
       actorAgentId: change.actorAgentId ?? null,
       actorRunId: change.actorRunId ?? null,
       actorLabel,
-      changes: sanitizedChanges,
+      changes: finalChanges,
       documentRevisionId: change.documentRevisionId ?? null,
       documentRevisionNumber: documentRevisionNumber ?? null,
       createdAt: change.createdAt.toISOString(),
@@ -926,9 +928,10 @@ export async function listRecordDocumentRevisions(
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
 
-  const reconstructedBodies = includeBody
-    ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, pageRows)
-    : null;
+  const reconstructedBodies =
+    includeBody && pageRows.length > 0
+      ? await reconstructDocumentRevisionBodiesInTx(db, docRow.id, pageRows)
+      : null;
 
   const revisions: RecordDocumentRevisionSummary[] = pageRows.map((row) => ({
     id: row.id,
@@ -936,7 +939,11 @@ export async function listRecordDocumentRevisions(
     revisionNumber: row.revisionNumber,
     title: row.title ?? null,
     format: row.format,
-    ...(includeBody ? { body: reconstructedBodies?.get(row.id) ?? row.body } : {}),
+    ...(includeBody
+      ? {
+          body: reconstructedBodies?.get(row.id) ?? row.body,
+        }
+      : {}),
     bodyLength: row.bodyLength,
     changeSummary: row.changeSummary ?? null,
     createdByAgentId: row.createdByAgentId ?? null,
@@ -1026,8 +1033,9 @@ export async function getRecordDocumentRevision(
     throw notFound("Document revision not found");
   }
 
+  const isLatest = row.latestRevisionId === row.id;
   const bodies = await reconstructDocumentRevisionBodiesInTx(db, row.documentId, [row]);
-  const body = bodies.get(row.id) ?? row.body;
+  const body = bodies?.get(row.id) ?? row.body;
 
   return {
     id: row.id,
@@ -1042,7 +1050,7 @@ export async function getRecordDocumentRevision(
     createdByUserId: row.createdByUserId ?? null,
     createdByRunId: row.createdByRunId ?? null,
     createdAt: row.createdAt.toISOString(),
-    isLatest: row.latestRevisionId === row.id,
+    isLatest,
   };
 }
 
@@ -1057,13 +1065,14 @@ export async function restoreRecordDocumentRevision(
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
       recordId,
       { forUpdate: true },
     );
-    await assertDatabasePermission(tx, databaseRow, actor, "update");
 
     const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, databaseRow.id);
 
@@ -1107,6 +1116,7 @@ export async function restoreRecordDocumentRevision(
         body: documentRevisions.body,
         storageMode: documentRevisions.storageMode,
         baseRevisionNumber: documentRevisions.baseRevisionNumber,
+        createdAt: documentRevisions.createdAt,
       })
       .from(documentRevisions)
       .where(

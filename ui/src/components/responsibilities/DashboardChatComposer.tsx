@@ -6,11 +6,14 @@ import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
-import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
+import { TrialBlockedBannerSlot } from "@/components/TrialBlockedBannerSlot";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
 import { requestCloudTrialConnectModal } from "@/lib/cloud-trial-gate";
 import { useStartAgentChat } from "@/hooks/useAgentChatNavigation";
 import { agentIdFromChatValue, chatAgentOptions, defaultChatAgent } from "@/lib/dashboard-chat";
+import { buildMarkdownMentionOptions } from "@/lib/company-members";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
+import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { getRecentAssigneeIds, trackRecentAssignee } from "@/lib/recent-assignees";
 import { Link } from "@/lib/router";
@@ -64,6 +67,15 @@ export function DashboardChatComposer({
   const [chosen, setChosen] = useState<string | null>(null);
   const value = chosen && options.some((option) => option.id === chosen) ? chosen : fallback ? `agent:${fallback.id}` : "";
   const [body, setBody] = useState("");
+  const needsDirectory = body.includes("@") || body.includes("](/issues/");
+  const { data: recentTasks } = useQuery({
+    ...mentionPoolIndexQuery(companyId),
+    enabled: needsDirectory,
+  });
+  const { data: members } = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled: needsDirectory }));
+  const mentions = useMemo(() => buildMarkdownMentionOptions({
+    agents: [...agents], members: members?.users, issues: recentTasks,
+  }), [agents, members?.users, recentTasks]);
   const [files, setFiles] = useState<StagedFile[]>([]);
   const [runSettings, setRunSettings] = useState<ComposerRunSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -109,7 +121,8 @@ export function DashboardChatComposer({
   return (
     <div className="mx-auto w-full max-w-(--tc-shell-max-w)" data-dashboard-chat="">
       {cloudTrial.llmBlocked ? (
-        <CloudTrialBlockedBanner
+        <TrialBlockedBannerSlot
+          companyId={companyId}
           gateReason={cloudTrial.gateReason}
           heldIssues={cloudTrial.heldIssues}
           canMigrate={cloudTrial.status?.canMigrate !== false}
@@ -119,6 +132,7 @@ export function DashboardChatComposer({
       ) : null}
       <TaskChatComposer
         workMode="standard"
+        mentions={mentions}
         mobile={mobile}
         companyId={companyId}
         disabled={cloudTrial.llmBlocked}

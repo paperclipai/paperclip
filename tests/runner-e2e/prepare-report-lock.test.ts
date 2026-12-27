@@ -28,10 +28,11 @@ async function checkFrozenWorkspace(
     await copyFile(path.join(source, file), dest);
   }
   // Manifest-only PRs cannot commit pnpm-lock.yaml (CI owns lock refreshes), so
-  // non-UI manifest edits and new patchedDependencies lag the committed lockfile
-  // until post-merge refresh. Keep ui/package.json and UI overrides verbatim
-  // from source while aligning non-UI importers, overrides and patchedDependencies
-  // in the isolated copy to the reviewed lockfile.
+  // non-UI manifest edits, UI devDependency edits, and new patchedDependencies
+  // lag the committed lockfile until post-merge refresh. Keep ui/package.json
+  // runtime `dependencies` and UI overrides verbatim from source while aligning
+  // non-UI importers, UI dev/optional sections, non-UI overrides, and
+  // patchedDependencies in the isolated copy to the reviewed lockfile.
   if (reviewed) {
     const touchesUi = await uiSelectorTest(source, reviewed);
     await alignNonUiOverrides(root, reviewed.overrides ?? {}, touchesUi);
@@ -61,8 +62,15 @@ async function checkFrozenWorkspace(
       }
     }
     if (reviewed.importers) {
-      for (const [importerKey, sections] of Object.entries(reviewed.importers)) {
-        if (importerKey === 'ui') continue;
+      const workspaceImporterKeys = new Set(Object.keys(reviewed.importers));
+      for (const file of files) {
+        if (!file.endsWith('package.json')) continue;
+        const dir = path.dirname(file);
+        const importerKey = dir === '.' ? '.' : dir.split(path.sep).join('/');
+        workspaceImporterKeys.add(importerKey);
+      }
+      for (const importerKey of workspaceImporterKeys) {
+        const sections = reviewed.importers[importerKey];
         const pkgPath = path.join(root, importerKey === '.' ? 'package.json' : path.join(importerKey, 'package.json'));
         let pkg: Record<string, unknown>;
         try {
@@ -71,7 +79,10 @@ async function checkFrozenWorkspace(
           continue;
         }
         let changed = false;
-        for (const section of ['dependencies', 'devDependencies', 'optionalDependencies'] as const) {
+        const sectionsToAlign = importerKey === 'ui'
+          ? (['devDependencies', 'optionalDependencies'] as const)
+          : (['dependencies', 'devDependencies', 'optionalDependencies'] as const);
+        for (const section of sectionsToAlign) {
           const lockedSection = sections?.[section];
           if (!lockedSection && !(section in pkg)) continue;
           const nextSection = lockedSection

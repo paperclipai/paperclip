@@ -580,6 +580,7 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       }]]);
     });
 
+    deps.options = { beforeChatControlRecoveryCheck: async () => {} };
     const queue = createHeartbeatQueue(db, deps);
     let maxHeartbeatRunsUpdatesPerTx = 0;
     const originalTransaction = db.transaction.bind(db);

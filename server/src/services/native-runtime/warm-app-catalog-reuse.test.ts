@@ -42,6 +42,23 @@ function makeAction(index: number, connectionId: string, catalogEntryId: string)
 }
 
 describe("warm_app_catalog single-run reuse and tool_authority overlap", () => {
+  it("skips discovery for deferred harnesses and runs that already fell back to search", async () => {
+    const read = vi.spyOn(directCandidates, "readDirectToolCandidates").mockResolvedValue([]);
+    for (const onDemand of [true, false]) {
+      const tools = createLiveAssignedMcpTools({
+        db: {} as Db,
+        binding: { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), runId: randomUUID() },
+        gateway: {} as ToolGatewayService,
+        budget: { toolCatalog: onDemand ? { appToolDelivery: "deferred" } : undefined },
+      });
+      if (!onDemand) tools.deferDirectTools!();
+      await tools.discoverDirectTools!();
+      await tools.prepareDirectTools!(tools.definitions());
+      expect(read).not.toHaveBeenCalled();
+      tools.close?.();
+    }
+  });
+
   it("reuses per-run candidates and gateway resolutions across repeated prepareDirectTools calls with identical or changed reserved definitions", async () => {
     const connectionId = randomUUID();
     const entry1 = randomUUID();

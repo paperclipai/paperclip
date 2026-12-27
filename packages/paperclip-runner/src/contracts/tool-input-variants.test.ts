@@ -119,3 +119,10 @@ test("a project authorization request names a real project without supplying con
   expect(toolInputVariantError("request_human_input", input)).toBeNull();
   expect(toolInputVariantError("request_human_input", { ...input, payload: {} })).toContain("payload.projectId");
 });
+
+test("a decision_view request requires non-empty payload.html", () => {
+  const input = { ...ask, interactionKind: "decision_view", payload: { html: "<div>Review</div>" } };
+  expect(toolInputVariantError("request_human_input", input)).toBeNull();
+  expect(toolInputVariantError("request_human_input", { ...input, payload: {} })).toContain("payload.html");
+  expect(toolInputVariantError("request_human_input", { ...input, payload: { html: "   " } })).toContain("payload.html");
+});

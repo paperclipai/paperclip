@@ -490,8 +490,9 @@ fn hosted_park_acpx_does_not_enable_an_unqualified_park_provider() {
 }
 
 #[test]
-fn hosted_park_acpx_enables_qualified_grok_host_parking() {
-    let (_fixture, _config, mut executor, _) = fixture("grok");
+fn hosted_park_acpx_enables_qualified_grok_host_parking_and_generation_rebind() {
+    let (fixture, _config, mut executor, opened) = fixture("grok");
+    let first_pid = opened["processId"].clone();
     executor
         .execute(&command(
             3,
@@ -501,9 +502,27 @@ fn hosted_park_acpx_enables_qualified_grok_host_parking() {
         .unwrap();
     settle(&mut executor);
     assert!(executor.host_park_ready().unwrap());
-    assert!(!executor
-        .prepare_for_park(Instant::now() + Duration::from_secs(20))
-        .unwrap());
+    assert!(
+        executor
+            .prepare_for_park(Instant::now() + Duration::from_secs(20))
+            .unwrap(),
+        "qualified Grok should pre-boot a dormant generation when parking"
+    );
+    assert!(executor.host_park_ready().unwrap());
+    assert!(
+        !executor
+            .prepare_for_park(Instant::now() + Duration::from_secs(20))
+            .unwrap(),
+        "an already-prepared dormant Grok generation must not restart twice"
+    );
+    let prepared_pid = fs::read_to_string(fixture.0.join("sidecar.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry.get("processStart").cloned())
+        .last()
+        .expect("prepared Grok sidecar processStart");
+    assert_ne!(prepared_pid, first_pid);
     executor.shutdown().unwrap();
 }
 
@@ -700,5 +719,77 @@ fn a_live_request_snapshot_is_read_once_while_the_session_waits_for_the_next_tur
     assert!(settle(&mut executor)
         .iter()
         .any(|event| event["type"] == "turn.completed"));
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_live_request_snapshot_times_out_within_its_deadline_when_sidecar_stalls() {
+    let (fixture, _config, mut executor, _opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    settle(&mut executor);
+    fs::write(fixture.0.join("fault"), "slow-snapshot=1").unwrap();
+    let within_limit = executor
+        .execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap();
+    assert_eq!(within_limit.result["runtimeRequestsLive"], true);
+    fs::write(fixture.0.join("fault"), "slow-snapshot=10").unwrap();
+    let started = Instant::now();
+    let error = executor
+        .execute(&command(
+            5,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "live request snapshot waited past its 5s limit: {elapsed:?}"
+    );
+    assert!(
+        error.to_string().contains("timed out"),
+        "expected timeout error, got: {error}"
+    );
+    executor.shutdown().unwrap();
+}
+
+#[test]
+fn a_live_request_snapshot_bounds_goal_reconciliation_after_a_turn_ends() {
+    let (fixture, _config, mut executor, _opened) = fixture("claude");
+    executor
+        .execute(&command(
+            3,
+            "turn.start",
+            json!({"turnId":"first", "text":"Complete."}),
+        ))
+        .unwrap();
+    fs::write(fixture.0.join("fault"), "slow-goal=10").unwrap();
+    let started = Instant::now();
+    let error = executor
+        .execute(&command(
+            4,
+            "session.snapshot",
+            json!({"includePendingRuntimeRequests":true}),
+        ))
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "live request snapshot goal reconciliation waited past its 5s limit: {elapsed:?}"
+    );
+    assert!(
+        error.to_string().contains("changed session or turn"),
+        "expected bounded turn-change error, got: {error}"
+    );
     executor.shutdown().unwrap();
 }

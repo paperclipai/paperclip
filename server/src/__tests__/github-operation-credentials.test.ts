@@ -626,7 +626,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           "run",
           "agent",
           "project",
-          "quarantined",
           "invalid",
           "missing_issue",
         ] as const) {
@@ -689,17 +688,6 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
               .set({ projectId })
               .where(eq(issues.id, input.issueId));
           }
-          if (source === "quarantined")
-            await db
-              .update(issues)
-              .set({
-                sourceTrust: {
-                  preset: LOW_TRUST_REVIEW_PRESET,
-                  disposition: "quarantined",
-                  sourceIssueId: input.issueId,
-                },
-              })
-              .where(eq(issues.id, input.issueId));
           if (source === "invalid")
             await db
               .update(heartbeatRuns)

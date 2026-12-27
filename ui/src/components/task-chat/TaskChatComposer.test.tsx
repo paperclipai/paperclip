@@ -11,16 +11,19 @@ import {
   instanceExperimentalSettingsSchema,
 } from "@paperclipai/shared";
 import { parsePlanCommand, parseRunnerGoalCommand, TaskChatComposer } from "./TaskChatComposer";
+import { restoreToComposer } from "../../lib/composer-restore";
 import { parseSwarmCommand, planSubmission, swarmRunSettingsRefusal } from "./composer-commands";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { QuestionForm } from "./QuestionForm";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent, HeartbeatRun, IssueAssigneeAdapterOverrides, IssueWorkMode } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { agentsApi } from "@/api/agents";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { DRAFT_DEBOUNCE_MS } from "../../lib/composer-draft";
+import { clearCachedComposerModels } from "../../lib/composer-model-cache";
 import { getRecentAssigneeSelectionIds, trackRecentAssignee, trackRecentAssigneeUser } from "../../lib/recent-assignees";
 import {
   loadDraftAttachments,
@@ -302,7 +305,6 @@ async function placeCaretAtEnd() {
   flushSync(() => {
     document.dispatchEvent(new Event("selectionchange"));
   });
-  // Mention detection defers via requestAnimationFrame after input events.
   await flushAsync();
   await flushAsync();
 }
@@ -369,6 +371,21 @@ beforeEach(() => {
       expect(onAdd).toHaveBeenNthCalledWith(2, "Keep this request", undefined, undefined, undefined, attemptId);
       expect(editable().textContent).toBe("Next draft");
       expect(loadDraftSubmission("http-retry")).toBeNull();
+    });
+
+    it("warns that Cancel only stops retries when an unconfirmed send can be replayed", async () => {
+      const onAdd = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      renderComposer({ onAdd, workMode: "standard", draftKey: "http-retry-warning" });
+      typeText("Ask Grok to review the plan");
+      await act(async () => sendButton().click());
+      await flushAsync();
+
+      const notice = container.querySelector('[data-testid="pending-send-notice"]');
+      expect(notice?.textContent).toContain("may already have received this message");
+      expect(notice?.textContent).toContain("Cancel only stops retries");
+      expect(notice?.textContent).toContain("Check before sending again.");
+      expect(notice?.textContent).toContain("Your message is saved on this device.");
+      expect(notice?.textContent).toContain("Resend now");
     });
 
     it("uploads an image and submits its receipt on plain HTTP", async () => {
@@ -621,6 +638,298 @@ beforeEach(() => {
     expect(localStorage.getItem(key)).toBe("Keep the unsent next request");
   });
 
+  it("sends messages entered while one is saving, separately and in order", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid" />);
+    for (const text of ["First", "Second", "Third"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(editable().textContent).toBe("");
+    }
+    typeText("Still writing");
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toBe("SecondThird");
+    expect(localStorage.getItem("rapid")).toBe("First\n\nSecond\n\nThird\n\nStill writing");
+    for (const count of [2, 3]) {
+      settle[count - 2]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(count);
+    }
+    settle[2]!();
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second", "Third"]);
+    expect(new Set(onAdd.mock.calls.map(call => call[4])).size).toBe(3);
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Still writing");
+    expect(localStorage.getItem("rapid")).toBe("Still writing");
+  });
+
+  it("keeps a waiting message while the task is paused, and sends it once work resumes", async () => {
+    let resolveSend!: () => void;
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { resolveSend = resolve; }));
+    const pause = { label: "Task paused", canResume: true, onResume: vi.fn() } as unknown as ComponentProps<typeof TaskChatComposer>["pause"];
+    const view = (paused: boolean) =>
+      render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-pause" {...(paused ? { pause } : {})} />);
+    view(false);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    typeText("Third");
+    view(true);
+    resolveSend();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, DRAFT_DEBOUNCE_MS + 50)); });
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
+    window.dispatchEvent(new Event("pagehide"));
+    window.dispatchEvent(new Event("beforeunload"));
+    expect(localStorage.getItem("held-pause")).toBe("Second\n\nThird");
+    view(false);
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+  });
+
+  it("keeps a mode chosen after a message started waiting", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onWorkModeChange = vi.fn();
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-mode" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    pressKey("Tab", { shiftKey: true });
+    const selectedMode = () => container.querySelector('[data-testid="task-chat-composer-mode"]')?.getAttribute("data-pending-work-mode");
+    const chosen = selectedMode();
+    expect(chosen).toBeTruthy();
+    expect(chosen).not.toBe("standard");
+    for (const index of [0, 1]) {
+      settle[index]!();
+      await flushAsync();
+      await flushAsync();
+    }
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(onWorkModeChange).not.toHaveBeenCalled();
+    expect(selectedMode()).toBe(chosen);
+  });
+
+  it("keeps a file added to the next draft while an earlier message is sent after waiting", async () => {
+    const settle: Array<() => void> = [];
+    const id = "5e5f9946-c706-4785-8988-d4d6f0f499ab";
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onAttachImage = vi.fn().mockResolvedValue({ id, contentPath: `/api/attachments/${id}/content`, originalFilename: "notes.pdf" });
+    const storedFile = () => localStorage.getItem("held-file:attachments:v1");
+    render(<TaskChatComposer onAdd={onAdd} onAttachImage={onAttachImage} workMode="standard" draftKey="held-file" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    pasteFiles([new File(["pdf"], "notes.pdf", { type: "application/pdf" })]);
+    await flushAsync();
+    expect(storedFile()).toContain(id);
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => [call[0], call[3]])).toEqual([["First", undefined], ["Second", undefined]]);
+    expect(storedFile()).toContain(id);
+    settle[1]!();
+    await flushAsync();
+    expect(storedFile()).toContain(id);
+  });
+
+  it.each(["[/pl](</plan Add a greeting>)", "[/go](/goal%20Ship%20it)", "/plan Add a greeting"])(
+    "keeps the command %s in the editor while another message is saving", async (command) => {
+      const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(() => undefined));
+      render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={vi.fn()} workMode="standard" draftKey="held-command" />);
+      typeText("First");
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      typeText(command);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+      expect(editable().textContent).toBe(command);
+      expect(onAdd).toHaveBeenCalledTimes(1);
+    });
+
+  it("does not hold a message for another mode when send is pressed twice while one is saving", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    const onWorkModeChange = vi.fn();
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-twice" />);
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    pressKey("Tab", { shiftKey: true });
+    const chosen = container.querySelector('[data-testid="task-chat-composer-mode"]')!.getAttribute("data-pending-work-mode");
+    expect(chosen).not.toBe("standard");
+    typeText("Second");
+    for (let press = 0; press < 2; press += 1) {
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Second");
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onWorkModeChange.mock.calls).toEqual([[chosen]]);
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    settle[1]!();
+    await flushAsync();
+  });
+
+  it.each(["saved", "refused"])("keeps waiting messages apart from a queued message being edited while the first one is %s", async (outcome) => {
+    const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>((resolve, reject) => { settle.push({ resolve, reject }); }));
+    const composer = (editing: boolean) => (
+      <TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-edit"
+        queuedEdit={editing ? { commentId: "queued-1", body: "Queued text" } : null}
+        onSaveQueuedEdit={vi.fn()} onCancelQueuedEdit={vi.fn()} />
+    );
+    render(composer(false));
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    typeText("Next");
+    render(composer(true));
+    await flushAsync();
+    expect(editable().textContent).toBe("Queued text");
+    if (outcome === "saved") settle[0]!.resolve();
+    else settle[0]!.reject(new ApiError("Refused", 422, { error: "Refused" }));
+    await flushAsync();
+    await flushAsync();
+    expect(editable().textContent).toBe("Queued text");
+    expect(localStorage.getItem("held-edit")).toBe(outcome === "saved" ? "Second\n\nNext" : "First\n\nSecond\n\nNext");
+    render(composer(false));
+    await flushAsync();
+    await flushAsync();
+    if (outcome === "saved") {
+      expect(editable().textContent).toBe("Next");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+      expect(editable().textContent).toBe("Next");
+      expect(localStorage.getItem("held-edit")).toBe("Next");
+    } else {
+      expect(onAdd).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem("held-edit")).toBe("First\n\nSecond\n\nNext");
+      for (const text of ["First", "Second", "Next"]) expect(editable().textContent).toContain(text);
+    }
+  });
+
+  it("keeps waiting messages apart from a draft restored by undo", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-restore" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    typeText("Next");
+    await act(async () => restoreToComposer("held-restore", { text: "Restored", attachments: [] }));
+    expect(localStorage.getItem("held-restore")).toBe("First\n\nSecond\n\nRestored\n\nNext");
+    for (const index of [0, 1]) {
+      settle[index]!();
+      await flushAsync();
+      await flushAsync();
+    }
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    expect(localStorage.getItem("held-restore")).toBe("Restored\n\nNext");
+  });
+
+  it("leaves the next message in the editor until the one before it is stored", async () => {
+    let saveMode!: () => void;
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(() => {}));
+    const onWorkModeChange = vi.fn(() => new Promise<void>(resolve => { saveMode = resolve; }));
+    render(<TaskChatComposer onAdd={onAdd} onWorkModeChange={onWorkModeChange} workMode="standard" draftKey="held-early" />);
+    pressKey("Tab", { shiftKey: true });
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    typeText("Second");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onWorkModeChange).toHaveBeenCalledTimes(1);
+    expect(editable().textContent).toBe("Second");
+    saveMode();
+    await flushAsync();
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(editable().textContent).toBe("");
+    expect(localStorage.getItem("held-early")).toBe("First\n\nSecond");
+  });
+
+  it("returns waiting messages to the draft when the one before them is refused", async () => {
+    let reject!: (error: Error) => void;
+    const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-refused" />);
+    for (const text of ["First", "Second"]) {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    }
+    reject(new ApiError("Refused", 422, {}));
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem("rapid-refused")).toBe("First\n\nSecond");
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+  });
+
+  it("does not send to the previous agent when another agent is selected while messages are waiting", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-reassign" enableReassign
+      currentAssigneeValue="agent:a1" reassignOptions={[{ id: "agent:a1", label: "Alpha" }, { id: "agent:a2", label: "Beta" }]}
+      agentMap={new Map([["a1", { icon: "bot" }], ["a2", { icon: "bot" }]])} />);
+    const send = async (text: string) => {
+      typeText(text);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+    };
+    await send("First");
+    await send("Second");
+    flushSync(() => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!.click());
+    await flushAsync();
+    flushSync(() => document.querySelector('[data-assignee-identity="agent:a2"]')!.closest("button")!.click());
+    await flushAsync();
+    settle[0]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    await send("Third");
+    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+    expect(editable().textContent).toBe("Third");
+    settle[1]!();
+    await flushAsync();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => [call[0], call[2]])).toEqual([
+      ["First", undefined], ["Second", undefined], ["Third", { assigneeAgentId: "a2", assigneeUserId: null }],
+    ]);
+    settle[2]!();
+    await flushAsync();
+  });
+
   it("does not copy another task's draft into a late acknowledged submission", async () => {
     let resolveSend!: () => void;
     const onAdd = vi.fn().mockReturnValue(new Promise<void>(resolve => { resolveSend = resolve; }));
@@ -701,6 +1010,7 @@ beforeEach(() => {
       await flushAsync();
       expect(sendButton().disabled).toBe(true);
       expect(container.textContent).toContain("Sending when reconnected…");
+      expect(container.textContent).toContain("Browser storage is unavailable. Keep this tab open or copy your text before leaving.");
       expect(container.textContent).not.toContain("Discard draft");
       pressKey("Enter", { metaKey: true });
       await flushAsync();
@@ -1079,7 +1389,7 @@ beforeEach(() => {
 
     const composer = container.querySelector(
       '[data-testid="task-chat-composer-input"]',
-    )?.parentElement;
+    )?.closest(".paperclip-task-chat-composer");
 
     expect(composer?.className).toContain("p-(--sz-18px)");
     expect(composer?.className).not.toContain("p-2");
@@ -1136,9 +1446,7 @@ beforeEach(() => {
   it("scopes the wrapping placeholder override to the task-chat composer", () => {
     render(<TaskChatComposer onAdd={vi.fn()} workMode="standard" />);
 
-    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.parentElement?.classList).toContain(
-      "paperclip-task-chat-composer",
-    );
+    expect(container.querySelector("[data-testid='task-chat-composer-input']")?.closest(".paperclip-task-chat-composer")).not.toBeNull();
   });
 
   it("uses a compact mobile editor that can grow with the message", () => {
@@ -1276,6 +1584,68 @@ beforeEach(() => {
     pressKey("Enter");
     await flushAsync();
     expect(onAdd).toHaveBeenCalledTimes(2);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile onAdd={onAdd} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    typeText("line one");
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(onAdd).not.toHaveBeenCalled();
+    expect(editable().textContent).toBe("line one");
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets Return insert a newline instead of submitting in the mobile new-task composer", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+    client.setQueryData(queryKeys.instance.experimentalSettings, { enableLegacyComposerSubmit: false });
+    const creation = {
+      value: "Create this task",
+      onChange: vi.fn(),
+      onSubmit: vi.fn().mockResolvedValue(undefined),
+      submitLabel: "Create task",
+      onSelectFiles: vi.fn(),
+      runSettings: null,
+      onRunSettingsChange: vi.fn(),
+    };
+    render(
+      <QueryClientProvider client={client}>
+        <TaskChatComposer mobile creation={creation} workMode="standard" />
+      </QueryClientProvider>,
+    );
+
+    const enterEvent = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => {
+      editable().dispatchEvent(enterEvent);
+    });
+    await flushAsync();
+
+    expect(enterEvent.defaultPrevented).toBe(false);
+    expect(creation.onSubmit).not.toHaveBeenCalled();
+
+    act(() => {
+      sendButton().click();
+    });
+    await flushAsync();
+    expect(creation.onSubmit).toHaveBeenCalledExactlyOnceWith(creation.value, "standard", null);
   });
 
   it("reflects an externally updated task mode after mounting", async () => {
@@ -1995,6 +2365,66 @@ beforeEach(() => {
     expect(onAttachImage).toHaveBeenCalledTimes(2);
     expect(onAttachImage).toHaveBeenCalledWith(text);
     expect(onAttachImage).toHaveBeenCalledWith(image);
+  });
+
+  it.each([
+    { text: "@pap-42", conversationMode: false },
+    { text: "@older task", conversationMode: true },
+  ])("finds $text outside the recent tasks and inserts it before sending", async ({ text, conversationMode }) => {
+    const search = vi.spyOn(issuesApi, "listCompact").mockResolvedValue([
+      { id: "old", identifier: "PAP-42", title: "Older task" },
+      { id: "current", identifier: "PAP-420", title: "Older task discussion" },
+      { id: "other", identifier: "PAP-421", title: "Older task followup" },
+      { id: "unrelated", identifier: "PAP-3", title: "Only matches a comment" },
+    ] as Awaited<ReturnType<typeof issuesApi.listCompact>>);
+    try {
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      renderComposer({
+        onAdd,
+        companyId: "company-1",
+        currentIssueId: "current",
+        conversationMode,
+        workMode: "standard",
+        mentions: [
+          { id: "issue:other", name: "PAP-421 Older task followup", kind: "issue", issueId: "other", issueIdentifier: "PAP-421" },
+        ],
+      });
+      typeText(text);
+      await placeCaretAtEnd();
+      if (text === "@pap-42") {
+        // Neither shortcut should accept a prefix, indent, or send while loading.
+        for (const key of ["Tab", "Enter"]) {
+          const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+          flushSync(() => editable().dispatchEvent(event));
+          expect(event.defaultPrevented).toBe(true);
+        }
+        expect(editable().textContent).toBe(text);
+        expect(onAdd).not.toHaveBeenCalled();
+      }
+      await vi.waitFor(() => expect(document.querySelector('[data-testid="mention-autocomplete-menu"]')
+        ?.querySelectorAll("button")).toHaveLength(2));
+      expect(search).toHaveBeenCalledWith(
+        "company-1",
+        expect.objectContaining({ q: text.slice(1), projection: "index" }),
+        { signal: expect.any(AbortSignal) },
+      );
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]')!;
+      // A menu opening under a stationary pointer must not change Enter's target.
+      await act(() => {
+        autocompleteOption("PAP-421").dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      });
+      expect(menu.textContent).not.toContain("PAP-420");
+      expect(menu.textContent).not.toContain("PAP-3");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).not.toHaveBeenCalled();
+      expect(editable().textContent).toBe("[PAP-42](/issues/PAP-42) ");
+      pressKey("Enter");
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledWith("[PAP-42](/issues/PAP-42)", undefined, undefined, undefined, expect.any(String));
+    } finally {
+      search.mockRestore();
+    }
   });
 
   it("inserts an @-mention from the autocomplete menu and posts it", async () => {
@@ -2986,6 +3416,7 @@ beforeEach(() => {
     const resetCatalog = () => {
       render(<></>);
       client.clear();
+      clearCachedComposerModels("task-company");
       client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     };
     const waitForEffort = () => vi.waitFor(async () => {

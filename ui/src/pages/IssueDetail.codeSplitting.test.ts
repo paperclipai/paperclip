@@ -57,6 +57,7 @@ describe("IssueDetail bundle code-splitting boundaries", () => {
 
     const viewSource = readSource("components/task-chat/TaskChatThreadView.tsx");
     expect(hasStaticValueImport(viewSource, "TaskChatRecordActivityCard")).toBe(false);
+    expect(hasStaticValueImport(viewSource, "TaskChatRoutineEditCard")).toBe(false);
     expect(hasStaticValueImport(viewSource, "TaskChatProtocolCard")).toBe(false);
     expect(hasStaticValueImport(viewSource, "PluginChatTurnEmbeds")).toBe(false);
 
@@ -74,5 +75,8 @@ describe("IssueDetail bundle code-splitting boundaries", () => {
 
     const privacyActionsSource = readSource("components/IssuePrivacyActions.tsx");
     expect(hasStaticValueImport(privacyActionsSource, "IssueShareSheet")).toBe(false);
+
+    const privacySectionSource = readSource("components/issue-properties/IssuePrivacySection.tsx");
+    expect(hasStaticValueImport(privacySectionSource, "IssueShareSheet")).toBe(false);
   });
 });

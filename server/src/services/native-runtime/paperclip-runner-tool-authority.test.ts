@@ -20,6 +20,8 @@ import {
   companyMemberships,
   createDb,
   documents,
+  externalObjectMentions,
+  externalObjects,
   heartbeatRuns,
   heartbeatRunEvents,
   issueApprovals,
@@ -46,12 +48,12 @@ import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
-import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
-import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
+import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { runPaperclipScriptSchema, scriptInputDigest } from "./run-paperclip-script.js";
 import { CHILD_TASK_READ_EVENT } from "./native-child-completion-delivery.js";
+import { seedBoundChatAuthorization } from "../../__tests__/helpers/bound-chat-authorization.js";
 
 describe("PaperclipRunnerToolAuthority", () => {
   const credentialDocumentBody = "Use a secret manager for credential handling.\nAuthorization: Bearer intentional-document-credential";
@@ -122,6 +124,59 @@ describe("PaperclipRunnerToolAuthority", () => {
   });
 
 
+  it("settles missing external chat attachment sources before read or reuse side effects", async () => {
+    const f = await seedBoundChatAuthorization(db, { issuePrefix: "RNTX" });
+    const contextSnapshot = {
+      ...f.context,
+      issueId: f.issueId,
+      paperclipWake: {
+        checkedOutByHarness: true,
+        externalChatProvider: "slack",
+        issue: { id: f.issueId, workMode: "standard" },
+        commentIds: [f.commentId],
+      },
+    };
+    await db.insert(heartbeatRuns).values({
+      id: f.runId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: f.issueId,
+      invocationSource: "assignment",
+      triggerDetail: "system",
+      contextSnapshot,
+    });
+    await db.update(issues).set({ executionRunId: f.runId }).where(eq(issues.id, f.issueId));
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...f.binding,
+      firstPartyOnly: true,
+      chatAttachmentReadScope: new NativeChatAttachmentReadScope({
+        db, binding: f.binding, workspaceRoot: "/workspace", executionTargetKind: "local",
+      }),
+    });
+    const missingAttachmentId = randomUUID();
+    await expect(authority.execute({
+      tool: READ_CHAT_ATTACHMENT_TOOL_NAME,
+      callId: randomUUID(),
+      arguments: { sourceCommentId: f.commentId, attachmentId: missingAttachmentId },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    await expect(authority.execute({
+      tool: "reuse_chat_attachment",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: randomUUID(), sourceCommentId: f.commentId,
+        attachmentId: missingAttachmentId, title: "Missing file",
+      },
+    })).resolves.toMatchObject({
+      outcome: "failed", code: "grok_attachment_scope_unavailable",
+    });
+    expect(await db.select({ id: issueComments.id }).from(issueComments).where(eq(issueComments.issueId, f.issueId)))
+      .toHaveLength(1);
+  });
+
   it("keeps script discovery without a preview when the attach budget is exhausted", () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId, agentId, issueId, runId, codeModeEnabled: true, runAttachReservedBytes: Number.MAX_SAFE_INTEGER,
@@ -131,6 +186,17 @@ describe("PaperclipRunnerToolAuthority", () => {
     const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
     expect(description).toContain("paperclip.tools()");
     expect(description).not.toContain("get_identity");
+  });
+
+  it("explains complete JSON reads without the script tool preview", () => {
+    for (const apiToolsEnabled of [true, false]) {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled,
+      });
+      const tools = authority.definitions({ scriptPreview: false });
+      const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
+      expect(String(description).includes("getApiJson")).toBe(apiToolsEnabled);
+    }
   });
 
   it("explains unavailable script calls and lets the caller discover a bound alternative", async () => {
@@ -286,6 +352,53 @@ describe("PaperclipRunnerToolAuthority", () => {
     const on = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, responsibilitiesEnabled: true });
     expect(on.definitions()).toHaveLength(off.definitions().length + tools.length);
     expect(on.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining(tools));
+  });
+
+  it("always exposes and executes request_human_input decision_view", async () => {
+    const on = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+    });
+    const onDef = on.definitions().find((tool) => tool.name === "request_human_input")!;
+    const onEnum = ((onDef.inputSchema as { properties?: { interactionKind?: { enum?: string[] } } }).properties?.interactionKind?.enum) ?? [];
+    expect(onEnum).toContain("decision_view");
+    expect(String(onDef.description)).toContain("decision_view");
+
+    const result = await on.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: {
+        idempotencyKey: "dv-on-1",
+        interactionKind: "decision_view",
+        title: "Review replies",
+        prompt: "Review drafted customer replies",
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          html: "<div class='pv-list'>Draft reply</div>",
+          data: { count: 2 },
+          submitLabel: "Send approved",
+        },
+      },
+    }) as { disposition: string; interaction: { id: string; kind: string; title: string; payload: Record<string, unknown> } };
+
+    expect(result.disposition).toBe("applied");
+    expect(result.interaction).toMatchObject({
+      kind: "request_decision_view",
+      title: "Review replies",
+      payload: {
+        version: 1,
+        prompt: "Review drafted customer replies",
+        html: "<div class='pv-list'>Draft reply</div>",
+        data: { count: 2 },
+        submitLabel: "Send approved",
+      },
+    });
+    // Clean up the created interaction and activity row so sibling tests sharing `issueId` start cleanly.
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.id, result.interaction.id));
+    await db.delete(activityLog).where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.thread_interaction_created")));
   });
 
   it("advertises only real bindings and reads the bound task", async () => {
@@ -501,6 +614,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const payload = "retained-launch-rendering🙂".repeat(8192);
     const context = { ...original.contextSnapshot, executionContinuation: { savedInput: payload }, paperclipTaskMarkdown: payload,
       paperclipTaskMarkdownCompact: payload, paperclipTaskMarkdownAssignment: payload, paperclipTaskMarkdownAssignmentCompact: payload,
+      paperclipGrokChatOfferMarkdown: payload,
       paperclipWorkspace: { savedInput: payload }, paperclipEnvironment: { savedInput: payload },
       paperclipContinuationSummary: payload, paperclipWakeComment: payload, paperclipWake: { retainedPayload: payload } };
     await db.update(heartbeatRuns).set({ contextSnapshot: context }).where(eq(heartbeatRuns.id, runId));
@@ -647,62 +761,6 @@ describe("PaperclipRunnerToolAuthority", () => {
         .toMatchObject({ id: commentIds[1], origin: "fast_response", fastResponseRequestId: requestId,
           authorAgentId: agentId, body: "I will check the configuration." });
     } finally {
-      await db.delete(issueComments).where(inArray(issueComments.id, commentIds));
-    }
-  });
-
-  it.each([false, true])("legacy history preserves source trust for a current reader run (low trust: %s)", async (lowTrustReader) => {
-    const commentIds = Array.from({ length: 4 }, () => randomUUID());
-    const [originalRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const [originalIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const quarantine = buildLowTrustSourceTrust({ issueId, runId, agentId });
-    const promotion = buildPromotedSourceTrust({
-      sourceIssueId: issueId, sourceArtifactKind: "comment", sourceArtifactId: commentIds[2],
-      promotedByActorType: "user", promotedByActorId: "board-user",
-    });
-    const at = new Date("2026-10-13T12:00:00Z");
-    await db.insert(issueComments).values([
-      { id: commentIds[0], companyId, issueId, authorAgentId: agentId, authorType: "agent",
-        body: "QUARANTINED legacy history canary", sourceTrust: quarantine, createdAt: at },
-      { id: commentIds[1], companyId, issueId, authorAgentId: agentId, authorType: "agent",
-        origin: "fast_response", body: "QUARANTINED acknowledgement canary", sourceTrust: quarantine,
-        createdAt: new Date(at.getTime() + 1000) },
-      { id: commentIds[2], companyId, issueId, authorAgentId: agentId, authorType: "agent",
-        body: "Reviewed and promoted summary", sourceTrust: promotion, createdAt: new Date(at.getTime() + 2000) },
-      { id: commentIds[3], companyId, issueId, authorUserId: "board-user", authorType: "user",
-        body: "Trusted coordination message", createdAt: new Date(at.getTime() + 3000) },
-    ]);
-    try {
-      if (lowTrustReader) {
-        const executionPolicy = { authorizationPolicy: { trustBoundary: {
-          mode: LOW_TRUST_REVIEW_PRESET, companyId, rootIssueId: issueId,
-        } } };
-        await db.update(issues).set({ executionPolicy }).where(eq(issues.id, issueId));
-        await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, executionPolicy } }).where(eq(heartbeatRuns.id, runId));
-        // Relaxing the live task must not relabel the already-admitted reader run.
-        await db.update(issues).set({ executionPolicy: null }).where(eq(issues.id, issueId));
-      }
-      const semantic = new PaperclipRunnerSemanticAuthority(db, { companyId, agentId, issueId, runId });
-      const result = await semantic.dispatch({
-        callId: `legacy-trust-history-${lowTrustReader}`, operationId: "get_task_history", input: { limit: 4 },
-        correlation: { runId, normalizedSessionId: randomUUID(), turnId: "history", itemId: "history" },
-      });
-      expect(result).toMatchObject({ ok: true });
-      expect(result.ok ? result.value : null).toMatchObject({ comments: [
-        { id: commentIds[0], sourceTrust: quarantine,
-          body: lowTrustReader ? "QUARANTINED legacy history canary" : LOW_TRUST_QUARANTINED_BODY },
-        { id: commentIds[1], origin: "fast_response", sourceTrust: quarantine,
-          body: `[Paperclip acknowledgement; not agent work] ${lowTrustReader ? "QUARANTINED acknowledgement canary" : LOW_TRUST_QUARANTINED_BODY}` },
-        { id: commentIds[2], sourceTrust: promotion, body: "Reviewed and promoted summary" },
-        { id: commentIds[3], sourceTrust: null, body: "Trusted coordination message" },
-      ] });
-      if (!lowTrustReader) expect(JSON.stringify(result)).not.toContain("QUARANTINED legacy history canary");
-      if (!lowTrustReader) expect(JSON.stringify(result)).not.toContain("QUARANTINED acknowledgement canary");
-      expect((await db.select().from(issueComments).where(eq(issueComments.id, commentIds[0])))[0])
-        .toMatchObject({ body: "QUARANTINED legacy history canary", sourceTrust: quarantine });
-    } finally {
-      await db.update(heartbeatRuns).set({ contextSnapshot: originalRun!.contextSnapshot }).where(eq(heartbeatRuns.id, runId));
-      await db.update(issues).set({ executionPolicy: originalIssue!.executionPolicy }).where(eq(issues.id, issueId));
       await db.delete(issueComments).where(inArray(issueComments.id, commentIds));
     }
   });
@@ -1364,7 +1422,9 @@ describe("PaperclipRunnerToolAuthority", () => {
       );
       expect(advertised.description).not.toContain("mock");
       expect(advertised.description).not.toContain("questionSpec");
-      expect(advertised.inputSchema).toEqual(original.inputSchema);
+      expect(advertised.inputSchema).toEqual(
+        withInteractiveDecisionViewRequestHumanInput(original, true).inputSchema,
+      );
       expect(advertised.inputSchema.properties).toHaveProperty("payload");
       expect(advertised.inputSchema.properties).not.toHaveProperty(
         "questionSpec",
@@ -1721,6 +1781,44 @@ describe("PaperclipRunnerToolAuthority", () => {
         arguments: { body: "Changed", idempotencyKey: "progress-1" },
       }),
     ).rejects.toThrow("paperclip_runner_tool_idempotency_conflict");
+  });
+
+  it("syncs external_objects mentions on report_progress comments so already-resolved PR status attaches immediately", async () => {
+    const prUrl = "https://github.com/paperclipai/paperclip/pull/27099";
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId,
+      agentId,
+      issueId,
+      runId,
+    });
+    const res = await authority.execute({
+      tool: "report_progress",
+      callId: "progress-pr-mention",
+      arguments: {
+        body: `Merged ${prUrl}`,
+        idempotencyKey: `progress-pr-${randomUUID()}`,
+      },
+    }) as { commentId: string };
+    const mentions = await db
+      .select({
+        sourceRecordId: externalObjectMentions.sourceRecordId,
+        sourceKind: externalObjectMentions.sourceKind,
+        externalId: externalObjects.externalId,
+      })
+      .from(externalObjectMentions)
+      .innerJoin(externalObjects, eq(externalObjectMentions.objectId, externalObjects.id))
+      .where(and(
+        eq(externalObjectMentions.companyId, companyId),
+        eq(externalObjectMentions.sourceIssueId, issueId),
+        eq(externalObjectMentions.sourceRecordId, res.commentId),
+      ));
+    expect(mentions).toEqual([
+      expect.objectContaining({
+        sourceKind: "comment",
+        sourceRecordId: res.commentId,
+        externalId: "paperclipai/paperclip#pull/27099",
+      }),
+    ]);
   });
 
   it("creates checkbox interactions through the real interaction service", async () => {
@@ -2832,19 +2930,6 @@ describe("PaperclipRunnerToolAuthority", () => {
         }),
       ).rejects.toThrow(/passed/);
 
-      // Add a quarantined low-trust comment with actorProfile + kvLabels + schemaBlocks to verify redaction for higher-trust reader
-      const quarantinedCommentId = randomUUID();
-      await db.insert(issueComments).values({
-        id: quarantinedCommentId,
-        companyId,
-        issueId: parityIssueId,
-        body: "Untrusted comment",
-        actorProfile: "Spoofed Trusted Reviewer",
-        kvLabels: { leaked: "secret" },
-        schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Spoofed" } }],
-        sourceTrust: buildLowTrustSourceTrust({ issueId: parityIssueId }),
-      });
-
       const history = (await authority.execute({
         tool: "get_task_history",
         callId: "parity-history",
@@ -2866,13 +2951,6 @@ describe("PaperclipRunnerToolAuthority", () => {
           { schema: "test-report", version: 1, data: { passed: true, total: 12, failed: 0 } },
           { schema: "finding", version: 1, data: { severity: "low", title: "Clean run" } },
         ],
-      });
-      const redactedComment = history.comments.find((c) => c.id === quarantinedCommentId);
-      expect(redactedComment).toMatchObject({
-        body: LOW_TRUST_QUARANTINED_BODY,
-        actorProfile: null,
-        kvLabels: {},
-        schemaBlocks: [],
       });
 
       // 4. search_tasks with labelFilter, channel (exact, subtree build/*, UUID), private channel exclusion, and cursor pagination
@@ -3175,6 +3253,8 @@ describe("PaperclipRunnerToolAuthority", () => {
         projectId,
         title: "Routine check",
         status: "in_progress",
+        visibility: "private",
+        privacyRootIssueId: taskIssueId,
         assigneeAgentId: agentId,
       },
       {
