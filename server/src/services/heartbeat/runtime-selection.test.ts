@@ -10,6 +10,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+import { captureClientQueries, explainGenericPlan } from "../../__tests__/helpers/query-plan.js";
 import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-stop.js";
 import { buildNativeRuntimeContext, materializeSelectedSkills, rehydratePinnedSkillAssets } from "../native-runtime/runtime-context.js";
 import { applyConnectorSkills } from "../connector-runtime.js";
@@ -706,7 +707,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
   });
 
-  it("binds a revised board brief instead of replaying a historical comment on a status wake", async () => {
+  it.each(["issue_status_changed", "issue_tree_resumed"])("binds a revised board brief on %s", async (wakeReason) => {
     const { input, issue, agent } = await fixture();
     const scope = { companyId: issue.companyId, issueId: issue.id };
     const body = "List the candidate suppliers.";
@@ -720,10 +721,16 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       companyId: issue.companyId, actorType: "user", actorId: "board", entityType: "issue", entityId: issue.id,
       action: "issue.updated", details: { description, _previous: { description: issue.description } }, createdAt: new Date(2000),
     });
-    const context = { issueId: issue.id, wakeReason: "issue_status_changed" };
+    const resumed = wakeReason === "issue_tree_resumed";
+    const [source] = resumed ? await db.insert(heartbeatRuns).values({
+      ...scope, agentId: agent.id, scopeKind: "issue", status: "cancelled",
+      contextSnapshot: { issueId: issue.id, commentId: comment!.id },
+    }).returning() : [];
+    const context = { issueId: issue.id, wakeReason, ...(source ? { interruptedRunId: source.id } : {}) };
     input.task.issueRef = updated!;
     const continuation = { db, ...scope, agentId: agent.id, summary: null, exposeLowTrustRaw: false };
     input.task.executionContinuation = await buildExecutionContinuation({ ...continuation, context });
+    if (resumed) expect(input.task.executionContinuation.originCommentIds).toContain(comment!.id);
     const selected = await selectHeartbeatRuntime(db, input);
     if (!selected.selected || !selected.nativeExecution) throw new Error("Expected native selection");
     const binding = selected.nativeExecution.completionContract;
@@ -738,7 +745,33 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(revised.objective).toBe("Check the return terms too.");
   });
 
-  it.each(["status only", "unchanged", "agent edit", "old text", "newer comment", "with comment", "explicit wake", "conversation"] as const)(
+  it("uses the brief index even with unrelated status changes after the edit", async () => {
+    const { issue, agent } = await fixture();
+    const scope = { companyId: issue.companyId, issueId: issue.id };
+    await db.insert(issueComments).values({
+      ...scope, authorUserId: "board", body: "Original request", createdAt: new Date(1000), updatedAt: new Date(1000),
+    });
+    await db.insert(activityLog).values({
+      companyId: issue.companyId, actorType: "user", actorId: "board", entityType: "issue", entityId: issue.id,
+      action: "issue.updated", details: { description: issue.description, _previous: { description: "Old" } }, createdAt: new Date(2000),
+    });
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, entity_type, entity_id, action, details)
+      select ${issue.companyId}, 'user', 'board', 'issue', ${issue.id}, 'issue.updated',
+             '{"status":"todo","_previous":{"status":"done"}}'::jsonb from generate_series(1, 512)
+    `);
+    await db.execute(sql`analyze activity_log`);
+    const { result, queries } = await captureClientQueries(db, () => buildExecutionContinuation({
+      db, ...scope, agentId: agent.id, summary: null, exposeLowTrustRaw: false, context: { wakeReason: "issue_monitor_due" },
+    }));
+    expect(result.objective).toBe(issue.description);
+    const reads = queries.filter(({ query }) => query.includes('from "activity_log"'));
+    expect(reads).toHaveLength(1);
+    const plan = await explainGenericPlan(db, reads[0]!);
+    expect(plan).toContainEqual(expect.objectContaining({ index: "activity_log_company_issue_brief_idx" }));
+  });
+
+  it.each(["status only", "unchanged", "agent edit", "old text", "newer comment", "with comment", "explicit wake", "batched wake", "conversation"] as const)(
     "keeps the user comment as the objective for %s", async (scenario) => {
       const { issue, agent } = await fixture();
       const scope = { companyId: issue.companyId, issueId: issue.id };
@@ -761,7 +794,8 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       });
       const continuation = await buildExecutionContinuation({
         db, ...scope, agentId: agent.id, summary: null, exposeLowTrustRaw: false,
-        context: scenario === "explicit wake" ? { commentId: comment!.id } : { wakeReason: "issue_monitor_due" },
+        context: scenario === "explicit wake" ? { commentId: comment!.id }
+          : scenario === "batched wake" ? { wakeCommentIds: [comment!.id] } : { wakeReason: "issue_monitor_due" },
       });
       expect(continuation.objective).toBe(comment!.body);
       expect(continuation.objectiveSource).toMatchObject({ kind: "comment", id: comment!.id });

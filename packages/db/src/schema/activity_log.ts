@@ -48,6 +48,10 @@ export const activityLog = pgTable(
     companyHandledForCreatedIdx: index("activity_log_company_handled_for_created_idx")
       .on(table.companyId, sql`(${table.details} ->> 'handledForUserId')`, table.createdAt)
       .where(sql`(${table.details} ->> 'handledForUserId') IS NOT NULL`),
+    companyIssueBriefIdx: index("activity_log_company_issue_brief_idx")
+      .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
+      .where(sql`${table.entityType} = 'issue' AND ${table.action} = 'issue.updated' AND (${table.details}->'_previous') ? 'description'`)
+      .concurrently(),
     companyIssueHandoffIdx: index("activity_log_company_issue_handoff_idx")
       .on(table.companyId, table.entityId, table.createdAt.desc().nullsFirst(), table.id.desc().nullsFirst())
       .where(sql`${table.entityType} = 'issue' AND ${table.action} IN ('issue.successful_run_handoff_required', 'issue.successful_run_handoff_resolved', 'issue.successful_run_handoff_escalated')`)

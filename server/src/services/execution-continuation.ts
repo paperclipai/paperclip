@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isConversation } from "../lib/conversation-wake-policy.js";
+import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -320,11 +321,11 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
       and ${activityLog.details}->>'description' = ${issue.description}`,
   }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId),
-    eq(activityLog.entityType, "issue"),
+    // Keep the partial index predicate literal for prepared statements.
+    sql`${activityLog.entityType} = 'issue' AND ${activityLog.action} = 'issue.updated'
+        AND (${activityLog.details}->'_previous') ? 'description'`,
     eq(activityLog.entityId, issue.id),
-    eq(activityLog.action, "issue.updated"),
     gt(activityLog.createdAt, new Date(after)),
-    sql`${activityLog.details}->'_previous' ? 'description'`,
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   return edit?.matches === true;
 }
@@ -544,11 +545,13 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
-  // Only arbitrate between the task brief and history. Leave delivered
-  // requests, explicit interactions and conversation turns alone.
+  // A paused run's origins stay in history. Only deliveries on this wake
+  // take precedence over a newer task brief.
+  const hasWakeComment = deriveCommentId(input.context) || string(input.context.latestCommentId) ||
+    (Array.isArray(input.context.commentIds) && input.context.commentIds.some((id) => string(id)));
   const [priorRuns, revisedBrief] = await Promise.all([
     priorRunsQuery,
-    latestComment && issue.description?.trim() && !isConversation(issue) && !triggerInteraction && originCommentIds.length === 0
+    latestComment && issue.description?.trim() && !isConversation(issue) && !triggerInteraction && !hasWakeComment
       ? boardRevisedBrief(db, issue, latestComment.updatedAt)
       : false,
   ]);
