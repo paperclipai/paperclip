@@ -540,6 +540,31 @@ beforeEach(() => {
       expect(dictateButton()!.getAttribute("aria-pressed")).toBe("false");
     });
 
+    it("keeps listening while a held message is sent automatically", async () => {
+      const settle: Array<() => void> = [];
+      const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+      renderComposer({ onAdd, workMode: "standard", draftKey: "dictation-held" });
+      for (const text of ["First", "Second"]) {
+        typeText(text);
+        pressKey("Enter", { metaKey: true });
+        await flushAsync();
+      }
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toBe("Second");
+      flushSync(() => dictateButton()!.click());
+      const recognition = FakeRecognition.instances[0]!;
+      settle[0]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(2);
+      expect(recognition.abort).not.toHaveBeenCalled();
+      expect(dictateButton()!.getAttribute("aria-pressed")).toBe("true");
+      recognition.say("Third", true);
+      await flushAsync();
+      expect(editable().textContent).toBe("Third");
+      settle[1]!();
+      await flushAsync();
+    });
+
     it("appends dictated text to a new task description", () => {
       const creation = {
         value: "Add dark mode",
