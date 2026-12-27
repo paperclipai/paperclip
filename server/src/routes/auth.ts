@@ -12,14 +12,14 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
-import { resolveSentryDsns } from "../sentry-dsn.js";
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
 import {
   setResolvedCloudTrialInferenceEnabled,
   setResolvedOnboardingVariant,
-} from "../services/cloud-posthog-cohort.js";
+} from "../services/cloud-onboarding-state.js";
 import { getDefaultCloudTrialInferenceController } from "../services/cloud-trial-inference.js";
+import { publishCacheInvalidation } from "../services/cache-invalidation-bus.js";
 
 async function loadCurrentUserProfile(db: Db, userId: string) {
   // A read-only lookup, so a dropped pooled connection can safely replay it.
@@ -56,7 +56,11 @@ export function authRoutes(db: Db) {
 
     const bootstrap = (req.actor.source === "session" || req.actor.source === "cloud_tenant")
       && Array.isArray(req.actor.companyIds)
-      ? loadBoardBootstrap(db, { userId: req.actor.userId, companyIds: req.actor.companyIds }).catch((err) => {
+      ? loadBoardBootstrap(db, {
+          userId: req.actor.userId,
+          companyIds: req.actor.companyIds,
+          isInstanceAdmin: req.actor.isInstanceAdmin,
+        }).catch((err) => {
         logger.warn({ err }, "failed to load optional board bootstrap");
         return undefined;
       })
@@ -65,7 +69,9 @@ export function authRoutes(db: Db) {
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
       getDefaultCloudTrialInferenceController()
-        .resolveOnboardingConfig(db)
+        .resolveOnboardingConfig(db, {
+          ...(req.actor.companyIds?.[0] ? { companyId: req.actor.companyIds[0] } : {}),
+        })
         .catch(() => null),
     ]);
     const cloudTrialInferenceEnabled =
@@ -84,15 +90,6 @@ export function authRoutes(db: Db) {
         userId: req.actor.userId,
       },
       user,
-      // The browser reads this value to open its own Sentry gate — see
-      // `ui/src/lib/sentry.ts`. `req.actor.type` already gates this whole
-      // handler, so no second authorization check runs here. This field
-      // carries the front-end DSN only; it never carries the backend DSN.
-      sentryDsn: resolveSentryDsns().frontend,
-      // Match the server SDK's runtime environment, including in reused images.
-      sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
-      browserTracing: null,
-      browserAnalytics: null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });
@@ -133,6 +130,8 @@ export function authRoutes(db: Db) {
     if (!updated) {
       throw unauthorized("Signed-in user not found");
     }
+
+    publishCacheInvalidation({ scope: "auth_users", userId: req.actor.userId });
 
     res.json(currentUserProfileSchema.parse({
       id: updated.id,

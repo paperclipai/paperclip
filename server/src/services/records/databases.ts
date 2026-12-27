@@ -5,6 +5,7 @@ import {
   recordDatabases,
   records,
   recordViews,
+  teams,
   type Db,
   type RecordColumnRow,
   type RecordDatabaseRow,
@@ -25,17 +26,20 @@ import {
   type UpdateRecordColumnInput,
   type UpdateRecordDatabaseInput,
 } from "@paperclipai/shared";
-import { badRequest, conflict, notFound } from "../../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
+import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDatabaseRow,
   mapPermissionRow,
   mapViewRow,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -240,7 +244,7 @@ export async function buildDatabaseDetailInTx(
     permRows,
     effectivePermissions:
       opts?.preloadedPermissions?.effectivePermissions ??
-      evaluateEffectivePermissions(actor, databaseRow, permRows),
+      (await evaluateEffectivePermissionsForActor(tx, actor, databaseRow, permRows)),
   });
 }
 
@@ -305,6 +309,39 @@ export async function createDatabase(
       );
     }
 
+    let resolvedAccessMode = input.accessMode;
+    const ownerTeamId = input.ownerTeamId ?? null;
+    if (ownerTeamId) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", via: "owner_team" },
+        });
+      }
+      if (resolvedAccessMode === undefined) {
+        resolvedAccessMode =
+          ownerTeam.defaultResourceVisibility === "team_private"
+            ? "restricted"
+            : "company_open";
+      }
+    }
+
     const now = new Date();
     let createdDb: RecordDatabaseRow;
     try {
@@ -320,7 +357,8 @@ export async function createDatabase(
           instructions: input.instructions ?? null,
           useTitleInNaturalKey: input.useTitleInNaturalKey ?? false,
           naturalKeyColumnIds: [],
-          accessMode: input.accessMode ?? "company_open",
+          accessMode: resolvedAccessMode ?? "company_open",
+          ownerTeamId,
           schemaVersion: 1,
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
@@ -521,6 +559,31 @@ export async function updateDatabase(
       nextArchivedAt = null;
     }
 
+    if (input.ownerTeamId !== undefined && input.ownerTeamId !== null) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, input.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor && input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: input.ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", resourceId: existing.id, via: "owner_team" },
+        });
+      }
+    }
+
     const [updatedDb] = await tx
       .update(recordDatabases)
       .set({
@@ -533,6 +596,7 @@ export async function updateDatabase(
         useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
         naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
         ...(input.accessMode !== undefined ? { accessMode: input.accessMode } : {}),
+        ...(input.ownerTeamId !== undefined ? { ownerTeamId: input.ownerTeamId } : {}),
         archivedAt: nextArchivedAt,
         updatedAt: now,
       })
@@ -622,6 +686,12 @@ export async function renameFolder(
   input: RenameRecordDatabaseFolderInput,
   actor?: RecordServiceActor,
 ): Promise<RenameRecordDatabaseFolderResponse> {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot rename record database folders", {
+      code: "record_database_permission_denied",
+      action: "manage_schema",
+    });
+  }
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     await acquireCompanyDatabasePathLockInTx(tx, companyId);

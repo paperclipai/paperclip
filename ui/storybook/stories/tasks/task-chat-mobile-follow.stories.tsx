@@ -1,3 +1,4 @@
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import { useEffect, useState } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
@@ -29,7 +30,7 @@ function MobileFollow() {
     <div className="app-main-row"><div className="app-content-column flex flex-col">
     <header className="app-breadcrumb flex h-12 shrink-0 items-center px-4 text-sm font-medium">iOS layout — focus-scroll correction</header>
     <div className="app-content-row"><main id="main-content" className="flex flex-1 flex-col p-4">
-      <div data-task-chat-shell="" data-testid="task-chat-thread" className="-mx-4 flex min-h-0 flex-1 flex-col">
+      <div ref={bindTaskViewport} data-task-chat-shell="" data-testid="task-chat-thread" className="-mx-4 flex min-h-0 flex-1 flex-col">
         <StreamingResponse running={running} />
         <TaskChatComposerDock mobile streamlined={false}>
           <TaskChatComposer mobile workMode="standard" onAdd={async () => setRunning(true)}
@@ -54,7 +55,7 @@ const meta = {
       ],
       "implementation": "production",
       "boundary": "fixtures",
-      "notes": "Production mobile viewport sizing, message scroller, and composer with bounded synthetic streaming. Physical iPhone keyboard acceptance is required."
+      "notes": "Uses the production task viewport binding. Production mobile viewport sizing, message scroller, and composer with bounded synthetic streaming. Physical iPhone keyboard acceptance is required."
     },
   },
   globals: { theme: "light", viewport: { value: "mobile", isRotated: false } },

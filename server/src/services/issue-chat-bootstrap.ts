@@ -1,5 +1,6 @@
-import { and, eq, sql } from "drizzle-orm";
-import { issueComments, type Db } from "@paperclipai/db";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { authUsers, fastResponseRequests, issueComments, type Db } from "@paperclipai/db";
+import type { ChatBootstrapTiming } from "./chat-bootstrap-timing.js";
 import { enrichIssueCommentsWithDb } from "./issue-comment-enrichment.js";
 import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 
@@ -69,6 +70,8 @@ type RawIssueChatBootstrapCommentWindows = {
   slicesByIssue: Map<string, IssueCommentSlices>;
   rawCommentsByIssue: Map<string, RawIssueCommentRow[]>;
   uniqueComments: RawIssueCommentRow[];
+  knownGenuineUserIds: ReadonlySet<string>;
+  knownFastResponseSourceByRequestKey: ReadonlyMap<string, string | null>;
 };
 
 export type ChatBootstrapCommentSidecarInputs = {
@@ -99,8 +102,17 @@ async function readRawRecentCommentWindowsForIssues(
     ]),
   );
   const rawCommentsByIssue = new Map<string, RawIssueCommentRow[]>();
+  const knownGenuineUserIds = new Set<string>();
+  const knownFastResponseSourceByRequestKey = new Map<string, string | null>();
   if (uniqueIssues.length === 0) {
-    return { uniqueIssues, slicesByIssue, rawCommentsByIssue, uniqueComments: [] };
+    return {
+      uniqueIssues,
+      slicesByIssue,
+      rawCommentsByIssue,
+      uniqueComments: [],
+      knownGenuineUserIds,
+      knownFastResponseSourceByRequestKey,
+    };
   }
 
   const conversationIds: string[] = [];
@@ -175,26 +187,72 @@ async function readRawRecentCommentWindowsForIssues(
     `);
   }
 
-  const matchedRows = branches.length > 0
+  const matchedRows = conversationIds.length === 1 && ordinaryIds.length === 0
     ? await db
         .select({
-          targetIssueId: sql<string>`matched.target_issue_id`,
-          sliceKind: sql<string>`matched.slice_kind`,
-          ord: sql<number>`matched.ord`,
+          targetIssueId: sql<string>`${conversationIds[0]!}::text`,
+          sliceKind: sql<string>`'conv_recent'::text`,
+          ord: sql<number>`1::int`,
           comment: issueComments,
+          authorUserExists: sql<boolean>`${authUsers.id} is not null`,
+          fastResponseSourceCommentId: fastResponseRequests.sourceCommentId,
         })
         .from(issueComments)
-        .innerJoin(
-          sql`(${sql.join(branches, sql` union all `)}) as matched`,
+        .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
+        .leftJoin(
+          fastResponseRequests,
           and(
-            eq(issueComments.companyId, companyId),
-            sql`${issueComments.id} = matched.comment_id`,
+            eq(fastResponseRequests.companyId, issueComments.companyId),
+            eq(fastResponseRequests.id, issueComments.fastResponseRequestId),
           ),
         )
-        .orderBy(sql`matched.target_issue_id asc`, sql`matched.slice_kind asc`, sql`matched.ord asc`)
-    : [];
+        .where(
+          and(
+            eq(issueComments.companyId, companyId),
+            eq(issueComments.issueId, conversationIds[0]!),
+          ),
+        )
+        .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
+        .limit(conversationCommentLimit)
+    : branches.length > 0
+      ? await db
+          .select({
+            targetIssueId: sql<string>`matched.target_issue_id`,
+            sliceKind: sql<string>`matched.slice_kind`,
+            ord: sql<number>`matched.ord`,
+            comment: issueComments,
+            authorUserExists: sql<boolean>`${authUsers.id} is not null`,
+            fastResponseSourceCommentId: fastResponseRequests.sourceCommentId,
+          })
+          .from(issueComments)
+          .innerJoin(
+            sql`(${sql.join(branches, sql` union all `)}) as matched`,
+            and(
+              eq(issueComments.companyId, companyId),
+              sql`${issueComments.id} = matched.comment_id`,
+            ),
+          )
+          .leftJoin(authUsers, eq(authUsers.id, issueComments.authorUserId))
+          .leftJoin(
+            fastResponseRequests,
+            and(
+              eq(fastResponseRequests.companyId, issueComments.companyId),
+              eq(fastResponseRequests.id, issueComments.fastResponseRequestId),
+            ),
+          )
+          .orderBy(sql`matched.target_issue_id asc`, sql`matched.slice_kind asc`, sql`matched.ord asc`)
+      : [];
 
   for (const row of matchedRows) {
+    if (row.authorUserExists && row.comment.authorUserId) {
+      knownGenuineUserIds.add(row.comment.authorUserId);
+    }
+    if (row.comment.fastResponseRequestId) {
+      knownFastResponseSourceByRequestKey.set(
+        `${row.comment.companyId}:${row.comment.fastResponseRequestId}`,
+        row.fastResponseSourceCommentId ?? null,
+      );
+    }
     const slices = slicesByIssue.get(row.targetIssueId);
     if (!slices) continue;
     if (row.sliceKind === "conv_recent") slices.convRecent.push(row.comment);
@@ -229,6 +287,8 @@ async function readRawRecentCommentWindowsForIssues(
     slicesByIssue,
     rawCommentsByIssue,
     uniqueComments: [...combinedUniqueById.values()],
+    knownGenuineUserIds,
+    knownFastResponseSourceByRequestKey,
   };
 }
 
@@ -239,7 +299,10 @@ async function enrichRawRecentCommentWindows(
   const result = new Map<string, IssueChatBootstrapCommentWindow>();
   if (rawWindows.uniqueIssues.length === 0) return result;
 
-  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments);
+  const enrichedList = await enrichIssueCommentsWithDb(db, rawWindows.uniqueComments, {
+    knownGenuineUserIds: rawWindows.knownGenuineUserIds,
+    knownFastResponseSourceByRequestKey: rawWindows.knownFastResponseSourceByRequestKey,
+  });
   const enrichedById = new Map(enrichedList.map((comment) => [comment.id, comment] as const));
 
   for (const issue of rawWindows.uniqueIssues) {
@@ -325,19 +388,25 @@ export async function readRecentCommentWindowsWithSidecarsForIssues<TSwarm, TRed
     prepareRedactor: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TRedactor>;
     loadInputFacts: (inputs: ChatBootstrapCommentSidecarInputs) => Promise<TFacts>;
   },
+  timing?: Pick<ChatBootstrapTiming, "timeSpanOnly">,
 ): Promise<{
   commentWindowsByIssue: Map<string, IssueChatBootstrapCommentWindow>;
   swarmMarkers: TSwarm;
   redactor: TRedactor;
   inputFacts: TFacts;
 }> {
-  const rawWindows = await readRawRecentCommentWindowsForIssues(db, companyId, issues);
-  const inputs = collectChatBootstrapCommentSidecarInputs(issues, rawWindows.rawCommentsByIssue);
+  const span = <T>(name: Parameters<ChatBootstrapTiming["timeSpanOnly"]>[0], work: () => Promise<T>) =>
+    timing ? timing.timeSpanOnly(name, work) : work();
+  const rawWindows = await span("comments.raw", () => readRawRecentCommentWindowsForIssues(db, companyId, issues));
+  const inputs = collectChatBootstrapCommentSidecarInputs(
+    rawWindows.uniqueIssues,
+    rawWindows.rawCommentsByIssue,
+  );
   const [enrichResult, swarmResult, redactorResult, factsResult] = await Promise.allSettled([
-    Promise.resolve().then(() => enrichRawRecentCommentWindows(db, rawWindows)),
-    Promise.resolve().then(() => loaders.loadSwarmMarkers(inputs)),
-    Promise.resolve().then(() => loaders.prepareRedactor(inputs)),
-    Promise.resolve().then(() => loaders.loadInputFacts(inputs)),
+    Promise.resolve().then(() => span("comments.enrich", () => enrichRawRecentCommentWindows(db, rawWindows))),
+    Promise.resolve().then(() => span("comments.swarm", () => loaders.loadSwarmMarkers(inputs))),
+    Promise.resolve().then(() => span("comments.redactor", () => loaders.prepareRedactor(inputs))),
+    Promise.resolve().then(() => span("comments.input_facts", () => loaders.loadInputFacts(inputs))),
   ]);
   if (enrichResult.status === "rejected") throw enrichResult.reason;
   if (swarmResult.status === "rejected") throw swarmResult.reason;

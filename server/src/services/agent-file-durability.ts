@@ -20,7 +20,7 @@ type Head = DurableAgentFileHead;
 const EMPTY_SHA256 = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
 const DURABLE_FILE_BYTES_CACHE_MAX_ENTRIES = 128;
 const DURABLE_FILE_BYTES_CACHE_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
-const DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES = 512 * 1024;
+const DURABLE_FILE_BYTES_CACHE_MAX_ENTRY_BYTES = MAX_INSTRUCTION_BYTES;
 
 const durableFileBytesCache = new Map<string, Buffer>();
 let durableFileBytesCacheTotalBytes = 0;
@@ -124,6 +124,17 @@ type ColdDurableRootRow = {
 };
 
 const inFlightColdRootReads = new WeakMap<Db, Map<string, Promise<ColdDurableRootRow | undefined>>>();
+
+export function hasLocalAgentFileProjection(root: string): Promise<boolean> {
+  return hasLocalProjectionOnDisk(root);
+}
+
+export function readDurableAgentRoot(
+  db: Db,
+  owner: { companyId: string; id: string },
+): Promise<ColdDurableRootRow | undefined> {
+  return readColdDurableRoot(db, owner);
+}
 
 function readColdDurableRoot(
   db: Db,
@@ -234,14 +245,38 @@ export function resolveDurableAgentFileEntry(
   return { normalizedPath, entry };
 }
 
+async function readVerifiedLocalDurableFile(
+  localRoot: string,
+  entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
+): Promise<Buffer | null> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    const safeFilename = await assertInstructionPathSafe(localRoot, instructionPath(entry.path));
+    handle = await fs.open(safeFilename, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== entry.size) return null;
+    const bytes = await handle.readFile();
+    if (bytes.length !== entry.size) return null;
+    if (createHash("sha256").update(bytes).digest("hex") !== entry.sha256) return null;
+    return bytes;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 /**
  * Read a single committed file directly from shared object storage, verifying
  * both its committed byte length and SHA-256 digest before returning bytes.
+ * When `options.localRoot` is provided, a matching local file verified against
+ * the committed byte length and SHA-256 digest is reused before downloading
+ * from object storage.
  */
 export async function readDurableAgentFileBytes(
   owner: Pick<Owner, "companyId">,
   entry: Extract<DurableAgentFileEntry, { kind: "file" }>,
-  options?: { maxBytes?: number; signal?: AbortSignal },
+  options?: { maxBytes?: number; signal?: AbortSignal; localRoot?: string },
 ): Promise<Buffer> {
   options?.signal?.throwIfAborted();
   const maxBytes = options?.maxBytes;
@@ -258,6 +293,13 @@ export async function readDurableAgentFileBytes(
   const cached = getCachedDurableFileBytes(cacheKey, entry.size);
   if (cached !== null) {
     return cached;
+  }
+  if (options?.localRoot) {
+    const localBytes = await readVerifiedLocalDurableFile(options.localRoot, entry);
+    if (localBytes !== null) {
+      setCachedDurableFileBytes(cacheKey, localBytes);
+      return Buffer.from(localBytes);
+    }
   }
   const service = storage();
   const signal = options?.signal

@@ -425,7 +425,11 @@ export async function refreshRecordRequirementCacheInTx(params: {
           .from(records)
           .where(and(eq(records.companyId, companyId), eq(records.id, recordRequirement.recordId)))
           .limit(1)
-          .then((rows) => (rows[0] ? { databaseId: rows[0].databaseId, view: params.subjectView! } : null))
+          .then((rows) =>
+            rows[0]
+              ? { databaseId: rows[0].databaseId, view: params.subjectView! }
+              : null,
+          )
       : await loadCanonicalRecordViewInTx(tx, companyId, recordRequirement.recordId).then((res) =>
           res ? { databaseId: res.row.databaseId, view: res.view } : null,
         );

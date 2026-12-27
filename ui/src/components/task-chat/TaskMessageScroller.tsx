@@ -134,8 +134,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
   const isPinned = useCallback(() => {
     const el = ref.current;
     if (!el) return true;
+    if (navigation.startAtTitle && el.scrollTop === 0) return el.scrollHeight <= el.clientHeight;
     return el.scrollHeight - el.scrollTop - el.clientHeight <= PIN_THRESHOLD_PX;
-  }, []);
+  }, [navigation.startAtTitle]);
 
   const scrollToBottom = useCallback(() => {
     const el = ref.current;
@@ -335,13 +336,14 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       if (top !== null) {
         el.scrollTop = top;
         pinnedRef.current = isPinned();
+        if (navigation.startAtTitle && !pinnedRef.current) showPill();
         rememberAnchor();
         pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
     }
     reconcileContent();
-  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+  }, [contentKey, reconcileContent, navigation.key, navigation.hash, navigation.ready, navigation.startAtTitle, isPinned, showPill]);
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -355,10 +357,6 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
       <div
         ref={ref}
         onScroll={handleScroll}
-        onBlur={keyboardTranscript ? event => {
-          delete event.currentTarget.dataset.silentTaskFocus;
-          delete event.currentTarget.dataset.keyboardEntryFocus;
-        } : undefined}
         onPointerDown={() => { pendingHashTarget.current = null; }}
         tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
         role={keyboardTranscript || scrollingHistory ? "region" : undefined}
@@ -372,12 +370,9 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           if (control && control !== currentTarget) return;
           const selection = currentTarget.ownerDocument.getSelection();
           if (selection && !selection.isCollapsed) return;
-          delete currentTarget.dataset.keyboardEntryFocus;
-          currentTarget.dataset.silentTaskFocus = "true";
           if (currentTarget.ownerDocument.activeElement !== currentTarget) {
             currentTarget.focus({ preventScroll: true });
           }
-          if (currentTarget.ownerDocument.activeElement !== currentTarget) delete currentTarget.dataset.silentTaskFocus;
         } : undefined}
         onKeyDown={event => {
           if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
@@ -395,11 +390,6 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         }}
         onTouchEnd={() => { touchStartY.current = null; }}
         onWheel={event => {
-          const el = event.currentTarget;
-          if (keyboardTranscript && el.ownerDocument.activeElement === el) {
-            delete el.dataset.keyboardEntryFocus;
-            el.dataset.silentTaskFocus = "true";
-          }
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
           if (event.deltaY < 0 && ref.current && ref.current.scrollTop <= 192) requestEarlierHistory();
@@ -411,8 +401,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         // right gutter; matching padding preserves the message column while
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
-          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
-          keyboardTranscript && "data-[silent-task-focus=true]:outline-none [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:-outline-offset-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-ring",
+          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto outline-none focus-visible:outline-none",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",
@@ -446,7 +435,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
           // The tc-scroll-pill-* keyframes carry the translate(-50%) X-centering
           // (fill: both keeps it after the animation) — no -translate-x-1/2 here.
           className={cn(
-            "absolute left-1/2 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted",
+            "absolute left-1/2 z-20 flex size-8 items-center justify-center rounded-full border border-border bg-background shadow-sm hover:bg-muted",
             streamlined ? "bottom-7" : "bottom-3",
             pillPhase === "out" ? "tc-scroll-pill-out" : "tc-scroll-pill-in",
           )}

@@ -11,7 +11,7 @@ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.
 
 // The authority binds the run with one joined heartbeat_runs/issues/agents read.
 const RUN_BIND = /from "heartbeat_runs" inner join "issues"/;
-const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for update/.test(query);
+const isAuthorityBind = (query: string) => RUN_BIND.test(query) && !/ for (?:no key )?update/.test(query);
 
 describe("runner tool query budget", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;

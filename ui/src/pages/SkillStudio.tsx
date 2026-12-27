@@ -25,6 +25,7 @@ import type {
   AskUserQuestionsAnswer,
 } from "@paperclipai/shared";
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import {
   SearchableSelect,
   type SearchableSelectGroup,
@@ -113,7 +114,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { FileTree, buildFileTree, type FileTreeNode } from "@/components/FileTree";
-import { MarkdownEditor } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { FrontmatterPanel } from "@/components/FrontmatterPanel";
 import { joinFrontmatterBlock, splitFrontmatterBlock } from "@paperclipai/shared";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -1187,6 +1188,26 @@ function StudioHeader({
       ) : null}
       <AgentsUsingSkillBadge companyId={companyId} skill={skill} />
       <div className="ml-auto flex items-center gap-1">
+        <MinichatTrigger
+          context={{
+            kind: "skill",
+            kindLabel: "Skill",
+            entityTitle: skill.name,
+            entityId: skill.key,
+            pageUrl:
+              typeof window !== "undefined"
+                ? `${window.location.pathname}${window.location.search}`
+                : `/skills/${skill.slug}/studio`,
+            params: [
+              { label: "Skill", value: skill.name },
+              { label: "Surface", value: "Skill Studio" },
+              ...(version !== null
+                ? [{ label: "Version", value: `v${version}`, mono: true }]
+                : []),
+              { label: "Mode", value: skill.editable ? "Editable" : "Read-only" },
+            ],
+          }}
+        />
         <Button variant="ghost" size="sm" onClick={onOpenVersions}>
           <History className="mr-1.5 h-3.5 w-3.5" />
           Version history

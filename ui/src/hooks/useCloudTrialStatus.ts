@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { cloudInferenceStatusQueryOptions } from "@/lib/cloud-inference-status-query";
 import {
@@ -20,13 +21,15 @@ const CLOUD_TRIAL_STATUS_STALE_TIME_MS = 2 * 60_000;
  */
 export function useCloudTrialStatus(companyId: string | null | undefined) {
   const cloudInstance = useCloudInstance();
+  const chatChromeReady = useChatInitialLoadSettled();
   const experimental = useQuery({
     ...experimentalSettingsQueryOptions,
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && chatChromeReady,
   });
 
   const shouldQuery =
     Boolean(companyId) &&
+    chatChromeReady &&
     (experimental.data?.enableCloudTrialInference === true || Boolean(cloudInstance));
 
   const statusQuery = useQuery({

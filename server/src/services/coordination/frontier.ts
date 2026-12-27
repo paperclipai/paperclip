@@ -44,6 +44,8 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { assertLowTrustTaskCreationBatchAllowed, type LowTrustTaskCreationInput } from "../low-trust-privacy.js";
+import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -342,6 +344,8 @@ export async function inspectWorkFrontier(
 
     for (const item of evaluatedRows) {
       const { rr, req } = item;
+      const displayRecordTitle = item.recTitle;
+      const displayRecordKey = item.recKey;
       if (rr.cachedOutcome === "unmet") {
         unmetRequirements += 1;
       } else {
@@ -365,7 +369,7 @@ export async function inspectWorkFrontier(
           requirementId: req.id,
           requirementTitle: req.title,
           recordId: item.recId,
-          recordTitle: item.recTitle,
+          recordTitle: displayRecordTitle,
           databaseId: item.dbId,
           databasePath: item.dbPath,
           reviewerKind: req.reviewConfig?.reviewerKind ?? "human",
@@ -390,7 +394,7 @@ export async function inspectWorkFrontier(
 
       const horizonDepth = computeHorizonDepth(rr.id);
       if (query.depth !== "all" && horizonDepth > query.depth) {
-        deeperHorizonTitles.push(`${req.title} (${item.recTitle})`);
+        deeperHorizonTitles.push(`${req.title} (${displayRecordTitle})`);
         continue;
       }
 
@@ -402,8 +406,8 @@ export async function inspectWorkFrontier(
         kind: req.kind,
         strength: req.strength,
         recordId: item.recId,
-        recordKey: item.recKey,
-        recordTitle: item.recTitle,
+        recordKey: displayRecordKey,
+        recordTitle: displayRecordTitle,
         databaseId: item.dbId,
         databasePath: item.dbPath,
         outcome: rr.cachedOutcome,
@@ -685,13 +689,35 @@ export async function createCoordinatedTasks(
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
+    const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
+    const lowTrustCreationBatch: LowTrustTaskCreationInput[] = [];
+    const precomputedTrustFields = input.tasks.map((item) => {
+      const effectiveProjectId =
+        item.projectId ??
+        (item.parentId ? (taskTrustContext?.parentProjectIdByParentId?.get(item.parentId) ?? null) : null);
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
+      if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
+        lowTrustCreationBatch.push({
+          rawVisibility: "private",
+          assigneeAgentId: item.assigneeAgentId ?? null,
+          parentId: item.parentId ?? null,
+          projectId: effectiveProjectId,
+        });
+      }
+      return { effectiveProjectId, trustCreateFields };
+    });
+    if (lowTrustCreationBatch.length > 0) {
+      await assertLowTrustTaskCreationBatchAllowed(tx as unknown as Db, companyId, lowTrustCreationBatch);
+    }
+
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
       shouldWake: boolean;
     }> = [];
 
-    for (const item of input.tasks) {
+    for (let itemIndex = 0; itemIndex < input.tasks.length; itemIndex += 1) {
+      const item = input.tasks[itemIndex]!;
       const { effectiveProjectId } = await assertCoordinatedTaskItemAuthorizedInTx({
         tx: tx as unknown as DbOrTx,
         companyId,
@@ -775,9 +801,15 @@ export async function createCoordinatedTasks(
         }
       }
 
+      const precomputed = precomputedTrustFields[itemIndex];
+      const trustCreateFields =
+        precomputed && precomputed.effectiveProjectId === effectiveProjectId
+          ? precomputed.trustCreateFields
+          : resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
       const createdIssue = await issuesSvc.create(
         companyId,
         {
+          ...(trustCreateFields ?? {}),
           title: item.title,
           description: item.description ?? null,
           status: item.status ?? "todo",

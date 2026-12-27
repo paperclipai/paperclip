@@ -247,7 +247,7 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(revertedQueries.filter((q) => /activity_log/i.test(q))).toHaveLength(1);
   });
 
-  it("skips byte caching for files larger than 512 KiB and isolates cached buffers from caller mutation", async () => {
+  it("caches files up to 1 MiB, skips byte caching above 1 MiB, and isolates cached buffers from caller mutation", async () => {
     const smallBytes = Buffer.from("immutable durable bytes");
     const smallKey = `${companyId}/agent-files/${agentId}/small-${randomUUID()}`;
     const smallSha = createHash("sha256").update(smallBytes).digest("hex");
@@ -269,7 +269,26 @@ describe("agent instructions durable read performance caches and coalescing", ()
     expect(secondSmall.toString("utf8")).toBe("immutable durable bytes");
     expect(objects.downloads).toHaveLength(1);
 
-    const largeBytes = Buffer.alloc(520 * 1024, "a");
+    const mediumBytes = Buffer.alloc(600 * 1024, "m");
+    const mediumKey = `${companyId}/agent-files/${agentId}/medium-${randomUUID()}`;
+    const mediumSha = createHash("sha256").update(mediumBytes).digest("hex");
+    objects.bytes.set(mediumKey, mediumBytes);
+
+    const mediumEntry = {
+      path: "medium.md",
+      kind: "file" as const,
+      mode: 0o644,
+      size: mediumBytes.length,
+      sha256: mediumSha,
+      objectKey: mediumKey,
+    };
+
+    objects.downloads.length = 0;
+    await readDurableAgentFileBytes({ companyId }, mediumEntry);
+    await readDurableAgentFileBytes({ companyId }, mediumEntry);
+    expect(objects.downloads).toHaveLength(1);
+
+    const largeBytes = Buffer.alloc(1024 * 1024 + 8 * 1024, "a");
     const largeKey = `${companyId}/agent-files/${agentId}/large-${randomUUID()}`;
     const largeSha = createHash("sha256").update(largeBytes).digest("hex");
     objects.bytes.set(largeKey, largeBytes);

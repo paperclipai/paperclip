@@ -11,7 +11,7 @@ import {
 // without touching TypeScript. These loaders read those files at runtime the
 // same way loadDefaultAgentInstructionsBundle reads default/ and ceo/ (the build
 // copies src/onboarding-assets/. into dist/onboarding-assets/), and fill the
-// {{agentName}} / {{organizationName}} / {{proposalMode}} placeholders.
+// {{agentName}} / {{organizationName}} placeholders.
 
 export interface OnboardingFirstTaskPlaceholders {
   agentName?: string | null;
@@ -121,12 +121,9 @@ export async function buildOnboardingFirstTaskOpeningQuestion(): Promise<AskUser
 }
 
 // Layer A — the first task's hidden description invokes the assigned skill.
-// Capture the toggle as a mode here so later changes do not alter this task.
-export async function buildOnboardingFirstTaskBrief(options: {
-  usePlanProposal: boolean;
-}): Promise<string> {
+export async function buildOnboardingFirstTaskBrief(): Promise<string> {
   const brief = await loadFirstTaskAsset("brief.md");
-  return brief.replace("{{proposalMode}}", options.usePlanProposal ? "plan" : "confirmation").trim();
+  return brief.trim();
 }
 
 // Layer B — the chief-of-staff persona seeded over the first agent's entry

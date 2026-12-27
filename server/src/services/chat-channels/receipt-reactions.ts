@@ -540,7 +540,8 @@ export function createReceiptReactions(db: Db, options: ReceiptReactionsOptions)
       }
       const disposition = classifyChatPublicationError(error, attempt);
       const retryable =
-        disposition.kind === "retry" ||
+        (disposition.kind === "retry" &&
+          (disposition.providerRateLimit === true || attempt < 5)) ||
         (disposition.kind === "delivery_unknown" && attempt < 3);
       const retryAfterMs =
         disposition.kind === "retry"

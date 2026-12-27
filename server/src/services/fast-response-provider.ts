@@ -15,7 +15,7 @@ import { createXai } from "@ai-sdk/xai";
 import { createAmazonBedrock } from "@ai-sdk/amazon-bedrock";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
-  boundlessApiOrigin,
+  aiRoutingBaseUrl,
   FAST_RESPONSE_MAX_BYTES,
   FAST_RESPONSE_MAX_CHARACTERS,
   unitsToCents,
@@ -170,12 +170,7 @@ export function fastResponseModel(
   if (route?.kind === "plugin") {
     throw new Error("Plugin-routed AI connections are not supported for direct fast-response provider calls");
   }
-  const baseURL =
-    route?.kind === "openrouter"
-      ? "https://openrouter.ai/api/v1"
-      : route?.kind === "boundless"
-        ? `${boundlessApiOrigin(route.region)}/v1`
-        : route?.baseUrl?.replace(/\/+$/, "");
+  const baseURL = route ? aiRoutingBaseUrl(route, "opencode_local") : undefined;
   const common = { fetch: guardedFetch, ...(baseURL ? { baseURL } : {}) };
   if (route?.kind === "bedrock")
     return createAmazonBedrock({

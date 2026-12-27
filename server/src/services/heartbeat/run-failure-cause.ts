@@ -2,6 +2,7 @@ import { normalizeRunFailureCause } from "@paperclipai/shared";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
+import { readPredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 
 /**
  * Bounded diagnosis for runs that settle with a generic failure code
@@ -92,4 +93,69 @@ export function isNativePreDispatchTransientFailure(run: {
     || !GENERIC_RUN_FAILURE_CODES.has(run.errorCode) || !hasNativePreDispatchFailureRecord(run.resultJson)) return false;
   const cause = normalizeRunFailureCause((run.resultJson as Record<string, unknown>).failureCause);
   return cause !== null && TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES.has(cause);
+}
+
+/**
+ * Durable record on a zero-provider-work native run whose automatic retry was
+ * intentionally suppressed because the task is already waiting on a human or
+ * task-level gate (pending response/approval, pause, dependencies, or review).
+ * Keeping this receipt separate from generic scheduling refusals prevents
+ * release-time recovery from overwriting the task to `blocked` with a false
+ * reconciliation hold.
+ */
+export const PRE_DISPATCH_TASK_WAIT_KEY = "preDispatchTaskWait";
+
+export const PRE_DISPATCH_TASK_WAIT_ERROR_CODES = [
+  "issue_waiting_for_response",
+  "issue_paused",
+  "issue_dependencies_blocked",
+  "issue_continuation_waiting_on_review",
+] as const;
+
+export type PreDispatchTaskWaitErrorCode = (typeof PRE_DISPATCH_TASK_WAIT_ERROR_CODES)[number];
+
+const PRE_DISPATCH_TASK_WAIT_ERROR_CODE_SET: ReadonlySet<string> = new Set(PRE_DISPATCH_TASK_WAIT_ERROR_CODES);
+
+export type PreDispatchTaskWaitRecord = {
+  version: 1;
+  providerWorkStarted: false;
+  errorCode: PreDispatchTaskWaitErrorCode;
+};
+
+export function isPreDispatchTaskWaitGateErrorCode(code: unknown): code is PreDispatchTaskWaitErrorCode {
+  return typeof code === "string" && PRE_DISPATCH_TASK_WAIT_ERROR_CODE_SET.has(code);
+}
+
+export function readPreDispatchTaskWait(resultJson: unknown): PreDispatchTaskWaitRecord | null {
+  if (typeof resultJson !== "object" || resultJson === null || Array.isArray(resultJson)) return null;
+  const record = (resultJson as Record<string, unknown>)[PRE_DISPATCH_TASK_WAIT_KEY];
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return null;
+  const fields = record as Record<string, unknown>;
+  if (fields.version !== 1 || fields.providerWorkStarted !== false || !isPreDispatchTaskWaitGateErrorCode(fields.errorCode)) {
+    return null;
+  }
+  return { version: 1, providerWorkStarted: false, errorCode: fields.errorCode };
+}
+
+/**
+ * True only when the failed native run carries both a task-wait retry
+ * suppression receipt and verified zero-provider-work proof (unchanged
+ * predecessor-retirement fallback or recorded transient pre-dispatch failure).
+ * Fails closed when provider work may have started.
+ */
+export function isVerifiedPreDispatchTaskWaitRun(run: {
+  runtimeMode?: string | null;
+  status: string;
+  errorCode?: string | null;
+  resultJson?: unknown;
+}): boolean {
+  if (run.runtimeMode !== "native" || run.status !== "failed") return false;
+  if (!readPreDispatchTaskWait(run.resultJson)) return false;
+  return readPredecessorRetirementFallback(run.resultJson) !== null
+    || isNativePreDispatchTransientFailure({
+      runtimeMode: run.runtimeMode,
+      status: run.status,
+      errorCode: run.errorCode ?? null,
+      resultJson: run.resultJson,
+    });
 }

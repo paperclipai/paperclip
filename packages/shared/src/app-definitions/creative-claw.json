@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "slug": "creative-claw",
+  "name": "Creative Claw",
+  "description": "Generate and edit images, videos, voiceovers, music, brand themes, characters, and multi-shot films through Creative Claw's official hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/creative-claw.png"
+  },
+  "urlPatterns": [
+    "https://app.creativeclaw.co/*",
+    "https://creativeclaw.co/*"
+  ],
+  "docsUrl": "https://creativeclaw.co/developers/",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "creative-claw-default-v1",
+    "version": 1,
+    "text": "When using Creative Claw, inspect available models, parameter schemas, saved themes, and credit balance (list_models, get_model_params, list_themes, get_credits_balance) before running paid media generations. Poll asynchronous video and audio tools with check_job until complete, confirm with the user before purchasing credits (purchase_credits) or deleting characters, themes, or assets, and return clickable asset URLs."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://creativeclaw.co/.well-known/mcp.json",
+    "read": [
+      "check_job",
+      "find_workflows",
+      "get_credits_balance",
+      "get_credits_link",
+      "get_film_project",
+      "get_model_params",
+      "get_theme",
+      "get_workflow",
+      "list_characters",
+      "list_film_projects",
+      "list_models",
+      "list_templates",
+      "list_themes",
+      "load_image",
+      "search_assets",
+      "show_media"
+    ],
+    "write": [
+      "add_subtitles",
+      "assemble_film",
+      "clone_voice",
+      "compare_models",
+      "confirm_upload",
+      "create_character",
+      "create_film_project",
+      "create_template",
+      "crop_image",
+      "extract_frames",
+      "generate_image",
+      "generate_speech",
+      "generate_video",
+      "get_upload_url",
+      "import_chatgpt_media",
+      "import_media",
+      "increase_frame_rate",
+      "isolate_audio",
+      "merge_media",
+      "remove_background",
+      "render_html_image",
+      "render_html_video",
+      "render_template",
+      "scale_video",
+      "submit_feedback",
+      "swap_video_characters",
+      "transcribe",
+      "trim_video",
+      "update_asset",
+      "update_character",
+      "update_film_project",
+      "update_template",
+      "update_theme",
+      "update_video_workflow",
+      "upload_asset",
+      "upscale_image",
+      "upscale_video"
+    ],
+    "destructive": [
+      "delete_asset",
+      "delete_character",
+      "delete_theme",
+      "purchase_credits"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Creative Claw",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Creative Claw's official hosted MCP server to generate and edit images, videos, speech, brand themes, characters, and multi-shot films.",
+      "defaults": {
+        "serverUrl": "https://app.creativeclaw.co/mcp",
+        "discoveryUrl": "https://app.creativeclaw.co/.well-known/oauth-protected-resource/mcp",
+        "authorizationEndpoint": "https://clerk.creativeclaw.co/oauth/authorize",
+        "tokenEndpoint": "https://clerk.creativeclaw.co/oauth/token",
+        "scopesHint": [
+          "profile",
+          "email"
+        ]
+      },
+      "guidanceMd": "Sign in to Creative Claw in your browser (via Clerk OAuth 2.1 with PKCE S256 and DCR). Only the profile and email scopes are requested because Creative Claw's Clerk OAuth rejects openid for dynamically registered MCP clients.",
+      "warnings": [
+        "Generating images, video, and speech spends Creative Claw account credits, and purchase_credits or delete actions affect billing and saved library assets."
+      ],
+      "consoleLinks": {
+        "docs": "https://creativeclaw.co/developers/"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Discover models, themes, and assets, generate and edit images, video, and audio, and manage Creative Claw characters, films, and library resources."
+      }
+    }
+  ]
+}

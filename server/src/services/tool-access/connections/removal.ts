@@ -10,10 +10,11 @@ import { publishActivity } from "../../activity-log.js";
 import type { ActivityPublication } from "../../../types/activity-publication.js";
 import { contentDeletionActor, deleteGoogleContentWhenAccessEnds } from "./google-content-retention.js";
 import { abandonedInvocationSql } from "./tool-invocation-liveness.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { actorBinding, connectionActorUserId } from "../actor.js";
 import { deleteConnectionIntentPolicies } from "../connection-intent-policies.js";
 import { stageSlackCloudEnrollmentIntent } from "../../chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "../../plugin-worker-registry.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
 import { chatCredentialMutationLease } from "../../chat-credential-mutation-lease.js";
@@ -92,7 +93,7 @@ type RemovalDependencies = {
   secrets: ReturnType<typeof secretService>;
   runtimeSupervisor: Pick<ReturnType<typeof createToolRuntimeSupervisor>, "stopSlot">;
   vercelConnect: VercelConnectClient | null;
-  currentCloudConnector: () => PaperclipCloudConnector | null;
+  currentCloudConnector: (companyId?: string, pinnedBrokerId?: string) => PaperclipCloudConnector | null | Promise<PaperclipCloudConnector | null>;
   getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
 };
 
@@ -216,7 +217,9 @@ async function removeConnection(
           .for("update");
         await tx.update(chatEndpoints).set({ status: "archived", updatedAt: new Date() }).where(eq(chatEndpoints.id, endpoint.id));
         await tx.update(toolConnections).set({ status: "archived", enabled: false, updatedAt: new Date() }).where(eq(toolConnections.id, connection.id));
-        await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor));
+        await stageSlackCloudEnrollmentIntent(tx as unknown as Db, endpoint.id, connectionActorUserId(actor), {
+          workerManager: getRegisteredPluginWorkerManager(db),
+        });
         if (currentEndpoint && currentEndpoint.status !== "archived") {
           emitChatChannelDisconnectedAfterCommit({
             endpoint,

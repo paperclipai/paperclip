@@ -186,3 +186,41 @@ test("opens new-project creation with the previous or current toolbar label only
   await page.setContent(`<button>Create project template</button><button>New issue</button>`);
   await expect(newProjectButton(page)).toHaveCount(0);
 });
+
+test("property reads reopen a panel reset during workspace initialization", async ({ page }) => {
+  await page.setContent(`
+    <button aria-label="Toggle side panel" aria-pressed="false" onclick="
+      this.setAttribute('aria-pressed','true');
+      if (!this.dataset.initialized) {
+        this.dataset.initialized = 'true';
+        this.setAttribute('aria-pressed','false');
+      } else {
+        document.querySelector('aside').removeAttribute('inert');
+      }">Open</button>
+    <aside inert><div data-property-row><span data-property-label="Labels">Saved label</span></div></aside>`);
+  await expect(await showPropertyRow(page, "Labels")).toHaveText("Saved label");
+});
+
+test("task replies survive the composer upgrade on focus", async ({ page }) => {
+  const { submitTaskReply } = await import("./user-actions.js");
+  await page.setContent(`
+    <div data-testid="task-chat-composer-input">
+      <textarea data-testid="lazy-markdown-editor-fallback"></textarea>
+    </div>
+    <button data-testid="task-chat-composer-send" disabled>Send</button>
+    <output></output>
+    <script>
+      const fallback = document.querySelector("textarea");
+      const send = document.querySelector("button");
+      fallback.onfocus = () => setTimeout(() => {
+        const editor = document.createElement("div");
+        editor.contentEditable = "true";
+        editor.oninput = () => send.disabled = !editor.textContent;
+        send.onclick = () => document.querySelector("output").textContent = editor.textContent;
+        fallback.replaceWith(editor);
+      }, 50);
+    </script>
+  `);
+  await submitTaskReply(page, "Add a separator.", () => 2000);
+  await expect(page.locator("output")).toHaveText("Add a separator.");
+});

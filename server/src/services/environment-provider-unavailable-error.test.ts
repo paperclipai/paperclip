@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isRetryableEnvironmentErrorCode, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentAcquisitionDiagnostic } from "@paperclipai/plugin-sdk";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
+import { RemoteWorkspaceRestoreError } from "./remote-workspace-transport.js";
 import {
   EnvironmentProviderUnavailableError,
   findEnvironmentProviderUnavailableError,
@@ -286,5 +287,64 @@ describe("findTransientEnvironmentRpcUnavailableError", () => {
       data: { httpStatus: 400 },
     }))).toBeNull();
     expect(findTransientEnvironmentRpcUnavailableError(new Error("Request failed with status code 502"))).toBeNull();
+  });
+
+  it("classifies JsonRpcCallError with PLUGIN_RPC_ERROR_CODES.TIMEOUT direct and wrapped in RemoteWorkspaceRestoreError", () => {
+    const rpcTimeout = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.TIMEOUT,
+      message: 'RPC call "environmentSyncIn" timed out after 300000ms',
+    });
+    const direct = findTransientEnvironmentRpcUnavailableError(rpcTimeout);
+    expect(direct).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(direct?.providerFailure).toMatchObject({
+      phase: "startup",
+      category: "timeout",
+      retryability: "transient",
+    });
+
+    const restoreError = new RemoteWorkspaceRestoreError("sandbox_restore", true, rpcTimeout);
+    const wrapped = findTransientEnvironmentRpcUnavailableError(restoreError);
+    expect(wrapped).toBeInstanceOf(EnvironmentProviderUnavailableError);
+    expect(wrapped?.providerFailure).toMatchObject({
+      phase: "startup",
+      category: "timeout",
+      retryability: "transient",
+    });
+  });
+
+  it("classifies JsonRpcCallError carrying retryable errorCode or upstream timeout message", () => {
+    const withErrorCode = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "connect ETIMEDOUT",
+      data: { errorCode: "ETIMEDOUT" },
+    });
+    expect(findTransientEnvironmentRpcUnavailableError(withErrorCode)?.providerFailure).toMatchObject({
+      phase: "startup",
+      category: "timeout",
+      providerCode: "ETIMEDOUT",
+      retryability: "transient",
+    });
+
+    const withAcquireEnvelopeErrorCode = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "socket closed",
+      data: { schema: "paperclip/environment-acquire-error/v1", providerDiagnostic: { errorCode: "ECONNRESET" } },
+    });
+    expect(findTransientEnvironmentRpcUnavailableError(withAcquireEnvelopeErrorCode)?.providerFailure).toMatchObject({
+      phase: "startup",
+      category: "overloaded",
+      providerCode: "ECONNRESET",
+      retryability: "transient",
+    });
+
+    const withAxiosTimeoutMessage = new JsonRpcCallError({
+      code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "timeout of 60000ms exceeded",
+    });
+    expect(findTransientEnvironmentRpcUnavailableError(withAxiosTimeoutMessage)?.providerFailure).toMatchObject({
+      phase: "startup",
+      category: "timeout",
+      retryability: "transient",
+    });
   });
 });

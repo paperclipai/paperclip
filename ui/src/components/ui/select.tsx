@@ -6,7 +6,7 @@ import { Select as SelectPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Popover, PopoverContent, PopoverTrigger } from "./popover"
 
-export const nativeSelectClassName = `w-full rounded-md border ${uiStyle("border-border", "border-input")} bg-background px-2.5 py-1.5 text-sm leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring`
+export const nativeSelectClassName = `w-full rounded-md border ${uiStyle("border-border", "border-input")} bg-background px-2.5 py-1.5 text-base leading-5 outline-none focus-visible:ring-2 focus-visible:ring-ring md:text-sm`
 
 export function NativeSelect({ className, ...props }: React.ComponentProps<"select">) {
   return <select {...props} className={cn(nativeSelectClassName, className)} />

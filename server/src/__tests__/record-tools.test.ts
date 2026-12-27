@@ -119,7 +119,9 @@ describe("record tools", () => {
     for (const op of recordOps) {
       const isApiOnlyRecordOp =
         (op.method === "POST" && /\/record-databases\/\{[^}]+\}\/records$/.test(op.path)) ||
+        (op.method === "POST" && /\/record-databases\/\{[^}]+\}\/export$/.test(op.path)) ||
         (op.method === "POST" && /\/records\/batch-hydrate$/.test(op.path)) ||
+        (op.method === "POST" && /\/records\/\{[^}]+\}\/promote$/.test(op.path)) ||
         /\/records\/\{[^}]+\}\/(?:history|document\/revisions(?:\/\{[^}]+\}(?:\/restore)?)?)$/.test(
           op.path,
         );

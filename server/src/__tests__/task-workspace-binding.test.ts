@@ -13,7 +13,7 @@ import request from "supertest";
 import { taskWorkspaceRoutes } from "../routes/task-workspaces.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
-import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, executionWorkspaceRepositories, executionWorkspaceRepositoryAccess, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, principalPermissionGrants, projectAccessMembers, projects, projectWorkspaces } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, environments, executionWorkspaceRepositories, executionWorkspaceRepositoryAccess, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, principalPermissionGrants, projectAccessMembers, projects, projectWorkspaces } from "@paperclipai/db";
 import { executionWorkspaceService } from "../services/execution-workspaces.js";
 import { authorizationService, canActorReadExecutionWorkspace } from "../services/authorization.js";
 import { assertChatExecutionDefaultsAccess } from "../services/chat-execution-defaults.js";
@@ -952,5 +952,76 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(missing.status).toBe(404);
       expect(missing.body.error).toBe("Task not found");
     }
+  });
+
+  it("classifies applyPendingTaskWorkspaceSelection recovery hold errors with settling semantics while preserving 409", async () => {
+    const f = await fixture(), svc = executionWorkspaceService(db);
+    const [agent] = await db.insert(agents).values({ companyId: f.companyId, name: "Recovery owner" }).returning();
+    const [priorRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId,
+      agentId: agent.id,
+      nativeIssueId: f.issueId,
+      runtimeMode: "native",
+      status: "failed",
+      finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId },
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      runId: priorRun.id,
+      phase: "terminal_failure",
+    });
+    const [environment] = await db.insert(environments).values({
+      name: `binding-hold-${randomUUID()}`,
+      driver: "sandbox",
+    }).returning();
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId: f.companyId,
+      environmentId: environment.id,
+      heartbeatRunId: priorRun.id,
+      issueId: f.issueId,
+      status: "pending_cleanup",
+      leasePolicy: "ephemeral",
+      provider: "sandbox",
+      providerLeaseId: `sbx-${randomUUID()}`,
+      cleanupStatus: "failed",
+    }).returning();
+    await svc.selectTaskWorkspace({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      actor: f.actor,
+      selection: { kind: "task_directory" },
+      expectedBindingRevision: 0,
+      requestKey: `binding-hold-${randomUUID()}`,
+    });
+
+    const settlingErr = await svc.applyPendingTaskWorkspaceSelection({
+      ...f,
+      runId: randomUUID(),
+    }).then(() => null, (err: unknown) => err);
+    expect(settlingErr).toMatchObject({
+      status: 409,
+      message: "Previous task run still owns workspace recovery; finish recovery before changing its workspace",
+      code: "pending_task_workspace_recovery_settling",
+      settling: true,
+    });
+
+    await db.update(environmentLeases).set({
+      status: "released",
+      releasedAt: new Date(),
+      cleanupStatus: "failed",
+    }).where(eq(environmentLeases.id, lease.id));
+
+    const stalledErr = await svc.applyPendingTaskWorkspaceSelection({
+      ...f,
+      runId: randomUUID(),
+    }).then(() => null, (err: unknown) => err);
+    expect(stalledErr).toMatchObject({
+      status: 409,
+      message: "Previous task run still owns workspace recovery; finish recovery before changing its workspace",
+      code: "pending_task_workspace_recovery_hold",
+      settling: false,
+    });
   });
 });

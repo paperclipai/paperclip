@@ -6,6 +6,7 @@ import {
   POOLER_LOGIN_RETRY_WAIT_MS,
   POOLER_LOGIN_SETTLE_WAIT_MS,
   retryIdempotentDatabaseOperation,
+  retryIdempotentDatabaseWave,
 } from "../database-retry.js";
 
 /**
@@ -121,5 +122,46 @@ describe("retryIdempotentDatabaseOperation after a pooler login failure", () => 
     await vi.advanceTimersByTimeAsync(150);
     await expect(result).resolves.toBe("served");
     expect(calls).toBe(3);
+  });
+});
+
+describe("retryIdempotentDatabaseWave after a pooler login failure", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("shares the pooler login retry and settle waits across failed reads in a wave", async () => {
+    let firstCalls = 0;
+    let secondCalls = 0;
+    const wave = retryIdempotentDatabaseWave([
+      async () => {
+        firstCalls += 1;
+        if (firstCalls <= 2) throw poolerLoginFailure();
+        return "first";
+      },
+      async () => {
+        secondCalls += 1;
+        if (secondCalls === 1) throw socketFailure("CONNECTION_CLOSED");
+        return "second";
+      },
+    ]);
+
+    await vi.advanceTimersByTimeAsync(POOLER_LOGIN_RETRY_WAIT_MS - 1);
+    expect(firstCalls).toBe(1);
+    expect(secondCalls).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(firstCalls).toBe(2);
+    expect(secondCalls).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(POOLER_LOGIN_SETTLE_WAIT_MS - 1);
+    expect(firstCalls).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(wave).resolves.toEqual([
+      { status: "fulfilled", value: "first" },
+      { status: "fulfilled", value: "second" },
+    ]);
+    expect(firstCalls).toBe(3);
+    expect(secondCalls).toBe(2);
   });
 });

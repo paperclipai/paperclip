@@ -36,8 +36,10 @@ export function Approvals() {
 
   const approvalsQuery = useQuery({
     queryKey: queryKeys.approvals.list(selectedCompanyId!),
-    queryFn: () => approvalsApi.list(selectedCompanyId!),
+    queryFn: ({ signal }) => approvalsApi.list(selectedCompanyId!, undefined, { signal }),
     enabled: !!selectedCompanyId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const { data } = approvalsQuery;
   const approvalsView = useQueryView(approvalsQuery);

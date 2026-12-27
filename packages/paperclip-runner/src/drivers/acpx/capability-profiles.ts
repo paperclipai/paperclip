@@ -20,7 +20,7 @@ export interface AcpxCapabilityProfile {
   readonly toolRefreshOnResume?: boolean;
   readonly toolCatalog?: NativeToolCatalog;
   readonly usage: "reported" | "unverified";
-  readonly steering: "unsupported" | "owned-extension-pending";
+  readonly steering: "unsupported" | "owned-extension" | "owned-extension-pending";
   readonly followUp: "controller-queue" | "owned-extension-pending";
   readonly artifacts: "policy_disabled" | "references-pending";
   readonly extensionRequests: readonly string[];
@@ -30,19 +30,21 @@ export interface AcpxCapabilityProfile {
 /** These are runner integration claims, not a proxy for everything a harness can do. */
 export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxCapabilityProfile>> = {
   antigravity: {
+    toolRefreshOnResume: ANTIGRAVITY_RELEASED,
     toolCatalog: Object.freeze({ bridge: ANTIGRAVITY_BRIDGE_BUDGET }),
     displayName: "Google Antigravity", qualification: ANTIGRAVITY_RELEASED ? "qualified" : "pending",
     models: ANTIGRAVITY_RELEASED ? "explicit-provider-verified" : "unverified",
     permissions: ANTIGRAVITY_RELEASED ? "interactive" : "unverified", questions: ANTIGRAVITY_RELEASED ? "form" : "not-exposed",
     plans: "semantic-only", tools: "unverified",
-    recovery: "unverified", usage: "unverified", steering: "unsupported", followUp: "controller-queue",
+    recovery: ANTIGRAVITY_RELEASED ? "session-load" : "unverified",
+    usage: "unverified", steering: "unsupported", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   claude: {
     toolRefreshOnResume: true,
     displayName: "Claude", qualification: "qualified", models: "explicit-provider-verified",
     permissions: "interactive", questions: "form", plans: "native", tools: "authenticated-mcp",
-    recovery: "session-load", usage: "reported", steering: "unsupported", followUp: "controller-queue",
+    recovery: "session-load", usage: "reported", steering: "owned-extension", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   codex: {

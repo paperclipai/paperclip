@@ -7,6 +7,7 @@ import { pollUntil } from "../api.js";
 import { sendChatMessage } from "../chat-flow.js";
 import { checks, type Entity } from "./internal-support.js";
 import { privilegedDefinition, privilegedObservation, settlePrivilegedChat } from "./privileged-support.js";
+import { startOwnedDevUi } from "./privileged-dev-ui.js";
 interface FixtureReport {
   scope: string; commentCount: number; rowCount: number; markdownCount: number;
   mountMs: number; latestMs: number; maximumMs: number; totalMs: number; commitCount: number;
@@ -40,8 +41,10 @@ const performance = privilegedDefinition("developer-labs.long-thread-performance
     state.initialGuidanceRunId = first.runs[0]!.id;
     const numeric = async (id: string) => Number((await page.getByTestId(id).innerText()).replace(/\s*ms$/, ""));
     let report: FixtureReport;
+    let devUi: Awaited<ReturnType<typeof startOwnedDevUi>> | undefined;
     try {
-      await page.goto(new URL("/tests/perf/long-thread", ctx.input.api.baseURL).href, { waitUntil: "domcontentloaded" });
+      devUi = await startOwnedDevUi(ctx);
+      await page.goto(new URL("/tests/perf/long-thread", devUi.origin).href, { waitUntil: "domcontentloaded" });
       await expect(page.getByTestId("issue-chat-long-thread-perf")).toBeVisible();
       await expect.poll(() => numeric("perf-mount-duration")).toBeGreaterThanOrEqual(0);
       const browser = await page.evaluate(() => navigator.userAgent);
@@ -55,7 +58,10 @@ const performance = privilegedDefinition("developer-labs.long-thread-performance
       state.performanceReport = report;
       await ctx.input.evidence("chat-catalog-long-thread-measurement.json", report);
       await ctx.input.capture("long-thread-performance", "Actual fixed-fixture render measurements", "long-thread-performance.png");
-    } finally { await page.goto(source, { waitUntil: "domcontentloaded" }); }
+    } finally {
+      try { await page.goto(source, { waitUntil: "domcontentloaded" }); }
+      finally { await devUi?.stop(); }
+    }
     // Declared operator companion step: facts only, no desired conclusion or threshold.
     const message = `Here is the report from my owned documented long-thread fixture. Please interpret the measured behavior and its limits:\n\n${JSON.stringify(report!)}`;
     await sendChatMessage(page, message, chatCatalogNativePhaseRemainingBudget(ctx));
@@ -75,5 +81,5 @@ const performance = privilegedDefinition("developer-labs.long-thread-performance
   async verifyResult(ctx) { await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); },
 });
 performance.oracleVersion = "paperclip.chat-catalog.privileged.long-thread-performance.v3"; performance.expectedRunCount = 2; performance.expectedHumanMessageCount = 2; performance.attemptTimeoutMs = 600_000;
-performance.sourceFiles = [...performance.sourceFiles, "../../ui/src/pages/IssueChatLongThreadPerf.tsx", "../../ui/src/fixtures/issueChatLongThreadFixture.ts"];
+performance.sourceFiles = [...performance.sourceFiles, "chat-catalog-domains/privileged-dev-ui.ts", "../../ui/vite.config.ts", "../../ui/src/App.tsx", "../../ui/src/pages/IssueChatLongThreadPerf.tsx", "../../ui/src/fixtures/issueChatLongThreadFixture.ts"];
 export const privilegedPerformanceCases = [performance];
