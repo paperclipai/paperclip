@@ -1388,7 +1388,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     comments,
     runId: liveRun?.id,
     agentName: liveRun ? agentMap?.get(liveRun.agentId)?.name : null,
-    receipts: liveRun ? steeringReceiptsByRun.get(liveRun.id) : undefined,
+    receipts: liveRun ? steeringReceiptsByRun?.get(liveRun.id) : undefined,
   }), [agentMap, comments, liveRun, steeringReceiptsByRun]);
   const logRuns = useMemo(() => transcriptRuns.filter((run) =>
     !cachedSettledTranscripts.has(run.id) &&
