@@ -10,7 +10,7 @@ const expanded: ReadonlySet<string> = new Set();
 
 /** Shared collection behavior for the proposed task UI. Supply accessible data;
  * this hook scopes presentation, and does not replace server authorization. */
-export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds }: {
+export function useTaskListCollection({ items, companyId, userId, viewStorageKey, initialQuery = "", query: controlledQuery, onQueryChange, view: controlledView, layout: controlledLayout, onLayoutChange, initialFilters, searchMode = "local", liveIssueIds, enableAgentCreatedVisibilityFilter = false }: {
   items: readonly TaskListItem[];
   companyId: string | null;
   userId: string | null;
@@ -25,6 +25,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   /** Server results may match comments, documents, or normalized identifiers. */
   searchMode?: "local" | "server";
   liveIssueIds?: ReadonlySet<string>;
+  enableAgentCreatedVisibilityFilter?: boolean;
 }) {
   const [queryState, setQueryState] = useState(initialQuery);
   const query = controlledQuery ?? queryState;
@@ -41,31 +42,40 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
   const companyItems = useMemo(() => items.filter(item => item.issue.companyId === companyId), [items, companyId]);
   const companyIssues = useMemo(() => companyItems.map(item => item.issue), [companyItems]);
   const updatedFilterNow = useIssueUpdatedFilterNow(companyIssues, filters.updatedWithin);
-  const creatorsById = new Map<string, CreatorOption>();
-  for (const item of companyItems) {
-    const { createdByAgentId, createdByUserId } = item.issue;
-    const rawId = createdByAgentId ?? createdByUserId;
-    if (!rawId) continue;
-    const kind = createdByAgentId ? "agent" : "user";
-    const id = `${kind}:${rawId}`;
-    creatorsById.set(id, { id, kind, label: item.createdBy || rawId });
-  }
+  const creators = useMemo(() => {
+    const creatorsById = new Map<string, CreatorOption>();
+    for (const item of companyItems) {
+      const { createdByAgentId, createdByUserId } = item.issue;
+      const rawId = createdByAgentId ?? createdByUserId;
+      if (!rawId) continue;
+      const kind = createdByAgentId ? "agent" : "user";
+      const id = `${kind}:${rawId}`;
+      creatorsById.set(id, { id, kind, label: item.createdBy || rawId });
+    }
+    return [...creatorsById.values()];
+  }, [companyItems]);
   const companyLabelCatalog = useOptionalCompanyLabelCatalog(companyId);
   const labelCatalogById = useMemo(
     () => new Map(companyLabelCatalog.map((label) => [label.id, label])),
     [companyLabelCatalog],
   );
-  const filteredIds = new Set(applyIssueFilters(companyIssues, filters, userId, false, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id));
+  const filteredIds = useMemo(
+    () => new Set(applyIssueFilters(companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, { labelCatalogById }, updatedFilterNow).map(issue => issue.id)),
+    [companyIssues, filters, userId, enableAgentCreatedVisibilityFilter, liveIssueIds, labelCatalogById, updatedFilterNow],
+  );
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const matchingItems = companyItems.filter(item => filteredIds.has(item.issue.id)
-    && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
-    && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
-      ...(item.issue.labels ?? []).map(label => label.name),
-      ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery))));
-  const visibleItems = includeTaskListAncestors(companyItems, matchingItems);
-  const parentIds = new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : []));
+  const matchingItems = useMemo(
+    () => companyItems.filter(item => filteredIds.has(item.issue.id)
+      && matchesTaskListView(view, item.issue, Boolean(item.unread), userId)
+      && (searchMode === "server" || [item.issue.title, item.issue.identifier, item.issue.description, item.createdBy, item.assignee, item.issue.project?.name,
+        ...(item.issue.labels ?? []).map(label => label.name),
+        ...Object.entries(item.issue.kvLabels ?? {}).flatMap(([k, v]) => v === "" ? [k] : [k, v, `${k}=${v}`])].some(value => value?.toLocaleLowerCase().includes(normalizedQuery)))),
+    [companyItems, filteredIds, view, userId, searchMode, normalizedQuery],
+  );
+  const visibleItems = useMemo(() => includeTaskListAncestors(companyItems, matchingItems), [companyItems, matchingItems]);
+  const parentIds = useMemo(() => new Set(companyItems.flatMap(item => item.issue.parentId ? [item.issue.parentId] : [])), [companyItems]);
   const allExpanded = ![...parentIds].some(id => collapsedIds.has(id));
-  const activeFilterCount = countActiveIssueFilters(filters);
+  const activeFilterCount = countActiveIssueFilters(filters, enableAgentCreatedVisibilityFilter);
 
   const setQuery = (next: string) => { setQueryState(next); onQueryChange?.(next); resetExpansion(); };
   const setView = (next: TaskListView) => {
@@ -81,7 +91,7 @@ export function useTaskListCollection({ items, companyId, userId, viewStorageKey
 
   return {
     query, setQuery, view, setView, layout, setLayout: onLayoutChange ?? setLayoutState, filters, updateFilters, clear,
-    companyItems, matchingItems, visibleItems, creators: [...creatorsById.values()],
+    companyItems, matchingItems, visibleItems, creators,
     collapsedIds, setCollapsedIds, allExpanded,
     toggleExpanded: () => setCollapsedIds(allExpanded ? parentIds : expanded),
     activeFilterCount, narrowed: Boolean(normalizedQuery || activeFilterCount || view !== "all"),

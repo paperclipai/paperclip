@@ -139,6 +139,7 @@ async function readProviderCheckpoint(options: RunnerdExternalDriverOptions, cod
 }
 
 class RunnerdExternalSession implements HarnessSession {
+  readonly replaysSettledResult = true;
   #core: DurablePrpControlPlane | null = null;
   #process: RunnerProcessHandle | null = null;
   #events: PrpEvent[] = [];

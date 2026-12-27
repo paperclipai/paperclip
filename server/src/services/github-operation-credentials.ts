@@ -31,7 +31,6 @@ import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
-import { isLowTrustQuarantined } from "./source-trust.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -86,7 +85,6 @@ async function loadRunTrustContext(
             companyId: issues.companyId,
             projectId: issues.projectId,
             executionPolicy: issues.executionPolicy,
-            sourceTrust: issues.sourceTrust,
           })
           .from(issues)
           .where(
@@ -94,7 +92,6 @@ async function loadRunTrustContext(
           )
       : [];
   if (issueId !== undefined && issueId !== null && !issue) return null;
-  if (!options?.allowQuarantinedIssue && isLowTrustQuarantined(issue?.sourceTrust)) return null;
   const projectId = issue?.projectId ?? run.contextSnapshot?.projectId;
   if (
     projectId !== undefined &&

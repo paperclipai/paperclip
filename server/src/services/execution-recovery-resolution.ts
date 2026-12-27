@@ -40,6 +40,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
+import { continuedDispositionEpisode } from "./recovery/legacy-continuation.js";
+import { recoveryRunContextColumn } from "./recovery/run-context-read.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
@@ -693,6 +695,8 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
+        const [sourceRun] = await db.select({ contextSnapshot: recoveryRunContextColumn }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -710,6 +714,7 @@ export async function deliverReconciledExecutions(
             forceFreshSession: true,
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
+            ...continuedDispositionEpisode(sourceRun?.contextSnapshot),
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
           },

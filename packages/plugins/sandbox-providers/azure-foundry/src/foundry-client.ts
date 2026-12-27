@@ -325,8 +325,36 @@ export function buildFoundrySessionId(input: {
   return `pc-task-${key}`;
 }
 
+export function assertRuntimeFoundryCredentials(
+  config: Pick<
+    AzureFoundryDriverConfig,
+    "authMode" | "tenantId" | "clientId" | "clientSecret" | "apiKey" | "launcherSecret"
+  >,
+): void {
+  if (config.authMode === "entra_service_principal") {
+    if (!config.tenantId?.trim() || !config.clientId?.trim() || !config.clientSecret?.trim()) {
+      throw new Error(
+        "Microsoft Foundry Entra Service Principal credentials (tenantId, clientId, clientSecret) are incomplete.",
+      );
+    }
+    return;
+  }
+  if (config.authMode === "api_key") {
+    if (!config.apiKey?.trim()) {
+      throw new Error("Microsoft Foundry apiKey is required when authMode is api_key.");
+    }
+    return;
+  }
+  if (config.authMode === "launcher_token") {
+    if (!config.launcherSecret?.trim()) {
+      throw new Error("Microsoft Foundry launcherSecret is required when authMode is launcher_token.");
+    }
+  }
+}
+
 export function createFoundryClient(options: FoundryClientOptions) {
   const { config } = options;
+  assertRuntimeFoundryCredentials(config);
   const tokenCache = options.tokenCache ?? defaultEntraTokenCache;
   const fetchFn = options.fetchFn ?? fetch;
   const maxResponseBytes = options.maxResponseBytes ?? MAX_INVOCATION_RESPONSE_BYTES;

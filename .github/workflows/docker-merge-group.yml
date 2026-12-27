@@ -131,7 +131,7 @@ jobs:
           filter: blob:none
 
       - name: Download the native macOS SSH runtime
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
           path: docker/remote-runtimes/
@@ -340,7 +340,7 @@ jobs:
             --runner-inputs-digest "$RUNNER_INPUTS_DIGEST"
 
       - name: Upload the verified image
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: merge-group-image-${{ matrix.arch }}
           path: |

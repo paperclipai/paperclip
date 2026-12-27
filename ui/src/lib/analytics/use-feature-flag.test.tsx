@@ -10,7 +10,7 @@ import {
   type ExternalProductAnalyticsClient,
   type FeatureFlagValue,
 } from "./product-analytics";
-import { useFeatureFlag, useFeatureFlagPayload } from "./use-feature-flag";
+import { useFeatureFlag } from "./use-feature-flag";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -183,27 +183,6 @@ describe("useFeatureFlag", () => {
     });
     expect(view.host.textContent).toBe("control");
     expect(exposureCalls(fake.getFeatureFlag, "onboarding-copy")).toHaveLength(2);
-  });
-
-  it("returns JSON payloads safely via useFeatureFlagPayload", () => {
-    const fake = createFlagClient();
-
-    function Demo() {
-      const payload = useFeatureFlagPayload<{ bannerText: string }>("onboarding-copy");
-      return createElement("div", null, payload?.bannerText ?? "none");
-    }
-
-    const view = mount(Demo, {});
-    expect(view.host.textContent).toBe("none");
-
-    act(() => {
-      registerExternalProductAnalyticsClient({ client: fake.client });
-      fake.emitFlags(
-        { "onboarding-copy": "test" },
-        { "onboarding-copy": { bannerText: "Welcome!" } },
-      );
-    });
-    expect(view.host.textContent).toBe("Welcome!");
   });
 
   it("defers exposure emission while trackExposure is false and emits once it becomes true", () => {

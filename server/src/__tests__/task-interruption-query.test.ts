@@ -16,7 +16,7 @@ import { captureInterruptionQuery, seedInterruptionFixture } from "./helpers/tas
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TASK_INTERRUPTION_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
 const captureTaskInterruptionFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", () => ({ captureTaskInterruptionFailure }));
+vi.mock("../error-reporter.js", () => ({ reportTaskInterruptionFailure: captureTaskInterruptionFailure }));
 
 describe.skipIf(!support.supported)("task interruption latest run query", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;

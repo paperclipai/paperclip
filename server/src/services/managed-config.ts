@@ -475,9 +475,18 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
   if (!isPlainObject(doc.features)) {
     fail(`"features" must be an object mapping feature key → boolean (got ${describeJsonValue(doc.features)})`);
   }
+  const retiredManagedKeys = new Set([
+    "enablePipelines",
+    "enableCases",
+    "enableSmokeLab",
+    "enableGitHubReviewBots",
+    "enableMemoryConnectors",
+    "enableDreamdataConnector",
+    "enableSummaries",
+  ]);
   const knownKeys = managedFeatureKeySet();
   for (const [key, value] of Object.entries(doc.features)) {
-    if ((key === "enablePipelines" || key === "enableCases") && typeof value === "boolean") continue;
+    if (retiredManagedKeys.has(key) && typeof value === "boolean") continue;
     if (!knownKeys.has(key)) {
       fail(
         `"features" has unknown feature key "${key}"; known keys are the boolean flags of instanceExperimentalSettingsSchema`,

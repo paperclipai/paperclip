@@ -11,7 +11,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -434,9 +433,15 @@ export async function buildExecutionContinuation(input: {
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
   const messages = rows.map((row) => {
-    const safe = input.exposeLowTrustRaw
-      ? row
-      : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safe = row;
+    const rawPageContext =
+      !row.deletedAt &&
+      row.metadata &&
+      typeof row.metadata === "object" &&
+      "pageContext" in row.metadata &&
+      row.metadata.pageContext
+        ? row.metadata.pageContext
+        : null;
     return {
       id: row.id,
       authorType:
@@ -449,6 +454,14 @@ export async function buildExecutionContinuation(input: {
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
       sourceTrust: row.sourceTrust,
+      ...(rawPageContext
+        ? {
+            pageContext: {
+              ...rawPageContext,
+              trust: "untrusted_ui_context" as const,
+            },
+          }
+        : {}),
     };
   });
   const previousRun = input.previousContextRunId
@@ -486,7 +499,9 @@ export async function buildExecutionContinuation(input: {
                   prior.authorId === message.authorId &&
                   (prior.createdByRunId ?? null) === message.createdByRunId &&
                   JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust),
+                    JSON.stringify(message.sourceTrust) &&
+                  JSON.stringify(prior.pageContext ?? null) ===
+                    JSON.stringify(message.pageContext ?? null),
               ),
           ),
         }

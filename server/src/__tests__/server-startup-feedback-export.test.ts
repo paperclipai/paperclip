@@ -1,4 +1,3 @@
-import { statusCardEvaluationService, registerStatusCardEvaluationWork } from "../services/status-card-evaluation.js";
 import { attentionRetentionService } from "../services/attention-retention.js";
 import { routineExecutionStatusService } from "../services/routine-run-status.js";
 import { nativeHarnessBackupExpirationService } from "../services/native-runtime/native-harness-backup-expiration.js";
@@ -584,7 +583,6 @@ vi.mock("../services/index.js", () => ({
   expirePendingInteractionsOnClosedIssues: vi.fn(async () => ({ issues: 0, expired: 0, failed: 0 })),
   resolveHeartbeatSchedulingSuppression: resolveHeartbeatSchedulingSuppressionMock,
   routineService: routineServiceFactoryMock,
-  statusCardService: vi.fn(() => ({})),
   toolAccessService: vi.fn(() => ({
     scheduledHealth: { load: vi.fn(async () => []), check: vi.fn(async () => null) },
     sweepConnectionHealth: vi.fn(async () => ({
@@ -635,14 +633,6 @@ vi.mock("../services/native-runtime/native-question-bridge.js", () => ({
   nativeQuestionCancellationIdentity: vi.fn(() => null),
   nativeQuestionRunToCancel: vi.fn(async () => null),
   validateNativeQuestionResponseInput: vi.fn(),
-}));
-
-vi.mock("../services/status-card-evaluation.js", () => ({
-  statusCardEvaluationService: vi.fn(() => ({ run: vi.fn(async () => {}), next: vi.fn(async () => null), changed: vi.fn() })),
-  registerStatusCardEvaluationWork: vi.fn((_coordinator, service, canRun) => ({
-    ready: canRun() ? service.run(new AbortController().signal) : Promise.resolve(), wake: vi.fn(), stop: vi.fn(async () => {}),
-    reconciliationSnapshot: () => ({ revision: "startup-status:1", reconciled: true }),
-  })),
 }));
 
 vi.mock("../services/secret-proposals.js", () => ({
@@ -897,28 +887,6 @@ describe("startServer feedback export wiring", () => {
     await startServer(); await settleStartupHousekeeping();
     expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.localSkills)).toHaveLength(1);
     expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.localSkills)).toEqual([]);
-  });
-
-  it.each([false, true])("registers status-card evaluation only with maintenance and creates no aggregate interval (%s)", async enabled => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: enabled, heartbeatSchedulerIntervalMs: 1000 }));
-    let tick: (() => void) | undefined;
-    const timer = vi.spyOn(globalThis, "setInterval").mockImplementation(((callback: () => void, interval: number) => {
-      if (interval === 1000) tick = callback;
-      return 1 as unknown as ReturnType<typeof setInterval>;
-    }) as typeof setInterval);
-    try {
-      await startServer(); await settleStartupHousekeeping();
-      expect(registerStatusCardEvaluationWork).toHaveBeenCalledTimes(enabled ? 1 : 0);
-      expect(statusCardEvaluationService).toHaveBeenCalledTimes(enabled ? 1 : 0);
-      if (enabled) {
-        const service = vi.mocked(statusCardEvaluationService).mock.results.at(-1)!.value;
-        expect(service.run).toHaveBeenCalledOnce();
-        expect(tick).toBeUndefined();
-        await settleStartupHousekeeping();
-        expect(service.run).toHaveBeenCalledOnce();
-      }
-      expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.statusCardEvaluation)).toEqual([]);
-    } finally { timer.mockRestore(); }
   });
 
   it.each([false, true])("registers response recovery and its shutdown subscription only when maintenance is enabled (%s)", async enabled => {

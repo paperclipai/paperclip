@@ -16,8 +16,11 @@ export async function captureLoadedContinuation(
 /** A task title is mutable while an agent runs. Match the route and visible stable identifier. */
 export async function waitForTaskIdentity(page: Page, taskPath: string, identifier: string, timeout = 30_000) {
   await expect(page).toHaveURL(url => url.pathname === taskPath, { timeout });
-  const currentIdentifier = page.getByRole("navigation", { name: "breadcrumb" })
+  const breadcrumbIdentifier = page.getByRole("navigation", { name: "breadcrumb" })
     .locator('[aria-current="page"] [data-slot="task-title-identifier"]');
+  const currentIdentifier = breadcrumbIdentifier.filter({ visible: true })
+    .or(page.locator('[data-testid="issue-detail-header"] [data-slot="task-detail-metadata"] [data-slot="task-title-identifier"]:visible'))
+    .first();
   await expect(currentIdentifier).toBeVisible({ timeout });
   await expect(currentIdentifier).toHaveText(identifier, { timeout });
 }
@@ -33,8 +36,11 @@ export async function waitForTaskChatRendered(
   await expect(thread).toBeVisible({ timeout });
   await expect(thread.locator(':scope > [aria-busy="false"]')).toBeVisible({ timeout });
   await expect(thread.getByTestId("task-chat-history-loading")).toHaveCount(0, { timeout });
-  if (title !== undefined)
-    await expect(thread.getByRole("heading", { name: title, exact: true })).toBeVisible({ timeout });
+  if (title !== undefined) {
+    const taskHeading = thread.getByRole("heading", { name: title, exact: true });
+    const compactHeading = page.locator("[data-task-header]").getByRole("heading", { name: title, exact: true });
+    await expect(taskHeading.or(compactHeading)).toBeVisible({ timeout });
+  }
   if (expectedVisibleText !== undefined)
     await expect(thread.getByTestId("task-chat-agent-bubble").filter({ hasText: expectedVisibleText })).toHaveCount(1, { timeout });
 }

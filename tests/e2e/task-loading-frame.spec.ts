@@ -100,7 +100,7 @@ test("Classic startup does not guess a chat layout while personal preferences ar
   try {
     await page.route("**/api/instance/settings/experimental", async route => {
       const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true, enableStreamlinedUi: false } });
+      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
     });
     await page.route("**/api/workspace-preferences/me", async route => {
       await preferenceReady;
@@ -174,7 +174,7 @@ for (const coordinator of [false, true]) test(`mobile chrome stays fixed when pe
   try {
     await page.route("**/api/instance/settings/experimental", async route => {
       const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true, enableStreamlinedUi: false } });
+      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
     });
     await page.route("**/api/workspace-preferences/me", async route => {
       await preferenceReady;
@@ -227,7 +227,7 @@ test("a seeded Classic loading title uses the resolved title typography", async 
   try {
     await page.route("**/api/instance/settings/experimental", async route => {
       const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true, enableStreamlinedUi: false } });
+      await route.fulfill({ json: { ...await response.json(), enableClassicTaskInterface: true } });
     });
     await page.route("**/api/workspace-preferences/me", async route => {
       const response = await route.fetch();

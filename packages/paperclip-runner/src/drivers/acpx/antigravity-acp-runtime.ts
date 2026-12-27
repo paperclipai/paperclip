@@ -8,6 +8,7 @@ import {
   AntigravityAcpConnection, AntigravityAcpEventQueue, AntigravityRpcError,
   addAntigravityUsage, jsonRecord, type Json,
 } from "./antigravity-acp-connection.js";
+import { AntigravityLivePrompts } from "./antigravity-live-prompts.js";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { neutralizeAntigravityNativeCommands } from "./antigravity-native-commands.js";
 import { ANTIGRAVITY_PAPERCLIP_MCP_SERVER, antigravityPlanModeAllows } from "./antigravity-plan-mode.js";
@@ -23,6 +24,8 @@ import type {
   AcpxMcpServerBinding, AcpxRuntimePort, AcpxRuntimePortIdentity, AcpxRuntimePortOpenOptions,
   AcpxRuntimeTurn, AcpxRuntimeTurnInput,
 } from "./runtime-host.js";
+import { SteeredInputReads } from "./steered-input-reads.js";
+import { AcpxTurnSettledError } from "./turn-controls.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
@@ -39,6 +42,13 @@ export interface AntigravityAcpRuntimeDependencies {
   awaitProviderOwnership?: (child: ChildProcess) => Promise<void>;
   lineageSampleIntervalMs?: number;
   readProcessTable?: () => Promise<ProcessTableRead>;
+}
+
+interface ActiveAntigravityTurn {
+  requestId: string;
+  cancel(reason?: string): Promise<void>;
+  prompts: AntigravityLivePrompts | null;
+  result: Promise<AcpRuntimeTurnResult>;
 }
 
 class ProcessLostError extends Error {
@@ -450,13 +460,28 @@ export async function openAntigravityAcpRuntime(
   const status: Json = {
     antigravityVersion: ANTIGRAVITY_RUNTIME_VERSION,
   };
-  let active: { cancel(reason?: string): Promise<void>; result: Promise<AcpRuntimeTurnResult> } | null = null;
+  let active: ActiveAntigravityTurn | null = null;
   let closed = false;
 
   const runTurn = async (input: AcpxRuntimeTurnInput, events: AntigravityAcpEventQueue, started: () => void): Promise<AcpRuntimeTurnResult> => {
     let cancelled = false;
     let wake: (() => void) | null = null;
-    active!.cancel = async () => { cancelled = true; connection.notify("session/cancel", { sessionId }); wake?.(); };
+    const turn = active!;
+    const reads = new SteeredInputReads();
+    const publishReads = () => { for (const event of reads.take()) events.push(event); };
+    let steeredText: "none" | "accepted" | "next-call" = "none";
+    const prompts = new AntigravityLivePrompts({
+      send: text => connection.request("session/prompt", {
+        sessionId, prompt: [{ type: "text", text: neutralizeOrdinaryAntigravityPrompt(text) }],
+      }, null),
+      onAccepted: () => { reads.steered(); if (transcript) steeredText = "accepted"; },
+    });
+    turn.cancel = async () => {
+      cancelled = true;
+      prompts.cancel();
+      connection.notify("session/cancel", { sessionId });
+      wake?.();
+    };
     status.lastRequestId = input.requestId;
     let transcript = "";
     let streamedUsage: Json | null = null;
@@ -478,8 +503,24 @@ export async function openAntigravityAcpRuntime(
       if (update.sessionUpdate === "usage_update") {
         const breakdown = jsonRecord(jsonRecord(event).breakdown);
         if (Object.keys(breakdown).length > 0) streamedUsage = breakdown;
+        // Antigravity reports usage after each model call, and 0 before the first.
+        if (typeof update.used === "number" && update.used > 0) {
+          reads.callEnded();
+          if (steeredText === "accepted") steeredText = "next-call";
+        }
       }
-      if (event.type === "text_delta" && event.stream === "output") transcript += event.text;
+      if (event.type === "text_delta") {
+        reads.output();
+        if (event.stream === "output") {
+          // Two answers of one steered turn arrive without a break between them.
+          if (steeredText === "next-call") {
+            steeredText = "none";
+            if (!/^\s/.test(event.text)) event.text = `\n\n${event.text}`;
+          }
+          transcript += event.text;
+        }
+      }
+      publishReads();
       if (subagentTail.handleSessionUpdate(update, event)) return;
       if (event.type === "tool_call" && (update.name === "invoke_subagent" || update.name === "swarm")) {
         events.push({ ...event, paperclipToolDetail: { toolName: update.name } } as typeof event);
@@ -490,6 +531,8 @@ export async function openAntigravityAcpRuntime(
 
     connection.onRequest = async (method, params, { responseDelivery }) => {
       if (method !== "session/request_permission" || params.sessionId !== sessionId) throw new Error("unsupported");
+      prompts.permissionRequested();
+      void responseDelivery.catch(() => undefined).then(() => prompts.permissionAnswered());
       const choices = Array.isArray(params.options) ? params.options.map(jsonRecord) : [];
       const pick = (outcome: "allow_once" | "reject_once" | "allow_always" | "reject_always") => {
         const fallbackKind = outcome.startsWith("allow") ? "allow_once" : "reject_once";
@@ -553,8 +596,10 @@ export async function openAntigravityAcpRuntime(
     try {
       if (modeDriftError) throw modeDriftError;
       dispatch?.markDispatched();
-      const promptText = neutralizeOrdinaryAntigravityPrompt(input.text);
-      const response = connection.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, null);
+      reads.start();
+      prompts.start(input.text);
+      const response = prompts.result;
+      turn.prompts = prompts;
       started();
       const interrupted = new Promise<"interrupted">(resolve => { wake = () => resolve("interrupted"); });
       const outcome = await Promise.race([response, interrupted]);
@@ -595,6 +640,8 @@ export async function openAntigravityAcpRuntime(
         return { status: "failed", error: { code: refusal.kind === "authentication" ? "ANTIGRAVITY_AUTH_REQUIRED" : "ANTIGRAVITY_PROVIDER_REFUSED", message: refusal.message, retryable: false } };
       }
       await subagentTail.drain();
+      reads.turnCompleted();
+      publishReads();
       return { status: "completed", stopReason };
     } catch (error) {
       if (retireFailure !== undefined) throw retireFailure;
@@ -616,10 +663,12 @@ export async function openAntigravityAcpRuntime(
         },
       };
     } finally {
-      await subagentTail.stop();
+      turn.prompts = null;
+      prompts.cancel();
       updateListener = null;
       onModeDrift = null;
       wake = null;
+      await subagentTail.stop();
     }
   };
 
@@ -655,13 +704,27 @@ export async function openAntigravityAcpRuntime(
         readOnly: options.readOnly === true,
       }).catch(() => undefined);
     },
+    steeringCapability() {
+      return { steering: true, queuedFollowUp: false };
+    },
+    async steerActiveTurn(text: string, requestId: string): Promise<void> {
+      const prompts = active?.requestId === requestId ? active.prompts : null;
+      if (closed || !prompts) throw new AcpxTurnSettledError();
+      if (!text.trim() || Buffer.byteLength(text, "utf8") > 65_536 || text.includes("\0")) {
+        throw new Error("Antigravity steering message is invalid");
+      }
+      await prompts.steer(text);
+    },
     startTurn(input: AcpxRuntimeTurnInput): AcpxRuntimeTurn {
       if (closed) throw new Error("The Antigravity session is closed");
       if (active) throw new Error("An Antigravity turn is already running");
       const events = new AntigravityAcpEventQueue();
       let markStarted!: () => void;
       const promptStarted = new Promise<void>(resolve => { markStarted = resolve; });
-      const turn = { cancel: async (_reason?: string) => {}, result: Promise.resolve() as unknown as Promise<AcpRuntimeTurnResult> };
+      const turn: ActiveAntigravityTurn = {
+        requestId: input.requestId, prompts: null,
+        cancel: async () => {}, result: Promise.resolve() as unknown as Promise<AcpRuntimeTurnResult>,
+      };
       active = turn;
       const onAbort = () => { void turn.cancel(); };
       input.signal?.addEventListener("abort", onAbort, { once: true });

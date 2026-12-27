@@ -12,9 +12,30 @@ import { createIdleDeadlineInspectionBudget, readIdleDeadlineOwners, deadlineOwn
 import type { IdleDeadlineOwners, DomainScheduledWake, IdleDeadlineReceipt } from "./idle-deadline-types.js";
 import type { IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import type { ApiWakeAdmission } from "./idle-api-wake-admission.js";
-import { readIdleIncomingWakeProof, incomingWakeWorkQuery, type IdleIncomingWakeProof } from "./idle-incoming-wake.js";
+import {
+  readIdleIncomingWakeProof,
+  incomingWakeWorkQuery,
+  type IdleIncomingWakeProof,
+  type IdleWebhookBrokerIdentities,
+} from "./idle-incoming-wake.js";
+import {
+  probeWebhookBrokerPluginIdentityStatus,
+  resolveAuthorizedWebhookBrokerPlugin,
+  type WebhookBrokerIdentity,
+} from "./webhook-broker-plugin.js";
+import {
+  getCachedPluginBrokerIdentity,
+  getWebhookBrokerIdentityCacheEpoch,
+} from "./webhook-broker-identity.js";
+import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import type { VerifiedIdleCapabilities, IdleIncomingWakeCapability } from "./idle-incoming-wake-capability.js";
-import { beginIdleTrackedWork, idleWorkSnapshot } from "./task-admission.js";
+import {
+  beginIdleTrackedWork,
+  idleWorkSnapshot,
+  subscribeTaskDrainChanges,
+  subscribeTaskDrainExpiry,
+} from "./task-admission.js";
 import { readIdleLocalWork, type IdleLocalWork } from "./idle-local-work.js";
 import { readIdleRoutineSchedule, type ScheduledWake } from "./idle-scheduled-work.js";
 import { combineIdleSchedules, readIdleIssueSchedule } from "./idle-issue-schedule.js";
@@ -230,7 +251,6 @@ const WORK_CHECKS = [
   // action and all execution/cleanup checks while the board decides what to do.
   workCheck("issue_recovery_actions", `SELECT 1 FROM issue_recovery_actions a WHERE a.status NOT IN ('resolved', 'cancelled')
     AND (${passiveBoardRecovery('a')}) IS NOT TRUE ORDER BY a.id LIMIT 1`),
-  workCheck("status_cards", `SELECT 1 FROM status_cards WHERE archived_at IS NULL`),
   workCheck("coordination_deadlines", `SELECT 1 FROM record_requirements rr
     JOIN companies c ON c.id = rr.company_id
     WHERE c.status = 'active' AND rr.next_eval_at IS NOT NULL
@@ -327,6 +347,58 @@ function sameQuietHold(before: IdleSleepDrainStatus, after: IdleSleepDrainStatus
     && after.expiresAt?.getTime() === before.expiresAt.getTime();
 }
 
+type HoldScopedWebhookBrokerEntry = {
+  pluginId: string;
+  processToken: symbol | null;
+  cacheEpoch: number;
+  identity: WebhookBrokerIdentity;
+};
+
+type HoldScopedWebhookBrokerState = {
+  workerManager: PluginWorkerManager;
+  holdKey: string;
+  drainTransitionGeneration: number;
+  expiresAtMs: number;
+  entries: Map<string, HoldScopedWebhookBrokerEntry>;
+};
+
+const holdScopedWebhookBrokerIdentities = new WeakMap<Db, HoldScopedWebhookBrokerState>();
+let drainHoldTransitionGeneration = 0;
+subscribeTaskDrainChanges(() => { drainHoldTransitionGeneration += 1; });
+subscribeTaskDrainExpiry(() => { drainHoldTransitionGeneration += 1; });
+
+function holdIdentityKey(hold: IdleSleepDrainStatus): string {
+  return `${hold.ownerId}:${hold.startedAt!.getTime()}:${hold.expiresAt!.getTime()}`;
+}
+
+function getOrResetHoldWebhookBrokerState(
+  db: Db,
+  workerManager: PluginWorkerManager,
+  hold: IdleSleepDrainStatus,
+  nowMs: number,
+): HoldScopedWebhookBrokerState {
+  const holdKey = holdIdentityKey(hold);
+  const existing = holdScopedWebhookBrokerIdentities.get(db);
+  if (
+    existing
+    && existing.workerManager === workerManager
+    && existing.holdKey === holdKey
+    && existing.drainTransitionGeneration === drainHoldTransitionGeneration
+    && existing.expiresAtMs > nowMs
+  ) {
+    return existing;
+  }
+  const fresh: HoldScopedWebhookBrokerState = {
+    workerManager,
+    holdKey,
+    drainTransitionGeneration: drainHoldTransitionGeneration,
+    expiresAtMs: hold.expiresAt!.getTime(),
+    entries: new Map(),
+  };
+  holdScopedWebhookBrokerIdentities.set(db, fresh);
+  return fresh;
+}
+
 /** Inventory persisted work after the task-drain admission hold lands.
  * Only a caller holding the exact idle owner may receive an empty report.
  */
@@ -374,6 +446,7 @@ export async function readIdleSleepSafety(
   let localBefore = idleWorkSnapshot();
   const owned = () => Boolean(ownerId && ownerId === before.ownerId && before.expiresAt !== null);
   if (!sameQuietHold(before, before, now()) || (diagnostic && !owned())) {
+    holdScopedWebhookBrokerIdentities.delete(db);
     diagnostic?.record("inspection.hold", "unknown");
     diagnostic?.record("durable.snapshot", "not_checked");
     return report("unknown");
@@ -403,6 +476,7 @@ export async function readIdleSleepSafety(
       localBefore = idleWorkSnapshot();
     }
     let mcpBrokerIdentitySnapshot: IdleMcpBrokerIdentitySnapshot | undefined;
+    let webhookBrokerIdentities: IdleWebhookBrokerIdentities | undefined;
     if (options.incomingWake?.incomingWake?.routes.includes("mcp-oauth-http-v1") && owned() && localBefore.active === 0) {
       failureReason = "durable.snapshot";
       mcpBrokerIdentitySnapshot = await prepareIdleMcpBrokerIdentitySnapshot(db, {
@@ -417,6 +491,130 @@ export async function readIdleSleepSafety(
         }
         localBefore = idleWorkSnapshot();
       }
+      failureReason = "local.inspection";
+    }
+    const incomingRoutes = options.incomingWake?.incomingWake?.routes ?? [];
+    const needsSlackBrokerIdentity = incomingRoutes.includes("slack-broker-events-v1");
+    const needsPhotonBrokerIdentity = incomingRoutes.includes("photon-broker-events-v1");
+    const needsGitHubBrokerIdentity = incomingRoutes.includes("github-broker-events-v1");
+    const webhookWorkerManager = getRegisteredPluginWorkerManager(db);
+    if (
+      (needsSlackBrokerIdentity || needsPhotonBrokerIdentity || needsGitHubBrokerIdentity)
+      && owned()
+      && localBefore.active === 0
+      && webhookWorkerManager
+    ) {
+      failureReason = "durable.snapshot";
+      const holdState = getOrResetHoldWebhookBrokerState(db, webhookWorkerManager, before, now());
+      const probeOptions = {
+        now: () => new Date(now()),
+        timeoutMs: Math.min(5_000, Math.max(100, before.expiresAt!.getTime() - now())),
+      };
+      const resolveBrokerIdentity = async (
+        entryKey: string,
+        selection: {
+          channel?: "slack-events" | "slack-forms" | "photon-receiver" | "github-app";
+          method?: "runChannelBrokerOperation" | "setWebhookBinding";
+        },
+      ): Promise<WebhookBrokerIdentity | undefined> => {
+        const plugin = await resolveAuthorizedWebhookBrokerPlugin(db, {
+          ...selection,
+          companyId: null,
+          workerManager: webhookWorkerManager,
+        });
+        if (!plugin) {
+          holdState.entries.delete(entryKey);
+          return undefined;
+        }
+        const cacheEpoch = getWebhookBrokerIdentityCacheEpoch(plugin.workerManager);
+        const nowMs = now();
+        const cached = getCachedPluginBrokerIdentity(plugin, selection.channel, nowMs);
+        if (cached.hit) {
+          if (cached.identity) {
+            holdState.entries.set(entryKey, {
+              pluginId: plugin.pluginId,
+              processToken: plugin.processToken,
+              cacheEpoch,
+              identity: cached.identity,
+            });
+            return cached.identity;
+          }
+          if (!cached.transientFailure) {
+            holdState.entries.delete(entryKey);
+            return undefined;
+          }
+        }
+        // Reuse verified identity captured earlier under the same active hold so
+        // repeated sleep checks >60s apart never call back into held plugin workers.
+        const held = holdState.entries.get(entryKey);
+        if (
+          held
+          && held.pluginId === plugin.pluginId
+          && held.processToken === plugin.processToken
+          && held.cacheEpoch === cacheEpoch
+          && holdState.expiresAtMs > nowMs
+        ) {
+          return held.identity;
+        }
+        const resolution = await probeWebhookBrokerPluginIdentityStatus(plugin, {
+          ...probeOptions,
+          channel: selection.channel,
+        });
+        if (resolution.identity) {
+          holdState.entries.set(entryKey, {
+            pluginId: plugin.pluginId,
+            processToken: plugin.processToken,
+            cacheEpoch,
+            identity: resolution.identity,
+          });
+          return resolution.identity;
+        }
+        return undefined;
+      };
+      const [slackEventsIdentity, slackFormsIdentity, photonIdentity, githubIdentity] = await Promise.all([
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity("slack-events", { channel: "slack-events", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsSlackBrokerIdentity
+          ? resolveBrokerIdentity("slack-forms", { channel: "slack-forms", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsPhotonBrokerIdentity
+          ? resolveBrokerIdentity("photon-receiver", { channel: "photon-receiver", method: "runChannelBrokerOperation" })
+          : Promise.resolve(undefined),
+        needsGitHubBrokerIdentity
+          ? resolveBrokerIdentity("github-app", { channel: "github-app" }).then(
+              (identity) => identity ?? resolveBrokerIdentity("github-bindings", { method: "setWebhookBinding" }),
+            )
+          : Promise.resolve(undefined),
+      ]);
+      let slackIdentity: WebhookBrokerIdentity | null | undefined;
+      if (slackEventsIdentity && slackFormsIdentity) {
+        if (
+          slackEventsIdentity.instanceId === slackFormsIdentity.instanceId
+          && slackEventsIdentity.environment === slackFormsIdentity.environment
+        ) {
+          slackIdentity = slackEventsIdentity;
+        } else {
+          // Disagreeing Slack event and form brokers must fail closed rather than fall back to host env.
+          slackIdentity = null;
+        }
+      } else {
+        slackIdentity = slackEventsIdentity ?? slackFormsIdentity;
+      }
+      if (slackIdentity !== undefined || photonIdentity || githubIdentity) {
+        webhookBrokerIdentities = {
+          ...(slackIdentity !== undefined ? { slack: slackIdentity } : {}),
+          ...(photonIdentity ? { photon: photonIdentity } : {}),
+          ...(githubIdentity ? { github: githubIdentity } : {}),
+        };
+      }
+      if (!sameQuietHold(before, getDrainStatus(), now())) {
+        holdScopedWebhookBrokerIdentities.delete(db);
+        diagnostic?.record("inspection.hold", "unknown");
+        diagnostic?.record("durable.snapshot", "not_checked");
+        return report("unknown");
+      }
+      localBefore = idleWorkSnapshot();
       failureReason = "local.inspection";
     }
     const localFirst = await inspectLocalWork(diagnostic?.record);
@@ -464,6 +662,7 @@ export async function readIdleSleepSafety(
           receiverOwner: db,
           inspectionNow: now(),
           mcpBrokerIdentitySnapshot,
+          webhookBrokerIdentities,
         });
       }
       if (deadlines) {

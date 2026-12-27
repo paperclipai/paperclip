@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { assertProviderApiPlacementPolicy, resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
@@ -138,7 +139,8 @@ export interface HeartbeatEnvironmentSelectionInput {
     executionWorkspacesSvc: Pick<ReturnType<typeof executionWorkspaceService>, "getStoredById" | "validateStoredSelectionForRun"
       | "reopenClosedIsolatedExecutionWorkspaceForIssue" | "clearReopenPendingConsumptionForUnconsumedReopen">;
     environmentsSvc: Pick<ReturnType<typeof environmentService>,
-      "ensureLocalEnvironment" | "findManagedSandboxEnvironment" | "findKubernetesEnvironment" | "ensureKubernetesEnvironment" | "getById" | "getLeaseById">;
+      "ensureLocalEnvironment" | "findManagedSandboxEnvironment" | "findKubernetesEnvironment" | "ensureKubernetesEnvironment" | "getById" | "getLeaseById"> &
+      Partial<Pick<ReturnType<typeof environmentService>, "findManagedExecutionEnvironment">>;
     instanceSettings: Pick<ReturnType<typeof instanceSettingsService>, "get" | "getExperimental">;
     findSharedWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findSharedWorkspaceHolder"];
     findExecutionWorkspaceHolder: ReturnType<typeof createHeartbeatRetries>["findExecutionWorkspaceHolder"];
@@ -166,15 +168,9 @@ export function applyConcurrentWorkspaceNoteToContext(
   context.paperclipTaskMarkdownAssignment = appendConcurrentWorkspaceNote(
     context.paperclipTaskMarkdownAssignment,
   );
-  if (typeof context.paperclipTaskMarkdownCompact === "string") {
-    context.paperclipTaskMarkdownCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownCompact,
-    );
-  }
-  if (typeof context.paperclipTaskMarkdownAssignmentCompact === "string") {
-    context.paperclipTaskMarkdownAssignmentCompact = appendConcurrentWorkspaceNote(
-      context.paperclipTaskMarkdownAssignmentCompact,
-    );
+  for (const key of RENDERED_TASK_MARKDOWN_KEYS) {
+    if (key === "paperclipTaskMarkdown" || key === "paperclipTaskMarkdownAssignment") continue;
+    if (typeof context[key] === "string") context[key] = appendConcurrentWorkspaceNote(context[key]);
   }
 }
 
@@ -316,7 +312,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
     !admittedLease?.environmentId &&
     baseEnvironmentResolution.environmentId === localEnvironment.id;
   const managedSandboxEnvironment = needsManagedSandboxRedirect
-    ? await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
+    ? typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+      ? await environmentsSvc.findManagedExecutionEnvironment(agent.companyId)
+      : await environmentsSvc.findManagedSandboxEnvironment(agent.companyId)
     : null;
   const environmentResolution = needsManagedSandboxRedirect
     ? resolveExecutionWorkspaceEnvironmentId({
@@ -343,7 +341,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   };
   const executionForcedToKubernetes =
     isExecutionForcedToKubernetes(executionPolicy);
-  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy);
+  if (providerApiPlacement) assertProviderApiPlacementPolicy(executionPolicy, providerApiPlacement.provider);
   let selectedEnvironmentId = environmentResolution.environmentId;
   let kubernetesEnvironment: Awaited<ReturnType<typeof environmentsSvc.findKubernetesEnvironment>> = null;
   if (executionForcedToKubernetes && !providerApiPlacement && !startsNoHostProcess) {
@@ -764,7 +762,6 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   // task directory instead of inheriting a default git_worktree strategy.
   const canReplaceTaskDirectory = Boolean(
     issueRef &&
-    issueContext?.assigneeAgentId === agent.id &&
     !executionProjectId &&
     !issueRef.projectWorkspaceId &&
     !taskWorkspaceIntent &&
@@ -776,6 +773,7 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
   if (!controllerOnly && !detachedCrossStorageReview && selectedEnvironmentForConfig) {
     for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
       if (!workspace) continue;
+      const workspaceOwnerAgentId = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner).agentId;
       if (
         evaluateRetainedPluginTaskWorkspaceOwnership({
           workspace,
@@ -783,7 +781,9 @@ export async function selectHeartbeatEnvironment(db: Db, input: HeartbeatEnviron
           adapterType: agent.adapterType,
           environment: selectedEnvironmentForConfig,
           allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
-          canReplaceTaskDirectory,
+          canReplaceTaskDirectory:
+            canReplaceTaskDirectory &&
+            (issueContext?.assigneeAgentId === agent.id || workspaceOwnerAgentId !== agent.id),
           issueId,
           issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
         }) === "detach_and_replace"

@@ -8,7 +8,7 @@ vi.mock("../../remote-http-fetch.js", () => ({ guardedRemoteHttpFetch }));
 
 import { createManagedGoogleAccessRemoval, summarizeManagedGoogleAccess } from "./google-access-removal.js";
 import { decodeCloudConnectorBrokerId } from "../oauth/relay-state.js";
-import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 import { logger } from "../../../middleware/logger.js";
 

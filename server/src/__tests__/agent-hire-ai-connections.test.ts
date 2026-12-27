@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, authUsers, companies, companyMemberships, createDb, closeRegisteredClients, environments, heartbeatRuns, issues, plugins, principalPermissionGrants, toolConnections, toolConnectionInstalls } from "@paperclipai/db";
 import { type AiConnectionBinding, type AiConnectionPoolMember, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -25,11 +25,12 @@ import { toolAccessService } from "../services/tool-access.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { accessService } from "../services/access.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
 
 const captureRunFailure = vi.hoisted(() => vi.fn());
-vi.mock("../sentry.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../sentry.js")>(),
-  captureRunFailure,
+vi.mock("../error-reporter.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../error-reporter.js")>(),
+  reportServerRunFailure: captureRunFailure,
 }));
 
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -655,6 +656,135 @@ describe("hired agents sharing a subscription", () => {
       unregisterServerAdapter(f.adapterType);
     }
   });
+
+  it("serializes overlapping starter-agent creates, scopes limits per company, and rejects starter pools", async () => {
+    const starterPluginKey = `fixture.starter-ai-${randomUUID()}`;
+    const starterManifest: PaperclipPluginManifestV1 = {
+      id: starterPluginKey, apiVersion: 1, version: "0.1.0", displayName: "Starter AI", description: "Single-agent starter fixture",
+      author: "Tests", categories: ["connector"], capabilities: ["ai.providers.provide"],
+      aiProvider: {
+        name: "Starter AI", description: "Starter inference", protocol: "responses", harnesses: ["codex_local"],
+        managedHarness: { baseHarness: "codex_local", label: "Starter AI", hideFromPlugins: true, hideModelSelector: true, autoEnable: true, hideFromProviderPicker: true, onboardingAutoAssign: true },
+      },
+      entrypoints: { worker: "worker.js" },
+    };
+    await db.insert(plugins).values({ pluginKey: starterPluginKey, packageName: starterPluginKey, version: "0.1.0", manifestJson: starterManifest, status: "ready" });
+
+    async function setupStarterCompany() {
+      const f = await fixture("openai");
+      await db.update(agents).set({ runtimeConfig: {} }).where(eq(agents.id, f.agentId));
+      const [conn] = await db.select().from(toolConnections).where(eq(toolConnections.id, f.account.connectionId));
+      const existingAi = (conn!.config as Record<string, unknown>).ai as Record<string, unknown>;
+      await db.update(toolConnections).set({
+        config: {
+          ...conn!.config,
+          ai: { ...existingAi, routing: { kind: "plugin", pluginKey: starterPluginKey, protocol: "responses", auth: "bearer", models: [{ id: "gpt-5.6-sol", label: "Starter" }] } },
+        },
+      }).where(eq(toolConnections.id, f.account.connectionId));
+      const boardApp = express();
+      boardApp.use(express.json());
+      boardApp.use((req, _res, next) => {
+        req.actor = { type: "board", userId: f.userId, source: "session", isInstanceAdmin: true, companyIds: [f.companyId] };
+        next();
+      });
+      boardApp.use("/api", agentRoutes(db));
+      boardApp.use(errorHandler);
+      return { ...f, boardApp };
+    }
+
+    async function runContendedUnderStarterLock<T>(
+      companyId: string,
+      minWaiters: number,
+      startWriters: () => Promise<T>[],
+    ): Promise<PromiseSettledResult<T>[]> {
+      let lockHeld!: () => void;
+      let releaseLock!: () => void;
+      const lockHeldPromise = new Promise<void>((resolve) => { lockHeld = resolve; });
+      const releaseLockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
+      let released = false;
+      const ensureReleased = () => { if (!released) { released = true; releaseLock(); } };
+      const lockHolder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`ai-starter-agent:${companyId}:${starterPluginKey}`}, 0))`);
+        lockHeld();
+        await releaseLockPromise;
+      });
+      await lockHeldPromise;
+      // Attach Promise.allSettled immediately so started writers never emit unhandled rejections if polling fails.
+      const settled = Promise.allSettled(startWriters());
+      try {
+        await expect.poll(async () => {
+          const rows = await db.execute<{ waiting: number }>(sql`
+            select count(*)::int as waiting from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock' and wait_event = 'advisory'
+          `);
+          return Number((rows as unknown as Array<{ waiting: number }>)[0]?.waiting ?? 0);
+        }, { timeout: 10_000 }).toBeGreaterThanOrEqual(minWaiters);
+      } finally {
+        ensureReleased();
+        await lockHolder;
+        await settled;
+      }
+      return settled;
+    }
+
+    const [company1, company2] = await Promise.all([setupStarterCompany(), setupStarterCompany()]);
+    const bindingFor = (c: Awaited<ReturnType<typeof setupStarterCompany>>) => ({
+      provider: "openai" as const, method: "api_key" as const, mode: "delegated" as const,
+      connectionId: c.account.connectionId, grantId: c.account.grantId,
+    });
+    const company1Binding = bindingFor(company1);
+
+    // 1. Overlapping POST /agents requests serialize and allow only one starter agent in company1.
+    const postOutcomes = await runContendedUnderStarterLock(company1.companyId, 1, () => [
+      request(company1.boardApp).post(`/api/companies/${company1.companyId}/agents`).send({
+        name: "Starter Agent A", role: "engineer", adapterType: "codex_local",
+        adapterConfig: { model: "gpt-5.6-sol" }, runtimeConfig: { aiConnection: company1Binding },
+      }).then((res) => res),
+      request(company1.boardApp).post(`/api/companies/${company1.companyId}/agents`).send({
+        name: "Starter Agent B", role: "engineer", adapterType: "codex_local",
+        adapterConfig: { model: "gpt-5.6-sol" }, runtimeConfig: { aiConnection: company1Binding },
+      }).then((res) => res),
+    ]);
+    const responses = postOutcomes.map((outcome) => {
+      expect(outcome.status).toBe("fulfilled");
+      return (outcome as PromiseFulfilledResult<request.Response>).value;
+    });
+    expect(responses.map((r) => r.status).sort((a, b) => a - b)).toEqual([201, 422]);
+    expect(responses.find((r) => r.status === 422)?.body.details?.code).toBe("ai_connection_single_agent_limit");
+    const company1StarterRows = (await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents).where(eq(agents.companyId, company1.companyId)))
+      .filter((row) => (row.runtimeConfig as { aiConnection?: { connectionId?: string } } | null)?.aiConnection?.connectionId === company1.account.connectionId);
+    expect(company1StarterRows).toHaveLength(1);
+
+    // 2. Company-scoped limits: two concurrent DB transactions in company2 both block on the starter lock and serialize.
+    const company2AgentB = randomUUID();
+    await db.insert(agents).values({ id: company2AgentB, companyId: company2.companyId, name: "Company2 Second", role: "engineer", adapterType: "codex_local", runtimeConfig: {} });
+    const company2Binding = bindingFor(company2);
+    const patchOutcomes = await runContendedUnderStarterLock(company2.companyId, 2, () => [
+      db.transaction((tx) => updateAgentConfigurationInTransaction(tx as unknown as typeof db, company2.agentId, { runtimeConfig: { aiConnection: company2Binding } })),
+      db.transaction((tx) => updateAgentConfigurationInTransaction(tx as unknown as typeof db, company2AgentB, { runtimeConfig: { aiConnection: company2Binding } })),
+    ]);
+    expect(patchOutcomes.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+    const rejectedPatches = patchOutcomes.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(rejectedPatches).toHaveLength(1);
+    expect(rejectedPatches[0]!.reason).toMatchObject({ status: 422, details: { code: "ai_connection_single_agent_limit" } });
+
+    // 3. Adding a starter connection to a connection pool is rejected.
+    await instanceSettingsService(db).updateExperimental({ enableAiConnectionRouters: true });
+    const routerPluginKey = `fixture.pool-starter-${company1.companyId}`;
+    await db.insert(plugins).values({
+      pluginKey: routerPluginKey, packageName: routerPluginKey, version: "0.1.0", status: "ready",
+      manifestJson: {
+        id: routerPluginKey, apiVersion: 1, version: "0.1.0", displayName: "Router fixture", description: "Fixture",
+        author: "Tests", categories: ["connector"], capabilities: ["ai.connections.route"],
+        aiConnectionRouter: { name: "Router fixture", description: "Fixture" }, entrypoints: { worker: "worker.js" },
+      },
+    });
+    const starterPoolMember: AiConnectionPoolMember = { id: randomUUID(), binding: company1Binding, profile: { provider: "codex", model: "gpt-5.6-sol" } };
+    await expect(aiConnectionRouterService(db).save(routerPluginKey, {
+      companyId: company1.companyId,
+      config: { name: "Starter pool", enabled: true, mode: "round_robin", thresholdPercent: 90, members: [starterPoolMember] },
+    }, company1.userId)).rejects.toMatchObject({ status: 422, details: { code: "ai_connection_single_agent_limit" } });
+  }, 30_000);
 });
 
 

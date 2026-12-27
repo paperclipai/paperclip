@@ -163,6 +163,16 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   user_secret_missing: "missing_access",
   user_secret_definition_missing: "missing_access",
   user_secret_definition_inactive: "missing_access",
+  secret_inactive: "missing_access",
+  version_inactive: "missing_access",
+  secret_deleted: "missing_access",
+  version_missing: "missing_access",
+  secret_team_access_denied: "missing_access",
+  secret_system_only: "missing_access",
+  secret_connection_oauth: "missing_access",
+  secret_scope_invalid: "missing_access",
+  binding_missing: "missing_access",
+  responsible_user_missing: "missing_access",
   github_access_denied: "missing_access",
   github_app_installation_suspended: "missing_access",
   github_repo_outside_app_installations: "missing_access",
@@ -314,6 +324,7 @@ const PROVIDER_CATEGORY_CODES = new Set([
   "provider_session_open_rejected",
   "native_provider_startup_rejected",
   "paperclip_runner_provider_failed",
+  "remote_workspace_restore_failed",
 ]);
 
 export function agentRunFailureCause(input: {
