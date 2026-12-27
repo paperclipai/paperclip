@@ -11,6 +11,7 @@ import { budgetsApi } from "../api/budgets";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
 import { assetsApi } from "../api/assets";
+import { describeError } from "../api/errors";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
@@ -371,7 +372,8 @@ export function ProjectDetail() {
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "error");
       scheduleFieldReset(field, 3000);
-      throw error;
+      const { title, body } = describeError(error, { action: "save project" });
+      pushToast({ title, body, tone: "error" });
     }
   }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
 
