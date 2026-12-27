@@ -2769,6 +2769,73 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
+  it("defers a repeatedly refused reconciled wake behind the agent-wait backoff instead of retrying every sweep", async () => {
+    const { action, heartbeat } = await seedReconciledDelivery();
+    const refusedWake = vi.fn<typeof heartbeat.wakeup>(async () => null);
+    await deliverReconciledExecutions(db, refusedWake);
+    expect(refusedWake).toHaveBeenCalledTimes(1);
+    const [attempted] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    expect(attempted!.evidence.continuationDelivery).toBe("pending");
+    expect(attempted!.evidence.continuationDeliveryAttemptedAt).toBeTruthy();
+    // The first refusal retries right away: no retry deadline is recorded yet.
+    expect(attempted!.evidence.continuationDeliveryRetryAt).toBeUndefined();
+
+    await deliverReconciledExecutions(db, refusedWake);
+    expect(refusedWake).toHaveBeenCalledTimes(2);
+    const [deferred] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    expect(deferred!.evidence.continuationDelivery).toBe("pending");
+    expect(deferred!.evidence.continuationDeliveryAgentWaits).toBe(1);
+    expect(Date.parse(deferred!.evidence.continuationDeliveryRetryAt as string)).toBeGreaterThan(Date.now());
+
+    await deliverReconciledExecutions(db, refusedWake);
+    expect(refusedWake).toHaveBeenCalledTimes(2);
+
+    await db
+      .update(issueRecoveryActions)
+      .set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt'` })
+      .where(eq(issueRecoveryActions.id, action.id));
+    await deliverReconciledExecutions(db, refusedWake);
+    expect(refusedWake).toHaveBeenCalledTimes(3);
+    const [redeferred] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    expect(redeferred!.evidence.continuationDelivery).toBe("pending");
+    expect(redeferred!.evidence.continuationDeliveryAgentWaits).toBe(2);
+    const secondDelayMs =
+      Date.parse(redeferred!.evidence.continuationDeliveryRetryAt as string) -
+      Date.parse(redeferred!.evidence.continuationDeliveryAttemptedAt as string);
+    expect(secondDelayMs).toBe(120_000);
+  });
+
+  it("invalidates a reconciled continuation whose source issue was parked in backlog", async () => {
+    const { action, heartbeat, sourceIssueId } = await seedReconciledDelivery();
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, sourceIssueId));
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    expect(
+      await db
+        .select()
+        .from(agentWakeupRequests)
+        .where(
+          eq(
+            agentWakeupRequests.idempotencyKey,
+            `execution-reconciliation:${action.id}`,
+          ),
+        ),
+    ).toHaveLength(0);
+    const [receipt] = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.id, action.id));
+    expect(receipt!.evidence.continuationDelivery).toBe("invalidated");
+  });
+
   it("reconciles a lost wake acknowledgement after the exact successor has already finished", async () => {
     const { action, heartbeat, companyId, previousRunId } =
       await seedReconciledDelivery();
