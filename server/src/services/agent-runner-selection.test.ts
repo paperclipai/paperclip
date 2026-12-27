@@ -30,9 +30,34 @@ const originalArchitecture = Object.getOwnPropertyDescriptor(process, "arch")!;
 const managedCloudConfig = { v: 1, mode: "cloud", catalogVersion: "test", features: {}, plugins: { autoInstall: ["daytona"] } };
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); Object.defineProperty(process, "platform", originalPlatform); Object.defineProperty(process, "arch", originalArchitecture); });
 
-describe("server-owned Codex runner selection", () => {
-  beforeEach(() => { state.activeTemplate.mockReset().mockResolvedValue(null); });
-  beforeEach(() => { state.disabled = []; state.overridden.clear(); state.settings = {}; state.getEnvironment.mockReset(); state.bindings.mockReset().mockResolvedValue([]); state.managedEnvironment.mockReset(); state.kubernetesEnvironment.mockReset().mockResolvedValue(null); state.ensureKubernetesEnvironment.mockReset(); state.ssh.mockReset().mockResolvedValue({ stdout: "Linux\nx86_64\n" }); state.sandboxQualification.mockReset().mockResolvedValue(null); state.resolveEnvironment.mockReset().mockResolvedValue({ driver: "ssh", config: {} }); });
+function resetSelectionState() {
+  state.activeTemplate.mockReset().mockResolvedValue(null);
+  state.disabled = [];
+  state.overridden.clear();
+  state.settings = {};
+  state.getEnvironment.mockReset();
+  state.bindings.mockReset().mockResolvedValue([]);
+  state.managedEnvironment.mockReset();
+  state.kubernetesEnvironment.mockReset().mockResolvedValue(null);
+  state.ensureKubernetesEnvironment.mockReset();
+  state.ssh.mockReset().mockResolvedValue({ stdout: "Linux\nx86_64\n" });
+  state.sandboxQualification.mockReset().mockResolvedValue(null);
+  state.resolveEnvironment.mockReset().mockResolvedValue({ driver: "ssh", config: {} });
+}
+
+describe("Cursor Cloud runner selection", () => {
+  beforeEach(() => {
+    resetSelectionState();
+    vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION,
+    });
+  });
+  it("requires a supported controller even when the selected Computer supports the runner", () => {
+    vi.mocked(localPlatform.localAgentRunnerTarget).mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "unknown",
+    });
+    expect(agentRunnerAvailability("cursor_cloud", target, []).supportedRunners).toEqual(["legacy"]);
+  });
   it("uses the supplied managed adapter snapshot for Cursor availability", () => {
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "synthetic-cloud-test-token");
     expect(() => agentRunnerAvailability("cursor_cloud", target)).toThrow("fresh adapter settings snapshot");
@@ -147,6 +172,10 @@ describe("server-owned Codex runner selection", () => {
       .toThrow("Configure hosted secrets in your Cursor Cloud environment");
     expect(config.env.GH_TOKEN).toEqual({ type: "secret_ref", secretId: "hosted-key", version: "latest" });
   });
+});
+
+describe("server-owned Codex runner selection", () => {
+  beforeEach(resetSelectionState);
   it.each(["x64", "arm64"])("keeps detected musl/unknown Linux %s legacy and preserves saved execution", architecture => {
     for (const libc of ["musl", "unknown"] as const) {
       const target = { driver: "local", platform: "linux", architecture, libc };

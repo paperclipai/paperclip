@@ -1,6 +1,7 @@
+import { join } from "node:path";
 import express from "express";
 import request from "supertest";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
 import type { ServerAdapterModule } from "../adapters/index.js";
 
@@ -199,15 +200,15 @@ function mockManagedRuntime(method: "api_key" | "subscription") {
   );
 }
 
-function loadAppModules() {
-  return Promise.all([
-    vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-  ]);
-}
+// Load the route graph once with this file's mocks. A cold transform can
+// otherwise consume the entire setup hook before the first request.
+vi.resetModules();
+const [{ agentRoutes }, { errorHandler }] = await Promise.all([
+  vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
+  vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+]);
 
 async function createApp(actor: Record<string, unknown> = {}) {
-  const [{ agentRoutes }, { errorHandler }] = await loadAppModules();
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -232,11 +233,6 @@ async function unregisterTestAdapter(type: string) {
 }
 
 describe("agent test-environment route", () => {
-  beforeAll(async () => {
-    vi.resetModules();
-    await loadAppModules();
-  });
-
   beforeEach(async () => {
     vi.clearAllMocks();
     mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: null });
@@ -446,11 +442,15 @@ describe("agent test-environment route", () => {
     expect(mockEnvironmentService.findManagedSandboxEnvironment).not.toHaveBeenCalled();
   });
 
-  it.each([undefined, "auto"] as const)("tests the prospective managed Cursor API default without converting saved Legacy agents (%s)", async runner => {
+  it.each([undefined, "auto"] as const)("tests the prospective managed Cursor API default on a supported controller without converting saved Legacy agents (%s)", async runner => {
     const { getServerAdapter } = await import("../adapters/index.js");
+    const platform = await import("../lib/agent-runner-platform.js");
     const native = getServerAdapter("paperclip_runner");
     const probe = vi.spyOn(native, "testEnvironment").mockImplementation(async () => ({ adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
       checks: [{ code: "cursor_cloud_account_ready", level: "info" as const, message: "Synthetic account probe; no prompt." }] }));
+    const controller = vi.spyOn(platform, "localAgentRunnerTarget").mockReturnValue({
+      driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: "2.39",
+    });
     try {
       const settings = { defaultEnvironmentId: null, experimental: { enableManagedSandboxOnly: true, enableNativeRunner: true } };
       mockInstanceSettingsService.get.mockResolvedValue(settings);
@@ -470,7 +470,10 @@ describe("agent test-environment route", () => {
       expect(legacy.status).toBe(422);
       expect(legacy.body.details?.code).toBe("managed_sandbox_unavailable");
       expect(probe).toHaveBeenCalledOnce();
-    } finally { probe.mockRestore(); }
+    } finally {
+      controller.mockRestore();
+      probe.mockRestore();
+    }
   });
 
   it("accepts a managed Dot environment without allocating an idle sandbox", async () => {
@@ -1094,8 +1097,9 @@ describe("agent test-environment route", () => {
     const agentId = "11111111-1111-4111-8111-111111111111";
     mockAgentService.getById.mockResolvedValue({ id: agentId, companyId: "company-1", adapterType: "paperclip_runner",
       adapterConfig, runtimeConfig: { aiConnection: binding }, createdByUserId: "local-board", pauseReason: "setup" });
+    const providerHome = join("/selected-private-home", "provider");
     mockPrepareManagedAiRuntime.mockImplementation(async (_db: unknown, input: { config: Record<string, unknown> }) => ({
-      config: { ...input.config, env: { GEMINI_HOME: "/selected-private-home/provider" }, managedAiConnection: { method: "subscription" } },
+      config: { ...input.config, env: { GEMINI_HOME: providerHome }, managedAiConnection: { method: "subscription" } },
       home: "/selected-private-home", cleanup: vi.fn(), accountName: "My Google subscription", attribution: { provider: "google" },
     }));
     const nativeProbe = vi.fn(async () => ({ adapterType: "paperclip_runner", status: "pass" as const, testedAt: new Date(0).toISOString(),
@@ -1108,7 +1112,7 @@ describe("agent test-environment route", () => {
         .send({ adapterConfig, aiConnection: binding, agentId });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       expect(response.body.status).toBe("pass");
-      expect(nativeProbe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ companyId: "company-1", managedAiCredentialHome: "/selected-private-home/provider" }));
+      expect(nativeProbe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ companyId: "company-1", managedAiCredentialHome: providerHome }));
       expect(response.body.checks).toContainEqual(expect.objectContaining({ code: "antigravity_metadata_verified" }));
       expect(response.body.checks.some((check: { code: string }) => check.code.includes("hello_probe"))).toBe(false);
     } finally {
