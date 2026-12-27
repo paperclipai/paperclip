@@ -115,6 +115,9 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     "Obtain one accepted result from paperclip_finish or paperclip_block before writing the complete user-facing final response. Follow that tool's reporting and final-response instructions. If blocked, explain why work cannot continue, name the owner and give the unblock action.";
   const liveMessageConstraint = input.provider?.kind === "codex" || input.provider?.kind === "acpx"
     ? "The user can send messages while you work. Answer every new user message right away with one short progress message that says what you understood or changed. Do this also when the message is only a detail or correction, when an earlier message got such an answer, and when you then only wait for a running command. Write it before your next tool call or wait, then continue the work. This progress message is not the final response and needs no completion report."
+      + (input.provider.kind === "acpx"
+        ? " Such a message can move your running command or subagent to the background. Its result then arrives by itself: after your short answer, end your step without a completion report, and finish the work when the result arrives."
+        : "")
     : null;
   const answeredQuestions = Array.isArray(input.interactionResponses)
     ? input.interactionResponses.flatMap((response, responseIndex) => {

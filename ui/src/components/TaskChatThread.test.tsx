@@ -3922,6 +3922,35 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
   });
 
+  it("keeps an earlier answer on screen while the run history still lists its run as running", () => {
+    const issueId = "steered-stale-history", runId = "stale-first", nextRunId = "stale-next";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit the lamp.", "progress"), itemId: "story" },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "progress"), itemId: "reply" },
+      { kind: "run_terminal", ts: "2026-08-25T18:00:05.000Z", turnState: "completed", runState: "succeeded", disposition: "done" },
+    ]);
+    const run = { runtimeMode: "native" as const, invocationSource: "issue", triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z",
+      createdAt: "2026-08-25T18:00:00.000Z", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" };
+    const next = { ...run, createdAt: "2026-08-25T18:01:00.000Z", startedAt: "2026-08-25T18:01:00.000Z", status: "running", finishedAt: null };
+    const props = {
+      issueId, onAdd: async () => {}, issueStatus: "in_progress",
+      linkedRuns: [{ ...run, runId, status: "running", finishedAt: null }],
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    const expectAnswer = () => {
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.split("Marisol it is.")).toHaveLength(2);
+    };
+    renderThread({ ...props, activeRun: { ...next, id: nextRunId } });
+    expectAnswer();
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expectAnswer();
+    renderThread({ ...props, activeRun: null, liveRuns: [], linkedRuns: [...props.linkedRuns, { ...next, runId: nextRunId, status: "succeeded", finishedAt: "2026-08-25T18:01:05.000Z" }] });
+    expectAnswer();
+  });
+
   it("keeps an unfinished tool on screen when a steered run ends", () => {
     const runId = "steered-unfinished-tool";
     nativeTranscriptState.transcriptByRun.set(runId, [
