@@ -49,7 +49,6 @@ describe("run_paperclip_script sandbox runtime", () => {
     const inline = args.indexOf("-e");
     expect(inline).toBeGreaterThanOrEqual(0);
     args[inline + 1] = buildChildBootstrapSource("win32");
-    // Include the executable, switches, quoting, separators and final NUL.
     const length = [spec.command, ...args].reduce((size, arg) => size + JSON.stringify(arg).length + 1, 0);
     expect(length).toBeLessThan(32_767);
     const token = randomUUID();
@@ -442,9 +441,6 @@ describe("run_paperclip_script sandbox runtime", () => {
         expect((vmEscape.result as Record<string, string>)[spec]).not.toBe("allowed");
       }
 
-      // Directly exercise Wall 1 + Wall 2 launch flags outside node:vm to prove
-      // `--permission`, `--disallow-code-generation-from-strings`, a clean environment,
-      // and optional Linux `bwrap` confine even a raw child script.
       let liveServerHits = 0;
       const liveServer = createServer((_req, res) => {
         liveServerHits += 1;

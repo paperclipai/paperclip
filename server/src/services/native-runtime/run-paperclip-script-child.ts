@@ -955,10 +955,8 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
 };
 `;
 
-/** Build the fixed worker program for Node's -e argument. */
+/** Ephemeral child-process bootstrap script executed under Node `--permission`. */
 export function buildChildBootstrapSource(platform: NodeJS.Platform): string {
-  // CreateProcessW limits the entire command line to 32,767 UTF-16 code units.
-  // Pack only the constant VM setup on Windows. User input still travels over stdin.
   const setup = platform === "win32"
     ? `require("node:zlib").inflateRawSync(Buffer.from("${deflateRawSync(VM_SETUP_SOURCE).toString("base64")}", "base64")).toString("utf8")`
     : JSON.stringify(VM_SETUP_SOURCE);

@@ -387,14 +387,11 @@ async function resolveUsableBwrapArgs(): Promise<string[] | null> {
   return cachedBwrapProbe;
 }
 
-// libuv supplies missing entries from the parent on Windows, even with env: {}.
-// Pass empty values for its required_vars (src/win/process.c) at process creation.
 const WINDOWS_CHILD_ENV = {
   HOMEDRIVE: "", HOMEPATH: "", LOGONSERVER: "", PATH: "", SYSTEMDRIVE: "", SYSTEMROOT: "",
   TEMP: "", USERDOMAIN: "", USERNAME: "", USERPROFILE: "", WINDIR: "",
 };
 
-/** Build the worker command without inheriting parent environment values. */
 export async function buildScriptChildLaunchSpec(): Promise<{
   command: string;
   args: string[];
