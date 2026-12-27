@@ -186,6 +186,7 @@ export function createAcpxStalledToolWatchdog(options: {
               for (const [pendingId, record] of pendingTools) {
                 if (record.childSessionId === grokSubagent.childSessionId) {
                   pendingTools.delete(pendingId);
+                  rememberSettledTool(pendingId);
                 }
               }
             }

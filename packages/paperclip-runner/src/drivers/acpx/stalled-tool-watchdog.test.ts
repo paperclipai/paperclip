@@ -225,6 +225,19 @@ describe("createAcpxStalledToolWatchdog", () => {
       },
     });
 
+    // A trailing status-less update for the evicted child tool must not reopen it.
+    watchdog.observe({
+      type: "tool_call",
+      toolCallId: "child_tool_1",
+      kind: "other",
+      _meta: {
+        paperclipGrokSubagent: {
+          parentToolCallId: "spawn_1",
+          childSessionId: "child_1",
+        },
+      },
+    });
+
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(10_000);
     expect(trips).toEqual([]);

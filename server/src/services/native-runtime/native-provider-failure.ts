@@ -342,6 +342,9 @@ export const ACPX_STALLED_TOOL_FALLBACK_MESSAGE =
   "A pending tool call had no update and Paperclip ended the hung turn.";
 const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
   /^A pending tool call \(kind (read|edit|delete|move|search|execute|think|fetch|switch_mode|other|unknown)\) had no update and the turn remained silent for (\d{1,7})s; Paperclip ended the hung turn\.$/;
+const ACPX_STALLED_TOOL_KINDS = new Set([
+  "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other", "unknown",
+]);
 const CLOSED_ACPX_AGENT = /^[a-z0-9_-]{1,32}$/;
 
 export interface AcpxStalledToolDiagnostic {
@@ -350,6 +353,34 @@ export interface AcpxStalledToolDiagnostic {
   agent?: string;
   toolKind?: string;
   silentSeconds?: number;
+}
+
+/** Reconstruct only the closed ACPX stalled-tool diagnostic vocabulary. */
+export function readNativeAcpxStalledToolDiagnostic(value: unknown): AcpxStalledToolDiagnostic | null {
+  try {
+    const entry = record(value);
+    if (entry.provider !== "acpx" || entry.category !== "stalled_tool") return null;
+    const safeAgent =
+      typeof entry.agent === "string" && CLOSED_ACPX_AGENT.test(entry.agent) ? entry.agent : undefined;
+    const safeToolKind =
+      typeof entry.toolKind === "string" && ACPX_STALLED_TOOL_KINDS.has(entry.toolKind) ? entry.toolKind : undefined;
+    const safeSilentSeconds =
+      typeof entry.silentSeconds === "number" &&
+      Number.isSafeInteger(entry.silentSeconds) &&
+      entry.silentSeconds >= 0 &&
+      entry.silentSeconds <= 9_999_999
+        ? entry.silentSeconds
+        : undefined;
+    return {
+      provider: "acpx",
+      category: "stalled_tool",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      ...(safeToolKind ? { toolKind: safeToolKind } : {}),
+      ...(safeSilentSeconds !== undefined ? { silentSeconds: safeSilentSeconds } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function buildAcpxStalledToolClassification(
