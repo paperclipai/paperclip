@@ -7,6 +7,7 @@ import {
   activityLog,
   agents,
   authUsers,
+  chatShareRecipients,
   chatShares,
   companies,
   companyMemberships,
@@ -210,7 +211,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
         .post(base)
         .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
       ids.unshift(created.body.id);
-      await db.update(chatShares).set({ createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }).where(eq(chatShares.id, created.body.id));
+      await db.update(chatShareRecipients).set({ createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }).where(eq(chatShareRecipients.shareId, created.body.id));
     }
     const seen: string[] = [];
     let before: string | null = null;

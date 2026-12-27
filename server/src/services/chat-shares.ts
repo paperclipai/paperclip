@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -414,7 +414,7 @@ export function chatShareService(db: Db) {
       await assertEnabled();
       const limit = query.limit ?? CHAT_SHARE_RECEIVED_PAGE_SIZE;
       const rows = await db
-        .select({ share: chatShares, readAt: chatShareRecipients.readAt })
+        .select({ share: chatShares, readAt: chatShareRecipients.readAt, receivedAt: chatShareRecipients.createdAt })
         .from(chatShareRecipients)
         .innerJoin(chatShares, eq(chatShares.id, chatShareRecipients.shareId))
         .where(
@@ -422,10 +422,12 @@ export function chatShareService(db: Db) {
             eq(chatShareRecipients.companyId, companyId),
             eq(chatShareRecipients.subjectType, "user"),
             eq(chatShareRecipients.subjectId, userId),
-            query.before ? lte(sql`date_trunc('milliseconds', ${chatShares.createdAt})`, new Date(query.before).toISOString()) : undefined,
+            // The column is compared as stored so the recipient index can serve it.
+            // One millisecond past the cursor keeps rows that share its millisecond.
+            query.before ? lt(chatShareRecipients.createdAt, new Date(new Date(query.before).getTime() + 1)) : undefined,
           ),
         )
-        .orderBy(desc(chatShares.createdAt))
+        .orderBy(desc(chatShareRecipients.createdAt))
         .limit(limit);
       if (!rows.length) return { shares: [], nextBefore: null };
       const shareIds = rows.map((row) => row.share.id);
@@ -448,7 +450,7 @@ export function chatShareService(db: Db) {
       return {
         // The cursor repeats the last row's millisecond, so rows that share it
         // are never skipped; the client drops the ids it already has.
-        nextBefore: rows.length === limit ? rows.at(-1)!.share.createdAt.toISOString() : null,
+        nextBefore: rows.length === limit ? rows.at(-1)!.receivedAt.toISOString() : null,
         shares: rows
           .filter(({ share }) => readable.has(share.issueId))
           .map(({ share, readAt }) => ({
