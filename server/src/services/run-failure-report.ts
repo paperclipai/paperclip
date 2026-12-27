@@ -18,6 +18,7 @@ import {
 } from "./run-failure-diagnostics.js";
 import { logger } from "../middleware/logger.js";
 import { isUnexpectedRunCancellation } from "./run-cancellation.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { readConnectionFailure, type ConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { isOwnedAiConnectionSelectionRejection } from "./ai-connection-configuration-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
@@ -359,16 +360,44 @@ function scheduledNativeRetryReason(run: HeartbeatRun, options: RunFailureReport
   return run.status === "failed" || run.status === "cancelled" ? NATIVE_TOOL_RECEIPT_LIMIT_CODE : null;
 }
 
-async function isScheduledNativeRetry(db: Db, run: HeartbeatRun, options: RunFailureReportOptions): Promise<boolean> {
+/**
+ * What the scheduled-retry check found for a native run that it could cover.
+ * A reported run carries `no_successor` or `lookup_failed` in its execution
+ * diagnostics, so the report itself shows whether the retry was absent or the
+ * read failed open.
+ */
+type ScheduledNativeRetryCheck =
+  | { outcome: "not_applicable" | "scheduled" }
+  | { outcome: "no_successor"; reason: string }
+  | { outcome: "lookup_failed"; reason: string; errorCode: string };
+
+async function checkScheduledNativeRetry(db: Db, run: HeartbeatRun, options: RunFailureReportOptions): Promise<ScheduledNativeRetryCheck> {
   const reason = scheduledNativeRetryReason(run, options);
-  if (!reason) return false;
-  const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.companyId, run.companyId),
-    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${run.nativeIssueId}`, gte(heartbeatRuns.createdAt, run.createdAt),
-    eq(heartbeatRuns.agentId, run.agentId),
-    eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.scheduledRetryReason, reason),
-  )).limit(1);
-  return retry !== undefined;
+  if (!reason) return { outcome: "not_applicable" };
+  try {
+    const [retry] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId),
+      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${run.nativeIssueId}`, gte(heartbeatRuns.createdAt, run.createdAt),
+      eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.retryOfRunId, run.id), eq(heartbeatRuns.scheduledRetryReason, reason),
+    )).limit(1);
+    return retry ? { outcome: "scheduled" } : { outcome: "no_successor", reason };
+  } catch (err) {
+    logger.warn({ err, runId: run.id }, "failed to read native scheduled retry for run failure report");
+    return { outcome: "lookup_failed", reason, errorCode: scheduledRetryLookupErrorCode(err) };
+  }
+}
+
+/**
+ * A closed label for a failed read: the SQLSTATE or the error class, never its
+ * message. Drizzle wraps driver errors, so the SQLSTATE is read through the
+ * `cause` chain.
+ */
+function scheduledRetryLookupErrorCode(err: unknown): string {
+  const code = postgresErrorCode(err);
+  if (code) return code;
+  const name = err instanceof Error ? err.name : "";
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "unknown";
 }
 
 /**
@@ -610,11 +639,13 @@ async function captureTerminalRunFailure(
         return false;
       });
       if (rejectedExternally) return;
-      const scheduledRetry = await isScheduledNativeRetry(db, run, options).catch((err) => {
-        logger.warn({ err, runId: run.id }, "failed to read native scheduled retry for run failure report");
-        return false;
-      });
-      if (scheduledRetry) return;
+      const scheduledRetry = await checkScheduledNativeRetry(db, run, options);
+      if (scheduledRetry.outcome === "scheduled") return;
+      if (scheduledRetry.outcome === "no_successor" || scheduledRetry.outcome === "lookup_failed") {
+        snapshot.diagnostics.execution.scheduledRetryCheck = scheduledRetry.outcome;
+        snapshot.diagnostics.execution.scheduledRetryReason = scheduledRetry.reason;
+        if (scheduledRetry.outcome === "lookup_failed") snapshot.diagnostics.execution.scheduledRetryLookupError = scheduledRetry.errorCode;
+      }
       const restartEndedUsageLimit = await isRestartEndedNativeUsageLimit(db, run, options).catch((err) => {
         logger.warn({ err, runId: run.id }, "failed to read native usage-limit terminal for run failure report");
         return false;
