@@ -793,6 +793,7 @@ export {
   routineRevisionSnapshotV1Schema,
   routineRevisionSnapshotSchema,
   runRoutineSchema,
+  rotateRoutineTriggerPublicIdSchema,
   rotateRoutineTriggerSecretSchema,
   type CreateRoutine,
   type UpdateRoutine,

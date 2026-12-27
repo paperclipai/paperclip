@@ -77,6 +77,7 @@ export function registerRoutineApiCommands(program: Command): void {
   addIdPatch(routine, "trigger:update", "Update a routine trigger", "routine-triggers");
   addIdDelete(routine, "trigger:delete", "Delete a routine trigger", "routine-triggers");
   addIdPost(routine, "trigger:rotate-secret", "Rotate a routine trigger secret", "routine-triggers", "rotate-secret");
+  addIdPost(routine, "trigger:rotate-public-id", "Rotate a routine trigger URL", "routine-triggers", "rotate-public-id");
   addCommonClientOptions(
     routine
       .command("trigger:fire")

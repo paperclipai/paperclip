@@ -80,6 +80,8 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   ".revealNamedGatewayToken(": { "routes/tool-gateway.ts": 1 },
   ".createPairing(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
   "createWebhookSecret(": { "services/routines.ts": 3 },
+  // A webhook trigger's publicId is the credential of a signingMode none trigger.
+  "mintWebhookPublicId(": { "services/routines.ts": 4 },
   // Creates an outside agent that then connects with its own sign-in.
   "invitations.create(": { "routes/dot-runner.ts": 1, "routes/grok-bot.ts": 1, "routes/muse.ts": 1 },
   // Provider keys of a chat connection. Both functions refuse support sessions themselves.
@@ -244,6 +246,8 @@ describePostgres("lasting credentials and a Paperclip support session", () => {
     const withWebhook = created.revision.id as string;
     const rotated = await onlyForTheOwner(`/routine-triggers/${created.trigger.id}/rotate-secret`, {});
     expect(rotated.secretMaterial.webhookSecret).not.toBe(created.secretMaterial.webhookSecret);
+    const rotatedUrl = await onlyForTheOwner(`/routine-triggers/${created.trigger.id}/rotate-public-id`, {});
+    expect(rotatedUrl.secretMaterial.webhookUrl).not.toBe(created.secretMaterial.webhookUrl);
     const removed = await fetch(`${origin}/api/routine-triggers/${created.trigger.id}`, { method: "DELETE", headers: { origin: PUBLIC_ORIGIN } });
     expect(removed.status).toBeLessThan(300);
     const restored = await onlyForTheOwner(`/routines/${routine!.id}/revisions/${withWebhook}/restore`, {});

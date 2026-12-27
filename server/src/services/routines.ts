@@ -139,6 +139,23 @@ export function routineWebhookUrl(publicId: string): string {
   return `${baseUrl.replace(/\/+$/, "")}/api/routine-triggers/public/${publicId}/fire`;
 }
 
+/** The URL token of a webhook trigger. For `signingMode: "none"` triggers it is the only credential, so it is always server-minted. */
+function mintWebhookPublicId(): string {
+  return crypto.randomBytes(12).toString("hex");
+}
+
+/** Detects a unique violation through Drizzle's wrapper errors: the driver's 23505 sits down the `.cause` chain. */
+function isUniqueViolation(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if ((current as { code?: string }).code === "23505") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 async function resolveCompanyDefaultResponsibleUserId(db: Db, companyId: string) {
   const company = await db
     .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
@@ -3526,7 +3543,7 @@ export function routineService(
 
       if (input.kind === "webhook") {
         assertAgentWebhookAuthenticated(actor, input.signingMode);
-        publicId = crypto.randomBytes(12).toString("hex");
+        publicId = mintWebhookPublicId();
         const created = await createWebhookSecret(routine.companyId, routine.id, actor);
         secretId = created.secret.id;
         secretMaterial = {
@@ -3799,6 +3816,78 @@ export function routineService(
         previousRevisionId,
         previousRevisionNumber,
       };
+    },
+
+    rotateTriggerPublicId: async (
+      id: string,
+      actor: RoutineActor,
+    ): Promise<{
+      trigger: RoutineTrigger;
+      secretMaterial: { webhookUrl: string };
+      revision: RoutineRevision;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
+    }> => {
+      const existing = await getTriggerById(id);
+      if (!existing) throw notFound("Routine trigger not found");
+      if (existing.kind !== "webhook" || !existing.publicId) {
+        throw unprocessable("Only webhook triggers can rotate their URL");
+      }
+
+      assertSupportSessionMayMintCredentials(actor.requester);
+      // For `signingMode: "none"` triggers the publicId is the only credential,
+      // so the mint is audited and retries closed on a unique-index collision.
+      // A failed statement aborts the transaction, so each attempt redoes the
+      // whole locked transaction with a freshly minted id.
+      let lastCollision: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const { trigger, publicId, revision, previousRevisionId, previousRevisionNumber } = await db.transaction(async (tx) => {
+            const txDb = tx as unknown as Db;
+            await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
+            const publicId = mintWebhookPublicId();
+            const [updated] = await txDb
+              .update(routineTriggers)
+              .set({
+                publicId,
+                lastRotatedAt: new Date(),
+                lastWebhookDelivery: null,
+                updatedByAgentId: actor.agentId ?? null,
+                updatedByUserId: actor.userId ?? null,
+                updatedAt: new Date(),
+              })
+              .where(eq(routineTriggers.id, id))
+              .returning();
+            const routine = await txDb
+              .select()
+              .from(routines)
+              .where(eq(routines.id, existing.routineId))
+              .then((rows) => rows[0] ?? null);
+            if (!routine) throw notFound("Routine not found");
+            const appended = await appendRoutineRevision(txDb, routine, actor, {
+              changeSummary: "Rotated webhook trigger URL",
+            });
+            return {
+              trigger: updated,
+              publicId,
+              revision: appended.revision,
+              previousRevisionId: appended.previousRevisionId,
+              previousRevisionNumber: appended.previousRevisionNumber,
+            };
+          });
+          return {
+            trigger: trigger as RoutineTrigger,
+            secretMaterial: { webhookUrl: routineWebhookUrl(publicId) },
+            revision,
+            previousRevisionId,
+            previousRevisionNumber,
+          };
+        } catch (err) {
+          if (!isUniqueViolation(err)) throw err;
+          lastCollision = err;
+        }
+      }
+      throw lastCollision ?? new Error("Could not rotate the webhook trigger URL");
     },
 
     listRevisionsForRoutine: async (routine: { id: string; companyId: string }): Promise<RoutineRevision[]> => {
@@ -4077,7 +4166,7 @@ export function routineService(
           .filter((trigger) => trigger.kind === "webhook" && !currentTriggerIds.has(trigger.id));
         const recreatedWebhookSecrets = new Map<string, { publicId: string; secretId: string; secretMaterial: RoutineTriggerSecretRestoreMaterial }>();
         for (const trigger of missingWebhookTriggers) {
-          const publicId = crypto.randomBytes(12).toString("hex");
+          const publicId = mintWebhookPublicId();
           const created = await createWebhookSecret(locked.companyId, locked.id, actor, txDb);
           recreatedWebhookSecrets.set(trigger.id, {
             publicId,

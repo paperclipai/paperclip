@@ -179,6 +179,15 @@ export function useRoutineWebhookDialog({
         setSecret(response.secretMaterial.webhookSecret);
       }, "replace the key");
     },
+    onRotateUrl: () => {
+      if (!trigger) return;
+      void run(async () => {
+        const response = await routinesApi.rotateTriggerPublicId(trigger.id);
+        // The refreshed routine lists the new URL; until then show the revealed one.
+        setCreated({ ...response.trigger, webhookUrl: response.secretMaterial.webhookUrl });
+        setTriggerId(response.trigger.id);
+      }, "rotate the webhook URL");
+    },
     onSetPaused: (paused) => {
       if (!trigger) return;
       void run(() => routinesApi.updateTrigger(trigger.id, { enabled: !paused }).then(() => undefined), paused ? "pause the webhook" : "resume the webhook");

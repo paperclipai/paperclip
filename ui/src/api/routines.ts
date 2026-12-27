@@ -24,6 +24,12 @@ export interface RotateRoutineTriggerResponse {
   secretMaterial: RoutineTriggerSecretMaterial;
 }
 
+export interface RotateRoutineTriggerPublicIdResponse {
+  trigger: RoutineTrigger;
+  /** The new URL is revealed exactly once, here. */
+  secretMaterial: { webhookUrl: string };
+}
+
 export interface RestoreRoutineRevisionSecretMaterial extends RoutineTriggerSecretMaterial {
   triggerId: string;
 }
@@ -87,6 +93,8 @@ export const routinesApi = {
   deleteTrigger: (id: string) => api.delete<void>(`/routine-triggers/${id}`),
   rotateTriggerSecret: (id: string) =>
     api.post<RotateRoutineTriggerResponse>(`/routine-triggers/${id}/rotate-secret`, {}),
+  rotateTriggerPublicId: (id: string) =>
+    api.post<RotateRoutineTriggerPublicIdResponse>(`/routine-triggers/${id}/rotate-public-id`, {}),
   run: (id: string, data?: Record<string, unknown>) =>
     api.post<RoutineRun>(`/routines/${id}/run`, data ?? {}),
   activity: async (

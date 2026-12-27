@@ -11,6 +11,7 @@ import {
   createRoutineTriggerSchema,
   documentAnnotationCommentReactionSchema,
   ROUTINE_STATUSES,
+  rotateRoutineTriggerPublicIdSchema,
   rotateRoutineTriggerSecretSchema,
   runRoutineSchema,
   updateDocumentAnnotationThreadSchema,
@@ -1001,6 +1002,62 @@ export function routineRoutes(
         triggerCount: rotated.revision.snapshot.triggers.length,
       });
       res.json(rotatedResponse);
+    },
+  );
+
+  router.post(
+    "/routine-triggers/:id/rotate-public-id",
+    validate(rotateRoutineTriggerPublicIdSchema),
+    async (req, res) => {
+      const trigger = await svc.getTrigger(req.params.id as string);
+      if (!trigger) {
+        res.status(404).json({ error: "Routine trigger not found" });
+        return;
+      }
+      const routine = await assertCanManageExistingRoutine(req, trigger.routineId);
+      if (!routine) {
+        res.status(404).json({ error: "Routine trigger not found" });
+        return;
+      }
+      const rotated = await svc.rotateTriggerPublicId(trigger.id, {
+        agentId: req.actor.type === "agent" ? req.actor.agentId : null,
+        userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
+        runId: req.actor.runId ?? null,
+        requester: req.actor,
+      });
+      const actor = getActorInfo(req);
+      // R1: the new URL is a credential for signingMode none, so the audit row
+      // names the routine only and the URL is revealed once, in this response.
+      await logActivity(db, {
+        companyId: routine.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "routine.trigger_public_id_rotated",
+        entityType: "routine_trigger",
+        entityId: trigger.id,
+        details: { routineId: routine.id },
+      });
+      await recordRoutineRevisionCreated(req, {
+        companyId: routine.companyId,
+        routineId: routine.id,
+        routineTitle: routine.title,
+        revisionId: rotated.revision.id,
+        revisionNumber: rotated.revision.revisionNumber,
+        previousRevisionId: rotated.previousRevisionId ?? routine.latestRevisionId,
+        previousRevisionNumber: rotated.previousRevisionNumber ?? routine.latestRevisionNumber,
+        changeSummary: rotated.revision.changeSummary,
+        triggerCount: rotated.revision.snapshot.triggers.length,
+      });
+      res.json({
+        trigger: rotated.trigger,
+        secretMaterial: rotated.secretMaterial,
+        revision: rotated.revision,
+        previousRevisionId: rotated.previousRevisionId,
+        previousRevisionNumber: rotated.previousRevisionNumber,
+      });
     },
   );
 

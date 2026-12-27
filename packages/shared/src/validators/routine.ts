@@ -205,3 +205,6 @@ export type RunRoutine = z.infer<typeof runRoutineSchema>;
 
 export const rotateRoutineTriggerSecretSchema = z.object({});
 export type RotateRoutineTriggerSecret = z.infer<typeof rotateRoutineTriggerSecretSchema>;
+
+export const rotateRoutineTriggerPublicIdSchema = z.object({});
+export type RotateRoutineTriggerPublicId = z.infer<typeof rotateRoutineTriggerPublicIdSchema>;

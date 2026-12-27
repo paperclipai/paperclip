@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -115,6 +116,7 @@ const mockRoutineService = vi.hoisted(() => ({
   getTrigger: vi.fn(),
   updateTrigger: vi.fn(),
   deleteTrigger: vi.fn(),
+  rotateTriggerPublicId: vi.fn(),
   rotateTriggerSecret: vi.fn(),
   runRoutine: vi.fn(),
   firePublicTrigger: vi.fn(),
@@ -361,6 +363,80 @@ describe("routine routes", () => {
 
     expect(res.status).toBe(200);
     expect(mockRoutineService.list).toHaveBeenCalledWith(companyId, { projectId });
+  });
+
+  it("returns an identical 404 body for missing and cross-tenant triggers on rotate-public-id", async () => {
+    const app = await createApp({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: ["99999999-9999-7cd5-93a1-f3f01220e553"] });
+    const missing = await request(app).post(`/api/routine-triggers/${crypto.randomUUID()}/rotate-public-id`).send({});
+    const crossTenant = await request(app).post(`/api/routine-triggers/${trigger.id}/rotate-public-id`).send({});
+    expect(crossTenant.status).toBe(404);
+    expect(crossTenant.body).toEqual(missing.body);
+    expect(mockRoutineService.rotateTriggerPublicId).not.toHaveBeenCalled();
+  });
+
+  it("rotates a public id with the board actor and audits routine-only details, never the new URL", async () => {
+    mockAccessService.canUser.mockResolvedValue(true);
+    const newUrl = "https://paperclip.example.com/api/routine-triggers/public/rotated-public/fire";
+    mockRoutineService.rotateTriggerPublicId.mockResolvedValue({
+      trigger: { ...trigger, kind: "webhook", publicId: "rotated-public" },
+      secretMaterial: { webhookUrl: newUrl },
+      revision: { ...revision, revisionNumber: 2, changeSummary: "Rotated webhook trigger URL" },
+      previousRevisionId: revision.id,
+      previousRevisionNumber: 1,
+    });
+    const app = await createApp({ type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: [companyId] });
+    const res = await request(app).post(`/api/routine-triggers/${trigger.id}/rotate-public-id`).send({});
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.rotateTriggerPublicId).toHaveBeenCalledWith(trigger.id, {
+      agentId: null,
+      userId: "board-user",
+      runId: null,
+      requester: expect.objectContaining({ type: "board" }),
+    });
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        companyId,
+        action: "routine.trigger_public_id_rotated",
+        entityType: "routine_trigger",
+        entityId: trigger.id,
+        details: { routineId },
+      }),
+    );
+    // R1: the new URL is a credential for signingMode none. It is revealed once in
+    // the response and never lands in an audit row.
+    expect(res.body.secretMaterial.webhookUrl).toBe(newUrl);
+    expect(JSON.stringify(mockLogActivity.mock.calls)).not.toContain(newUrl);
+    expect(JSON.stringify(mockLogActivity.mock.calls)).not.toContain("rotated-public");
+  });
+
+  it("lets the assigned agent rotate a public id and forwards its run", async () => {
+    mockRoutineService.rotateTriggerPublicId.mockResolvedValue({
+      trigger: { ...trigger, kind: "webhook", publicId: "agent-rotated" },
+      secretMaterial: { webhookUrl: "https://paperclip.example.com/api/routine-triggers/public/agent-rotated/fire" },
+      revision: { ...revision, revisionNumber: 2, changeSummary: "Rotated webhook trigger URL" },
+      previousRevisionId: null,
+      previousRevisionNumber: null,
+    });
+    const app = await createApp({ type: "agent", agentId, companyId, runId: "88888888-8888-4888-8888-888888888888" });
+    const res = await request(app).post(`/api/routine-triggers/${trigger.id}/rotate-public-id`).send({});
+    expect(res.status).toBe(200);
+    expect(mockRoutineService.rotateTriggerPublicId).toHaveBeenCalledWith(trigger.id, {
+      agentId,
+      userId: null,
+      runId: "88888888-8888-4888-8888-888888888888",
+      requester: expect.objectContaining({ type: "agent" }),
+    });
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        companyId,
+        actorType: "agent",
+        action: "routine.trigger_public_id_rotated",
+        entityId: trigger.id,
+        details: { routineId },
+      }),
+    );
   });
 
   it("lists routine revisions for a board member in newest-first service order", async () => {
