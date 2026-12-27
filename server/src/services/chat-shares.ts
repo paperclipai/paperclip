@@ -27,6 +27,7 @@ import type {
   ListReceivedChatSharesQuery,
   ReceivedChatShare,
   ReceivedChatSharesPage,
+  SentChatSharesPage,
 } from "@paperclipai/shared";
 import { CHAT_SHARE_RECEIVED_PAGE_SIZE } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
@@ -469,6 +470,83 @@ export function chatShareService(db: Db) {
       };
     },
 
+    /**
+     * One page of the shares the caller sent, newest first, with each
+     * recipient's read time and without the shared content.
+     */
+    async listSent(
+      companyId: string,
+      actor: AuthorizationActor,
+      userId: string,
+      query: ListReceivedChatSharesQuery = {},
+    ): Promise<SentChatSharesPage> {
+      await assertEnabled();
+      const limit = query.limit ?? CHAT_SHARE_RECEIVED_PAGE_SIZE;
+      const rows = await db
+        .select()
+        .from(chatShares)
+        .where(
+          and(
+            eq(chatShares.companyId, companyId),
+            eq(chatShares.createdByUserId, userId),
+            query.before ? lt(chatShares.createdAt, new Date(new Date(query.before).getTime() + 1)) : undefined,
+          ),
+        )
+        .orderBy(desc(chatShares.createdAt))
+        .limit(limit);
+      if (!rows.length) return { shares: [], nextBefore: null };
+      const shareIds = rows.map((row) => row.id);
+      const issueIds = [...new Set(rows.map((row) => row.issueId))];
+      const [readable, countRows, issueRows, recipientRows] = await Promise.all([
+        readableIssueIds(actor, companyId, issueIds),
+        db
+          .select({
+            shareId: chatShareItems.shareId,
+            messages: sql<number>`count(*) filter (where ${chatShareItems.itemType} = 'comment')::int`,
+            artifacts: sql<number>`count(*) filter (where ${chatShareItems.itemType} <> 'comment')::int`,
+          })
+          .from(chatShareItems)
+          .where(inArray(chatShareItems.shareId, shareIds))
+          .groupBy(chatShareItems.shareId),
+        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
+        db
+          .select({
+            shareId: chatShareRecipients.shareId,
+            type: chatShareRecipients.subjectType,
+            id: chatShareRecipients.subjectId,
+            readAt: chatShareRecipients.readAt,
+          })
+          .from(chatShareRecipients)
+          .where(inArray(chatShareRecipients.shareId, shareIds))
+          .orderBy(asc(chatShareRecipients.createdAt), asc(chatShareRecipients.id)),
+      ]);
+      const counts = new Map(countRows.map((row) => [row.shareId, row]));
+      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      const recipientsByShare = new Map<string, SentChatSharesPage["shares"][number]["recipients"]>();
+      for (const row of recipientRows) {
+        const list = recipientsByShare.get(row.shareId) ?? [];
+        list.push({ type: row.type, id: row.id, readAt: row.readAt?.toISOString() ?? null });
+        recipientsByShare.set(row.shareId, list);
+      }
+      return {
+        nextBefore: rows.length === limit ? rows.at(-1)!.createdAt.toISOString() : null,
+        shares: rows
+          .filter((row) => readable.has(row.issueId))
+          .map((row) => ({
+            id: row.id,
+            companyId: row.companyId,
+            issueId: row.issueId,
+            issueIdentifier: issueById.get(row.issueId)?.identifier ?? null,
+            issueTitle: issueById.get(row.issueId)?.title ?? "",
+            note: row.note,
+            createdAt: row.createdAt.toISOString(),
+            messageCount: counts.get(row.id)?.messages ?? 0,
+            artifactCount: counts.get(row.id)?.artifacts ?? 0,
+            recipients: recipientsByShare.get(row.id) ?? [],
+          })),
+      };
+    },
+
     /** A share for its sender or one of its recipients; the same 404 for everyone else. */
     async get(companyId: string, shareId: string, actor: AuthorizationActor, userId: string): Promise<ReceivedChatShare> {
       await assertEnabled();
@@ -501,6 +579,22 @@ export function chatShareService(db: Db) {
       const [existing] = await db.select({ readAt: chatShareRecipients.readAt }).from(chatShareRecipients).where(mine);
       if (!existing?.readAt) throw notFound("Share not found");
       return { readAt: existing.readAt.toISOString(), changed: false };
+    },
+
+    /** Marks the caller's copy unread again. `changed` is false when it already was. */
+    async markUnread(companyId: string, shareId: string, userId: string): Promise<{ changed: boolean }> {
+      await assertEnabled();
+      const mine = and(
+        eq(chatShareRecipients.companyId, companyId),
+        eq(chatShareRecipients.shareId, shareId),
+        eq(chatShareRecipients.subjectType, "user"),
+        eq(chatShareRecipients.subjectId, userId),
+      );
+      const [existing] = await db.select({ readAt: chatShareRecipients.readAt }).from(chatShareRecipients).where(mine);
+      if (!existing) throw notFound("Share not found");
+      if (existing.readAt === null) return { changed: false };
+      await db.update(chatShareRecipients).set({ readAt: null }).where(mine);
+      return { changed: true };
     },
   };
 }

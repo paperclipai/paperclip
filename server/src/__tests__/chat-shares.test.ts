@@ -164,6 +164,34 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(logged?.entityId).toBe(created.body.id);
   });
 
+  it("lists what the sender shared with each recipient's read state, and lets a recipient mark it unread", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const created = await ctx
+      .as(ctx.sender)
+      .post(base)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], note: "FYI" });
+
+    const sent = await ctx.as(ctx.sender).get(`${base}/sent`);
+    expect(sent.status).toBe(200);
+    expect(sent.body.nextBefore).toBeNull();
+    expect(sent.body.shares).toEqual([
+      expect.objectContaining({ id: created.body.id, note: "FYI", messageCount: 1, artifactCount: 0, recipients: [{ type: "user", id: ctx.recipient, readAt: null }] }),
+    ]);
+    expect(sent.body.shares[0]).not.toHaveProperty("items");
+    expect((await ctx.as(ctx.recipient).get(`${base}/sent`)).body.shares).toEqual([]);
+
+    const read = await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    expect((await ctx.as(ctx.sender).get(`${base}/sent`)).body.shares[0].recipients[0].readAt).toBe(read.body.readAt);
+
+    expect((await ctx.as(ctx.recipient).delete(`${base}/${created.body.id}/read`)).status).toBe(200);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares[0].readAt).toBeNull();
+    await ctx.as(ctx.recipient).delete(`${base}/${created.body.id}/read`);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.unread"))).toHaveLength(1);
+    expect((await ctx.as(ctx.sender).delete(`${base}/${created.body.id}/read`)).status).toBe(404);
+  });
+
   it("names and refuses a recipient who cannot open a private task", async () => {
     const ctx = await seed();
     const { issue, comment } = await ctx.task("private");
