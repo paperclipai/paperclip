@@ -539,9 +539,13 @@ class NativeResultPendingFinalizationError extends Error {
 }
 
 export class NativeCancellationPendingRecoveryError extends Error {
-  constructor() {
+  /** The Stop aborted this process's startup before it published a provider
+   * handle, with no reattached provider; no provider work can follow it. */
+  readonly beforeProviderTurn: boolean;
+  constructor(options?: { beforeProviderTurn?: boolean }) {
     super("native_cancellation_pending_recovery");
     this.name = "NativeCancellationPendingRecoveryError";
+    this.beforeProviderTurn = options?.beforeProviderTurn === true;
   }
 }
 
@@ -718,6 +722,21 @@ function detachActiveNativeSessionForRestart(active: ActiveNativeSession) {
   active.restartDetach ??= active.session.detachControllerForRestart!();
   return active.restartDetach;
 }
+
+/** The run's finalization coordinator still names this controller process. */
+async function nativeRunCoordinatorIsThisProcess(db: Db, input: { runId: string; companyId: string }) {
+  const [coordinator] = await db.select({
+    controllerBootId: nativeRunFinalizations.controllerBootId,
+    controllerPid: nativeRunFinalizations.controllerPid,
+  }).from(nativeRunFinalizations)
+    .where(and(eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.companyId, input.companyId)))
+    .limit(1);
+  return Boolean(coordinator && isCurrentNativeControllerProcess(coordinator));
+}
+
+/** How long a Stop that reached native startup waits for that startup to
+ * settle before it leaves its durable intent pending for recovery. */
+export const nativeStopStartupWait = { timeoutMs: 30_000 };
 
 async function waitForNativeSessionStartup(
   runId: string,
@@ -13127,6 +13146,10 @@ export function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this process's executor for the run exited after the Stop
+     * aborted its startup before any provider turn. The wait for another
+     * owner is skipped only while the run's coordinator names this process. */
+    localExecutorExitedBeforeProviderTurn?: boolean;
   },
 ): Promise<{
   dispatched: boolean;
@@ -13147,6 +13170,10 @@ export async function cancelNativeSession(
     /** Internal: this process's fresh executor for the run exited before
      * dispatch, so no owner exists whose acknowledgement this Stop could await. */
     localExecutorExitedBeforeDispatch?: boolean;
+    /** Internal: this process's executor for the run exited after the Stop
+     * aborted its startup before any provider turn. The wait for another
+     * owner is skipped only while the run's coordinator names this process. */
+    localExecutorExitedBeforeProviderTurn?: boolean;
   },
 ): Promise<
   | boolean
@@ -13173,7 +13200,7 @@ async function performNativeCancellation(
   runId: string,
   reason: string,
   options?: { db: Db; scope?: "turn" | "run" | "issue"; replacementAccepted?: boolean; cancellationRequestId?: string;
-    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean },
+    beforeProviderTurn?: boolean; localExecutorExitedBeforeDispatch?: boolean; localExecutorExitedBeforeProviderTurn?: boolean },
 ) {
   const runStop = (options?.scope ?? "run") === "run";
   let decision: NativeStatusDecision | null = null;
@@ -13472,9 +13499,13 @@ async function performNativeCancellation(
     priorCoordinatorDecisionIdAtIntent = intent.priorCoordinatorDecisionId;
     // The unsettled owner is another server, or this one after a restart
     // detach. A fresh executor that exited here before dispatch cannot
-    // acknowledge itself, and no provider work exists to stop.
+    // acknowledge itself, and no provider work exists to stop. Neither can
+    // this process's executor whose startup the Stop aborted before any
+    // provider turn, while the run's coordinator still names this process.
     if (!options.localExecutorExitedBeforeDispatch && !activeNativeSessions.has(runId) && !nativeSessionStartups.has(runId)
-      && await nativeCancellationHasUnsettledOwner(options.db, runId)) {
+      && await nativeCancellationHasUnsettledOwner(options.db, runId)
+      && !(options.localExecutorExitedBeforeProviderTurn
+        && await nativeRunCoordinatorIsThisProcess(options.db, { runId, companyId: cancellationContext.companyId }))) {
       const acknowledged = await waitForNativeCancellation(options.db, {
         companyId: cancellationContext.companyId, runId, intentId: intent.intentId,
       });
@@ -13498,7 +13529,8 @@ async function performNativeCancellation(
   // Proof for the acknowledgement: this Stop reached startup before it
   // published a provider handle. Publication then fences that handle, so no
   // provider turn can follow. A reattached provider may already have worked.
-  const beforeProviderTurn = runStop && (options?.beforeProviderTurn === true || Boolean(startup
+  const beforeProviderTurn = runStop && (options?.beforeProviderTurn === true
+    || options?.localExecutorExitedBeforeProviderTurn === true || Boolean(startup
     && startup.sessionPublished !== true && startup.providerWorkMayPrecede !== true));
   if (startup) {
     startup.stopRequested = true;
@@ -13508,7 +13540,8 @@ async function performNativeCancellation(
   }
   try {
     const active = activeNativeSessions.get(runId) ??
-      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
+      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError(),
+        nativeStopStartupWait.timeoutMs) : null);
     let dispatched = false;
     if (active) {
       dispatched = true;
@@ -14088,9 +14121,17 @@ export async function executePaperclipNativeSession(input: {
       await deferNativeControllerRecovery(input.db, { ...input.execution.binding,
         leaseOwner: input.leaseOwner, retryAt: error.retryAt, waitingForOwner: error.owner });
     }
+    // The same proof as the Stop's acknowledgement: it reached this startup
+    // before any provider handle was published, and no provider was reattached.
+    const stoppedBeforeProviderTurn = startup.stopRequested === true && startup.sessionPublished !== true
+      && startup.providerWorkMayPrecede !== true;
     if (!(error instanceof NativeRunnerOwnershipUnverifiedError) && !(error instanceof NativeStartupCleanupPendingError) && startup.stopRequested && startup.executionContext?.signal.reason instanceof Error &&
         startup.executionContext.signal.reason.message === "native_session_cancelled") {
-      throw new NativeCancellationPendingRecoveryError();
+      throw new NativeCancellationPendingRecoveryError({ beforeProviderTurn: stoppedBeforeProviderTurn });
+    }
+    // The Stop's startup abort reason itself can end startup first.
+    if (error instanceof NativeCancellationPendingRecoveryError && stoppedBeforeProviderTurn && !error.beforeProviderTurn) {
+      throw new NativeCancellationPendingRecoveryError({ beforeProviderTurn: true });
     }
     const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
     if (remoteRunnerRecovery) {
