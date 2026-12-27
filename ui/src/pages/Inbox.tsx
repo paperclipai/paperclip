@@ -10,7 +10,7 @@ import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { IssueRowDetailsNotice } from "../components/IssueRowDetailsNotice";
 import { lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
@@ -157,7 +157,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShareSummary } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShareSummary, ReceivedChatSharesPage } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -1027,11 +1027,28 @@ function StreamlinedInbox({
 
   // Shares sent to this person. Nothing is requested while Chat sharing is off.
   // Rows fill in when the read answers; the first reveal does not wait for it.
-  const { data: receivedChatShares, error: chatSharesError, refetch: refetchChatShares } = useQuery({
+  // The first page shows as soon as it answers; older shares load on demand.
+  const {
+    data: receivedChatSharePages,
+    error: chatSharesError,
+    refetch: refetchChatShares,
+    hasNextPage: hasMoreChatShares,
+    isFetchingNextPage: isLoadingMoreChatShares,
+    fetchNextPage: loadMoreChatShares,
+  } = useInfiniteQuery({
     queryKey: queryKeys.chatShares.received(selectedCompanyId ?? "__disabled__"),
-    queryFn: () => chatSharesApi.listReceived(selectedCompanyId!),
+    queryFn: ({ pageParam }) => chatSharesApi.listReceivedPage(selectedCompanyId!, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.nextBefore,
     enabled: chatSharingEnabled && !!selectedCompanyId,
   });
+  const receivedChatShares = useMemo(() => {
+    if (!receivedChatSharePages) return undefined;
+    // The cursor repeats the last row's millisecond, so a row can come back twice.
+    const byId = new Map<string, ReceivedChatShareSummary>();
+    for (const page of receivedChatSharePages.pages) for (const share of page.shares) if (!byId.has(share.id)) byId.set(share.id, share);
+    return [...byId.values()];
+  }, [receivedChatSharePages]);
   // Archived shares are hidden by their dismissals, so shares wait for that read.
   const chatShares = chatSharingEnabled && !isDismissalsLoading
     ? receivedChatShares ?? NO_CHAT_SHARES : NO_CHAT_SHARES;
@@ -1039,8 +1056,14 @@ function StreamlinedInbox({
     mutationFn: (shareId: string) => chatSharesApi.markRead(selectedCompanyId!, shareId),
     onSuccess: ({ readAt }, shareId) => {
       if (!selectedCompanyId) return;
-      queryClient.setQueryData<ReceivedChatShareSummary[]>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
-        current?.map((share) => (share.id === shareId ? { ...share, readAt } : share)));
+      queryClient.setQueryData<InfiniteData<ReceivedChatSharesPage, string | null>>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
+        current && {
+          ...current,
+          pages: current.pages.map((page) => ({
+            ...page,
+            shares: page.shares.map((share) => (share.id === shareId ? { ...share, readAt } : share)),
+          })),
+        });
     },
     onSettled: () => {
       if (!selectedCompanyId) return;
@@ -3758,6 +3781,14 @@ function StreamlinedInbox({
             </div>
           </div>
         </>
+      )}
+
+      {chatSharingEnabled && hasMoreChatShares && tab !== "blocked" && (tab !== "all" || showSharedMessagesCategory) && (
+        <div className="flex justify-center py-2">
+          <Button variant="ghost" size="sm" disabled={isLoadingMoreChatShares} onClick={() => void loadMoreChatShares()}>
+            {isLoadingMoreChatShares ? "Loading shared messages…" : "Show more shared messages"}
+          </Button>
+        </div>
       )}
 
       {tab !== "blocked" && allLoaded && !listError && (tab !== "all" || showTouchedCategory) && (

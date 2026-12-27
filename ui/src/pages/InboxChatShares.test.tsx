@@ -41,7 +41,7 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 vi.mock("@/api/approvals", () => ({ approvalsApi: { list: api.approvals } }));
-vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listReceived: api.receivedShares, markRead: api.markShareRead } }));
+vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listReceivedPage: api.receivedShares, markRead: api.markShareRead } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
 vi.mock("@/api/projects", () => ({ projectsApi: { list: api.projects } }));
 vi.mock("@/api/access", () => ({
@@ -149,7 +149,7 @@ describe("Inbox received chat shares", () => {
       failureRuns: [],
       failureIssueIds: [],
     });
-    api.receivedShares.mockResolvedValue([receivedShare()]);
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare()], nextBefore: null });
     api.markShareRead.mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     client.setQueryData(queryKeys.auth.session, { user: { id: "user-1" }, session: { userId: "user-1" } });
@@ -178,7 +178,7 @@ describe("Inbox received chat shares", () => {
 
     await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
     const row = container.querySelector<HTMLElement>('[data-chat-share-row="share-1"]')!;
-    expect(api.receivedShares).toHaveBeenCalledWith("company-1");
+    expect(api.receivedShares).toHaveBeenCalledWith("company-1", null);
     expect(row.textContent).toContain("Dana Sender shared 2 messages and 1 artifact");
     expect(row.textContent).toContain("PAP-42");
     expect(row.textContent).toContain("Quarterly budget");
@@ -187,7 +187,7 @@ describe("Inbox received chat shares", () => {
 
     const dot = row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]');
     expect(dot).not.toBeNull();
-    api.receivedShares.mockResolvedValue([receivedShare({ readAt: "2026-12-02T00:00:00.000Z" })]);
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare({ readAt: "2026-12-02T00:00:00.000Z" })], nextBefore: null });
     await act(async () => dot!.click());
     expect(api.markShareRead).toHaveBeenCalledWith("company-1", "share-1");
     await vi.waitFor(() => expect(
@@ -198,16 +198,33 @@ describe("Inbox received chat shares", () => {
 
   it("keeps only unread shares on the Unread tab", async () => {
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
-    api.receivedShares.mockResolvedValue([
+    api.receivedShares.mockResolvedValue({ shares: [
       receivedShare(),
       receivedShare({ id: "share-2", readAt: "2026-12-02T00:00:00.000Z" }),
-    ]);
+    ], nextBefore: null });
     api.compact.mockResolvedValue([createIssue({ id: "task-1", companyId: "company-1", title: "Touched task", parentId: null, isUnreadForMe: true })]);
     await act(async () => {
       root.render(<QueryClientProvider client={client}><Inbox tab="unread" surfaceLabel="Inbox" /></QueryClientProvider>);
     });
     await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
     expect(container.querySelector('[data-chat-share-row="share-2"]')).toBeNull();
+  });
+
+  it("shows the first page at once and loads older shares on demand", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.receivedShares.mockImplementation(async (_companyId: string, before: string | null) =>
+      before
+        ? { shares: [receivedShare({ id: "share-old" })], nextBefore: null }
+        : { shares: [receivedShare()], nextBefore: "2026-11-01T00:00:00.000Z" });
+    await renderInbox();
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-old"]')).toBeNull();
+    const more = [...container.querySelectorAll("button")].find((button) => button.textContent === "Show more shared messages");
+    expect(more).toBeDefined();
+    await act(async () => { more!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-old"]')).not.toBeNull());
+    expect(api.receivedShares).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z");
+    expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Show more shared messages")).toBe(false);
   });
 
   it("requests and shows nothing while Chat sharing is off", async () => {
