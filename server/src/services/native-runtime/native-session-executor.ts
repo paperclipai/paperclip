@@ -578,6 +578,10 @@ async function nativeRunCoordinatorIsThisProcess(db: Db, input: { runId: string;
   return Boolean(coordinator && isCurrentNativeControllerProcess(coordinator));
 }
 
+/** How long a Stop that reached native startup waits for that startup to
+ * settle before it leaves its durable intent pending for recovery. */
+export const nativeStopStartupWait = { timeoutMs: 30_000 };
+
 async function waitForNativeSessionStartup(
   runId: string,
   timeoutError: () => Error = () => new Error("native_restart_startup_not_ready"),
@@ -12048,7 +12052,8 @@ async function performNativeCancellation(
   }
   try {
     const active = activeNativeSessions.get(runId) ??
-      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
+      (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError(),
+        nativeStopStartupWait.timeoutMs) : null);
     let dispatched = false;
     if (active) {
       dispatched = true;
