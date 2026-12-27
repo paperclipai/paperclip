@@ -3952,6 +3952,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )),
     ]);
     const deadlines = [queued[0]?.at, streaming[0]?.at].filter(at => at != null).map(at => new Date(at!).getTime());
+    const blockedScanAt = publicationQueue.deferredBlockedConversationScanAt();
+    if (blockedScanAt !== null) deadlines.push(blockedScanAt);
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 

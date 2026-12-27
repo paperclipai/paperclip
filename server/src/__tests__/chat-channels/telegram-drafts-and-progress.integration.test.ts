@@ -898,7 +898,9 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
           .returning();
         const warn = vi.spyOn(logger, "warn");
         const realNow = Date.now.bind(Date);
-        const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
+        let now = realNow() + 61_000;
+        const scannedAt = now;
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
         try {
           await f.service.processPendingPublications();
           expect(warn).toHaveBeenCalledWith(
@@ -910,6 +912,13 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
             }),
             expect.stringContaining("delivery_unknown"),
           );
+          expect(await f.service.nextPublicationAt()).toBeNull();
+          now += 1000;
+          await f.service.processPendingPublications();
+          expect(await f.service.nextPublicationAt()).toBe(scannedAt + 60_000);
+          now = scannedAt + 60_000;
+          await f.service.processPendingPublications();
+          expect(await f.service.nextPublicationAt()).toBeNull();
         } finally {
           clock.mockRestore();
           warn.mockRestore();

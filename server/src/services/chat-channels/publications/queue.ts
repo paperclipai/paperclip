@@ -184,9 +184,18 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
   const BLOCKED_CONVERSATION_WARN_INTERVAL_MS = 15 * 60_000;
   const blockedConversationWarnings = new Map<string, { blocked: number; at: number }>();
   let nextBlockedConversationScanAt = 0;
+  let blockedConversationScanDeferred = false;
+
+  function deferredBlockedConversationScanAt() {
+    return blockedConversationScanDeferred ? nextBlockedConversationScanAt : null;
+  }
 
   async function warnConversationsBlockedByUnknownDelivery() {
-    if (Date.now() < nextBlockedConversationScanAt) return;
+    if (Date.now() < nextBlockedConversationScanAt) {
+      blockedConversationScanDeferred = true;
+      return;
+    }
+    blockedConversationScanDeferred = false;
     nextBlockedConversationScanAt = Date.now() + BLOCKED_CONVERSATION_SCAN_INTERVAL_MS;
     const blocker = alias(chatPublications, "blocking_chat_publications");
     const rows = await db
@@ -452,5 +461,5 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
     if (maintenance) await processPendingInteractionWakeups(limit);
     return attemptedIds.length;
   }
-  return { processPendingPublications, publicationEligibility };
+  return { processPendingPublications, publicationEligibility, deferredBlockedConversationScanAt };
 }
