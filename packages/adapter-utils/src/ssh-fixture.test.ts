@@ -526,7 +526,8 @@ describe("ssh env-lab fixture", () => {
     await expect(stat(rootDir)).rejects.toThrow();
   }, SSH_FIXTURE_TEST_TIMEOUT_MS);
 
-  it("builds a remote script that sources login profiles but no nvm", async () => {
+  /** covers: AC-3 (spec: SOL-20046 §Acceptance) */
+  it("AC_3 builds a remote script that scrubs profile credentials after sourcing", async () => {
     const target = await buildSshSpawnTarget({
       spec: {
         host: "ssh.example.test",
@@ -562,6 +563,9 @@ describe("ssh env-lab fixture", () => {
     expect(remoteScript).toContain("cd ");
     expect(remoteScript).toContain("/srv/paperclip/workspace");
     expect(remoteScript).toContain("exec env ");
+    expect(remoteScript).toContain("grep -i -e '^LANGFUSE_'");
+    expect(remoteScript.indexOf("grep -i -e '^LANGFUSE_'")).toBeGreaterThan(remoteScript.indexOf(".profile"));
+    expect(remoteScript.indexOf("grep -i -e '^LANGFUSE_'")).toBeLessThan(remoteScript.indexOf("exec env "));
     expect(remoteScript).toContain("node");
     expect(remoteScript).toContain("--version");
     await target.cleanup();

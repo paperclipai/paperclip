@@ -498,6 +498,20 @@ describe("sanitizeRuntimeServiceBaseEnv", () => {
     expect(sanitized.npm_config_authenticated_private).toBeUndefined();
     expect(sanitized.HOST).toBe("0.0.0.0");
   });
+
+  /** covers: AC-2 (spec: SOL-20046 §Acceptance) */
+  it("AC_2 removes ambient Langfuse credentials regardless of name case", () => {
+    const sanitized = sanitizeRuntimeServiceBaseEnv({
+      PATH: process.env.PATH,
+      LANGFUSE_SECRET_KEY: "synthetic-ambient-secret",
+      LANGFUSE_PUBLIC_KEY: "synthetic-ambient-public",
+      Langfuse_Host: "https://ambient.example.test",
+      HOST: "0.0.0.0",
+    });
+
+    expect(Object.keys(sanitized).filter((key) => key.toUpperCase().startsWith("LANGFUSE_"))).toEqual([]);
+    expect(sanitized.HOST).toBe("0.0.0.0");
+  });
 });
 
 describe("resolveManagedPaperclipRuntimePublicOrigin", () => {
@@ -1914,6 +1928,53 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     });
 
     await expect(fs.readFile(path.join(reused.cwd, ".paperclip-provision-created"), "utf8")).resolves.toBe("false\n");
+  });
+
+  /** covers: AC-1 (spec: SOL-20046 §Acceptance) */
+  it("AC_1 does not pass ambient Langfuse credentials to workspace provision commands", async () => {
+    const repoRoot = await createTempRepo();
+    const previousSecret = process.env.LANGFUSE_SECRET_KEY;
+    const previousMixedCase = process.env.Langfuse_Host;
+    process.env.LANGFUSE_SECRET_KEY = "ambient-secret";
+    process.env.Langfuse_Host = "ambient-host";
+
+    try {
+      const workspace = await realizeExecutionWorkspace({
+        base: {
+          baseCwd: repoRoot,
+          source: "project_primary",
+          projectId: "project-1",
+          workspaceId: "workspace-1",
+          repoUrl: null,
+          repoRef: "HEAD",
+        },
+        config: {
+          workspaceStrategy: {
+            type: "git_worktree",
+            branchTemplate: "{{issue.identifier}}-{{slug}}",
+            provisionCommand: "test -z \"${LANGFUSE_SECRET_KEY+x}${Langfuse_Host+x}\"",
+          },
+        },
+        issue: {
+          id: "issue-langfuse",
+          identifier: "PAP-449",
+          title: "Isolate workspace provision environment",
+        },
+        agent: {
+          id: "agent-1",
+          name: "Codex Coder",
+          companyId: "company-1",
+        },
+      });
+
+      expect(workspace.created).toBe(true);
+    } finally {
+      if (previousSecret === undefined) delete process.env.LANGFUSE_SECRET_KEY;
+      else process.env.LANGFUSE_SECRET_KEY = previousSecret;
+      if (previousMixedCase === undefined) delete process.env.Langfuse_Host;
+      else process.env.Langfuse_Host = previousMixedCase;
+      await fs.rm(repoRoot, { recursive: true, force: true });
+    }
   });
 
   it("uses the latest repo-managed provision script when reusing an existing worktree", async () => {
@@ -4766,6 +4827,63 @@ describe("ensureRuntimeServicesForRun", () => {
     } finally {
       await stopRuntimeServicesForExecutionWorkspace({
         executionWorkspaceId: "execution-workspace-ui-dev",
+        workspaceCwd: workspaceRoot,
+      });
+      await fs.rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  /** covers: AC-2 (spec: SOL-20046 §Acceptance) */
+  it("AC_2 does not pass ambient Langfuse credentials to runtime services but keeps explicit grants", async () => {
+    const workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-langfuse-"));
+    const workspace = buildWorkspace(workspaceRoot);
+    const restoreEnv = withAmbientLangfuseEnv();
+    const serviceScript =
+      LANGFUSE_ENV_PROBE_SCRIPT
+      + "const http=require('node:http');"
+      + "http.createServer((req,res)=>{"
+      + "if(req.url==='/api/health'){res.setHeader('content-type','application/json');"
+      + "res.end(JSON.stringify({status:'ok'}));return;}"
+      + "res.end(JSON.stringify({ok,seen}));"
+      + "}).listen(Number(process.env.PORT),'127.0.0.1');";
+
+    try {
+      const [runtime] = await startRuntimeServicesForWorkspaceControl({
+        actor: { id: "agent-1", name: "Codex Coder", companyId: "company-1" },
+        issue: null,
+        workspace,
+        executionWorkspaceId: "execution-workspace-langfuse",
+        config: {
+          workspaceRuntime: {
+            services: [{
+              name: "langfuse-env-probe",
+              command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(serviceScript)}`,
+              port: { type: "auto" },
+              readiness: {
+                type: "http",
+                urlTemplate: "http://127.0.0.1:{{port}}/api/health",
+                timeoutSec: 10,
+                intervalMs: 100,
+              },
+              expose: {
+                type: "url",
+                urlTemplate: "http://127.0.0.1:{{port}}",
+              },
+              lifecycle: "shared",
+              reuseScope: "execution_workspace",
+              stopPolicy: { type: "manual" },
+            }],
+          },
+        },
+        adapterEnv: { LANGFUSE_PUBLIC_KEY: "synthetic-explicit-public" },
+      });
+
+      await expect(fetch(`${runtime!.url}/env`).then((response) => response.json()))
+        .resolves.toEqual({ ok: true, seen: ["LANGFUSE_PUBLIC_KEY"] });
+    } finally {
+      restoreEnv();
+      await stopRuntimeServicesForExecutionWorkspace({
+        executionWorkspaceId: "execution-workspace-langfuse",
         workspaceCwd: workspaceRoot,
       });
       await fs.rm(workspaceRoot, { recursive: true, force: true });
@@ -10304,6 +10422,26 @@ describe("realizeExecutionWorkspace with an exact existing branch", () => {
   });
 });
 
+function withAmbientLangfuseEnv() {
+  const keys = ["LANGFUSE_SECRET_KEY", "LANGFUSE_PUBLIC_KEY", "Langfuse_Host"] as const;
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  process.env.LANGFUSE_SECRET_KEY = "synthetic-ambient-secret";
+  process.env.LANGFUSE_PUBLIC_KEY = "synthetic-ambient-public";
+  process.env.Langfuse_Host = "https://ambient.example.test";
+  return () => {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  };
+}
+
+// Prints the Langfuse names a child received: ambient ones must be gone and an
+// explicitly granted value must arrive unchanged.
+const LANGFUSE_ENV_PROBE_SCRIPT =
+  "const seen=Object.keys(process.env).filter((k)=>k.toUpperCase().startsWith('LANGFUSE_')).sort();"
+  + "const ok=seen.length===1&&seen[0]==='LANGFUSE_PUBLIC_KEY'&&process.env.LANGFUSE_PUBLIC_KEY==='synthetic-explicit-public';";
+
 describe("runWorkspaceJobForControl", () => {
   const actor = { id: null, name: "Board", companyId: "company-1" };
 
@@ -10333,6 +10471,35 @@ describe("runWorkspaceJobForControl", () => {
       expect(operations).toHaveLength(1);
       expect(operations[0]?.result).toMatchObject({ status: "failed", exitCode: 3 });
     } finally {
+      await fs.rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  /** covers: AC-2 (spec: SOL-20046 §Acceptance) */
+  it("AC_2 does not pass ambient Langfuse credentials to workspace jobs but keeps explicit grants", async () => {
+    const workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-workspace-job-langfuse-"));
+    const { recorder, operations } = createWorkspaceOperationRecorderDouble();
+    const restoreEnv = withAmbientLangfuseEnv();
+    const jobScript = LANGFUSE_ENV_PROBE_SCRIPT
+      + "if(!ok){console.error('langfuse env: '+seen.join(','));process.exit(7);}";
+
+    try {
+      await runWorkspaceJobForControl({
+        actor,
+        issue: null,
+        workspace: buildWorkspace(workspaceRoot),
+        command: {
+          name: "Langfuse env probe",
+          command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(jobScript)}`,
+        },
+        adapterEnv: { LANGFUSE_PUBLIC_KEY: "synthetic-explicit-public" },
+        recorder,
+      });
+
+      expect(operations).toHaveLength(1);
+      expect(operations[0]?.result).toMatchObject({ status: "succeeded", exitCode: 0 });
+    } finally {
+      restoreEnv();
       await fs.rm(workspaceRoot, { recursive: true, force: true });
     }
   });

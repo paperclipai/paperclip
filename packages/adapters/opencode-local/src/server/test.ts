@@ -6,6 +6,7 @@ import type {
   AdapterEnvironmentTestContext,
   AdapterEnvironmentTestResult,
 } from "@paperclipai/adapter-utils";
+import { withoutServerEnvironmentMarker } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import {
   asBoolean,
@@ -14,6 +15,7 @@ import {
   asStringArray,
   parseObject,
   ensurePathInEnv,
+  buildAgentProcessEnv,
 } from "@paperclipai/adapter-utils/server-utils";
 import {
   adapterExecutionTargetSetupEnv,
@@ -229,7 +231,7 @@ export async function testEnvironment(
         configDir: preparedExecutionTargetRuntime.assetDirs.xdgConfig,
       });
     }
-    const runtimeEnv = normalizeEnv(ensurePathInEnv({ ...process.env, ...preparedRuntimeConfig.env }));
+    const runtimeEnv = normalizeEnv(ensurePathInEnv(buildAgentProcessEnv(preparedRuntimeConfig.env, withoutServerEnvironmentMarker(process.env))));
     const setupEnv = await adapterExecutionTargetSetupEnv(target, preparedRuntimeConfig.env, runtimeEnv);
 
     const cwdInvalid = checks.some((check) => check.code === "opencode_cwd_invalid");
