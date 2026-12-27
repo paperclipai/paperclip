@@ -1,5 +1,5 @@
 import { registerPhotonRemovalOwner, createPhotonRemovalDelegate } from "./chat-channels/imessage-photon/company-retirement.js";
-import { preparedStatement } from "./prepared-statements.js";
+import { preparedStatement, preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { createPhotonConnectorAccess, createPhotonExternalRuntimeOwner, stagePhotonExternalConfiguration } from "./chat-channels/imessage-photon/external-runtime.js";
 import { retrySlackFormAcknowledgement } from "./chat-channels/slack/form-retry.js";
 import { emitChatChannelMessageAfterCommit } from "./chat-channels/telemetry.js";
@@ -10,7 +10,8 @@ import { withSlackCloudAcceptedAt, SlackCloudReceiptError } from "./chat-channel
 import { currentSlackFormOwnerBinding, withSlackFormSubmissionEvidence } from "./chat-channels/slack/cloud-forms.js";
 import { githubReviewCheckService } from "./chat-github-checks.js";
 import { createSlackCloudEventIngress } from "./chat-channels/slack/cloud-ingress.js";
-import { createSlackCloudEnrollment, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { createSlackCloudEnrollment, resolveSlackEventsConnectorIdentity, stageSlackCloudEnrollmentIntent, registerSlackCloudEnrollmentOwner } from "./chat-channels/slack/cloud-enrollment.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { isLeasedChatEndpoint, leasedChatProvider, receiverEligibleWhere } from "./chat-channels/runtime/receiver-policy.js";
 import { chatReceiverSchedule } from "./chat-channels/runtime/receiver-schedule.js";
 import { registerChatReceiverWork } from "./chat-channels/runtime/receiver-work.js";
@@ -53,6 +54,7 @@ import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callb
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
+import { createTeamsBoardMessages } from "./chat-channels/microsoft-teams/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
 import { createMessageResourceAdmission } from "./chat-channels/inbound/resource-admission.js";
 import type { DiscordGatewayOwnership } from "./chat-channels/runtime-types.js";
@@ -61,8 +63,11 @@ import { createInboundEnvelope } from "./chat-channels/inbound/envelope.js";
 import { sameTeamsThreadIdentity, durableExternalThreadIdentity, canonicalProviderResourceId, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation } from "./chat-channels/inbound/surfaces.js";
 import { createChatInboundAuthority } from "./chat-channels/inbound/authorization.js";
 import { createTeamsRoutes } from "./chat-channels/microsoft-teams/routes.js";
+import { createMicrosoftTeamsCommands } from "./chat-channels/microsoft-teams/commands.js";
+import { createMicrosoftTeamsAppPackageService } from "./chat-channels/microsoft-teams/app-package.js";
 import type { LiveInboundMessage } from "./chat-channels/runtime-types.js";
-import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { DELIVERY_PROCESSING_STALE_MS, normalizedDeliveryThreadId, normalizedLifecycleEffect, deliveryReady, pendingInboundWakeupCondition, openGlobalDeliveryIds, lifecycleRuntimeFence, normalizedLifecycleWithRuntimeFence } from "./chat-channels/inbound/delivery-ledger.js";
+import { chatConversationColumnsWithoutGuidance } from "./chat-channels/conversation-columns.js";
 import { createChatMessageLifecycle } from "./chat-channels/inbound/lifecycle.js";
 import { createChatConversationDeliveryQueue } from "./chat-channels/inbound/conversation-queue.js";
 
@@ -87,6 +92,7 @@ import { createGitHubInstallationLifecycle } from "./chat-channels/github/instal
 import { githubChatReviewService } from "./chat-github-reviews.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
+import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
@@ -144,7 +150,13 @@ import {
 import { telegramIgnoresInboundMessage } from "./chat-channels/telegram/messages.js";
 
 import {
-  teamsWebhookLifecycleEventFromPayload, teamsRootMentionCanEnableSetupDestination, teamsOrphanFollowUp, teamsAttachmentReferenceText,
+  teamsWebhookLifecycleEventFromPayload,
+  teamsRootMentionCanEnableSetupDestination,
+  teamsOrphanFollowUp,
+  teamsAttachmentReferenceText,
+  teamsMessageMeetsMentionRequirement,
+  teamsInboundControls,
+  teamsNativeThreadControlResponse,
 } from "./chat-channels/microsoft-teams/messages.js";
 import {
   githubSupplementalLifecycleFromRequest,
@@ -203,7 +215,7 @@ import {
 
 import type { Db } from "@paperclipai/db";
 
-import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, chatTeamsFileTransfers, companyMemberships, heartbeatRuns, issueComments, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatConversations, chatDeliveries, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, chatTeamsFileTransfers, companyMemberships, heartbeatRuns, issueAccessGrants, issueComments, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import type { ChatEventKind, ChatEndpointSetupState, ChatProvider, ExternalChannelBindingSummary, SafeChatPublicationPayload, ToolCredentialSecretRef } from "@paperclipai/shared";
 import {
   isUuidLike,
@@ -471,6 +483,7 @@ export interface ChatChannelServiceOptions {
     claimId: string;
   }) => Promise<void>;
   renderSlackAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
+  renderTeamsAvatar?: (request: AgentAvatarRequest) => Promise<Buffer>;
   slackManaged?: import("./connectors/slack/setup/registration.js").SlackSetupOptions["managed"];
   storage?: StorageService;
 }
@@ -496,8 +509,8 @@ function redactError(error: unknown): string {
   // both literal and URL-encoded forms before an error reaches logs, health
   // state, or an HTTP response.
   const withoutTelegramBotTokens = text
-    .replace(/(\/bot)\d{5,}(?::|%3A)[A-Za-z0-9_-]{20,}/gi, "$1***REDACTED***")
-    .replace(/\b\d{5,}:[A-Za-z0-9_-]{20,}\b/g, "***REDACTED***");
+    .replace(/(\/bot)\d{5,15}(?::|%3A)[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/gi, "$1***REDACTED***")
+    .replace(/(?<![A-Za-z0-9_-])\d{5,15}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, "***REDACTED***");
   return redactSensitiveText(withoutTelegramBotTokens).slice(0, MAX_ERROR_TEXT);
 }
 
@@ -537,6 +550,32 @@ export function matchesExpectedRuntimeContext(
   }
   return true;
 }
+
+export const runtimeCallbackEndpointLockStatements = preparedStatements<
+  "no key update" | "share",
+  any,
+  DbTransaction
+>((tx, lockMode) =>
+  tx
+    .select()
+    .from(chatEndpoints)
+    .where(eq(chatEndpoints.id, sql.placeholder("endpointId")))
+    .for(lockMode)
+    .prepare(`chat_runtime_callback_endpoint_${lockMode === "share" ? "share" : "no_key_update"}`),
+);
+
+export const runtimeCallbackConnectionStatement = preparedStatement<any, DbTransaction>((tx) =>
+  tx
+    .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+    .from(toolConnections)
+    .where(
+      and(
+        eq(toolConnections.companyId, sql.placeholder("companyId")),
+        eq(toolConnections.id, sql.placeholder("connectionId")),
+      ),
+    )
+    .prepare("chat_runtime_callback_connection"),
+);
 
 const endpointRecordStatement = preparedStatement((db) =>
   db
@@ -835,33 +874,49 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointId: string,
     context: LifecycleRuntimeFence,
     allowedStatuses: EndpointRow["status"][],
+    lockOptions?: { lockMode?: "share" | "no key update"; lockedEndpoint?: EndpointRow },
   ): Promise<EndpointRow | null> {
-    const endpoint = await tx
-      .select()
-      .from(chatEndpoints)
-      .where(eq(chatEndpoints.id, endpointId))
-      // Serialize endpoint mutations without taking the stronger row lock
-      // that conflicts with the Chat SDK state table's endpoint foreign-key
-      // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
-      // provider callback on another pooled connection.
-      .for("no key update")
-      .then((rows) => rows[0] ?? null);
+    const usePrepared = supportsPreparedStatements(tx);
+    const lockMode = lockOptions?.lockMode ?? "no key update";
+    const endpoint =
+      lockOptions?.lockedEndpoint && lockOptions.lockedEndpoint.id === endpointId
+        ? lockOptions.lockedEndpoint
+        : usePrepared
+          ? await runtimeCallbackEndpointLockStatements(tx, lockMode)
+              .execute({ endpointId })
+              .then((rows: EndpointRow[]) => rows[0] ?? null)
+          : await tx
+              .select()
+              .from(chatEndpoints)
+              .where(eq(chatEndpoints.id, endpointId))
+              // Serialize endpoint mutations without taking the stronger row lock
+              // that conflicts with the Chat SDK state table's endpoint foreign-key
+              // check. FOR UPDATE can self-deadlock an SDK-state write performed by a
+              // provider callback on another pooled connection. Read-only callback
+              // fences can pass lockMode: "share" so concurrent webhooks/wakeups on
+              // the same endpoint do not serialize behind each other.
+              .for(lockMode)
+              .then((rows) => rows[0] ?? null);
     if (
       !endpoint ||
       !allowedStatuses.includes(endpoint.status) ||
       runtimeGeneration(endpoint.setup) !== context.generation
     )
       return null;
-    const connection = await tx
-      .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
-      .from(toolConnections)
-      .where(
-        and(
-          eq(toolConnections.companyId, endpoint.companyId),
-          eq(toolConnections.id, endpoint.connectionId),
-        ),
-      )
-      .then((rows) => rows[0]);
+    const connection = usePrepared
+      ? await runtimeCallbackConnectionStatement(tx)
+          .execute({ companyId: endpoint.companyId, connectionId: endpoint.connectionId })
+          .then((rows: Array<{ refs: typeof toolConnections.$inferSelect["credentialSecretRefs"]; healthStatus: typeof toolConnections.$inferSelect["healthStatus"] }>) => rows[0])
+      : await tx
+          .select({ refs: toolConnections.credentialSecretRefs, healthStatus: toolConnections.healthStatus })
+          .from(toolConnections)
+          .where(
+            and(
+              eq(toolConnections.companyId, endpoint.companyId),
+              eq(toolConnections.id, endpoint.connectionId),
+            ),
+          )
+          .then((rows) => rows[0]);
     if (
       (isLeasedChatEndpoint(endpoint) && endpoint.status === "attention" && connection?.healthStatus === "failed") ||
       credentialFingerprint(connection?.refs ?? []) !== context.credentialFingerprint
@@ -908,29 +963,33 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   }
 
   const withCredentialMutationLease = chatCredentialMutationLease(db, options);
-  const slackForms = createSlackFormConnectorAccess();
+  const slackForms = createSlackFormConnectorAccess(db);
   const handleSlackFormReceipt = createSlackFormDeliveryOwner(db, {
     connector: slackForms.connector, protocol: slackForms.protocol, withCredentialMutationLease, resolveCredentials,
     webhookUrl: publicId => `${getWebhookPublicBaseUrl()}/api/chat-webhooks/${publicId}/slack`,
     handleWebhook: (publicId, request, generation, acceptedAt) => withSlackCloudAcceptedAt(request, acceptedAt,
       () => handleWebhook(publicId, "slack", request, { slackCloudGeneration: generation })),
   });
-  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, now => reconcilePendingSlackFormWork(db, {
-    identity: slackForms.identity(), protocol: slackForms.protocol, connector: slackForms.connector,
-    resolveBotToken: async endpointId => {
-      const record = await endpointRecord(endpointId);
-      if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
-      return withCredentialMutationLease(record.endpoint, async lease => {
-        const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
-        await lease.assertOwned();
-        if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
-        return credentials.botToken;
-      });
-    },
-    report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
-  }, now));
+  const unregisterSlackFormWork = registerSlackFormWorkOwner(db, async now => {
+    return reconcilePendingSlackFormWork(db, {
+      identity: companyId => slackForms.identity(companyId),
+      identitiesForCompanies: companyIds => slackForms.identitiesForCompanies(companyIds),
+      protocol: slackForms.protocol, connector: slackForms.connector,
+      resolveBotToken: async endpointId => {
+        const record = await endpointRecord(endpointId);
+        if (!record || record.endpoint.provider !== "slack") throw new SlackCloudReceiptError("form_endpoint_custody_missing", "attention");
+        return withCredentialMutationLease(record.endpoint, async lease => {
+          const credentials = await resolveCredentials(record.endpoint, db, ["botToken"]);
+          await lease.assertOwned();
+          if (!credentials.botToken) throw new SlackCloudReceiptError("form_bot_credential_unavailable", "attention");
+          return credentials.botToken;
+        });
+      },
+      report: (reason, actionId) => logger.warn({ reason, actionId }, "Slack form custody requires attention"),
+    }, now);
+  });
   const unregisterSlackCloudIngress = createSlackCloudEventIngress(db, {
-    connectorIdentity: () => slackForms.identity() ?? undefined,
+    connectorIdentity: async (companyId?: string) => (await resolveSlackEventsConnectorIdentity(db, companyId)) ?? undefined,
     handleFormReceipt: handleSlackFormReceipt,
     withCredentialMutationLease, resolveCredentials, runtimeGeneration: endpoint => runtimeGeneration(endpoint.setup),
     handleWebhook: (publicId, provider, request, generation) => handleWebhook(publicId, provider, request, { slackCloudGeneration: generation }),
@@ -938,6 +997,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { list, get, create, update } = createChatEndpoints(db, {
     endpointRecord, CAPABILITIES, PROVIDER_LABELS, withCredentialMutationLease,
     getPublicBaseUrl, getWebhookPublicBaseUrl,
+    hasExplicitWebhookPublicBaseUrl: () => Boolean(configuredWebhookPublicBaseUrl),
     get slackRegistration() { return slackRegistration; },
   });
   const { generateSetupSecret } = createGitHubSetupSecret(db, {
@@ -963,7 +1023,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { admitDiscordRootMention, discordRootThreadPending, reconcileDiscordRootThread, promoteDiscordRootReceipt } = createDiscordRootThreads(db, { ensureDiscordGatewayRuntimeIsCurrent, withCredentialMutationLease, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, processMessage, redactError, scheduleConversationDrain, lifecycleRuntimeFence, runtimeFor, DISCORD_ROOT_THREAD_CONFIRMATION_DELAY_MS, discordRootThreadTransportBarrier: () => options.discordRootThreadTransportBarrier?.() ?? Promise.resolve() });
   const { handleDiscordGatewayEvent } = createDiscordGatewayEvents(db, { ensureDiscordGatewayRuntimeIsCurrent, discordGatewayRuntimeIsCurrent, runtimeCallbackRecord, runtimeCallbackEndpoint, applyProviderLifecycleEffect, runtimeGeneration, discordGatewayEventBarrier: (event) => options.discordGatewayEventBarrier?.(event) ?? Promise.resolve() });
   const { handlePhotonFailure, handlePhotonEvent, retiredLocalFailure } = createPhotonEvents(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, invalidateRuntime, ownsRetiringRuntime: (id, context) => context.endpointRuntime !== undefined && runtimeContexts.get(context.endpointRuntime) === context && runtime.isRetiringEndpoint(id, context.endpointRuntime), ensurePrincipal, requireCurrentExternalActionAuthorization, isExternalActionAuthorizationChange, scheduleMessageProcessing, processPendingPublications, questionResponses, redactError, renewDiscordGatewayOwnershipForMessageAdmission, handleSdkMessage, handleReaction, get heartbeat() { return options.heartbeat; } });
-  const photonConnector = createPhotonConnectorAccess();
+  const photonConnector = createPhotonConnectorAccess(db);
   const photonExternalRuntimeOwner = createPhotonExternalRuntimeOwner(db, {
     broker: photonConnector,
     withReceiverLease: (record, work) => withReceiverLease(record.endpoint, runtimeContextForRecord(record), ownership => work({ token: ownership.token })),
@@ -989,6 +1049,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   const { latestSlackDmControlThreadId, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, processSlackTaskStart, processPendingSlackTaskStarts } = createSlackTaskStart(db, { endpointRecord, runtimeGeneration, credentialFingerprint, invalidateRuntime, runtimeFor, processMessage, runtimeContextForRecord, redactError, withCredentialMutationLease, sponsorAllowsGuest, nonDirectDestinationAllowed, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, get slackTaskAdmissionClaimBarrier() { return options.slackTaskAdmissionClaimBarrier; }, maxErrorText: MAX_ERROR_TEXT });
   const { resolveSlackTaskStart } = createSlackTaskStartResolution(db, { endpointRecord, withCredentialMutationLease, runtimeFor, runtimeContextForRecord, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, sponsorAllowsGuest, nonDirectDestinationAllowed, finalizeSlackTaskStartFailure, admitConfirmedSlackTaskStart, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { processPendingSlackBoardMessages } = createSlackBoardMessages(db, { endpointRecord, resolveCredentials, fetchImpl, get heartbeat() { return options.heartbeat; } });
+  const { processPendingTeamsBoardMessages } = createTeamsBoardMessages(db, { endpointRecord, fetchImpl, get heartbeat() { return options.heartbeat; } });
   const { handleSlackSlashCommand } = createSlackCommands(db, {
     runtime, runtimeFor, handleSdkMessage, stageProviderEffect, scheduleProviderEffect, ensurePrincipal,
     runtimeCallbackEndpoint, getPublicBaseUrl, canonicalProviderResourceId, nonDirectDestinationAllowed,
@@ -1004,6 +1065,24 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     ensurePrincipal,
     runtimeCallbackEndpoint,
     getPublicBaseUrl,
+  });
+  const {
+    recordAuthenticatedMicrosoftTeamsWebhook,
+    handleAuthenticatedMicrosoftTeamsSdkMessage,
+  } = createMicrosoftTeamsCommands(db, {
+    stageProviderEffect,
+    scheduleProviderEffect,
+    ensurePrincipal,
+    ensureResource,
+    runtimeCallbackEndpoint,
+    recordCurrentMicrosoftTeamsRoute,
+    getPublicBaseUrl,
+  });
+  const microsoftTeamsAppPackage = createMicrosoftTeamsAppPackageService(db, {
+    getWebhookPublicBaseUrl,
+    withCredentialMutationLease,
+    storage: options.storage,
+    renderAvatar: options.renderTeamsAvatar,
   });
   const { registerWebhookRecoveryWork, stageGitHubWebhookIngress, githubIngressAcceptedResponse, processGitHubWebhookIngress, processFailedGitHubWebhookDeliveries, processPendingGitHubWebhookIngress } = createGitHubWebhookIngress(db, { endpointRecord, runtimeContextForRecord, resolveCredentialRefs, runtimeGeneration, credentialFingerprint, getWebhookPublicBaseUrl, redactError, handleWebhook, runtimeCallbackEndpoint, fetchImpl, persistence, withCredentialMutationLease, isShuttingDown: () => shuttingDown, get githubWebhookReplayBarrier() { return options.githubWebhookReplayBarrier; }, supportedWebhookEvents: SUPPORTED_GITHUB_WEBHOOK_EVENTS });
   const { stageSlackSessionStop, processSlackSessionStop, processPendingSlackSessionStops, handleSlackSessionStopPayload } = createSlackSessionStop(db, { scheduleMessageProcessing, get deferWebhookProcessing() { return options.deferWebhookProcessing; }, runtimeCallbackEndpoint, lockCurrentPrincipalAuthorization, nonDirectDestinationAllowed, stageAuthorizedTaskControlPublication, getPublicBaseUrl, get heartbeat() { return options.heartbeat; }, redactError });
@@ -1219,7 +1298,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               onTelegramAssertOwned:
                 record.endpoint.provider === "telegram" &&
                 record.endpoint.setup.telegramTransport === "long_polling"
-                  ? () => ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context)
+                  ? () =>
+                      ensureDiscordGatewayRuntimeIsCurrent(
+                        record.endpoint.id,
+                        context,
+                        { renewLease: true },
+                      )
                   : undefined,
               onTelegramPolledUpdate:
                 record.endpoint.provider === "telegram" &&
@@ -1228,7 +1312,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                       endpoint: record.endpoint,
                       webhookSecret: credentials.webhookSecret,
                       assertOwned: () =>
-                        ensureDiscordGatewayRuntimeIsCurrent(record.endpoint.id, context),
+                        ensureDiscordGatewayRuntimeIsCurrent(
+                          record.endpoint.id,
+                          context,
+                          { renewLease: true },
+                        ),
                       getCurrentRuntime: () => {
                         const currentRuntime = runtime.get(record.endpoint.id);
                         return currentRuntime && currentRuntime === context.endpointRuntime
@@ -1350,7 +1438,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const record = await endpointRecord(id);
       if (!record) return "owned";
       try {
-        if (record.endpoint.provider === "imessage-photon" && photonConnector()) {
+        if (record.endpoint.provider === "imessage-photon" && await photonConnector(record.endpoint.companyId)) {
           await photonExternalRuntimeOwner.reconcile(id);
           // A retained inactive owner may have just finished retirement. It is
           // settled work, not authority to construct another receiver runtime.
@@ -1459,6 +1547,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointRecord, runtimeContextForRecord, runtimeFor, runtimeContexts, localRuntimeEpoch, runtime,
     deriveTeamsFileTransferAuthority, publicationFiles, scheduleMessageProcessing, processPendingPublications,
     withCredentialMutationLease, teamsFileRetryAfter, isShuttingDown: () => shuttingDown,
+    fetchImpl,
     get teamsFileUploadRequest() { return options.teamsFileUploadRequest; },
   });
   const { enqueueInboundWakeupPublications, loadInboundWakeNoticeScopes, reconcileInboundWakeNotices, authorizeInboundWakePublication } = createInboundWakeNotices(db, { authorizeInboundWakeup, enqueueFailedChatRetryPublications, authorizeRetainedChatSourcePublication, isExternalActionAuthorizationChange, isShuttingDown: () => shuttingDown });
@@ -1677,6 +1766,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     if (admission?.kind === "lease_lost") {
       const lostOwnership = admission.ownership;
       if (
+        !shuttingDown &&
         lostOwnership &&
         discordGatewayOwnerships.get(endpoint.id) === lostOwnership
       ) {
@@ -1818,7 +1908,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const rebound = await db
           .select({
-            conversation: chatConversations,
+            conversation: chatConversationColumnsWithoutGuidance,
             issueId: chatConversations.issueId,
             resourceId: chatConversations.resourceId,
             assigneeAgentId: issues.assigneeAgentId,
@@ -1958,11 +2048,19 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             hasAttachments: Boolean(message.attachments?.length),
           })
         : null;
+      const teamsControls = endpoint.provider === "microsoft-teams"
+        ? teamsInboundControls(endpoint, message, surfaceKind)
+        : null;
       const controlCommand = telegramControls
         ? telegramControls.controlCommand
-        : isLinear ? linearControlCommand(message.text) : null;
+        : teamsControls
+          ? teamsControls.controlCommand
+          : isLinear ? linearControlCommand(message.text) : null;
       const guidanceCommand = telegramControls?.guidanceCommand ?? null;
-      const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? (controlCommand === "status" || controlCommand === "stop");
+      const bypassesControlChronology =
+        telegramControls?.bypassesControlChronology ??
+        teamsControls?.bypassesControlChronology ??
+        (controlCommand === "status" || controlCommand === "stop");
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
       const destinationAllowed = thread.isDM
@@ -1984,11 +2082,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const principalAllowed =
         !principalResolution.linkedDenied &&
         (principalResolution.userId !== null || guestSponsorAllowed || publicVoiceTaskAllowed);
-      const activationAllowed = addressed || existingConversation !== null;
+      const mentionAllowed =
+        endpoint.provider !== "microsoft-teams" ||
+        teamsMessageMeetsMentionRequirement(endpoint, thread, trigger, message);
+      const activationAllowed =
+        addressed ||
+        existingConversation !== null ||
+        (endpoint.provider === "microsoft-teams" &&
+          surfaceKind === "linear_group" &&
+          !endpoint.requireAtMention &&
+          latestConversation !== null);
       const allowed =
         endpointAllowed &&
         destinationAllowed &&
         principalAllowed &&
+        mentionAllowed &&
         activationAllowed;
       const isPlausibleOrphanFollowUp =
         endpoint.provider === "github" || endpoint.provider === "discord" ||
@@ -2049,7 +2157,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 ? endpoint.allowUnlinkedPeople
                   ? "Endpoint sponsor can no longer authorize external guests"
                   : "External identity must be linked to a Paperclip account"
-                : "Message did not address the agent or an active task thread";
+                : !mentionAllowed
+                  ? "Message did not @mention the bot"
+                  : "Message did not address the agent or an active task thread";
         await db.transaction(async (tx) => {
           await notifyChatDeliveryWork(tx);
           return tx
@@ -2224,6 +2334,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
       if (controlCommand) {
         const isTelegramForumTopic = telegramControls?.isForumTopic === true;
+        const isTeamsNativeThread = teamsControls?.isNativeThread === true;
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
@@ -2271,19 +2382,25 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
-                : "Send your request to start a new Paperclip task."
+                : isTeamsNativeThread
+                  ? teamsNativeThreadControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
+                  : "Send your request to start a new Paperclip task."
               : existingConversation
                 ? isTelegramForumTopic
                   ? telegramForumControlResponse("close", taskLabel, Boolean(existingIssue), true)
-                  : "This chat conversation is closed. Send another message to start a new task."
-                : "No task is active. Send a message to start one.";
+                  : isTeamsNativeThread
+                    ? teamsNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), true)
+                    : "This chat conversation is closed. Send another message to start a new task."
+                : isTeamsNativeThread
+                  ? teamsNativeThreadControlResponse("close", taskLabel, Boolean(existingIssue), false)
+                  : "No task is active. Send a message to start one.";
         const publicationBinding =
           existingConversation && existingIssue
             ? { conversation: existingConversation, issue: existingIssue }
             : null;
         if (publicationBinding) {
           const publicationControl =
-            controlCommand === "new" && isTelegramForumTopic
+            controlCommand === "new" && (isTelegramForumTopic || isTeamsNativeThread)
               ? "new_guidance"
               : controlCommand;
           const staged = await db.transaction(async (tx) => {
@@ -2364,11 +2481,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         return;
       }
 
+      const endpointNeedsTaskMutationWrite = (candidate: EndpointRow) =>
+        candidate.status !== "active" ||
+        candidate.healthMessage !== "Connected" ||
+        candidate.activatedAt === null;
       const inboundActivityPublications: ActivityPublication[] = [];
       const persistTaskMutation = async (
         taskTx: DbOrTransaction,
         taskEndpoint: EndpointRow,
         taskUserId: string | null,
+        writeEndpointRow: boolean,
       ) => {
         let conversation = existingConversation;
         if (conversation) {
@@ -2398,6 +2520,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const sessionGeneration = isLinear
             ? (latestConversation?.sessionGeneration ?? 0) + 1
             : 1;
+          const createRequiresReviewContainment =
+            !taskUserId ||
+            ((githubAutomatic || githubIssue) && !principalResolution.userId) ||
+            (taskEndpoint.provider === "github" &&
+              (await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint)));
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
             {
@@ -2414,11 +2541,37 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               originKind: "chat_channel",
               originId: `${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
               idempotencyKey: `chat:${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
+              ...(taskEndpoint.ownerTeamId || createRequiresReviewContainment
+                ? { visibility: "private" as const }
+                : {}),
               ...(executionDefaults.projectId !== undefined ? { projectId: executionDefaults.projectId } : {}),
               ...(executionDefaults.workspace ? { workspaceSelection: executionDefaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
             },
             taskTx,
           );
+          if (taskEndpoint.ownerTeamId && !createRequiresReviewContainment) {
+            const existingTeamGrant = await taskTx
+              .select({ id: issueAccessGrants.id })
+              .from(issueAccessGrants)
+              .where(
+                and(
+                  eq(issueAccessGrants.issueId, issue.id),
+                  eq(issueAccessGrants.subjectType, "team"),
+                  eq(issueAccessGrants.subjectId, taskEndpoint.ownerTeamId),
+                  isNull(issueAccessGrants.revokedAt),
+                ),
+              )
+              .limit(1);
+            if (existingTeamGrant.length === 0) {
+              await taskTx.insert(issueAccessGrants).values({
+                issueId: issue.id,
+                subjectType: "team",
+                subjectId: taskEndpoint.ownerTeamId,
+                source: "team",
+                grantedByUserId: taskUserId ?? taskEndpoint.sponsorUserId ?? null,
+              });
+            }
+          }
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: issue.id });
           await taskTx
             .insert(chatConversations)
@@ -2443,7 +2596,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             })
             .onConflictDoNothing();
           conversation = await taskTx
-            .select()
+            .select(chatConversationColumnsWithoutGuidance)
             .from(chatConversations)
             .where(
               and(
@@ -2496,24 +2649,26 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ? "Started a conversation by mentioning the agent."
               : "Sent an empty message.");
         let comment!: Awaited<ReturnType<typeof issuesSvc.addComment>>;
-        await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
-        await taskTx
-          .update(chatEndpoints)
-          .set({
-            status: taskEndpoint.status,
-            setup: taskEndpoint.setup,
-            healthMessage:
-              taskEndpoint.status === "verifying"
-                ? "Test conversation received"
-                : "Connected",
-            lastEventAt: new Date(),
-            activatedAt:
-              taskEndpoint.status === "active"
-                ? taskEndpoint.activatedAt
-                : null,
-            updatedAt: new Date(),
-          })
-          .where(eq(chatEndpoints.id, taskEndpoint.id));
+        if (writeEndpointRow) {
+          await notifyChatEndpointConfiguration(taskTx, taskEndpoint);
+          await taskTx
+            .update(chatEndpoints)
+            .set({
+              status: taskEndpoint.status,
+              setup: taskEndpoint.setup,
+              healthMessage:
+                taskEndpoint.status === "verifying"
+                  ? "Test conversation received"
+                  : "Connected",
+              lastEventAt: new Date(),
+              activatedAt:
+                taskEndpoint.status === "active"
+                  ? taskEndpoint.activatedAt
+                  : null,
+              updatedAt: new Date(),
+            })
+            .where(eq(chatEndpoints.id, taskEndpoint.id));
+        }
         comment = await issuesSvc.addComment(
           conversation!.issueId,
           body.slice(0, MAX_INBOUND_TEXT),
@@ -2553,13 +2708,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 },
               ],
             },
-            sourceTrust: taskUserId
-              ? null
-              : {
-                  preset: LOW_TRUST_REVIEW_PRESET,
-                  disposition: "quarantined",
-                  sourceIssueId: conversation!.issueId,
-                },
           },
           taskTx,
         );
@@ -2602,7 +2750,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             isTest: taskEndpoint.status === "verifying",
           });
         }
-        if (taskEndpoint.provider === "slack" || taskEndpoint.provider === "speko") {
+        if (
+          taskEndpoint.provider === "slack" ||
+          taskEndpoint.provider === "speko" ||
+          taskEndpoint.provider === "microsoft-teams"
+        ) {
           await resumeExternalConversation(taskTx as unknown as Db, endpoint.companyId, conversation.issueId);
         }
         await taskTx
@@ -2650,35 +2802,59 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           principalId: principalResolution.principal.id,
           actorUserId: taskUserId,
         });
-        const receiptActionId = (taskEndpoint.provider === "slack" || taskEndpoint.provider === "imessage-photon") && receiptReactionSupported && runtimeContext
-          ? await stageReceiptReaction(taskTx, {
-              deliveryId: activeDelivery.id,
-              endpoint: taskEndpoint,
-              threadId: thread.id,
-              messageId: message.id,
-              runtimeContext,
-            })
-          : null;
+        const receiptActionId =
+          (taskEndpoint.provider === "slack" ||
+            taskEndpoint.provider === "imessage-photon" ||
+            taskEndpoint.provider === "microsoft-teams") &&
+          receiptReactionSupported &&
+          runtimeContext
+            ? await stageReceiptReaction(taskTx, {
+                deliveryId: activeDelivery.id,
+                endpoint: taskEndpoint,
+                threadId: thread.id,
+                messageId: message.id,
+                runtimeContext,
+              })
+            : null;
         if (taskEndpoint.provider === "imessage-photon") {
           await recordPhotonInboundActivity(taskTx, taskEndpoint, issue, comment.id, taskUserId, inboundActivityPublications);
         }
         return { actorUserId: taskUserId, comment, conversation, issue, receiptActionId };
       };
-      const taskMutation = await db.transaction(async (tx) => {
+      const runTaskMutation = async (
+        endpointLockMode: "share" | "no key update",
+      ) => db.transaction(async (tx) => {
         // Admission and durable task mutation are separate so the provider
         // webhook can return inside its response budget. Take the endpoint and
         // destination locks again at the authoritative mutation boundary for
         // every provider: either a reach revocation commits first and this
         // event is redacted, or this task/comment commits first and the
         // revocation waits. There is no stale-snapshot middle.
+        // FOR SHARE serializes against reach revocation, pause, archive, and
+        // close completion (which update chat_endpoints / chat_endpoint_resources)
+        // without serializing concurrent steady-state inbound messages and
+        // outbound publications on the same endpoint/channel.
         await options.reachAuthorizationBarrier?.();
+        // Acquire the shared principal identity lock before endpoint/resource
+        // row locks to match the canonical lock order used by identity-links,
+        // slash commands, and wake-notice reconciliation (chat-identity ->
+        // chat_endpoints -> chat_endpoint_resources).
+        await tx.execute(
+          sql`select pg_advisory_xact_lock_shared(hashtextextended(${`chat-identity:${endpoint.companyId}:${principalResolution.principal.id}`}, 0))`,
+        );
         const currentEndpoint = await tx
           .select()
           .from(chatEndpoints)
           .where(eq(chatEndpoints.id, endpoint.id))
-          .for("update")
+          .for(endpointLockMode)
           .then((rows) => rows[0] ?? null);
         if (!currentEndpoint) throw notFound("Chat endpoint not found");
+        if (
+          endpointLockMode === "share" &&
+          endpointNeedsTaskMutationWrite(currentEndpoint)
+        ) {
+          return { retryWithWriteLock: true as const };
+        }
         const currentResource = thread.isDM
           ? resource
           : await tx
@@ -2690,7 +2866,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   eq(chatEndpointResources.endpointId, endpoint.id),
                 ),
               )
-              .for("update")
+              .for("share")
               .then((rows) => rows[0] ?? null);
         const currentPrincipalAuthorization =
           await lockCurrentPrincipalAuthorization(
@@ -2709,8 +2885,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           ? currentEndpoint.allowDirectMessages
           : nonDirectDestinationAllowed(currentEndpoint, currentResource);
         const mentionStillAllowed =
-          currentEndpoint.provider !== "slack" ||
-          slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+          (currentEndpoint.provider !== "slack" ||
+            slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) &&
+          (currentEndpoint.provider !== "microsoft-teams" ||
+            teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
         if (
           !endpointStillAllowed ||
           !mentionStillAllowed ||
@@ -2795,13 +2973,55 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // Recheck after the lock: an old input held between precheck and task
         // mutation must not create work after that control commits.
         if (await filterPreControlSource(tx)) return null;
-        return persistTaskMutation(
+        const result = await persistTaskMutation(
           tx,
           currentPrincipalAuthorization.sponsorUserId ? { ...currentEndpoint, sponsorUserId: currentPrincipalAuthorization.sponsorUserId } : currentEndpoint,
           currentPrincipalAuthorization.userId,
+          endpointLockMode !== "share",
         );
+        return {
+          ...result,
+          touchEndpointLastEventAt: endpointLockMode === "share",
+        };
       });
-      if (!taskMutation) return;
+      const initialLockMode = endpointNeedsTaskMutationWrite(endpoint)
+        ? "no key update"
+        : "share";
+      const rawTaskMutation = await runTaskMutation(initialLockMode);
+      const taskMutation =
+        rawTaskMutation && "retryWithWriteLock" in rawTaskMutation
+          ? await runTaskMutation("no key update")
+          : rawTaskMutation;
+      if (!taskMutation || "retryWithWriteLock" in taskMutation) return;
+      if (taskMutation.touchEndpointLastEventAt) {
+        // Touch lastEventAt outside the FOR SHARE transaction when stale,
+        // avoiding FOR SHARE -> FOR NO KEY UPDATE lock upgrades and redundant
+        // chat_endpoints writes on every steady-state inbound message.
+        const touchedAt = new Date();
+        const touchedAtIso = touchedAt.toISOString();
+        const staleBefore = new Date(touchedAt.getTime() - 30_000);
+        await db
+          .update(chatEndpoints)
+          .set({
+            lastEventAt: sql`greatest(coalesce(${chatEndpoints.lastEventAt}, ${touchedAtIso}::timestamptz), ${touchedAtIso}::timestamptz)`,
+            updatedAt: touchedAt,
+          })
+          .where(
+            and(
+              eq(chatEndpoints.id, endpoint.id),
+              or(
+                isNull(chatEndpoints.lastEventAt),
+                lte(chatEndpoints.lastEventAt, staleBefore),
+              ),
+            ),
+          )
+          .catch((error) => {
+            logger.warn(
+              { endpointId: endpoint.id, error: redactError(error) },
+              "chat endpoint lastEventAt touch failed",
+            );
+          });
+      }
       // Slack's eyes mean the authorized message has been durably received.
       // Dispatch immediately after commit, independently of file downloads,
       // subscriptions and scheduler admission. The durable action owns retry;
@@ -2815,7 +3035,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         backgroundMessageTasks.add(earlyReceiptReaction);
         void earlyReceiptReaction.finally(() => backgroundMessageTasks.delete(earlyReceiptReaction));
       }
-      if (endpoint.provider === "imessage-photon") {
+      if (
+        endpoint.provider === "imessage-photon" ||
+        endpoint.provider === "microsoft-teams"
+      ) {
         const earlyTyping = thread.startTyping("Working…").catch(() => undefined);
         backgroundMessageTasks.add(earlyTyping);
         void earlyTyping.finally(() => backgroundMessageTasks.delete(earlyTyping));
@@ -2957,6 +3180,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           event,
           runtimeContext,
         }))
+      ) {
+        return;
+      }
+    }
+    if (event.provider === "microsoft-teams" && runtimeContext) {
+      const record = await runtimeCallbackRecord(event.endpointId, runtimeContext, ["verifying", "active"]);
+      if (
+        await handleAuthenticatedMicrosoftTeamsSdkMessage({
+          record,
+          event,
+          runtimeContext,
+        })
       ) {
         return;
       }
@@ -3371,6 +3606,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         )
         .catch(() => undefined);
     }
+    if (provider === "microsoft-teams" && response.ok) {
+      await recordAuthenticatedMicrosoftTeamsWebhook({
+        endpoint,
+        payload: lifecyclePayload,
+        endpointRuntime,
+      });
+    }
     if (response.ok && provider !== "telegram") {
       const lifecycle = githubInspection
         ? await githubSupplementalLifecycleFromRequest(githubInspection)
@@ -3413,6 +3655,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       processPendingChatMaintenance(limit), processFailedChatRunRetries(limit),
       processPendingGitHubWebhookIngress(limit),
       processPendingProviderEffects(limit), processPendingSlackBoardMessages(limit),
+      processPendingTeamsBoardMessages(limit),
       processPendingSlackTaskStarts(limit), processPendingReceiptReactions(limit),
       processPendingSlackSessionStops(limit), slackRegistration.processPendingVerificationMessages(limit),
     ]);
@@ -3439,8 +3682,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         .from(chatDeliveries)
         .where(
           and(
+            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : inArray(chatDeliveries.id, openGlobalDeliveryIds()),
             sql`not exists (select 1 from chat_endpoints e where e.id = ${chatDeliveries.endpointId} and e.provider = 'agentmail')`,
-            onlyDeliveryId ? eq(chatDeliveries.id, onlyDeliveryId) : undefined,
             notInArray(chatDeliveries.eventKind, [
               "reaction_added",
               "reaction_removed",
@@ -3728,12 +3971,16 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { configure, configureWithCredentialLease, runtimeConfig } = createChatConfiguration(db, {
     stageConfigurationEffects: async (tx, endpointId, actorUserId) => {
-      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId);
+      const workerManager = getRegisteredPluginWorkerManager(db);
+      await stageSlackCloudEnrollmentIntent(tx, endpointId, actorUserId, { workerManager });
       await stagePhotonExternalConfiguration(tx, endpointId, actorUserId);
-      const identity = slackForms.identity();
+      const [endpointRow] = await tx.select({ companyId: chatEndpoints.companyId }).from(chatEndpoints).where(eq(chatEndpoints.id, endpointId)).limit(1);
+      const identity = await slackForms.identity(endpointRow?.companyId);
       if (identity) await stageSlackFormOwnerConfiguration(tx, endpointId, false, actorUserId ?? "", identity);
     },
-    endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl, invalidateRuntime,
+    endpointRecord, get, withCredentialMutationLease, getWebhookPublicBaseUrl,
+    hasExplicitWebhookPublicBaseUrl: () => Boolean(configuredWebhookPublicBaseUrl),
+    invalidateRuntime,
     nativeBotIdentityMatches, assertNativeBotIdentityAvailable, isNativeBotIdentityUniqueViolation, nativeBotIdentityConflict,
     legacyGitHubLabelsMatchVerifiedCredentials, normalizedCredentials, verifyCredentials,
     persistCredentials, clearCredentials, resolveCredentials, prepareProviderInventory,
@@ -3868,10 +4115,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { publicationEligibility } = publicationQueue;
   const { unregisterSlackTaskAuthority } = createSlackTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
+  const { unregisterMicrosoftTeamsTaskAuthority } = createMicrosoftTeamsTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
-  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingPublications, prepareTeamsBoardSend });
+  const { getPublicationBatchStatus, publishComment, publishBoardMessage } = createChatPublicationRequests(db, { endpointRecord, stageTeamsBoardFileIntent, processPendingSlackBoardMessages, processPendingTeamsBoardMessages, processPendingPublications, prepareTeamsBoardSend });
 return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
@@ -3911,6 +4159,7 @@ return {
         identity: slackForms.identity, management });
     },
     finishSlackSetup: (endpointId: string, userId: string, managementContext?: ConnectionManagementContext) => test(endpointId, { optionalSlackTestForUser: userId }, managementContext),
+    buildMicrosoftTeamsAppPackage: microsoftTeamsAppPackage.buildMicrosoftTeamsAppPackage,
     setupTestStatus,
     handleWebhook,
     listResources,
@@ -3948,6 +4197,7 @@ return {
     scheduleTelegramSubscriptionDiscovery,
     hasPendingTelegramSubscriptionDiscovery,
     processPendingSlackBoardMessages,
+    processPendingTeamsBoardMessages,
     processPendingSlackTaskStarts,
     processPendingVerificationMessages: slackRegistration.processPendingVerificationMessages,
     nextVerificationMessageAt: slackRegistration.nextVerificationMessageAt,
@@ -3980,6 +4230,7 @@ return {
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
       unregisterSlackTaskAuthority();
+      unregisterMicrosoftTeamsTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();
@@ -3996,6 +4247,28 @@ return {
         liveInboundMessages.clear();
         const ownedDiscordGateways = [...discordGatewayOwnerships.values()];
         for (const ownership of ownedDiscordGateways) {
+          if (ownership.renewTimer) {
+            clearInterval(ownership.renewTimer);
+            ownership.renewTimer = null;
+          }
+        }
+        await Promise.allSettled(
+          ownedDiscordGateways
+            .map((ownership) => ownership.renewal)
+            .filter((renewal): renewal is Promise<void> => renewal !== null),
+        );
+        // Stop every provider runtime before retiring local ownership state or
+        // releasing leader rows so in-flight checkpoints/admissions finish cleanly
+        // and no standby overlaps Gateway sockets.
+        await runtime.shutdown();
+        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
+        const allOwnedGateways = [
+          ...new Set([
+            ...ownedDiscordGateways,
+            ...discordGatewayOwnerships.values(),
+          ]),
+        ];
+        for (const ownership of allOwnedGateways) {
           ownership.stopping = true;
           if (ownership.renewTimer) {
             clearInterval(ownership.renewTimer);
@@ -4003,19 +4276,11 @@ return {
           }
         }
         discordGatewayOwnerships.clear();
-        await Promise.allSettled(
-          ownedDiscordGateways
-            .map((ownership) => ownership.renewal)
-            .filter((renewal): renewal is Promise<void> => renewal !== null),
-        );
         await Promise.allSettled([...discordGatewayStopTasks]);
-        // Stop every provider runtime before releasing leader rows. This gives a
-        // standby an immediate takeover path without overlapping Gateway sockets.
-        await runtime.shutdown();
-        await Promise.allSettled([...runtimeInitializations.values()].map(initialization => initialization.promise));
         await slackRegistration.close();
+        await microsoftTeamsAppPackage.close();
         await Promise.all(
-          ownedDiscordGateways.map((ownership) =>
+          allOwnedGateways.map((ownership) =>
             releaseDiscordGatewayLeaseRow(ownership),
           ),
         );

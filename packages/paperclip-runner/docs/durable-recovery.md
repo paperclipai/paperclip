@@ -471,8 +471,9 @@ Credential pruning cannot remove this history. Older controllers reject v2 state
 current controllers can still restore v1 state without granting it this proof.
 Checkpoint decoding and external persistence never add missing origin history.
 
-`inspectUnclaimedBootstrapCheckpoint` validates the complete four-part bootstrap
-journal and exact identity. Only pending `run.prepare` and `session.open` commands
+`inspectUnclaimedBootstrapCheckpoint` validates the complete bootstrap
+journal (`header`, `cursor`, optional `run-attach-template`, and the two
+bootstrap commands) and exact identity. Only pending `run.prepare` and `session.open` commands
 are allowed. Any credential issuance, connection, command delivery, event, warm
 transition or unsupported history prevents the proof. Its fingerprint lets an
 embedding owner recheck the exact revision under its execution fence. The proof
@@ -760,6 +761,17 @@ callback that this process is not running (`dispatchToolCallback`) as
 earlier controller can never record a result, so this is the callback's only
 settlement, and it never executes the operation again. Every other unresolved
 input stays unsettled.
+
+A follow-up run that attaches to the same session retains the source run's
+inputs (`retain_only`) and never dispatches or recovers them through a tool
+authority. Before its attach gate it applies the same restart rule to the source
+journal (`settleOrphanedSourceToolInputs`): an input settles as
+`tool_call_interrupted_by_restart` only when an earlier controller journaled it
+before this controller started, the provider turn that issued it has closed, and
+this process does not run or own its callback. An input first committed during
+the attachment (for example a retained provider suffix), an input from an open
+turn, and a callback this process still runs keep refusing with
+`native_runner_source_semantic_reconciliation_required`.
 
 `write_document` needs neither fallback. Its revision and its idempotency
 receipt commit in one transaction under the run and issue row locks, and the

@@ -13,7 +13,7 @@ GET /api/companies/{companyId}/tools/gallery
 
 The caller needs company access and `connections:read`. The `200` response returns the company's available app catalog (`apps`, `pluginApps`), setup capabilities, credential sources, and OAuth callback URLs:
 
-- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects.
+- `oauthCallbackUrl` (optional string) — this Paperclip instance's direct OAuth callback URL (`<origin>/api/tools/oauth/callback`), used by curated apps and direct custom MCP OAuth flows. Omitted when the request origin does not support OAuth redirects. Tool-access OAuth callback endpoints (`GET /api/tools/oauth/callback`, `GET /api/tools/oauth/cloud-connector/callback`, `GET /api/tools/oauth/paperclip-id/callback`, and `GET /api/tools/vercel-connect/callback`) and `POST /api/tools/oauth/{connectionId}/complete-code` share a per-IP rate limit of 30 requests per 60-second window (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `429` with `Retry-After` when exceeded), and `start-authorization` endpoints clamp `returnTo` to the instance's trusted browser origin.
 - `mcpOAuthCallbackUrl` (optional string) — fixed Paperclip Cloud OAuth callback relay URL advertised by the configured Paperclip Cloud connector broker (for example `https://my.paperclip.app/v1/connector/oauth/mcp/callback`). Present only when the broker advertises the `mcpOAuthRelay` capability for this instance; omitted on self-hosted instances and whenever the relay is disabled or unavailable. When present, new custom remote MCP connections (DCR, CIMD, and newly registered manual OAuth clients) use this fixed callback URL while PKCE verifiers, client credentials, and token exchanges remain on the Paperclip instance. Existing manual custom OAuth clients that were already registered against `oauthCallbackUrl` (including legacy manual clients without a recorded `clientRedirectUri`) continue to use the direct callback.
 
 ## List Connections
@@ -42,7 +42,11 @@ For board users, the response also has `hiddenCount`, a nonnegative integer
 that counts company connections omitted from the array. This includes another
 user's draft connection and connections whose plugin is unavailable. A zero
 count means the response did not omit any connection at the time of the check.
-Agent responses do not include this field.
+Agent responses do not include this field. Connections belonging to AI provider
+plugins with `managedHarness.hideFromPlugins: true` are excluded from the
+Plugins surfaces (`tools/connections`, `tools/applications`, and
+`tools/apps/attention`) and do not increment `hiddenCount`; see
+[AI Connections](ai-connections.md) for managed-harness discovery.
 
 Older servers can omit `hiddenCount`. An absent count means completeness is
 unknown; callers must not treat it as zero. In particular, the session replay

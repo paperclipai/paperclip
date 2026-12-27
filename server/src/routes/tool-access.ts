@@ -1,24 +1,29 @@
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { privateJsonEtag } from "../middleware/private-json-etag.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
-import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
+import {
+  classifyServerConnectionError,
+  connectorKeyForConnection,
+  emitConnectionError,
+  serverDomainForConnection,
+  serverDomainForUrl,
+} from "../services/connector-telemetry.js";
+import { aiConnectionMetadataSchema, aiConnectionRouterPluginKey, aiProviderPluginSlug, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { loadPluginAppCatalog } from "../services/plugin-app-catalog.js";
 import { composioAppSetupSchema, composioAppsRefreshSchema, composioAppsSyncSchema, composioAppAccountSchema } from "@paperclipai/shared";
 import { aggregatorAppsSyncSchema, aggregatorAppsRefreshSchema, arcadeDiscoverySetupSchema } from "@paperclipai/shared/aggregator-apps";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { agents, companies, connectionGrants, issues, issueThreadInteractions, toolConnectionInstalls, toolMcpAppViews } from "@paperclipai/db";
 import { and, eq, or } from "drizzle-orm";
 import {
   APP_STORE_DEFINITIONS,
   isConnectorFeatureEnabled,
-  isMemoryConnectorId,
   GITHUB_CONNECTOR_PROFILES,
   GOOGLE_WORKSPACE_CONNECTOR_PROFILES,
   isAgentStatusAssignableToWork,
@@ -77,19 +82,27 @@ import {
   updateToolProfileEntrySchema,
   updateToolProfileWithEntriesSchema,
 } from "@paperclipai/shared";
-import { filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
+import { authorizeAndLoadConnectionRead, filterConnectionManagementRows, filterConnectionManagementPolicies, connectionManagementGuard, requiredConnectionUserAction, connectionRequestActor, connectionRequestContext, connectionRequestUserId } from "./connection-management-authz.js";
+import {
+  describeConnectionCapabilitiesRead,
+  listAuthorizedConnectionInstalls,
+  loadAuthorizedConnectionCatalog,
+  loadConnectionGrantsPayload,
+  resolveAuthorizedConnectionRef,
+  type ConcurrencyScheduler,
+} from "./tool-access-read-helpers.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService } from "../services/connection-management.js";
 import { validate } from "../middleware/validate.js";
-import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, assertInstanceAdmin, getAccessibleResource, hasCompanyAccess } from "./authz.js";
-import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
+import { getActorInfo, assertBoard, assertBoardOrAgent, assertCompanyAccess, getAccessibleResource, hasCompanyAccess } from "./authz.js";
+import { badRequest, forbidden, HttpError, notFound, tooManyRequests, unprocessable } from "../errors.js";
+import { createInviteRateLimiter, type InviteRateLimiter } from "../services/invite-rate-limit.js";
+import { buildStandaloneHtmlContentSecurityPolicy } from "../ui-content-security-policy.js";
 import { accessService, logActivity, toolAccessPolicyService, toolAccessService, vercelConnectIntegrationStatus } from "../services/index.js";
 import { filterPoliciesForAgent } from "../services/tool-access-policy.js";
 import { ToolGatewayHttpError, type ToolGatewayService } from "../services/tool-gateway.js";
 import { authorizationService } from "../services/authorization.js";
 import { mcpAppViewsService } from "../services/mcp-app-views.js";
 import { createConnectionContentDeletion } from "../services/tool-access/connections/content-deletion.js";
-import { revokeGoogleAccessForRemovedInstance } from "../services/tool-access/connections/google-pending-revocation.js";
-import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
@@ -99,21 +112,14 @@ import type { VercelConnectClient } from "../services/vercel-connect.js";
 import {
   appWithPaperclipCloudConnectorAvailability,
   isPaperclipCloudConnectorStrategy,
-  invalidatePaperclipCloudConnectorCapabilities,
   type PaperclipCloudConnector,
-  paperclipCloudConnectorCapabilitiesFromEnv,
-  paperclipCloudMcpOAuthRelayFromEnv,
-} from "../services/paperclip-cloud-connector.js";
-import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
+} from "../services/oauth-broker-types.js";
+import {
+  resolveOAuthBrokerAvailability,
+  resolveOAuthBrokerMcpRelayConfig,
+} from "../services/oauth-broker-plugin.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
-import {
-  completePaperclipCloudConnectorEnrollment,
-  loadPaperclipCloudConnectorIdentity,
-  startPaperclipCloudConnectorEnrollment,
-} from "../services/paperclip-cloud-connector-enrollment.js";
-import { reconcilePaperclipCloudConnectorEnrollmentStatus } from "../services/paperclip-cloud-connector-status.js";
-import { paperclipCloudEnrollmentPrincipal } from "../services/paperclip-cloud-connector-principal.js";
 import {
   OAUTH_CLIENT_ID_METADATA_DOCUMENT_PATH,
   oauthClientIdMetadataDocument,
@@ -123,7 +129,7 @@ import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.j
 import { connectionIntentService } from "../services/connection-intents.js";
 import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { createAgentGrantStore, dedicatedIdentityAgentIds } from "../services/tool-access/connections/agent-grant.js";
+import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
@@ -284,65 +290,6 @@ export function connectionIntentOAuthOutcomeHtml(input: {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Connection authorization</title></head><body><p>Returning to Paperclip…</p><script>const message=${message};const targetOrigin=${targetOrigin}||window.location.origin;if(window.opener&&window.opener!==window){window.opener.postMessage(message,targetOrigin);window.close();}else{window.location.replace(${fallback});}</script></body></html>`;
 }
 
-function normalizeCloudConnectorEnrollmentReturnTo(returnTo?: string | null): string | null {
-  if (!returnTo || returnTo.length > 2_048) return null;
-  try {
-    const parsed = new URL(returnTo, "http://paperclip.local");
-    if (
-      parsed.origin !== "http://paperclip.local"
-      || !["/apps/connect", "/apps/chat/connect", "/apps/tailscale"].includes(parsed.pathname)
-      || parsed.username
-      || parsed.password
-    ) return null;
-    return `${parsed.pathname}${parsed.search}`;
-  } catch {
-    return null;
-  }
-}
-
-export function cloudConnectorEnrollmentOutcomeHtml(issuePrefix: string, returnTo: string, issueId?: string): string {
-  const fallbackPath = issueId
-    ? `/${encodeURIComponent(issuePrefix)}/issues/${encodeURIComponent(issueId)}`
-    : cloudConnectorEnrollmentReturnPath(issuePrefix, returnTo);
-  const fallback = JSON.stringify(fallbackPath).replaceAll("<", "\\u003c");
-  // This document is served only after server-verified enrollment. The parent
-  // independently re-reads enrollment status; browser messages grant no access.
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Paperclip connected</title></head><body><p>Paperclip is connected. Return to your task to finish connecting the app.</p><script>if(window.opener&&window.opener!==window){window.close();}else{const link=document.createElement("a");link.href=${fallback};link.textContent=${JSON.stringify(issueId ? "Return to task" : "Continue setup")};document.body.append(link);}</script></body></html>`;
-}
-
-/**
- * The provider may ask to show its own completion page after enrollment. Only
- * an http(s) URL on the provider's own origin is followed; anything else is
- * ignored and the usual return applies.
- */
-export function cloudConnectorEnrollmentContinueUrl(continueUrl: unknown, brokerBaseUrl?: string | null): string | null {
-  if (typeof continueUrl !== "string" || !continueUrl || continueUrl.length > 2_048 || !brokerBaseUrl) return null;
-  try {
-    const parsed = new URL(continueUrl);
-    const broker = new URL(brokerBaseUrl);
-    if (
-      parsed.origin !== broker.origin
-      || (parsed.protocol !== "https:" && parsed.protocol !== "http:")
-      || parsed.username
-      || parsed.password
-    ) return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
-export function cloudConnectorEnrollmentReturnPath(issuePrefix: string, returnTo?: string | null): string {
-  const companyRoot = `/${encodeURIComponent(issuePrefix)}`;
-  const normalizedReturnTo = normalizeCloudConnectorEnrollmentReturnTo(returnTo);
-  if (normalizedReturnTo) {
-    const parsed = new URL(normalizedReturnTo, "http://paperclip.local");
-    parsed.searchParams.set("cloud_connector", "enrolled");
-    return `${companyRoot}${parsed.pathname}${parsed.search}`;
-  }
-  return `${companyRoot}/apps/connections?cloud_connector=enrolled`;
-}
-
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function toolAccessRoutes(
@@ -360,6 +307,7 @@ export function toolAccessRoutes(
     paperclipCloudConnector?: PaperclipCloudConnector | null;
     connectionIntentHeartbeat?: Pick<Heartbeat, "wakeup">;
     pluginWorkerManager?: PluginWorkerManager;
+    oauthCallbackRateLimiter?: InviteRateLimiter;
   } = {},
 ) {
   const router = Router();
@@ -367,6 +315,76 @@ export function toolAccessRoutes(
   const policySvc = toolAccessPolicyService(db);
   const connectionIntents = connectionIntentService(db);
   const aiProviderPlugins = aiProviderPluginService(db, options.pluginWorkerManager);
+  function isHiddenManagedAiConnection(
+    connection: { connectionPurpose?: string | null; config?: unknown },
+    hiddenKeys: ReadonlySet<string>,
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenKeys.size === 0 && hiddenSlugs.size === 0) return false;
+    if (connection.connectionPurpose !== "ai") return false;
+    const rawConfig = connection.config;
+    if (!rawConfig || typeof rawConfig !== "object") return false;
+    const config = rawConfig as Record<string, unknown>;
+    const sourceTemplateKey = config.sourceTemplateKey;
+    if (typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey)) {
+      return true;
+    }
+    const aiMeta = aiConnectionMetadataSchema.safeParse(config.ai);
+    return Boolean(
+      aiMeta.success
+      && aiMeta.data.routing?.kind === "plugin"
+      && aiMeta.data.routing.pluginKey
+      && hiddenKeys.has(aiMeta.data.routing.pluginKey),
+    );
+  }
+  function isHiddenManagedAiApplication(
+    application: { applicationKey?: string | null; metadata?: Record<string, unknown> | null },
+    hiddenSlugs: ReadonlySet<string>,
+  ): boolean {
+    if (hiddenSlugs.size === 0) return false;
+    if (typeof application.applicationKey === "string") {
+      for (const slug of hiddenSlugs) {
+        if (application.applicationKey === `app-gallery:${slug}`) return true;
+      }
+    }
+    const sourceTemplateKey = application.metadata?.sourceTemplateKey;
+    return typeof sourceTemplateKey === "string" && hiddenSlugs.has(sourceTemplateKey);
+  }
+
+  const oauthCallbackRateLimiter =
+    options.oauthCallbackRateLimiter ?? createInviteRateLimiter({ maxRequests: 30 });
+  const limitOAuthCallback: RequestHandler = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    const result = oauthCallbackRateLimiter.consume(
+      req.ip || req.socket?.remoteAddress || "unknown",
+    );
+    res.setHeader("X-RateLimit-Limit", String(result.limit));
+    res.setHeader("X-RateLimit-Remaining", String(result.remaining));
+    if (!result.allowed) {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      next(
+        tooManyRequests("Too many OAuth callback requests", {
+          retryAfterSeconds: result.retryAfterSeconds,
+        }),
+      );
+      return;
+    }
+    next();
+  };
+
+  function sendHardenedOAuthHtml(res: Response, html: string) {
+    res
+      .set("Content-Security-Policy", buildStandaloneHtmlContentSecurityPolicy(html))
+      .set("X-Frame-Options", "DENY")
+      .set("X-Content-Type-Options", "nosniff")
+      .set("Referrer-Policy", "no-referrer")
+      .set("Cache-Control", "no-store")
+      .type("html")
+      .send(html);
+  }
 
   async function isConnectionIntent(interactionId: string | null | undefined) {
     if (!interactionId) return false;
@@ -423,7 +441,7 @@ export function toolAccessRoutes(
       recovery?: { installationUrl: string | null; managementUrl: string | null } | null;
     },
   ) {
-    res.type("html").send(connectionIntentOAuthOutcomeHtml(input));
+    sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml(input));
   }
 
   function configuredPublicBaseUrl() {
@@ -503,34 +521,6 @@ export function toolAccessRoutes(
     return null;
   }
 
-  function enrolledConnectorBaseUrl(req: Request) {
-    // Browser-initiated mutations must prove their own same-origin HTTPS
-    // request. The durable binding is only a callback/metadata fallback for
-    // provider GETs, which do not carry the initiating browser's Origin.
-    if (req.method !== "GET" && req.method !== "HEAD") return null;
-    const identity = loadPaperclipCloudConnectorIdentity();
-    if (identity?.status !== "active") return null;
-    const forwardedHost = req.header("x-forwarded-host")?.split(",")[0]?.trim();
-    const requestHost = (forwardedHost || req.header("host")?.trim())?.toLowerCase();
-    if (!requestHost) return null;
-    for (const origin of identity.origins) {
-      try {
-        const parsed = new URL(origin);
-        if (
-          parsed.protocol === "https:"
-          && !parsed.username
-          && !parsed.password
-          && parsed.host.toLowerCase() === requestHost
-        ) {
-          return parsed.origin;
-        }
-      } catch {
-        // Ignore malformed legacy identity origins.
-      }
-    }
-    return null;
-  }
-
   // Agents already have this instance's tools built in. Connecting it to itself
   // only adds a second copy under another name, which is the confusion the
   // peer-connection naming exists to prevent.
@@ -559,7 +549,6 @@ export function toolAccessRoutes(
   function oauthRedirectUri(req: Request, forInitiation = false) {
     const baseUrl = configuredPublicBaseUrl()
       ?? trustedBrowserBaseUrl(req)
-      ?? enrolledConnectorBaseUrl(req)
       ?? requestLoopbackBaseUrl(req, forInitiation);
     if (!baseUrl) {
       throw unprocessable(
@@ -583,6 +572,33 @@ export function toolAccessRoutes(
     }
   }
 
+  function sanitizeOAuthReturnTo(req: Request, rawReturnTo: unknown): string | undefined {
+    const browserOrigin = oauthBrowserOrigin(req);
+    if (typeof rawReturnTo !== "string") return browserOrigin ?? undefined;
+    const trimmed = rawReturnTo.trim();
+    if (!trimmed || trimmed.length > 2_048 || !browserOrigin) return browserOrigin ?? undefined;
+    if (
+      trimmed.startsWith("//")
+      || trimmed.includes("\\")
+      || (!trimmed.startsWith("/") && !/^https?:\/\//i.test(trimmed))
+    ) {
+      return browserOrigin;
+    }
+    try {
+      const parsed = new URL(trimmed, browserOrigin);
+      if (
+        parsed.origin === browserOrigin
+        && !parsed.username
+        && !parsed.password
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      return browserOrigin;
+    }
+    return browserOrigin;
+  }
+
   async function oauthAppPath(
     companyId: string,
     connectionId: string,
@@ -595,10 +611,6 @@ export function toolAccessRoutes(
     if (!company) throw new Error("OAuth callback connection belongs to a missing company");
     return `/${company.issuePrefix}/apps/${connectionId}/permissions`;
   }
-
-function connectorEnrollmentPrincipal(req: Request): string {
-  return paperclipCloudEnrollmentPrincipal(req.actor);
-}
 
 /**
    * A failed first authorization is still an incomplete setup, not an app
@@ -819,51 +831,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
    */
   async function describeConnectionCapabilities(
     req: Request,
-    connection: { id: string; companyId: string; createdByUserId?: string | null },
+    connection: { id: string; companyId: string },
+    readOptions?: { knownIsManagerPromise?: Promise<boolean>; schedule?: ConcurrencyScheduler },
   ) {
-    return withFreshAuthorizationReads(async () => {
-      const membership = toolMembershipRole(req, connection.companyId);
-      const mutationCapable = membership.unrestricted || (membership.isActive && !membership.isViewer);
-      const management = connectionManagementService(db);
-      const resource = { ...connectionRequestContext(req)?.resource, type: "connection_management" as const,
-        companyId: connection.companyId, connectionId: connection.id, operation: "configure",
-        readOnly: false, selfServiceUserId: connection.createdByUserId };
-      const [isManager, manage, use, toolAccess, companyAgents] = await Promise.all([
-        isToolConnectionManagerQuiet(req, connection.companyId),
-        management.capability(req.actor, "connections:configure", resource, { readContext: connectionRequestContext(req) }),
-        management.capability(req.actor, "connections:test", { ...resource, operation: "use" }, { mutation: false, readContext: connectionRequestContext(req) }),
-        req.actor.type === "agent" && req.actor.agentId && options.toolGateway
-          ? options.toolGateway.summarizeConnectionAccessForAgent({ companyId: connection.companyId, connectionId: connection.id,
-            agentId: req.actor.agentId, heartbeatRunId: req.actor.runId, issueId: resource.issueId, projectId: resource.projectId }) : null,
-        mutationCapable
-          ? db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, connection.companyId))
-          : [],
-      ]);
-      const usage = toolAccess ? { ...use, allowed: use.allowed && toolAccess.allowedCount > 0,
-        reason: !use.allowed ? use.reason : toolAccess.allowedCount > 0 ? "Configured actions are allowed; each call reauthorizes."
-          : toolAccess.askFirstCount > 0 ? "Configured actions require approval." : "No configured actions are available.",
-        requiresApproval: toolAccess.askFirstCount > 0, allowedCount: toolAccess.allowedCount, askFirstCount: toolAccess.askFirstCount } : use;
-      const canConfigure = manage.allowed;
-      const editableAgentIds: string[] = [];
-      if (mutationCapable && companyAgents.length > 0) {
-        const capabilities = await management.describeAgentInstallCapabilities(req.actor, resource, companyAgents.map(agent => agent.id), { readContext: connectionRequestContext(req) });
-        for (let i = 0; i < companyAgents.length; i++) {
-          if (capabilities[i].allowed) editableAgentIds.push(companyAgents[i].id);
-        }
-      }
-      return {
-        canConfigure,
-        management: manage,
-        usage,
-        canCreateOrganizationGrant: canConfigure,
-        canSetCompanyInstall: canConfigure,
-        // Personal consent belongs to the person: it needs a named board user, and
-        // it is never available to a viewer or to an unauthenticated principal.
-        canConnectAsCurrentUser: Boolean(connectionRequestUserId(req)) && mutationCapable,
-        canManageAgentInstalls: mutationCapable && editableAgentIds.length > 0,
-        canViewOtherPersonalIdentities: req.actor.type === "board" && isManager,
-        editableAgentIds,
-      };
+    return describeConnectionCapabilitiesRead({
+      db,
+      req,
+      connection,
+      membership: toolMembershipRole(req, connection.companyId),
+      isToolConnectionManagerQuiet,
+      toolGateway: options.toolGateway,
+      knownIsManagerPromise: readOptions?.knownIsManagerPromise,
+      schedule: readOptions?.schedule,
     });
   }
 
@@ -959,7 +938,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       runId: req.actor.runId,
       subjectUserId: req.body.subjectUserId,
       scopes: req.body.scopes,
-      returnTo: req.body.returnTo,
+      returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       redirectUri: oauthRedirectUri(req),
       managementContext: connectionRequestContext(req),
     });
@@ -995,13 +974,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
     activeToolMembership(req, companyId);
   }
 
-  function currentMcpOAuthRelay() {
-    if (options.paperclipCloudConnector === undefined) {
-      return paperclipCloudMcpOAuthRelayFromEnv();
-    }
-    return options.paperclipCloudConnector?.mcpOAuthRelay
-      ? options.paperclipCloudConnector.mcpOAuthRelay.getConfig()
-      : Promise.resolve(null);
+  function currentMcpOAuthRelay(companyId: string) {
+    return resolveOAuthBrokerMcpRelayConfig(db, {
+      companyId,
+      pluginWorkerManager: options.pluginWorkerManager,
+      ...(options.paperclipCloudConnector !== undefined ? { explicitConnector: options.paperclipCloudConnector } : {}),
+    });
   }
 
   function omitGalleryServerOnlyFields<T extends { reviewedTools?: unknown }>(app: T): Omit<T, "reviewedTools"> {
@@ -1029,7 +1007,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (details?.code !== "oauth_redirect_origin_unsupported") throw error;
     }
     const [
-      advertisedProfiles,
+      brokerAvailability,
       mcpOAuthRelay,
       settings,
       pluginCatalog,
@@ -1037,12 +1015,12 @@ function connectorEnrollmentPrincipal(req: Request): string {
       aiRouterCatalog,
       aiProviderCatalog,
     ] = await Promise.all([
-      options.paperclipCloudConnector === undefined
-        ? paperclipCloudConnectorCapabilitiesFromEnv()
-        : options.paperclipCloudConnector
-          ? options.paperclipCloudConnector.getCapabilities()
-          : Promise.resolve([]),
-      currentMcpOAuthRelay(),
+      resolveOAuthBrokerAvailability(db, {
+        companyId,
+        pluginWorkerManager: options.pluginWorkerManager,
+        ...(options.paperclipCloudConnector !== undefined ? { explicitConnector: options.paperclipCloudConnector } : {}),
+      }),
+      currentMcpOAuthRelay(companyId),
       instanceSettingsService(db).getExperimental(),
       loadPluginAppCatalog(db),
       describeConnectionCreateCapabilities(req, companyId),
@@ -1051,7 +1029,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
     ]);
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
-    const cloudHosted = paperclipGoogleSignInAvailable();
+    const isPluginBroker = brokerAvailability.source === "plugin";
+    const googleSignInAvailable = isPluginBroker;
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
       ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),
@@ -1073,11 +1052,20 @@ function connectorEnrollmentPrincipal(req: Request): string {
             : "Vercel Connect setup is disabled on this Paperclip instance.",
         },
       },
-      apps: [...APP_STORE_DEFINITIONS.filter((app) => (settings.enableMemoryConnectors || !isMemoryConnectorId(app.slug))
-        && isConnectorFeatureEnabled(app, settings)).map((app) =>
-        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+      apps: [...APP_STORE_DEFINITIONS.filter((app) => isConnectorFeatureEnabled(app, settings)).map((app) =>
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(
+          app,
+          brokerAvailability.profiles,
+          googleSignInAvailable,
+          { brokerManagedProfiles: isPluginBroker },
+        ))
       ), ...pluginCatalog.definitions.map((app) =>
-        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(app, advertisedProfiles, cloudHosted))
+        omitGalleryServerOnlyFields(appWithPaperclipCloudConnectorAvailability(
+          app,
+          brokerAvailability.profiles,
+          googleSignInAvailable,
+          { brokerManagedProfiles: isPluginBroker },
+        ))
       ), ...aiRouterCatalog.map(omitGalleryServerOnlyFields), ...aiProviderCatalog.map(omitGalleryServerOnlyFields)],
     });
   });
@@ -1207,6 +1195,23 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? requiredConnectionUserAction(req, { type: "connection", id: result.connectionId, companyId }, result.auth.startUrl,
           "Open this saved setup and authenticate the account in your browser.") : {}) });
     } catch (error) {
+      const rawGalleryKey = typeof req.body?.galleryKey === "string" ? req.body.galleryKey.trim() : "";
+      const connectorKey = connectorKeyForConnection({
+        config: rawGalleryKey ? { sourceTemplateKey: rawGalleryKey } : {},
+      });
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: req.body?.authKind === "oauth" ? "oauth" : req.body?.authKind === "api_key" ? "api_key" : "unknown",
+        stage: "save",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "tool_connect_failed"),
+        ...(connectorKey === "custom" && typeof req.body?.link === "string"
+          ? { serverDomain: serverDomainForUrl(req.body.link) }
+          : {}),
+      });
       svc.ensureNoDuplicateNameError(error);
     }
   });
@@ -1219,7 +1224,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       const companyId = req.params.companyId as string;
       assertToolAppMutationAccess(req, companyId);
       assertNotThisPaperclip(req, req.body.link);
-      const mcpOAuthRelay = await currentMcpOAuthRelay();
+      const mcpOAuthRelay = await currentMcpOAuthRelay(companyId);
       let redirectUri: string | null = mcpOAuthRelay?.callbackUrl ?? null;
       if (!redirectUri) {
         try {
@@ -1255,6 +1260,17 @@ function connectorEnrollmentPrincipal(req: Request): string {
       });
       res.status(201).json(result);
     } catch (error) {
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey: "custom",
+        authMethod: "client_credentials",
+        stage: "save",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "machine_sign_in_failed"),
+        ...(typeof req.body?.link === "string" ? { serverDomain: serverDomainForUrl(req.body.link) } : {}),
+      });
       svc.ensureNoDuplicateNameError(error);
     }
   });
@@ -1279,7 +1295,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const existing = await getAccessibleResource(req, res, svc.getConnection(req.params.connectionId as string), "Tool connection not found");
     if (!existing) return;
     await assertToolConnectionConfigureAccess(req, existing);
-    const result = await svc.testMachineSignIn(existing.companyId, existing.id, req.body, connectionRequestActor(req));
+    let result: Awaited<ReturnType<typeof svc.testMachineSignIn>>;
+    try {
+      result = await svc.testMachineSignIn(existing.companyId, existing.id, req.body, connectionRequestActor(req));
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId: existing.companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "client_credentials",
+        stage: "verify",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "machine_sign_in_test_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     await logActivity(db, {
       companyId: existing.companyId,
       ...connectionRequestActor(req),
@@ -1343,7 +1376,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         actor: connectionRequestActor(req),
         subjectUserId: req.body.subjectUserId,
         scopes: req.body.scopes,
-        returnTo: req.body.returnTo,
+        returnTo: sanitizeOAuthReturnTo(req, req.body.returnTo),
       });
       res.json({ ...requiredConnectionUserAction(req, { type: "connection", id: existing.id, companyId: existing.companyId }, result.authorizationUrl, "Authenticate the selected account and consent to the requested provider access."), url: result.authorizationUrl, ...(result.handoff ? { handoff: result.handoff } : {}) });
     },
@@ -1366,134 +1399,33 @@ function connectorEnrollmentPrincipal(req: Request): string {
     } else {
       await assertToolConnectionConfigureAccess(req, existing);
     }
-    const result = await svc.startOAuth(existing.companyId, existing.id, {
-      workspaceServices: req.body.workspaceServices,
-      redirectUri: oauthRedirectUri(req),
-      actor: connectionRequestActor(req),
-      returnTo: oauthBrowserOrigin(req) ?? undefined,
-      ...(subjectUserId ? { subjectUserId } : {}),
-      ...(subjectAgentId ? { subjectAgentId } : {}),
-      ...(req.body?.interactionId ? { interactionId: req.body.interactionId } : {}),
-    });
+    let result: Awaited<ReturnType<typeof svc.startOAuth>>;
+    try {
+      result = await svc.startOAuth(existing.companyId, existing.id, {
+        workspaceServices: req.body.workspaceServices,
+        redirectUri: oauthRedirectUri(req),
+        actor: connectionRequestActor(req),
+        returnTo: oauthBrowserOrigin(req) ?? undefined,
+        ...(subjectUserId ? { subjectUserId } : {}),
+        ...(subjectAgentId ? { subjectAgentId } : {}),
+        ...(req.body?.interactionId ? { interactionId: req.body.interactionId } : {}),
+      });
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId: existing.companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "start",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "oauth_start_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     res.json({ ...result, ...requiredConnectionUserAction(req, { type: "connection", id: existing.id, companyId: existing.companyId }, result.authorizationUrl, "Authenticate the selected account and consent to the requested provider access.") });
-  });
-
-  router.get("/tools/oauth/cloud-connector/enrollment", async (req, res) => {
-    assertBoard(req);
-    const canEndInstanceAccess = req.actor.type === "board" && (req.actor.isInstanceAdmin || req.actor.source === "local_implicit");
-    res.json(await reconcilePaperclipCloudConnectorEnrollmentStatus(process.env, fetch, canEndInstanceAccess ? async () => {
-      try {
-        await revokeGoogleAccessForRemovedInstance(db, (secretId, expectedVersion) => secretService(db).remove(secretId, { expectedVersion }));
-      } catch (error) {
-        logger.warn({ errorName: error instanceof Error ? error.name : typeof error }, "Could not queue ending Google access after Paperclip Cloud removed this instance");
-      }
-    } : undefined));
-  });
-
-  router.post("/tools/oauth/cloud-connector/enrollment", async (req, res) => {
-    assertInstanceAdmin(req);
-    const companyId = typeof req.body?.companyId === "string" ? req.body.companyId : "";
-    if (!companyId) throw badRequest("Paperclip Cloud enrollment requires a company");
-    assertCompanyAccess(req, companyId);
-    const origin = new URL(oauthRedirectUri(req)).origin;
-    const returnTo = normalizeCloudConnectorEnrollmentReturnTo(
-      typeof req.body?.returnTo === "string" ? req.body.returnTo : undefined,
-    ) ?? undefined;
-    let status;
-    try {
-      status = await startPaperclipCloudConnectorEnrollment({
-        origin,
-        companyId,
-        initiatedBy: connectorEnrollmentPrincipal(req),
-        label: typeof req.body?.label === "string" ? req.body.label : undefined,
-        returnTo,
-      });
-    } catch {
-      throw unprocessable("Paperclip Cloud enrollment could not be started", {
-        code: "paperclip_cloud_connector_enrollment_failed",
-      });
-    }
-    await logActivity(db, {
-      companyId,
-      actorType: "user",
-      actorId: req.actor.userId ?? "board",
-      action: "paperclip_cloud_connector.enrollment_started",
-      entityType: "connector_instance",
-      entityId: status.instanceId ?? "pending",
-      details: { environment: status.environment, status: status.status },
-    });
-    res.status(201).json(status);
-  });
-
-  router.get("/tools/oauth/cloud-connector/enrollment-callback", async (req, res) => {
-    assertInstanceAdmin(req);
-    const enrollmentId = typeof req.query.enrollment_id === "string" ? req.query.enrollment_id : "";
-    const approvalCode = typeof req.query.approval_code === "string" ? req.query.approval_code : "";
-    const state = typeof req.query.state === "string" ? req.query.state : "";
-    if (!enrollmentId || !approvalCode || !state) throw badRequest("Invalid Paperclip Cloud enrollment callback");
-    const identity = loadPaperclipCloudConnectorIdentity();
-    const pending = identity?.pending;
-    if (pending?.companyId && !hasCompanyAccess(req, pending.companyId)) {
-      throw notFound("Paperclip Cloud enrollment not found");
-    }
-    if (pending?.initiatedBy && pending.initiatedBy !== connectorEnrollmentPrincipal(req)) {
-      throw notFound("Paperclip Cloud enrollment not found");
-    }
-    const [company] = pending?.companyId
-      ? await db
-        .select({ id: companies.id, issuePrefix: companies.issuePrefix })
-        .from(companies)
-        .where(eq(companies.id, pending.companyId))
-        .limit(1)
-      : [];
-    if (!company) throw notFound("Paperclip Cloud enrollment not found");
-    let status;
-    try {
-      status = await completePaperclipCloudConnectorEnrollment({ enrollmentId, approvalCode, state });
-      invalidatePaperclipCloudConnectorCapabilities();
-    } catch {
-      throw badRequest("Invalid or expired Paperclip Cloud enrollment callback");
-    }
-    // The enrollment file is already committed. Notify its existing owners
-    // independently of the activity write or the eventual HTTP response.
-    await db.transaction(async (tx) => {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatReceivers);
-    });
-    if (pending?.companyId) {
-      await logActivity(db, {
-        companyId: pending.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
-        action: "paperclip_cloud_connector.enrollment_completed",
-        entityType: "connector_instance",
-        entityId: status.instanceId ?? enrollmentId,
-        details: { environment: status.environment, status: status.status },
-      });
-    }
-    const continueUrl = cloudConnectorEnrollmentContinueUrl(req.query.continue_url, identity?.brokerBaseUrl);
-    if (continueUrl) {
-      res.set("Cache-Control", "no-store");
-      res.redirect(303, continueUrl);
-      return;
-    }
-    const returnTo = normalizeCloudConnectorEnrollmentReturnTo(pending?.returnTo);
-    if (returnTo && new URL(returnTo, "http://paperclip.local").searchParams.get("enrollment_host") === "dialog") {
-      res.set("Cache-Control", "no-store");
-      const intent = new URL(returnTo, "http://paperclip.local").searchParams.get("intent");
-      const parsedIntent = startToolOAuthSchema.safeParse({ interactionId: intent });
-      const interactionId = parsedIntent.success ? parsedIntent.data.interactionId : undefined;
-      const [interaction] = interactionId ? await db.select({ issueId: issueThreadInteractions.issueId })
-        .from(issueThreadInteractions)
-        .where(and(
-          eq(issueThreadInteractions.id, interactionId),
-          eq(issueThreadInteractions.companyId, company.id),
-          eq(issueThreadInteractions.addresseeUserId, req.actor.userId ?? ""),
-          eq(issueThreadInteractions.kind, "connection_intent"),
-        )).limit(1) : [];
-      res.type("html").send(cloudConnectorEnrollmentOutcomeHtml(company.issuePrefix, returnTo, interaction?.issueId));
-      return;
-    }
-    res.redirect(303, cloudConnectorEnrollmentReturnPath(company.issuePrefix, returnTo));
   });
 
   const handlePaperclipCloudConnectorCallback = async (req: Request, res: Response) => {
@@ -1503,7 +1435,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1585,6 +1517,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }
       res.json(result);
     } catch (callbackError) {
+      const connectorKey = connectorKeyForConnection(pendingConnection);
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+        serverDomain: serverDomainForConnection(pendingConnection, connectorKey),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
@@ -1649,16 +1593,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       ));
     }
   };
-  router.get("/tools/oauth/cloud-connector/callback", handlePaperclipCloudConnectorCallback);
-  router.get("/tools/oauth/paperclip-id/callback", handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/cloud-connector/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
+  router.get("/tools/oauth/paperclip-id/callback", limitOAuthCallback, handlePaperclipCloudConnectorCallback);
 
-  router.get("/tools/vercel-connect/callback", async (req, res) => {
+  router.get("/tools/vercel-connect/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const error = typeof req.query.error === "string" ? req.query.error : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1721,6 +1665,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       }
       res.json(result);
     } catch (callbackError) {
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey: "vercel",
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "vercel_connect_callback_failed"),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError && callbackError.details && typeof callbackError.details === "object"
         ? callbackError.details as Record<string, unknown>
@@ -1756,7 +1710,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     }
   });
 
-  router.get("/tools/oauth/callback", async (req, res) => {
+  router.get("/tools/oauth/callback", limitOAuthCallback, async (req, res) => {
     assertBoard(req);
     const state = typeof req.query.state === "string" ? req.query.state : "";
     const code = typeof req.query.code === "string" ? req.query.code : null;
@@ -1768,7 +1722,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const relayClaimId = typeof req.query.relay_claim_id === "string" ? req.query.relay_claim_id : null;
     const pendingState = state ? await svc.peekOAuthState(state) : null;
     if (!pendingState && req.get("accept")?.includes("text/html") === true) {
-      res.type("html").send(connectionIntentOAuthOutcomeHtml({
+      sendHardenedOAuthHtml(res, connectionIntentOAuthOutcomeHtml({
         interactionId: null,
         issueId: null,
         outcome: "failed",
@@ -1794,9 +1748,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const acceptsHtml = req.get("accept")?.includes("text/html") === true;
     if (acceptsHtml && isCrossSiteOAuthCallbackNavigation(req)) {
       // State is only peeked above, so the same-origin repeat still owns it.
-      res.set("Cache-Control", "no-store");
-      res.set("Referrer-Policy", "no-referrer");
-      res.type("html").send(oauthCallbackInterstitialHtml(req.originalUrl));
+      sendHardenedOAuthHtml(res, oauthCallbackInterstitialHtml(req.originalUrl));
       return;
     }
     let result: Awaited<ReturnType<typeof svc.completeOAuthCallback>>;
@@ -1814,6 +1766,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
         actor: getActorInfo(req),
       });
     } catch (callbackError) {
+      const connectorKey = connectorKeyForConnection(pendingConnection);
+      emitConnectionError({
+        companyId: pendingState.companyId,
+        userId: req.actor.userId ?? null,
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: "oauth",
+        stage: "callback",
+        flow: "oauth_callback",
+        ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+        serverDomain: serverDomainForConnection(pendingConnection, connectorKey),
+      });
       if (!acceptsHtml) throw callbackError;
       const details = callbackError instanceof HttpError
         && callbackError.details
@@ -1923,6 +1887,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.post(
     "/tools/oauth/:connectionId/complete-code",
+    limitOAuthCallback,
     validate(completeToolOAuthCodeSchema),
     async (req, res) => {
       assertBoard(req);
@@ -1935,6 +1900,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (!existing) return;
       const parsed = parseManualOAuthCodeInput(req.body.input, req.body.state);
       if (!parsed.ok) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_manual_code_invalid",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest(parsed.message, {
           code: "oauth_manual_code_invalid",
           reason: parsed.reason,
@@ -1946,6 +1924,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
         || pendingState.connectionId !== existing.id
         || !hasCompanyAccess(req, pendingState.companyId)
       ) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_state_missing",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest("Invalid or expired OAuth state", {
           code: "oauth_state_missing",
         });
@@ -1964,6 +1955,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
         ? existing.config.oauth as Record<string, unknown>
         : null;
       if (savedOauth?.expectIssParameter === true && !parsed.iss && !parsed.error) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: existing.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          errorCode: "oauth_issuer_missing",
+          httpStatus: 400,
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         throw badRequest(
           "This server requires the full callback URL (including the iss parameter). Copy the full address from your browser and paste it here.",
           { code: "oauth_issuer_missing" },
@@ -1980,6 +1984,18 @@ function connectorEnrollmentPrincipal(req: Request): string {
           actor: getActorInfo(req),
         });
       } catch (callbackError) {
+        const connectorKey = connectorKeyForConnection(existing);
+        emitConnectionError({
+          companyId: pendingState.companyId,
+          userId: req.actor.userId ?? null,
+          connectorKind: "tool",
+          connectorKey,
+          authMethod: "oauth",
+          stage: "callback",
+          flow: "connections",
+          ...classifyServerConnectionError(callbackError, "oauth_callback_failed"),
+          serverDomain: serverDomainForConnection(existing, connectorKey),
+        });
         const details = callbackError instanceof HttpError
           && callbackError.details
           && typeof callbackError.details === "object"
@@ -2073,7 +2089,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const companyId = req.params.companyId as string;
     const existing = await svc.getConnection(req.params.connectionId as string, companyId);
     await assertToolConnectionConfigureAccess(req, existing);
-    const result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
+    let result: Awaited<ReturnType<typeof svc.finishGalleryAppConnection>>;
+    try {
+      result = await svc.finishGalleryAppConnection(companyId, existing.id, req.body, connectionRequestActor(req));
+    } catch (error) {
+      const connectorKey = connectorKeyForConnection(existing);
+      emitConnectionError({
+        companyId,
+        userId: connectionRequestUserId(req),
+        connectorKind: "tool",
+        connectorKey,
+        authMethod: existing.authKind === "oauth" ? "oauth" : existing.authKind === "api_key" ? "api_key" : "unknown",
+        stage: "finalize",
+        flow: "connections",
+        ...classifyServerConnectionError(error, "tool_finish_failed"),
+        serverDomain: serverDomainForConnection(existing, connectorKey),
+      });
+      throw error;
+    }
     await logActivity(db, {
       companyId,
       ...connectionRequestActor(req),
@@ -2103,8 +2136,15 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const result = await svc.listAppsNeedingAttention(companyId);
-    const apps = await filterConnectionManagementRows(db, req, "connections:read", result.apps, row => ({ connectionId: row.connection.id }));
+    const [result, hiddenKeys] = await Promise.all([
+      svc.listAppsNeedingAttention(companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
+    ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const filteredApps = result.apps.filter(
+      (row) => !isHiddenManagedAiConnection(row.connection, hiddenKeys, hiddenSlugs),
+    );
+    const apps = await filterConnectionManagementRows(db, req, "connections:read", filteredApps, row => ({ connectionId: row.connection.id }));
     res.json({ ...result, apps, totals: {
       connections: apps.length, health: apps.filter(app => app.healthNeedsAttention).length,
       quarantinedCatalogEntries: apps.reduce((sum, app) => sum + app.quarantinedCatalogEntryCount, 0),
@@ -2179,7 +2219,13 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    res.json({ applications: await svc.listApplications(companyId) });
+    const [applications, hiddenSlugs] = await Promise.all([
+      svc.listApplications(companyId),
+      aiProviderPlugins.hiddenPluginSlugs(),
+    ]);
+    res.json({
+      applications: applications.filter((application) => !isHiddenManagedAiApplication(application, hiddenSlugs)),
+    });
   });
 
   router.post("/companies/:companyId/tools/applications", managementGuard("connections:configure", "POST /companies/:companyId/tools/applications", { personal: true }), validate(createToolApplicationSchema), async (req, res) => {
@@ -2246,14 +2292,21 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Unsupported connections view");
     }
     const permissionsView = rawView === "permissions";
-    const [{ connections, total }, canManageConnections] = await Promise.all([
+    const [{ connections, total }, canManageConnections, hiddenKeys] = await Promise.all([
       permissionsView
         ? svc.listConnectionsPermissionsWithTotal(companyId)
         : svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
       isToolConnectionManagerQuiet(req, companyId),
+      aiProviderPlugins.hiddenPluginKeys(),
     ]);
+    const hiddenSlugs = new Set(Array.from(hiddenKeys, aiProviderPluginSlug));
+    const unhiddenManagedConnections = connections.filter(
+      (connection) => !isHiddenManagedAiConnection(connection, hiddenKeys, hiddenSlugs),
+    );
+    const hiddenManagedAiCount = connections.length - unhiddenManagedConnections.length;
+    const effectiveTotal = Math.max(0, total - hiddenManagedAiCount);
     let visible = filterVisibleToolConnections<ToolConnection | ToolConnectionPermissionsView>(
-      connections,
+      unhiddenManagedConnections,
       { userId: connectionRequestUserId(req), canManageConnections },
     );
     if (req.actor.type === "agent") {
@@ -2278,7 +2331,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
+    res.json({ connections: visible, hiddenCount: Math.max(0, effectiveTotal - visible.length) });
   });
 
   router.post("/companies/:companyId/tools/connections", managementGuard("connections:configure", "POST /companies/:companyId/tools/connections", { personal: true }), validate(createToolConnectionSchema), async (req, res) => {
@@ -2333,48 +2386,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/grants", managementGuard("connections:read", "GET /tool-connections/:connectionId/grants", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!connection) return;
-    const membership = toolMembershipRole(req, connection.companyId);
-    const likelyCanConfigure =
-      membership.unrestricted
-      || (membership.isActive && (membership.role === "owner" || membership.role === "admin"));
-    const [listed, capabilities, isManager, prefetchedAudienceMembers] = await Promise.all([
-      svc.listConnectionGrants(connection.id, connection.companyId, connection),
-      describeConnectionCapabilities(req, connection),
-      isToolConnectionManagerQuiet(req, connection.companyId),
-      likelyCanConfigure
-        ? svc.listConnectionAudienceMembers(connection.companyId)
-        : Promise.resolve<Awaited<ReturnType<typeof svc.listConnectionAudienceMembers>> | null>(null),
-    ]);
-    const grantContext = {
-      userId: connectionRequestUserId(req) ?? null,
-      isManager,
-      mutationCapable: membership.unrestricted || (membership.isActive && !membership.isViewer),
-    };
-    const members = capabilities.canConfigure
-      ? (prefetchedAudienceMembers ?? await svc.listConnectionAudienceMembers(connection.companyId))
-      : [];
-    // A regular member has no reason to browse coworkers' personal identities;
-    // the manager kill switch does. Filtering here rather than in the UI keeps
-    // the list itself — not just its controls — under server policy.
-    const visibleGrants = listed.grants.filter((grant) =>
-      grant.kind === "organization"
-      || capabilities.canViewOtherPersonalIdentities
-      || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId));
-    res.json({
-      ...listed,
-      grants: visibleGrants.map((grant) => ({
-        ...grant,
-        capabilities: describeGrantCapabilities(grant, grantContext),
-      })),
-      capabilities,
-      currentUserId: grantContext.userId,
-      members,
-      dedicatedAgentIds: dedicatedIdentityAgentIds(connection, listed.grants),
-      canShareDedicatedIdentity: listed.grants.some((grant) => grant.kind === "agent" && grant.status === "active"
-        && canShareDedicatedAccount(req, connection.companyId, grant)),
-    });
+    const ref = resolveAuthorizedConnectionRef(req);
+    res.json(await loadConnectionGrantsPayload({
+      db,
+      req,
+      ref,
+      membership: toolMembershipRole(req, ref.companyId),
+      getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
+      listConnectionAudienceMembers: (cid) => svc.listConnectionAudienceMembers(cid),
+      isToolConnectionManagerQuiet,
+      describeConnectionCapabilities,
+      describeGrantCapabilities,
+      canShareDedicatedAccount,
+    }));
   });
 
   router.put(
@@ -2392,12 +2416,14 @@ function connectorEnrollmentPrincipal(req: Request): string {
       if (!target) throw notFound("Connection grant not found");
       const isGrantCreator = Boolean(connectionRequestUserId(req) && target.createdByUserId === connectionRequestUserId(req));
       if (!isGrantCreator) await assertToolConnectionConfigureAccess(req, connection);
-      const memberUserIds = req.body.memberUserIds as string[];
+      const memberUserIds = (req.body.memberUserIds as string[] | undefined) ?? [];
+      const members = req.body.members as Array<{ subjectType: "user" | "agent" | "team"; subjectId: string }> | undefined;
       const grant = await svc.replaceConnectionGrantMembers(
         connection.id,
         target.id,
         memberUserIds,
         connectionRequestActor(req),
+        members !== undefined ? { members } : undefined,
       );
       await logActivity(db, {
         companyId: connection.companyId,
@@ -2405,7 +2431,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
         action: "tool_connection.grant_audience_replaced",
         entityType: "connection_grant",
         entityId: grant.id,
-        details: { connectionId: connection.id, memberCount: memberUserIds.length },
+        details: { connectionId: connection.id, memberCount: members ? members.length : memberUserIds.length },
       });
       res.json(grant);
     },
@@ -2555,10 +2581,9 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/installs", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/installs", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const connection = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!connection) return;
-    const installs = await svc.listConnectionInstalls(connection.id, connection.companyId, connection);
-    res.json({ connectionId: connection.id, installs });
+    const ref = resolveAuthorizedConnectionRef(req);
+    const installs = await listAuthorizedConnectionInstalls(db, ref);
+    res.json({ connectionId: ref.connectionId, installs });
   });
 
   router.put(
@@ -3072,11 +3097,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/catalog", managementGuard("connections:read", "GET /tool-connections/:connectionId/catalog", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
+    const ref = resolveAuthorizedConnectionRef(req);
     res.json({
-      catalog: await svc.listCatalog(existing.id, existing.companyId, getActorInfo(req), existing, {
-        staleWhileRevalidate: true,
+      catalog: await loadAuthorizedConnectionCatalog({
+        db,
+        ref,
+        getConnectionRow: (id, cid) => svc.getConnectionRow(id, cid),
+        listCatalog: (connection, prefetchedRows) => svc.listCatalog(connection.id, connection.companyId, getActorInfo(req), connection, {
+          staleWhileRevalidate: true,
+          prefetchedRows,
+        }),
       }),
     });
   });
@@ -3132,9 +3162,8 @@ function connectorEnrollmentPrincipal(req: Request): string {
 
   router.get("/tool-connections/:connectionId/profile-configuration", managementGuard("connections:profiles", "GET /tool-connections/:connectionId/profile-configuration", { personal: true }), async (req, res) => {
     assertBoardOrAgent(req);
-    const existing = await getAccessibleResource(req, res, svc.getConnectionRow(req.params.connectionId as string), "Tool connection not found");
-    if (!existing) return;
-    const profiles = await svc.listConnectionProfileConfiguration(existing.companyId, existing.id,
+    const ref = resolveAuthorizedConnectionRef(req);
+    const profiles = await svc.listConnectionProfileConfiguration(ref.companyId, ref.connectionId,
       rows => filterConnectionManagementRows(db, req, "connections:profiles", rows, row => ({ profileId: row.id })));
     res.json({ profiles });
   });
@@ -3400,27 +3429,19 @@ function connectorEnrollmentPrincipal(req: Request): string {
     res.json({ trustRules: await filterConnectionManagementPolicies(db, req, await policySvc.listTrustRules(companyId)) });
   });
 
-  router.get(
-    "/companies/:companyId/tools/policies",
-    (req, _res, next) => {
-      const rawAgentId = req.query.agentId;
-      if (rawAgentId !== undefined) {
-        if (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId)) {
-          throw badRequest("Invalid agentId");
-        }
-      }
-      next();
-    },
-    managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true }),
-    async (req, res) => {
-      assertBoardOrAgent(req);
-      const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
-      const agentId = typeof req.query.agentId === "string" ? req.query.agentId.toLowerCase() : undefined;
-      const visible = await filterConnectionManagementPolicies(db, req, await policySvc.listPolicies(companyId));
-      res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
-    },
-  );
+  const listPoliciesGuard = managementGuard("connections:profiles", "GET /companies/:companyId/tools/policies", { personal: true });
+  router.get("/companies/:companyId/tools/policies", async (req, res) => {
+    const rawAgentId = req.query.agentId;
+    if (rawAgentId !== undefined && (typeof rawAgentId !== "string" || rawAgentId !== rawAgentId.trim() || !isUuidLike(rawAgentId))) {
+      throw badRequest("Invalid agentId");
+    }
+    const companyId = req.params.companyId as string;
+    const policies = await authorizeAndLoadConnectionRead(listPoliciesGuard, req, res, companyId, () => policySvc.listPolicies(companyId));
+    assertBoardOrAgent(req);
+    const agentId = typeof rawAgentId === "string" ? rawAgentId.toLowerCase() : undefined;
+    const visible = await filterConnectionManagementPolicies(db, req, policies);
+    res.json({ policies: agentId ? filterPoliciesForAgent(visible, agentId) : visible });
+  });
 
   // Rules UI sentence slots map exactly onto policy selectors:
   // capability -> riskLevel, app -> applicationId, actions -> toolNames.

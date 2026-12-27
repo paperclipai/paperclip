@@ -13,10 +13,10 @@ import { parseSlackFormAckWork } from "./form-ack-work.js";
 import type { SlackFormConnectorIdentity } from "./cloud-consumer.js";
 
 export async function retrySlackFormAcknowledgement(db: Db, input: { companyId: string; endpointId: string; actionId: string;
-  identity(): SlackFormConnectorIdentity | null; management: ConnectionManagementContext }): Promise<{ actionId: string; state: "scheduled" | "already_scheduled" | "complete" }> {
+  identity(companyId?: string): SlackFormConnectorIdentity | null | Promise<SlackFormConnectorIdentity | null>; management: ConnectionManagementContext }): Promise<{ actionId: string; state: "scheduled" | "already_scheduled" | "complete" }> {
   if (!/^[a-f0-9-]{36}$/i.test(input.actionId)) throw badRequest("Invalid provider work ID");
   await input.management.reauthorize();
-  const identity = input.identity();
+  const identity = await input.identity(input.companyId);
   if (input.management.resource.companyId !== input.companyId || !identity || !input.management.decision.allowed || input.management.decision.action !== "connections:configure")
     throw forbidden("Current company and Cloud management authority are required");
   const result = await db.transaction(async tx => {
@@ -42,7 +42,7 @@ export async function retrySlackFormAcknowledgement(db: Db, input: { companyId: 
       if (typeof row.result.nextAttemptAt === "string" && Number.isFinite(Date.parse(row.result.nextAttemptAt))) return { actionId: row.id, state: "already_scheduled" as const };
       if (row.status !== "attention" || row.result.nextAttemptAt !== null) throw conflict("Retirement work has no valid retry state");
       await input.management.reauthorize();
-      const currentIdentity = input.identity();
+      const currentIdentity = await input.identity(input.companyId);
       if (!currentIdentity || currentIdentity.instanceId !== identity.instanceId || currentIdentity.environment !== identity.environment
         || input.management.resource.companyId !== input.companyId || !input.management.decision.allowed || input.management.decision.action !== "connections:configure")
         throw forbidden("Current Cloud or management authority changed");
@@ -68,7 +68,7 @@ export async function retrySlackFormAcknowledgement(db: Db, input: { companyId: 
     if (typeof row.result?.nextAttemptAt === "string" && Number.isFinite(Date.parse(row.result.nextAttemptAt))) return { actionId: row.id, state: "already_scheduled" as const };
     if (row.status !== "attention" || row.result?.nextAttemptAt !== null) throw conflict("Provider work has no valid retained retry state");
     await input.management.reauthorize();
-    const currentIdentity = input.identity();
+    const currentIdentity = await input.identity(input.companyId);
     if (!currentIdentity || currentIdentity.instanceId !== identity.instanceId || currentIdentity.environment !== identity.environment
       || input.management.resource.companyId !== input.companyId || !input.management.decision.allowed || input.management.decision.action !== "connections:configure")
       throw forbidden("Current Cloud or management authority changed");

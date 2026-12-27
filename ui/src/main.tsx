@@ -8,9 +8,6 @@ import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
-import { SentryGate } from "./components/SentryGate";
-import { ProductAnalyticsGate } from "./components/ProductAnalyticsGate";
-import { ReplayWorkContentVisibility } from "./lib/analytics/replay-work-content";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
@@ -27,7 +24,7 @@ import { ToastProvider, useToastActions, type ToastInput } from "./context/Toast
 import { ThemeProvider } from "./context/ThemeContext";
 import { DesignSandboxProvider } from "./context/DesignSandboxContext";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { initPluginBridge } from "./plugins/bridge-init";
+import { registerPluginBridgeHost } from "./plugins/bridge-loader";
 import { PluginLauncherProvider } from "./plugins/launchers";
 import { startChunkLoadRecovery } from "./lib/chunk-load-recovery";
 import { startPerfMeasureReaper } from "./lib/perf-measure-reaper";
@@ -36,10 +33,11 @@ import { getOrCreatePaperclipReactRoot } from "./lib/react-root";
 import { startServiceWorkerUpdates } from "./lib/service-worker-updates";
 import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
-import { captureQueryException } from "./lib/sentry";
+import { reportQueryException, startBrowserPageDiagnostics } from "./lib/browser-error-reporter";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
+import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
 import {
   captureLocalOperatorToken,
@@ -54,7 +52,7 @@ captureLocalOperatorToken();
 installLocalOperatorFetch();
 installLocalOperatorWebSocket();
 startLocalOperatorReadCookieRefresh();
-initPluginBridge(React, ReactDOM);
+registerPluginBridgeHost(React, ReactDOM);
 
 // React 19.2 emits an unbounded stream of performance.measure() entries for its
 // DevTools performance tracks and never clears them; on a long-lived tab they
@@ -64,6 +62,8 @@ startPerfMeasureReaper();
 startChunkLoadRecovery();
 
 startTranslationDomGuard();
+
+startBrowserPageDiagnostics();
 
 // The global mutation error toast is raised from the MutationCache, outside
 // React; the bridge below hands it the ToastProvider's pushToast.
@@ -85,7 +85,7 @@ function MutationErrorToastBridge() {
 const queryClient = createAppQueryClient(
   {
     connectivity,
-    reportError: (error, queryKey) => captureQueryException(error, queryKey),
+    reportError: (error, queryKey) => reportQueryException(error, queryKey),
     notifyMutationError: ({ title, body }) => pushMutationErrorToast?.({ title, body, tone: "error" }),
   },
   {
@@ -116,6 +116,8 @@ startPersistedQueryCache(queryClient, {
 startBrowserDataOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
+// Begin resolving the hard-loaded route chunk immediately while access checks run.
+preloadRouteChunkForPathname(window.location.pathname);
 window.addEventListener("load", () => {
   startServiceWorkerUpdates({
     canReload: () => connectivity.getSnapshot().status === "online"
@@ -151,33 +153,30 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
   <StrictMode>
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <SentryGate />
-        <ProductAnalyticsGate />
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>
-              <ReplayWorkContentVisibility />
               <EditorAutocompleteProvider>
                 <ToastProvider>
                   <MutationErrorToastBridge />
                   <PrimaryAgentProvider>
+                  <DialogProvider>
                   <LiveUpdatesProvider>
                     <TooltipProvider>
                       <CompanyAwareBreadcrumbProvider>
                         <SidebarProvider>
                           <PanelProvider>
                             <PluginLauncherProvider>
-                              <DialogProvider>
-                                <TaskCancellationProvider>
-                                <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews><App /></CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
-                                </TaskCancellationProvider>
-                              </DialogProvider>
+                              <TaskCancellationProvider>
+                              <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews><App /></CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
+                              </TaskCancellationProvider>
                             </PluginLauncherProvider>
                           </PanelProvider>
                         </SidebarProvider>
                       </CompanyAwareBreadcrumbProvider>
                     </TooltipProvider>
                   </LiveUpdatesProvider>
+                  </DialogProvider>
                   </PrimaryAgentProvider>
                 </ToastProvider>
               </EditorAutocompleteProvider>

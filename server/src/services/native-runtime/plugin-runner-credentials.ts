@@ -6,6 +6,7 @@ import {
   ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS, environmentTaskCredentialSchema,
   type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskCredentialProvider,
 } from "@paperclipai/plugin-sdk";
+import { unprocessable } from "../../errors.js";
 import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import {
   GENERATED_ANTIGRAVITY_SWARM_CREDENTIAL_FACTS_FIELD,
@@ -24,6 +25,23 @@ interface PreparedPluginRunnerCredentials {
   onCredentials?: (snapshot: PluginEnvironmentTaskCredential) => Promise<void>;
 }
 
+export async function readPluginRunnerCodexAuthFile(home: string | undefined): Promise<{ hostAuthPath: string; authJson: string }> {
+  if (!home) throw new Error("Plugin Runner selected credential home unavailable");
+  try {
+    const hostAuthPath = join(await realpath(home), "auth.json");
+    const authJson = await readLocalAiCredentialFile(hostAuthPath);
+    return { hostAuthPath, authJson };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      throw unprocessable(
+        "The selected AI connection does not provide Codex credentials (auth.json is missing). Connect an OpenAI or Codex account, then retry.",
+        { code: "codex_auth_required" },
+      );
+    }
+    throw error;
+  }
+}
+
 /** Transfer only the selected account. Provider configuration stays at the dedicated provider boundary. */
 export async function preparePluginRunnerCredentials(input: {
   provider: string;
@@ -36,16 +54,18 @@ export async function preparePluginRunnerCredentials(input: {
     url: input.environment.PAPERCLIP_GITHUB_BROKER_URL ?? "",
     token: input.environment.PAPERCLIP_GITHUB_BROKER_TOKEN,
   } } : {};
+  const genericAiProxyUrl = input.environment.PAPERCLIP_AI_PROXY_BASE_URL?.trim() || "";
+  const genericAiProxyToken = input.environment.PAPERCLIP_AI_PROXY_TOKEN?.trim() || "";
+  const legacyOpenRouterProxyUrl = input.environment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim() || "";
+  const legacyOpenRouterProxyToken = input.environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN?.trim() || "";
+  const hasGenericAiProxy = Boolean(genericAiProxyUrl) && Boolean(genericAiProxyToken);
+  const hasLegacyOpenRouterProxy = Boolean(legacyOpenRouterProxyUrl) && Boolean(legacyOpenRouterProxyToken);
   const hasCloudTrialOpenRouterProxy =
-    input.provider === "opencode" &&
-    Boolean(input.environment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim()) &&
-    Boolean(input.environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN?.trim());
+    input.provider === "opencode" && (hasGenericAiProxy || hasLegacyOpenRouterProxy);
   if (!input.identity && !hasCloudTrialOpenRouterProxy) return github;
   const accountIdentity = input.accountIdentity ?? input.identity ?? "cloud-trial";
   if (input.provider === "codex") {
-    if (!input.home) throw new Error("Plugin Runner selected credential home unavailable");
-    const hostAuthPath = join(await realpath(input.home), "auth.json");
-    const authJson = await readLocalAiCredentialFile(hostAuthPath);
+    const { hostAuthPath, authJson } = await readPluginRunnerCodexAuthFile(input.home);
     const parsed = JSON.parse(authJson);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Plugin Runner selected credential invalid");
     const credential = environmentTaskCredentialSchema.parse({ type: "auth-file", provider: "codex", content: authJson });
@@ -107,6 +127,16 @@ export async function preparePluginRunnerCredentials(input: {
     const names = new Set(provider === "antigravity" ? ["GEMINI_API_KEY"] : ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[provider].flat());
     const environment = Object.fromEntries([...names]
       .flatMap(key => input.environment[key] ? [[key, input.environment[key]]] : []));
+    if (
+      provider === "opencode" &&
+      hasGenericAiProxy &&
+      hasLegacyOpenRouterProxy &&
+      environment.PAPERCLIP_AI_PROXY_BASE_URL === environment.PAPERCLIP_OPENROUTER_PROXY_URL &&
+      environment.PAPERCLIP_AI_PROXY_TOKEN === environment.PAPERCLIP_OPENROUTER_PROXY_TOKEN
+    ) {
+      delete environment.PAPERCLIP_AI_PROXY_BASE_URL;
+      delete environment.PAPERCLIP_AI_PROXY_TOKEN;
+    }
     const credential = environmentTaskCredentialSchema.safeParse({ type: "provider-env", provider, environment });
     if (!credential.success) throw new Error("Plugin Runner selected credential unavailable");
     return { ...github, accountIdentity, credential: credential.data };

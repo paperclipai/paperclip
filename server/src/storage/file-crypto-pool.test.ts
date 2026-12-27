@@ -89,6 +89,77 @@ describe("file crypto pool", () => {
       .toEqual({ authenticationFailure: { message: expect.stringContaining("authenticate") } });
   });
 
+  it("computes ciphertext and plaintext SHA-256 digests in the same worker decryption pass", async () => {
+    const bytes = randomBytes(2 * MIB + 19), source = await write("source-single-pass", bytes), sealedPath = path.join(root, "sealed-single-pass");
+    const key = randomBytes(32), iv = randomBytes(12), aad = Buffer.from("single-pass-aad"), prefix = Buffer.from("PCWSE1\n");
+    const sealed = await encryptFileOffThread({ source, target: sealedPath, prefix, key, iv, aad });
+    const stored = await fs.readFile(sealedPath), authTag = stored.subarray(stored.length - 16);
+
+    const opened = await decryptFileOffThread({
+      source: sealedPath,
+      target: path.join(root, "plain-single-pass"),
+      start: prefix.length,
+      end: stored.length - 16,
+      key,
+      iv,
+      aad,
+      authTag,
+      digestCiphertext: true,
+      digestPlaintext: true,
+    });
+    expect(opened).toEqual({
+      authenticationFailure: undefined,
+      ciphertextSha256: sealed.sha256,
+      plaintextSha256: sealed.plaintextSha256,
+      plaintextBytes: bytes.length,
+    });
+    expect((await fs.readFile(path.join(root, "plain-single-pass"))).equals(bytes)).toBe(true);
+
+    // Tampering with the trailing tag changes ciphertextSha256 and fails authentication.
+    const tampered = Buffer.from(stored);
+    tampered[tampered.length - 1]! ^= 0xff;
+    const tamperedPath = await write("tampered-single-pass", tampered);
+    const bad = await decryptFileOffThread({
+      source: tamperedPath,
+      target: path.join(root, "bad-single-pass"),
+      start: prefix.length,
+      end: tampered.length - 16,
+      key,
+      iv,
+      aad,
+      authTag: tampered.subarray(tampered.length - 16),
+      digestCiphertext: true,
+      digestPlaintext: true,
+    });
+    expect(bad.ciphertextSha256).toBe(sha256(tampered));
+    expect(bad.ciphertextSha256).not.toBe(sealed.sha256);
+    expect(bad.authenticationFailure).toEqual({ message: expect.stringContaining("authenticate") });
+
+    // Empty plaintext works cleanly too.
+    const emptySource = await write("empty-source", Buffer.alloc(0));
+    const emptySealedPath = path.join(root, "empty-sealed");
+    const emptySealed = await encryptFileOffThread({ source: emptySource, target: emptySealedPath, prefix, key, iv, aad });
+    const emptyStored = await fs.readFile(emptySealedPath);
+    const emptyOpened = await decryptFileOffThread({
+      source: emptySealedPath,
+      target: path.join(root, "empty-plain"),
+      start: prefix.length,
+      end: emptyStored.length - 16,
+      key,
+      iv,
+      aad,
+      authTag: emptyStored.subarray(emptyStored.length - 16),
+      digestCiphertext: true,
+      digestPlaintext: true,
+    });
+    expect(emptyOpened).toEqual({
+      authenticationFailure: undefined,
+      ciphertextSha256: emptySealed.sha256,
+      plaintextSha256: sha256(Buffer.alloc(0)),
+      plaintextBytes: 0,
+    });
+  });
+
   it("runs a bounded number of jobs at once, keeps the rest waiting in order, and cancels each kind promptly", async () => {
     const source = await endless("endless");
     const jobs = Array.from({ length: FILE_CRYPTO_WORKER_LIMIT + 2 }, (_, index) => {

@@ -1,9 +1,10 @@
 import { createContext, useContext, useMemo, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
-import { toolsApi } from "@/api/tools";
+import { directAppDisplayName, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
+import { providerToolIconsApi } from "@/api/provider-tool-icons";
 import { queryKeys } from "@/lib/queryKeys";
 import { useResolvedTheme } from "@/context/ThemeContext";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { cn } from "@/lib/utils";
 
 type IconComponent = ComponentType<SVGProps<SVGSVGElement>>;
@@ -69,7 +70,9 @@ export type ProviderToolIconLookup = (rawName: string | null | undefined) => Mcp
 
 export function providerToolIconLookup(entries: readonly ProviderToolIconEntry[]): ProviderToolIconLookup {
   const byName = new Map(entries.map((entry) => [entry.gatewayToolName.toLowerCase(), entry.icons]));
-  const byNativeName = new Map(entries.flatMap((entry) => entry.nativeToolName ? [[entry.nativeToolName, entry.icons] as const] : []));
+  // nativeToolNameIn stops at the stable hash before a live revision suffix.
+  const byNativeName = new Map(entries.flatMap((entry) => entry.nativeToolName
+    ? [[entry.nativeToolName, entry.icons] as const, [directAppDisplayName(entry.nativeToolName), entry.icons] as const] : []));
   return (rawName) => {
     const name = gatewayToolNameIn(rawName);
     if (!name) {
@@ -90,10 +93,11 @@ const ProviderToolIconsContext = createContext<ProviderToolIconLookup>(NO_ICONS)
  * every tool row in the chat finds its icon without a request of its own.
  */
 export function ProviderToolIconsProvider({ companyId, children }: { companyId: string | null | undefined; children: ReactNode }) {
+  const chatChromeReady = useChatInitialLoadSettled();
   const query = useQuery({
     queryKey: queryKeys.tools.providerIcons(companyId ?? ""),
-    queryFn: () => toolsApi.listProviderToolIcons(companyId!),
-    enabled: Boolean(companyId),
+    queryFn: () => providerToolIconsApi.list(companyId!),
+    enabled: Boolean(companyId) && chatChromeReady,
     staleTime: 10 * 60_000,
     refetchOnWindowFocus: false,
   });

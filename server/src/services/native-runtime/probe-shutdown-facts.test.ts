@@ -26,6 +26,16 @@ describe("readProbeShutdownFacts", () => {
     expect(notes[3]).toBe(`${"failed ".repeat(58)}*`);
   });
 
+  it("says which error ended the Runner", () => {
+    expect(suspend({ timings: {}, runnerNotes: [
+      "runner stopped after an error: Codex provider failed: Codex notification named another active turn",
+      "runner stopped after an error: Codex provider failed: Codex requested unauthorized tool customer-crm",
+    ] })).toMatchObject({ runnerNotes: [
+      "runner stopped after an error codex provider failed codex notification named another active turn",
+      "runner stopped after an error codex provider failed codex requested unauthorized tool *",
+    ] });
+  });
+
   it("says which signal ended the Runner", () => {
     expect(suspend({ runnerExited: true, runnerExitCode: null, runnerSignal: "SIGKILL", timings: {} }))
       .toMatchObject({ runnerExited: true, runnerSignal: "SIGKILL" });

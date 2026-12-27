@@ -16,7 +16,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, chatActions, environmentLeases, nativeRunFinalizations, chatEndpoints, toolApplications, toolConnections, companies, companyMemberships, costEvents, createDb, projects, reconcileDatabaseWork, heartbeatRuns, issueComments, issueRelations, issues } from "@paperclipai/db";
-import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyNativeStatusWakeWork, notifyTaskRetrySettlement } from "../services/deferred-execution-notifications.js";
+import { notifyDeferredExecutionEligibility, notifyDeferredExecutionWork, notifyDeferredWakesForIssue, notifyNativeStatusWakeWork, notifyTaskRetrySettlement } from "../services/deferred-execution-notifications.js";
 import { registerDeferredReceiptWork } from "../services/heartbeat/deferred-receipt-work.js";
 import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
 import { requestTaskRetry } from "../services/task-retry.js";
@@ -322,6 +322,95 @@ describe("deferred receipt durable dispatch", () => {
       schedulingSuppressed: async () => false }, () => !ctx.drain).ready;
     expect(order[0]).toBe(retry.id);
     await waitForReal(() => expect(order).toHaveLength(121), { timeout: 30_000 });
+    await quiet();
+  });
+  it("dispatches a targeted executionWait wake immediately ahead of passive backlog while keeping unscoped waits delayed", async () => {
+    const f = await fixture();
+    const backlogIds = Array.from({ length: 30 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    await ctx.db.insert(agentWakeupRequests).values(backlogIds.map(id => ({
+      id, companyId: f.companyId, agentId: f.agent.id,
+      source: "automation", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { executionWait: { reason: "execution_recovery" } }, updatedAt: new Date(Date.now() - 60_000),
+    })));
+    const [targeted] = await ctx.db.insert(agentWakeupRequests).values({
+      id: "ffffffff-ffff-4fff-bfff-fffffffffff1", companyId: f.companyId, agentId: f.agent.id,
+      source: "automation", status: "deferred_issue_execution", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: f.actorId,
+      payload: { issueId: f.issue.id, executionWait: { reason: "execution_recovery" } }, updatedAt: new Date(),
+    }).returning();
+    const [unscopedRecent] = await ctx.db.insert(agentWakeupRequests).values({
+      id: "ffffffff-ffff-4fff-bfff-fffffffffff2", companyId: f.companyId, agentId: f.agent.id,
+      source: "automation", status: "deferred_issue_execution", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: f.actorId,
+      payload: { executionWait: { reason: "execution_recovery" } }, updatedAt: new Date(),
+    }).returning();
+    const order: string[] = [];
+    const resume = vi.fn(async (scope: { requestId?: string }) => {
+      order.push(scope.requestId!);
+      await ctx.db.update(agentWakeupRequests).set({ status: "skipped" }).where(eq(agentWakeupRequests.id, scope.requestId!));
+    });
+    const worker = registerDeferredReceiptWork(ctx.db, ctx.coordinator, { resume, settleTaskChat: vi.fn(), createNativeBatch: () => vi.fn(),
+      schedulingSuppressed: async () => false }, () => !ctx.drain);
+    await worker.ready;
+    // Notify the specifically-unblocked wake via notifyDeferredWakesForIssue (the real gate-cleared path)
+    // and also send a non-immediate hint for unscopedRecent (simulating initial deferral) to prove
+    // newly-deferred executionWait rows still respect their 30s wait.
+    await ctx.db.transaction(async tx => {
+      await notifyDeferredWakesForIssue(tx, { companyId: f.companyId, issueId: f.issue.id });
+      await notifyDeferredExecutionWork(tx, { companyId: f.companyId, requestId: unscopedRecent.id });
+    });
+    await waitForReal(() => expect(order).toContain(targeted.id), { timeout: 5_000 });
+    // Targeted wake must run immediately without waiting 30s and ahead of remaining passive backlog;
+    // the unscoped recent wait must still respect its 30s delay.
+    expect(order).not.toContain(unscopedRecent.id);
+    expect(order.indexOf(targeted.id)).toBeLessThan(backlogIds.length);
+    await vi.advanceTimersByTimeAsync(31_000);
+    await waitForReal(() => expect(order).toContain(unscopedRecent.id), { timeout: 5_000 });
+    await quiet();
+  });
+  it("preserves gateCleared promotion across an unscoped reload while the promoted receipt is still pending", async () => {
+    const f = await fixture();
+    const backlogIds = Array.from({ length: 30 }, (_, index) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`);
+    await ctx.db.insert(agentWakeupRequests).values(backlogIds.map(id => ({
+      id, companyId: f.companyId, agentId: f.agent.id,
+      source: "automation", status: "deferred_issue_execution", requestedByActorType: "system",
+      payload: { executionWait: { reason: "execution_recovery" } }, updatedAt: new Date(Date.now() - 60_000),
+    })));
+    const [targeted] = await ctx.db.insert(agentWakeupRequests).values({
+      id: "ffffffff-ffff-4fff-bfff-fffffffffff3", companyId: f.companyId, agentId: f.agent.id,
+      source: "automation", status: "deferred_issue_execution", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: f.actorId,
+      payload: { issueId: f.issue.id, executionWait: { reason: "execution_recovery" } }, updatedAt: new Date(),
+    }).returning();
+    let releaseFirstCheck!: () => void;
+    let firstCheckStarted!: () => void;
+    const firstCheckGate = new Promise<void>(resolve => { releaseFirstCheck = resolve; });
+    const firstCheckEntered = new Promise<void>(resolve => { firstCheckStarted = resolve; });
+    const order: string[] = [];
+    const resume = vi.fn(async (scope: { requestId?: string }) => {
+      if (order.length === 0) {
+        firstCheckStarted();
+        await firstCheckGate;
+      }
+      order.push(scope.requestId!);
+      await ctx.db.update(agentWakeupRequests).set({ status: "skipped" }).where(eq(agentWakeupRequests.id, scope.requestId!));
+    });
+    const worker = registerDeferredReceiptWork(ctx.db, ctx.coordinator, { resume, settleTaskChat: vi.fn(), createNativeBatch: () => vi.fn(),
+      schedulingSuppressed: async () => false }, () => !ctx.drain);
+    await firstCheckEntered;
+    // Queue the targeted gate-cleared hint first, then an unscoped company reload before the
+    // promoted receipt has run, so mergeEntry must keep gateCleared: true instead of restoring
+    // the 30-second passive delay.
+    await ctx.db.transaction(async tx => {
+      await notifyDeferredWakesForIssue(tx, { companyId: f.companyId, issueId: f.issue.id });
+    });
+    await ctx.db.transaction(async tx => {
+      await notifyDeferredExecutionWork(tx, { companyId: f.companyId });
+    });
+    releaseFirstCheck();
+    await worker.ready;
+    await waitForReal(() => expect(order).toContain(targeted.id), { timeout: 5_000 });
+    expect(order.indexOf(targeted.id)).toBeLessThan(backlogIds.length);
     await quiet();
   });
   it("reloads a held Retry without a pending notification as soon as a drain ends, right after a full scan", async () => {

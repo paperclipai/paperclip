@@ -26,7 +26,9 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { pluginApiUpgrade, proxyPluginApiWebSocket } from "../realtime/plugin-api-ws.js";
 import { trustedBoardMutationOrigin } from "../middleware/board-mutation-guard.js";
+import { isCredentialHeaderName, REDACTED_HEADER_VALUE } from "../middleware/http-log-redaction.js";
 import { authorizationService } from "../services/authorization.js";
+import { clearDeclaredAgentSlotActivationsCache } from "../services/plugin-task-panels.js";
 import { fileURLToPath } from "node:url";
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -99,6 +101,13 @@ import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { secretService } from "../services/secrets.js";
 import { badRequest, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
+import { logger } from "../middleware/logger.js";
+import {
+  createPluginWebhookRateLimiter,
+  DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+  DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
+  type PluginWebhookRateLimitOptions,
+} from "./plugin-webhook-rate-limit.js";
 
 /**
  * Floor: when the hosting operator hides the Plugins settings surface
@@ -419,6 +428,10 @@ export interface PluginRouteJobDeps {
 export interface PluginRouteWebhookDeps {
   /** The worker manager for dispatching handleWebhook RPC calls. */
   workerManager: PluginWorkerManager;
+  /** Optional canonical per-endpoint rate limit overrides for public webhook ingestion. */
+  rateLimit?: PluginWebhookRateLimitOptions;
+  /** Optional pre-DB per-client-IP rate limit overrides for public webhook ingestion. */
+  clientRateLimit?: PluginWebhookRateLimitOptions;
 }
 
 /**
@@ -558,6 +571,31 @@ export function pluginRoutes(
     workerManager: bridgeDeps?.workerManager ?? webhookDeps?.workerManager,
   });
   const issuesSvc = issueService(db);
+  const webhookRateLimiter = createPluginWebhookRateLimiter(webhookDeps?.rateLimit);
+  const webhookClientRateLimiter = createPluginWebhookRateLimiter(
+    webhookDeps?.clientRateLimit ?? {
+      ...webhookDeps?.rateLimit,
+      maxRequests:
+        webhookDeps?.rateLimit?.maxRequests !== undefined
+          ? Math.max(1, Math.floor(webhookDeps.rateLimit.maxRequests) * 2)
+          : Math.max(
+              DEFAULT_PLUGIN_WEBHOOK_CLIENT_RATE_LIMIT_MAX_REQUESTS,
+              DEFAULT_PLUGIN_WEBHOOK_RATE_LIMIT_MAX_REQUESTS * 2,
+            ),
+    },
+  );
+  const configSyncQueues = new Map<string, Promise<void>>();
+  function enqueueConfigSync(pluginId: string, run: () => Promise<void>): Promise<void> {
+    const prev = configSyncQueues.get(pluginId) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(run);
+    const tracked = next.finally(() => {
+      if (configSyncQueues.get(pluginId) === tracked) {
+        configSyncQueues.delete(pluginId);
+      }
+    });
+    configSyncQueues.set(pluginId, tracked);
+    return next;
+  }
 
   function matchScopedApiRoute(route: PluginApiRouteDeclaration, method: string, requestPath: string) {
     if (route.method !== method) return null;
@@ -1289,6 +1327,7 @@ export function pluginRoutes(
           version: updated?.version ?? existingPlugin.version,
           source: isLocalPath ? "local_path" : "npm",
         });
+        clearDeclaredAgentSlotActivationsCache();
         publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: existingPlugin.id, action: "installed" } });
         res.json(updated);
       } else {
@@ -2094,6 +2133,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         purge,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "uninstalled" } });
       res.json(result);
     } catch (err) {
@@ -2130,6 +2170,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         version: result?.version ?? plugin.version,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "enabled" } });
       res.json(result);
     } catch (err) {
@@ -2171,6 +2212,7 @@ export function pluginRoutes(
         pluginKey: plugin.pluginKey,
         reason: reason ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "disabled" } });
       res.json(result);
     } catch (err) {
@@ -2350,6 +2392,7 @@ export function pluginRoutes(
         version: result?.version ?? plugin.version,
         targetVersion: version ?? null,
       });
+      clearDeclaredAgentSlotActivationsCache();
       publishGlobalLiveEvent({ type: "plugin.ui.updated", payload: { pluginId: plugin.id, action: "upgraded" } });
       res.json(result);
     } catch (err) {
@@ -2461,6 +2504,7 @@ export function pluginRoutes(
         companyId,
         configJson: body.configJson,
       });
+      bridgeDeps?.workerManager.markConfigPersisted?.(plugin.id);
       await logPluginMutationActivity(req, "plugin.config.updated", plugin.id, {
         pluginId: plugin.id,
         pluginKey: plugin.pluginKey,
@@ -2470,45 +2514,53 @@ export function pluginRoutes(
       });
 
       // Notify the running worker about the config change (PLUGIN_SPEC §25.4.4).
-      // If the worker implements onConfigChanged, send the new config via RPC.
-      // If it doesn't (METHOD_NOT_IMPLEMENTED), restart the worker so it picks
-      // up the new config on re-initialize. If no worker is running, skip.
-      if (bridgeDeps?.workerManager.isRunning(plugin.id)) {
-        // Refresh the worker's authorized proactive company scopes so the
-        // just-configured company can be acted on from proactive loops (e.g.
-        // the chat gateway's notifier drain) without requiring a restart
-        // (LOOA-629). The set is exactly the plugin's configured companies.
-        try {
-          const configRows = await registry.listConfigs(plugin.id);
-          bridgeDeps.workerManager.setProactiveCompanyScopes(
-            plugin.id,
-            configRows.map((row) => row.companyId),
-          );
-        } catch {
-          // Non-fatal: the set is rebuilt from the DB on the next worker start.
-        }
-
-        try {
-          await bridgeDeps.workerManager.call(
-            plugin.id,
-            "configChanged",
-            { config: body.configJson, companyId },
-          );
-        } catch (rpcErr) {
-          if (
-            rpcErr instanceof JsonRpcCallError &&
-            rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
-          ) {
-            // Worker doesn't handle live config — restart it.
-            try {
-              await lifecycle.restartWorker(plugin.id);
-            } catch {
-              // Restart failure is non-fatal for the config save response.
+      // Serialize per-plugin notifications and re-read the persisted config row
+      // inside the serialized step so overlapping HTTP saves never push an older
+      // payload over a newer saved configuration.
+      if (bridgeDeps) {
+        await enqueueConfigSync(plugin.id, async () => {
+          if (!bridgeDeps.workerManager.isRunning(plugin.id)) return;
+          // Refresh the worker's authorized proactive company scopes so the
+          // just-configured company can be acted on from proactive loops (e.g.
+          // the chat gateway's notifier drain) without requiring a restart
+          // (LOOA-629). The set is exactly the plugin's configured companies.
+          let latestConfigJson: Record<string, unknown> = body.configJson ?? {};
+          try {
+            const configRows = await registry.listConfigs(plugin.id);
+            bridgeDeps.workerManager.setProactiveCompanyScopes(
+              plugin.id,
+              configRows.map((row) => row.companyId),
+            );
+            const storedRow = configRows.find((row) => row.companyId === companyId);
+            if (storedRow) {
+              latestConfigJson = (storedRow.configJson ?? {}) as Record<string, unknown>;
             }
+          } catch {
+            // Non-fatal: the set is rebuilt from the DB on the next worker start.
           }
-          // Other RPC errors (timeout, unavailable) are non-fatal — config is
-          // already persisted and will take effect on next worker restart.
-        }
+
+          try {
+            await bridgeDeps.workerManager.call(
+              plugin.id,
+              "configChanged",
+              { config: latestConfigJson, companyId },
+            );
+          } catch (rpcErr) {
+            if (
+              rpcErr instanceof JsonRpcCallError &&
+              rpcErr.code === PLUGIN_RPC_ERROR_CODES.METHOD_NOT_IMPLEMENTED
+            ) {
+              // Worker doesn't handle live config — restart it.
+              try {
+                await lifecycle.restartWorker(plugin.id);
+              } catch {
+                // Restart failure is non-fatal for the config save response.
+              }
+            }
+            // Other RPC errors (timeout, unavailable) are non-fatal — config is
+            // already persisted and will take effect on next worker restart.
+          }
+        });
       }
 
       res.json(result);
@@ -2802,6 +2854,13 @@ export function pluginRoutes(
     }
 
     const { pluginId, endpointKey } = req.params;
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const clientRateDecision = webhookClientRateLimiter.consume(clientIp);
+    if (!clientRateDecision.allowed) {
+      res.setHeader("Retry-After", String(clientRateDecision.retryAfterSeconds));
+      res.status(429).json({ error: "Webhook rate limit exceeded" });
+      return;
+    }
 
     // Step 1: Resolve the plugin
     const plugin = await resolvePlugin(registry, pluginId);
@@ -2845,14 +2904,24 @@ export function pluginRoutes(
       return;
     }
 
+    const endpointRateDecision = webhookRateLimiter.consume(
+      `${plugin.id}:${webhookDecl.endpointKey}:${clientIp}`,
+    );
+    if (!endpointRateDecision.allowed) {
+      res.setHeader("Retry-After", String(endpointRateDecision.retryAfterSeconds));
+      res.status(429).json({ error: "Webhook rate limit exceeded" });
+      return;
+    }
+
     // Step 5: Extract request data
     const requestId = randomUUID();
-    const rawHeaders: Record<string, string> = {};
+    const storedHeaders: Record<string, string> = {};
     for (const [key, value] of Object.entries(req.headers)) {
+      const redact = isCredentialHeaderName(key) || /signature/i.test(key);
       if (typeof value === "string") {
-        rawHeaders[key] = value;
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value;
       } else if (Array.isArray(value)) {
-        rawHeaders[key] = value.join(", ");
+        storedHeaders[key] = redact ? REDACTED_HEADER_VALUE : value.join(", ");
       }
     }
 
@@ -2863,22 +2932,19 @@ export function pluginRoutes(
     const rawBody = stashedRaw ? stashedRaw.toString("utf-8") : "";
     const parsedBody = req.body as unknown;
     const payload = (req.body as Record<string, unknown> | undefined) ?? {};
+    const MAX_STORED_WEBHOOK_PAYLOAD_BYTES = 64 * 1024;
+    const sanitizedPayload = pluginWebhookJsonbValue(payload);
+    const rawByteLength = stashedRaw ? stashedRaw.byteLength : Buffer.byteLength(rawBody, "utf-8");
+    const serializedSanitizedBytes = Buffer.byteLength(JSON.stringify(sanitizedPayload), "utf-8");
+    const storedPayload =
+      rawByteLength > MAX_STORED_WEBHOOK_PAYLOAD_BYTES ||
+      serializedSanitizedBytes > MAX_STORED_WEBHOOK_PAYLOAD_BYTES
+        ? { _truncated: true, originalBytes: Math.max(rawByteLength, serializedSanitizedBytes) }
+        : sanitizedPayload;
 
-    // Step 6: Record the delivery in the database
+    // Step 6: Dispatch to the worker before persisting delivery rows so
+    // unauthenticated requests with invalid signatures cannot flood Postgres.
     const startedAt = new Date();
-    const [delivery] = await db
-      .insert(pluginWebhookDeliveries)
-      .values({
-        pluginId: plugin.id,
-        webhookKey: endpointKey,
-        status: "pending",
-        payload: pluginWebhookJsonbValue(payload),
-        headers: pluginWebhookJsonbValue(rawHeaders),
-        startedAt,
-      })
-      .returning({ id: pluginWebhookDeliveries.id });
-
-    // Step 7: Dispatch to the worker via handleWebhook RPC
     try {
       await webhookDeps.workerManager.call(plugin.id, "handleWebhook", {
         endpointKey,
@@ -2888,40 +2954,45 @@ export function pluginRoutes(
         requestId,
       });
 
-      // Step 8: Update delivery record to success
+      // Step 7: Persist delivery record only after the worker verifies and accepts it.
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
-      await db
-        .update(pluginWebhookDeliveries)
-        .set({
+      const [delivery] = await db
+        .insert(pluginWebhookDeliveries)
+        .values({
+          pluginId: plugin.id,
+          webhookKey: endpointKey,
           status: "success",
+          payload: storedPayload,
+          headers: pluginWebhookJsonbValue(storedHeaders),
           durationMs,
+          startedAt,
           finishedAt,
         })
-        .where(eq(pluginWebhookDeliveries.id, delivery.id));
+        .returning({ id: pluginWebhookDeliveries.id });
 
       res.status(200).json({
         deliveryId: delivery.id,
         status: "success",
       });
     } catch (err) {
-      // Step 8 (error): Update delivery record to failed
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
       const errorMessage = err instanceof Error ? err.message : String(err);
 
-      await db
-        .update(pluginWebhookDeliveries)
-        .set({
-          status: "failed",
+      logger.warn(
+        {
+          pluginId: plugin.id,
+          endpointKey,
+          requestId,
           durationMs,
           error: errorMessage,
-          finishedAt,
-        })
-        .where(eq(pluginWebhookDeliveries.id, delivery.id));
+        },
+        "Plugin webhook delivery rejected or failed",
+      );
 
       res.status(502).json({
-        deliveryId: delivery.id,
+        deliveryId: requestId,
         status: "failed",
         error: errorMessage,
       });

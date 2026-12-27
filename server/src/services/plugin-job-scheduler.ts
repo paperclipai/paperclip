@@ -14,6 +14,45 @@ import {
   type WithSingletonLeadershipOptions,
 } from "./singleton-leader-lease.js";
 import type { PaperclipProcessRole } from "./plugin-worker-topology.js";
+import {
+  currentControllerBootId,
+  currentControllerProcessStamp,
+} from "./controller-process-identity.js";
+import {
+  CONTROLLER_LEASE_FENCE_GRACE_MS,
+  CONTROLLER_LEASE_TTL_MS,
+  proveControllerInstance,
+} from "./controller-instance-lease.js";
+
+const PLUGIN_JOB_OWNER_LOG_PREFIX = "[controller:";
+const PLUGIN_JOB_OWNER_LOG_SUFFIX = "]";
+
+function formatPluginJobOwnerTag(bootId: string): string {
+  return `${PLUGIN_JOB_OWNER_LOG_PREFIX}${bootId}${PLUGIN_JOB_OWNER_LOG_SUFFIX}`;
+}
+
+function extractPluginJobOwnerBootId(logs: unknown): string | null {
+  if (!Array.isArray(logs)) return null;
+  for (const entry of logs) {
+    if (
+      typeof entry === "string"
+      && entry.startsWith(PLUGIN_JOB_OWNER_LOG_PREFIX)
+      && entry.endsWith(PLUGIN_JOB_OWNER_LOG_SUFFIX)
+    ) {
+      const bootId = entry.slice(PLUGIN_JOB_OWNER_LOG_PREFIX.length, -PLUGIN_JOB_OWNER_LOG_SUFFIX.length).trim();
+      if (bootId.length > 0) return bootId;
+    }
+  }
+  return null;
+}
+
+function postgresErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const record = err as { code?: unknown; cause?: { code?: unknown } };
+  if (typeof record.code === "string") return record.code;
+  if (typeof record.cause?.code === "string") return record.cause.code;
+  return undefined;
+}
 
 type Job = typeof pluginJobs.$inferSelect;
 type Trigger = "schedule" | "manual" | "retry";
@@ -172,7 +211,13 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           eq(pluginJobRuns.jobId, job.id), inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
         )).limit(1);
         if (outstanding) return null;
-        return pluginJobStore(tx).createRun({ jobId: job.id, pluginId: job.pluginId, trigger });
+        const ownerStamp = currentControllerProcessStamp();
+        return pluginJobStore(tx).createRun({
+          jobId: job.id,
+          pluginId: job.pluginId,
+          trigger,
+          logs: [formatPluginJobOwnerTag(ownerStamp.bootId)],
+        });
       });
       if (!run) {
         activeJobs.delete(job.id);
@@ -184,6 +229,148 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       void completion.catch(err => { log.error({ err, jobId: job.id }, "plugin job settlement deferred"); worker?.wake(); });
       return { runId: run.id, jobId: job.id };
     } catch (err) { activeJobs.delete(job.id); throw err; }
+  }
+
+  async function recoverStrandedRuns(
+    blocked: Set<string>,
+    signal?: AbortSignal,
+  ): Promise<number | null> {
+    const foreignOutstandingJobIds = [...blocked].filter(
+      jobId => !activeJobs.has(jobId) && !pendingSettlements.has(jobId),
+    );
+    if (foreignOutstandingJobIds.length === 0) return null;
+
+    const localBootId = currentControllerBootId();
+    const failoverDelayMs = Math.min(
+      tickIntervalMs,
+      Math.max(1_000, CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS),
+    );
+    const unprovenOwnerTimeoutMs = Math.max(
+      CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS,
+      jobTimeoutMs + settlementTimeoutMs,
+    );
+    const staleRows = await db.select({
+      id: pluginJobRuns.id,
+      jobId: pluginJobRuns.jobId,
+      logs: pluginJobRuns.logs,
+      startedAt: pluginJobRuns.startedAt,
+      createdAt: pluginJobRuns.createdAt,
+      ageMs: sql<number>`extract(epoch from (now() - greatest(coalesce(${pluginJobRuns.startedAt}, ${pluginJobRuns.createdAt}), ${pluginJobRuns.createdAt}))) * 1000`,
+    }).from(pluginJobRuns).where(and(
+      inArray(pluginJobRuns.jobId, foreignOutstandingJobIds),
+      inArray(pluginJobRuns.status, ["pending", "queued", "running"]),
+    ));
+
+    let failoverRecheckAt: number | null = null;
+    const stillLiveJobIds = new Set<string>();
+    let abortedRecovery = false;
+    for (const run of staleRows) {
+      if (!canRun() || signal?.aborted) {
+        abortedRecovery = true;
+        break;
+      }
+      if (activeJobs.has(run.jobId) || pendingSettlements.has(run.jobId)) {
+        stillLiveJobIds.add(run.jobId);
+        continue;
+      }
+      const ownerBootId = extractPluginJobOwnerBootId(run.logs);
+      const touchedAt = run.startedAt && run.startedAt > run.createdAt
+        ? run.startedAt
+        : run.createdAt;
+      const ageMs = Number(run.ageMs);
+      let ownerDead = false;
+      let recheckAt: number | null = null;
+      if (ownerBootId && ownerBootId !== localBootId) {
+        let proof: Awaited<ReturnType<typeof proveControllerInstance>> | "error";
+        try {
+          proof = await proveControllerInstance(db, ownerBootId, touchedAt);
+        } catch (err) {
+          log.warn(
+            { err, jobId: run.jobId, runId: run.id, ownerBootId },
+            "failed to prove plugin job owner controller instance",
+          );
+          proof = "error";
+        }
+        if (proof === "stopped" || proof === "fenced") {
+          ownerDead = true;
+        } else if (proof === null || proof === "expired") {
+          // An unrecorded or unfenced ("expired") owner is not proven dead
+          // (for example when leases are disabled or a peer could not fence it).
+          // Wait for the full execution + settlement window before reaping.
+          ownerDead = Number.isFinite(ageMs) && ageMs >= unprovenOwnerTimeoutMs;
+          if (!ownerDead) {
+            const observedAgeMs = Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0;
+            const remainingMs = Math.max(1_000, Math.ceil(unprovenOwnerTimeoutMs - observedAgeMs));
+            recheckAt = Date.now() + (proof === "expired" ? Math.min(failoverDelayMs, remainingMs) : remainingMs);
+          }
+        } else {
+          recheckAt = Date.now() + failoverDelayMs;
+        }
+      } else {
+        ownerDead = Number.isFinite(ageMs) && ageMs >= jobTimeoutMs + settlementTimeoutMs;
+      }
+      if (!ownerDead) {
+        stillLiveJobIds.add(run.jobId);
+        if (recheckAt !== null) {
+          failoverRecheckAt = failoverRecheckAt === null ? recheckAt : Math.min(failoverRecheckAt, recheckAt);
+        }
+        continue;
+      }
+      let outcome: "recovered" | "already_settled" | "local_active" | "lock_contended";
+      try {
+        outcome = await db.transaction(async tx => {
+          await tx.execute(sql`select set_config('statement_timeout', ${String(settlementTimeoutMs)}, true)`);
+          const [current] = await tx
+            .select()
+            .from(pluginJobRuns)
+            .where(eq(pluginJobRuns.id, run.id))
+            .for("update", { noWait: true });
+          if (!current || !["pending", "queued", "running"].includes(current.status)) {
+            return "already_settled" as const;
+          }
+          if (activeJobs.has(current.jobId) || pendingSettlements.has(current.jobId)) {
+            return "local_active" as const;
+          }
+          await pluginJobStore(tx).completeRun(current.id, {
+            status: "failed",
+            error: "Plugin job owner terminated before completion",
+            durationMs: current.startedAt ? Math.max(0, Date.now() - current.startedAt.getTime()) : null,
+          });
+          return "recovered" as const;
+        });
+      } catch (err) {
+        const code = postgresErrorCode(err);
+        if (code === "55P03" || code === "57014") {
+          log.warn(
+            { err, jobId: run.jobId, runId: run.id, ownerBootId, code },
+            "deferred stranded plugin job run recovery due to lock contention or timeout",
+          );
+          outcome = "lock_contended";
+        } else {
+          throw err;
+        }
+      }
+      if (outcome === "local_active") {
+        stillLiveJobIds.add(run.jobId);
+      } else if (outcome === "lock_contended") {
+        stillLiveJobIds.add(run.jobId);
+        const retryAt = Date.now() + failoverDelayMs;
+        failoverRecheckAt = failoverRecheckAt === null ? retryAt : Math.min(failoverRecheckAt, retryAt);
+      } else if (outcome === "recovered") {
+        log.warn(
+          { jobId: run.jobId, runId: run.id, ownerBootId },
+          "recovered stranded plugin job run from dead controller",
+        );
+      }
+    }
+    if (!abortedRecovery) {
+      for (const jobId of foreignOutstandingJobIds) {
+        if (!stillLiveJobIds.has(jobId)) {
+          blocked.delete(jobId);
+        }
+      }
+    }
+    return failoverRecheckAt;
   }
 
   async function refresh(signal?: AbortSignal) {
@@ -211,8 +398,12 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
           inArray(pluginJobRuns.status, ["pending", "queued", "running"])));
       const blocked = new Set(outstanding.map(run => run.jobId));
       const now = new Date();
+      // Recover stranded in-flight runs whose owning controller was stopped or
+      // fenced before settlement. Only queries when foreign outstanding rows
+      // exist for jobs not currently active in this process (zero cost when idle).
+      const failoverRecheckAt = await recoverStrandedRuns(blocked, signal);
       const dispatches: Promise<unknown>[] = [];
-      next = null;
+      next = failoverRecheckAt;
       for (const job of runnable) {
         if (!canRun() || signal?.aborted) break;
         if (blocked.has(job.id) || activeJobs.has(job.id) || pendingSettlements.has(job.id)) continue;

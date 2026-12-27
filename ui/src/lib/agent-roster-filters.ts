@@ -1,5 +1,6 @@
 import type { Agent, AiConnectionList } from "@paperclipai/shared";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
+import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
 import type { CompanyUserDirectoryEntry } from "@/api/access";
 import { resolveAgentCreatorProfile } from "./agent-creator";
 import { buildCompanyUserProfileMap } from "./company-members";
@@ -53,7 +54,13 @@ export function buildAgentRosterIndex(
   accounts?: AiConnectionList,
   users?: readonly CompanyUserDirectoryEntry[],
 ) {
-  const connectionNames = new Map(accounts?.connections.map(c => [JSON.stringify([c.id, c.grantId]), c.name]));
+  const connectionNames = new Map<string, string>();
+  const connectionsById = new Map<string, NonNullable<AiConnectionList["connections"]>[number]>();
+  for (const c of accounts?.connections ?? []) {
+    const connId = c.id;
+    connectionNames.set(JSON.stringify([connId, c.grantId]), c.name);
+    connectionsById.set(connId, c);
+  }
   const poolNames = new Map(accounts?.pools?.map(pool => [pool.id, pool.name]));
   const directoryLoaded = users !== undefined;
   const userProfiles = users ? buildCompanyUserProfileMap([...users]) : undefined;
@@ -73,8 +80,17 @@ export function buildAgentRosterIndex(
     const harness = pending ?? bulkAgentHarness(agent);
     const model = agentDefaultModel(agent);
     const binding = agentConnection(agent);
+    const managedHarness = !pending
+      ? findManagedAiHarnessForAgent({
+          harnessType: harness,
+          aiConnection: binding,
+          connectionsById,
+          pluginProviders: accounts?.pluginProviders,
+        })
+      : null;
     let connection: AgentRosterOption;
     if (pending) connection = { value: "unconfigured", label: "Not configured" };
+    else if (managedHarness) connection = { value: `managed:${managedHarness.pluginKey}`, label: "Managed" };
     else if (["http", "process"].includes(agent.adapterType)) connection = { value: "external", label: "Managed externally" };
     else if (!binding) connection = { value: "local", label: "Local credentials" };
     else if (binding.mode === "responsible_user") connection = { value: "responsible_user", label: "Responsible user's default" };
@@ -106,8 +122,11 @@ export function buildAgentRosterIndex(
     }
 
     const values: Record<AgentRosterFilterField, AgentRosterOption> = {
-      harness: { value: harness, label: getAdapterLabel(harness) },
+      harness: managedHarness
+        ? { value: managedHarness.choiceId, label: managedHarness.label }
+        : { value: harness, label: getAdapterLabel(harness) },
       model: pending ? { value: "unconfigured", label: "Not available yet" }
+        : managedHarness?.hideModelSelector ? { value: "managed", label: "Managed" }
         : model ? { value: `model:${model}`, label: model } : { value: "default", label: "Harness default" },
       status: { value: agent.status, label: agent.status.charAt(0).toUpperCase() + agent.status.slice(1) },
       connection,

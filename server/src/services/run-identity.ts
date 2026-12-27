@@ -10,7 +10,7 @@ import {
   runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
-import { conflict, forbidden } from "../errors.js";
+import { HttpError, conflict, forbidden } from "../errors.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run-task-binding.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -675,12 +675,47 @@ export type RunIdentityCapture<Scope extends RunIdentityReadScope | undefined = 
   context: RunIdentityContext | null;
 };
 
+export const RUN_IDENTITY_RECONCILING_CODE = "run_identity_reconciling";
+const DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS = [50, 100, 200, 400, 800] as const;
+
+export function isRunIdentityReconcilingError(error: unknown): boolean {
+  return error instanceof HttpError
+    && error.status === 409
+    && typeof error.details === "object"
+    && error.details !== null
+    && (error.details as { code?: unknown }).code === RUN_IDENTITY_RECONCILING_CODE;
+}
+
 export async function captureRunIdentity<Scope extends RunIdentityReadScope | undefined = undefined>(
   db: Db,
   input: { companyId: string; runId: string; agentId: string },
   options?: { readScope: Scope },
 ): Promise<RunIdentityCapture<Scope>> {
   return captureRunIdentityForPurpose(db, input, options);
+}
+
+/**
+ * Retry boundedly when an in-flight steered message is still awaiting its
+ * runner acknowledgement (`run_identity_reconciling` 409). Callers during a
+ * live run use this so concurrent steering does not abort credential or tool
+ * acquisition.
+ */
+export async function captureRunIdentityWithRetry<Scope extends RunIdentityReadScope | undefined = undefined>(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string },
+  options?: { readScope?: Scope; retryDelaysMs?: readonly number[] },
+): Promise<RunIdentityCapture<Scope>> {
+  const retryDelaysMs = options?.retryDelaysMs ?? DEFAULT_RUN_IDENTITY_RECONCILE_RETRY_DELAYS_MS;
+  const captureOptions = options?.readScope !== undefined ? { readScope: options.readScope } : undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await captureRunIdentity(db, input, captureOptions);
+    } catch (error) {
+      if (!isRunIdentityReconcilingError(error) || attempt >= retryDelaysMs.length) throw error;
+      const delayMs = retryDelaysMs[attempt]!;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 export async function captureRunCompletionIdentity(
@@ -743,6 +778,7 @@ async function captureRunIdentityForPurpose<Scope extends RunIdentityReadScope |
       if (!acknowledgement)
         throw conflict(
           "Message acceptance is being reconciled; retry credential acquisition",
+          { code: RUN_IDENTITY_RECONCILING_CODE },
         );
       await acceptSteeredIdentity(tx, pending);
       run.activeIdentityContextId = pending.id;
@@ -793,7 +829,7 @@ export async function resolveRequestRunIdentity(
     return { activeIdentityContextId: run.activeIdentityContextId, responsibleUserId: run.responsibleUserId };
   }
   if (run.pendingIdentityContext) {
-    const captured = await captureRunIdentity(db, input, { readScope: "request_authentication" });
+    const captured = await captureRunIdentityWithRetry(db, input, { readScope: "request_authentication" });
     return { activeIdentityContextId: captured.context?.id ?? null, responsibleUserId: captured.context?.responsibleUserId ?? null };
   }
   assertRunTaskIdentity({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: run.taskContext });

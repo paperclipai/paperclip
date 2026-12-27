@@ -1,17 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { NavLink, useLocation } from "@/lib/router";
 import { useQuery } from "@tanstack/react-query";
 import { FolderOpen, Lock, Loader2, LogOut, MoreHorizontal, Plus } from "lucide-react";
-import {
-  DndContext,
-  MouseSensor,
-  closestCenter,
-  type DragEndEvent,
-  useSensor,
-  useSensors,
-} from "@dnd-kit/core";
-import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
 import { useSidebar } from "../context/SidebarContext";
@@ -44,6 +34,7 @@ import {
 } from "../lib/project-order";
 import type { Project } from "@paperclipai/shared";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 
 type ProjectSidebarSlot = ReturnType<typeof usePluginSlots>["slots"][number];
 
@@ -207,44 +198,39 @@ function ProjectItem({
   );
 }
 
-function SortableProjectItem(props: ProjectItemProps) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: props.project.id });
+type SortableSidebarProjectListComponent = typeof import("./SortableSidebarProjectList").SortableSidebarProjectList;
 
-  return (
-    <div
-      ref={setNodeRef}
-      style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
-        zIndex: isDragging ? 10 : undefined,
-      }}
-      className={cn(isDragging && "opacity-80")}
-      {...attributes}
-      {...listeners}
-    >
-      <ProjectItem {...props} isDragging={isDragging} />
-    </div>
-  );
+let cachedSortableProjectList: SortableSidebarProjectListComponent | null = null;
+let loadingSortableProjectList: Promise<SortableSidebarProjectListComponent> | null = null;
+
+function loadSortableSidebarProjectList(): Promise<SortableSidebarProjectListComponent> {
+  if (cachedSortableProjectList) return Promise.resolve(cachedSortableProjectList);
+  if (!loadingSortableProjectList) {
+    loadingSortableProjectList = import("./SortableSidebarProjectList").then((module) => {
+      cachedSortableProjectList = module.SortableSidebarProjectList;
+      return module.SortableSidebarProjectList;
+    });
+  }
+  return loadingSortableProjectList;
 }
 
 export function SidebarProjects() {
   const [open, setOpen] = useState(true);
+  const [SortableList, setSortableList] = useState<SortableSidebarProjectListComponent | null>(
+    () => cachedSortableProjectList,
+  );
+  const listHostRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusTargetRef = useRef<{ attr: "href" | "aria-label"; value: string } | null>(null);
   const { selectedCompany, selectedCompanyId } = useCompany();
   const { openNewProject } = useDialogActions();
   const { isMobile, setSidebarOpen } = useSidebar();
   const fineReorderPointer = useFineReorderPointer();
   const location = useLocation();
+  const chatChromeReady = useChatInitialLoadSettled();
 
   const { data: projects } = useQuery({
     ...companyProjectsQuery(selectedCompanyId!),
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
   const membershipsQuery = useResourceMemberships(selectedCompanyId);
   const membershipMutation = useResourceMembershipMutation(selectedCompanyId);
@@ -256,7 +242,7 @@ export function SidebarProjects() {
     slotTypes: ["projectSidebarItem"],
     entityType: "project",
     companyId: selectedCompanyId,
-    enabled: !!selectedCompanyId,
+    enabled: !!selectedCompanyId && chatChromeReady,
   });
 
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -290,12 +276,6 @@ export function SidebarProjects() {
 
   const projectMatch = location.pathname.match(/^\/(?:[^/]+\/)?projects\/([^/]+)/);
   const activeProjectRef = projectMatch?.[1] ?? null;
-  const sensors = useSensors(
-    // Project reordering is intentionally desktop-only; touch should remain tap/scroll behavior.
-    useSensor(MouseSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-  );
 
   useEffect(() => {
     if (!sortModeStorageKey) {
@@ -338,22 +318,6 @@ export function SidebarProjects() {
     [sortModeStorageKey],
   );
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      if (!isTopMode) return;
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-
-      const ids = orderedProjects.map((project) => project.id);
-      const oldIndex = ids.indexOf(active.id as string);
-      const newIndex = ids.indexOf(over.id as string);
-      if (oldIndex === -1 || newIndex === -1) return;
-
-      persistOrder(arrayMove(ids, oldIndex, newIndex));
-    },
-    [isTopMode, orderedProjects, persistOrder],
-  );
-
   const leaveProject = useCallback(
     (project: Project) => membershipMutation.mutate({
       resourceType: "project",
@@ -371,7 +335,7 @@ export function SidebarProjects() {
     [membershipMutation.isPending, membershipMutation.variables],
   );
 
-  const renderProject = (project: Project) => (
+  const renderProject = (project: Project, isDragging = false) => (
     <ProjectItem
       key={project.id}
       activeProjectRef={activeProjectRef}
@@ -383,7 +347,47 @@ export function SidebarProjects() {
       setSidebarOpen={setSidebarOpen}
       onLeaveProject={leaveProject}
       leaving={projectLeaving(project)}
+      isDragging={isDragging}
     />
+  );
+
+  const activateReorder = useCallback(() => {
+    if (SortableList || !canReorderProjects || orderedProjects.length <= 1) return;
+    const host = listHostRef.current;
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    if (host && active instanceof HTMLElement && host.contains(active)) {
+      const href = active.getAttribute("href");
+      const label = active.getAttribute("aria-label");
+      if (href) {
+        pendingFocusTargetRef.current = { attr: "href", value: href };
+      } else if (label) {
+        pendingFocusTargetRef.current = { attr: "aria-label", value: label };
+      }
+    }
+    void loadSortableSidebarProjectList().then((Component) => {
+      setSortableList(() => Component);
+    });
+  }, [SortableList, canReorderProjects, orderedProjects.length]);
+
+  useLayoutEffect(() => {
+    if (!SortableList) return;
+    const target = pendingFocusTargetRef.current;
+    pendingFocusTargetRef.current = null;
+    if (!target) return;
+    const host = listHostRef.current;
+    if (!host) return;
+    const match = Array.from(host.querySelectorAll<HTMLElement>("a[href], button[aria-label]"))
+      .find((el) => el.getAttribute(target.attr) === target.value);
+    match?.focus();
+  }, [SortableList]);
+
+  const staticProjectList = (
+    <div
+      className="flex flex-col gap-0.5"
+      onPointerEnter={canReorderProjects && orderedProjects.length > 1 ? activateReorder : undefined}
+    >
+      {(canReorderProjects ? orderedProjects : sortedProjects).map((project: Project) => renderProject(project))}
+    </div>
   );
 
   return (
@@ -407,39 +411,17 @@ export function SidebarProjects() {
         onRadioValueChange: persistSortMode,
       }}
     >
-      {canReorderProjects ? (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleDragEnd}
-        >
-          <SortableContext
-            items={orderedProjects.map((project) => project.id)}
-            strategy={verticalListSortingStrategy}
-          >
-            <div className="flex flex-col gap-0.5">
-              {orderedProjects.map((project: Project) => (
-                <SortableProjectItem
-                  key={project.id}
-                  activeProjectRef={activeProjectRef}
-                  companyId={selectedCompanyId}
-                  companyPrefix={selectedCompany?.issuePrefix ?? null}
-                  isMobile={isMobile}
-                  project={project}
-                  projectSidebarSlots={projectSidebarSlots}
-                  setSidebarOpen={setSidebarOpen}
-                  onLeaveProject={leaveProject}
-                  leaving={projectLeaving(project)}
-                />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
-      ) : (
-        <div className="flex flex-col gap-0.5">
-          {sortedProjects.map((project: Project) => renderProject(project))}
-        </div>
-      )}
+      <div ref={listHostRef} className="contents">
+        {canReorderProjects && orderedProjects.length > 1 && SortableList ? (
+          <SortableList
+            orderedProjects={orderedProjects}
+            onPersistOrder={persistOrder}
+            renderProject={renderProject}
+          />
+        ) : (
+          staticProjectList
+        )}
+      </div>
     </SidebarSection>
   );
 }

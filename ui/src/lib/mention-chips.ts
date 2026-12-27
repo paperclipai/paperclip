@@ -9,7 +9,7 @@ import {
   resolveAgentAppearance,
   type AgentAppearance,
 } from "@paperclipai/shared";
-import { agentAvatarUrl } from "@/lib/agent-avatar-url";
+import { staticAgentAvatar } from "@/lib/static-agent-avatar";
 import { hexToRgb, pickTextColorForPillBg } from "./color-contrast";
 
 export type ParsedMentionChip =
@@ -112,22 +112,37 @@ export function mentionChipInlineStyle(mention: ParsedMentionChip): CSSPropertie
 
   if (mention.kind === "agent") {
     const appearance = resolveAgentAppearance(mention.appearance, mention.agentId);
-    style["--paperclip-mention-avatar-image"] = `url("${agentAvatarUrl(appearance, 16, 2)}")`;
+    const { src, transform } = staticAgentAvatar(appearance, 16, 2);
+    style["--paperclip-mention-avatar-image"] = `url("${src}")`;
+    if (transform) style["--paperclip-mention-avatar-transform"] = transform;
   }
 
   return Object.keys(style).length > 0 ? (style as CSSProperties) : undefined;
 }
 
+// Compare the resolved decoration, including avatar and project colors. A
+// repeated contenteditable write can invalidate layout for the entire editor.
+const decorations = new WeakMap<HTMLElement, string>();
+
 export function applyMentionChipDecoration(element: HTMLElement, mention: ParsedMentionChip) {
+  const style = mentionChipInlineStyle(mention);
+  const signature = JSON.stringify([mention.kind, style]);
+  if (decorations.get(element) === signature &&
+      element.dataset.mentionKind === mention.kind &&
+      element.getAttribute("contenteditable") === "false" &&
+      element.classList.contains("paperclip-mention-chip")) return;
   clearMentionChipDecoration(element);
+  decorations.set(element, signature);
   element.dataset.mentionKind = mention.kind;
   element.setAttribute("contenteditable", "false");
   element.classList.add("paperclip-mention-chip", `paperclip-mention-chip--${mention.kind}`);
   if (mention.kind === "project") {
     element.classList.add("paperclip-project-mention-chip");
+    // In the composer the project color belongs only to the dot.
+    if (mention.color) element.style.setProperty("--paperclip-mention-project-color", mention.color);
+    return;
   }
 
-  const style = mentionChipInlineStyle(mention);
   if (!style) return;
   for (const [key, value] of Object.entries(style)) {
     if (typeof value === "string") {
@@ -141,6 +156,7 @@ export function applyMentionChipDecoration(element: HTMLElement, mention: Parsed
 }
 
 export function clearMentionChipDecoration(element: HTMLElement) {
+  decorations.delete(element);
   delete element.dataset.mentionKind;
   element.classList.remove(
     "paperclip-mention-chip",
@@ -159,6 +175,7 @@ export function clearMentionChipDecoration(element: HTMLElement) {
   element.style.removeProperty("--paperclip-mention-project-color");
   element.style.removeProperty("--paperclip-mention-icon-mask");
   element.style.removeProperty("--paperclip-mention-avatar-image");
+  element.style.removeProperty("--paperclip-mention-avatar-transform");
 }
 
 function projectMentionColors(color: string): Pick<CSSProperties, "borderColor" | "backgroundColor" | "color"> {

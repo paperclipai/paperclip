@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { uiRefresh } from "@/lib/ui-refresh";
+import { useState, type ReactNode } from "react";
 import { ArrowUpDown, Check, Columns3, Filter, Layers, PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -12,7 +13,7 @@ import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMe
 export type { RoutineGroupBy, RoutineSortField, RoutineSortDir } from "@/lib/routine-list-view";
 export type RoutineFilterOptions = Partial<Record<RoutineFilterKey, { id: string; name: string }[]>>;
 
-export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true, folderRailCollapsed = false, onToggleFolderRail }: {
+export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, groupBy, onSortChange, onGroupChange, onNewFolder, onCreateRoutine, tasksHref, filters = defaultRoutineView, filterOptions = {}, onFiltersChange, columns = defaultRoutineView.columns, onColumnsChange, showListControls = true, folderRailCollapsed = false, onToggleFolderRail, trailingAction }: {
   showListControls?: boolean;
   query: string;
   onQueryChange: (value: string) => void;
@@ -31,9 +32,15 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
   onColumnsChange?: (columns: RoutineColumn[]) => void;
   folderRailCollapsed?: boolean;
   onToggleFolderRail?: () => void;
+  trailingAction?: ReactNode;
 }) {
   const [optionQueries, setOptionQueries] = useState<Record<string, string>>({});
   const activeFilters = routineFilterKeys.reduce((count, key) => count + filters[key].length, 0);
+  const createButton = (
+    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}>
+      <Plus aria-hidden />New routine
+    </Button>
+  );
   return <FlyoutAppearanceProvider appearance="refreshed"><div data-canonical-toolbar="routines" role="toolbar" aria-label="Routines controls" className="design-page-toolbar">
     {onToggleFolderRail ? (
       <Button
@@ -47,8 +54,8 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
         {folderRailCollapsed ? <><PanelLeftOpen aria-hidden />Folders</> : <PanelLeftClose aria-hidden />}
       </Button>
     ) : null}
-    <Button variant="outline" className="design-toolbar-button" data-toolbar-primary onClick={onCreateRoutine}><Plus aria-hidden />New routine</Button>
-    <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+    {!uiRefresh && createButton}
+    <div className={uiRefresh ? "design-toolbar-controls min-w-0" : "ml-auto flex min-w-0 flex-wrap items-center gap-2"}>
       {showListControls ? <>
       <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search routines" placeholder="Search routines…" />
       <Popover>
@@ -98,6 +105,8 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
       </DropdownMenu>
       </> : null}
       {tasksHref ? <Button variant="outline" className="design-toolbar-button" asChild><Link to={tasksHref}>View all tasks</Link></Button> : null}
+      {uiRefresh && createButton}
+      {trailingAction}
     </div>
   </div></FlyoutAppearanceProvider>;
 }

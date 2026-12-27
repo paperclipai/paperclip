@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, chatTaskHandoffs, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { activityLog, agents, approvals, budgetIncidents, budgetPolicies, chatTaskHandoffs, companies, createDb, decisions, decisionTargetIssues, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { attentionRoutes } from "../routes/attention.js";
 import { errorHandler } from "../middleware/index.js";
 import { approvalHistoryAction, decisionHistoryAction, decisionHistoryService, decodeDecisionHistoryCursor, decisionHistoryHref, decisionHistoryTarget, interactionHistoryAction, itemVerdictsHistoryLabel } from "../services/decision-history.js";
@@ -484,23 +484,32 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const receipts = conversationDecisionReceiptsService(planDb);
 
       // With zero pending questions across 40+ historical direct tasks, listPendingQuestions
-      // must filter via EXISTS in SQL and short-circuit without running attention queries.
+      // must drive from the partial-indexed issue_thread_interactions query and short-circuit
+      // without scanning handoff/direct task scopes or running attention queries.
       const emptyCall = await captureClientQueries(planDb, () =>
         receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
       );
       expect(emptyCall.result).toEqual([]);
-      const scopeQueries = emptyCall.queries.filter((q) => q.query.includes('from "issues"') || q.query.includes('from "chat_task_handoffs"'));
-      expect(scopeQueries.some((q) => q.query.includes('from "chat_task_handoffs" inner join "issues"'))).toBe(true);
-      expect(scopeQueries.some((q) => q.query.includes("exists (select 1 from \"issue_thread_interactions\""))).toBe(true);
+      expect(
+        emptyCall.queries.some(
+          (q) =>
+            q.query.includes('from "issue_thread_interactions"') &&
+            q.query.includes(`"status" = 'pending'`),
+        ),
+      ).toBe(true);
+      expect(emptyCall.queries.some((q) => q.query.includes('from "chat_task_handoffs"'))).toBe(false);
+      expect(emptyCall.queries.filter((q) => q.query.includes('from "issues"'))).toHaveLength(1);
       expect(emptyCall.queries.some((q) => q.query.includes('from "inbox_dismissals"'))).toBe(false);
 
       // Decision receipts after reset with missing boundary fail closed for direct tasks,
-      // skipping the direct-tasks scan (only querying handoff scope).
+      // skip the direct-tasks scan, and prune zero-receipt handoff tasks in SQL without
+      // invoking decisionHistoryService.list().
       const postResetHistoryCall = await captureClientQueries(planDb, () =>
         receipts.list(companyId, conversationId, { actor, userId }),
       );
       expect(postResetHistoryCall.result).toEqual({ items: [], nextCursor: null });
       expect(postResetHistoryCall.queries.some((q) => q.query.includes('"conversation_agent_id" is null'))).toBe(false);
+      expect(postResetHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
 
       // When a conversation has neither handoffs nor direct history scope, skip decisionHistoryService.list completely.
       const emptyAgentId = randomUUID();
@@ -539,8 +548,145 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
         },
       ]);
 
-      const activeItems = await receipts.listPendingQuestions(companyId, conversationId, { actor, userId });
-      expect(new Set(activeItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+      const activeCall = await captureClientQueries(planDb, () =>
+        receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
+      );
+      expect(new Set(activeCall.result.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+      // Single UNION ALL scope query (1 round-trip combining handoff and direct arms).
+      const activeScopeQueries = activeCall.queries.filter((q) => q.query.includes('"chat_task_handoffs"'));
+      expect(activeScopeQueries).toHaveLength(1);
+      expect(activeScopeQueries[0]!.query.toLowerCase()).toContain("union all");
+      // Pending-only interactions must still be pruned by list() (0 resolved receipts).
+      const pendingOnlyHistoryCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      expect(pendingOnlyHistoryCall.result).toEqual({ items: [], nextCursor: null });
+      expect(pendingOnlyHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
+
+      // Seed resolved receipts across all 3 sources on distinct single-source tasks
+      // (interaction-only handoff, approval-only handoff, decision-only post-boundary
+      // direct task, plus a separate pre-boundary direct task) so removing any one
+      // EXISTS branch in hasResolvedReceiptCondition() fails this test.
+      const boundaryCommentId = randomUUID();
+      const boundaryAt = new Date("2026-10-06T12:00:00.000Z");
+      const beforeBoundaryAt = new Date("2026-10-06T11:55:00.000Z");
+      const afterBoundaryAt = new Date("2026-10-06T12:05:00.000Z");
+      await db.insert(issueComments).values({
+        id: boundaryCommentId, companyId, issueId: conversationId, authorUserId: userId, body: "/new", createdAt: boundaryAt,
+      });
+      await db.update(issues).set({ conversationBoundaryCommentId: boundaryCommentId }).where(eq(issues.id, conversationId));
+
+      const handoffApprovalTaskId = randomUUID();
+      const preBoundaryDirectTaskId = randomUUID();
+      await db.insert(issues).values([
+        {
+          id: handoffApprovalTaskId, companyId, identifier: "CSP-5", title: "Approval-only handoff",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "in_progress",
+        },
+        {
+          id: preBoundaryDirectTaskId, companyId, identifier: "CSP-6", title: "Pre-boundary direct task",
+          assigneeAgentId: agentId, createdByUserId: userId, status: "done",
+        },
+      ]);
+      await db.insert(chatTaskHandoffs).values({
+        companyId, conversationId, taskId: handoffApprovalTaskId, agentId, sessionGeneration: 1,
+      });
+
+      const resolvedInteractionId = randomUUID();
+      const preBoundaryInteractionId = randomUUID();
+      const resolvedDecisionId = randomUUID();
+      const resolvedApprovalId = randomUUID();
+      const decisionRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: decisionRunId, companyId, agentId, status: "succeeded", invocationSource: "manual",
+      });
+      await db.insert(issueThreadInteractions).values([
+        {
+          id: resolvedInteractionId, companyId, issueId: handoffTaskId, kind: "request_confirmation", status: "accepted",
+          title: "Resolved handoff confirm", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: afterBoundaryAt,
+          payload: { version: 1, prompt: "Ship it?" }, result: { version: 1, outcome: "accepted" },
+        },
+        {
+          id: preBoundaryInteractionId, companyId, issueId: preBoundaryDirectTaskId, kind: "request_confirmation", status: "accepted",
+          title: "Pre-boundary direct confirm", createdByAgentId: agentId, resolvedByUserId: userId, resolvedAt: beforeBoundaryAt,
+          payload: { version: 1, prompt: "Old?" }, result: { version: 1, outcome: "accepted" },
+        },
+      ]);
+      await db.insert(decisions).values({
+        id: resolvedDecisionId, companyId, originAgentId: agentId, originIssueId: activeDirectTaskId, originRunId: decisionRunId,
+        title: "Post-boundary direct decision", body: "Pick one", options: [{ id: "a", label: "Option A", effects: [] }],
+        status: "decided", chosenOptionId: "a", decidedByUserId: userId, decidedAt: afterBoundaryAt,
+        expiresAt: new Date("2099-01-01T00:00:00.000Z"), signedSpec: "sig", targetSnapshots: {}, updatedAt: afterBoundaryAt,
+      });
+      await db.insert(approvals).values({
+        id: resolvedApprovalId, companyId, type: "hire_agent", requestedByAgentId: agentId,
+        status: "approved", payload: { title: "Handoff approval" }, decidedByUserId: userId, decidedAt: afterBoundaryAt, updatedAt: afterBoundaryAt,
+      });
+      await db.insert(issueApprovals).values({
+        companyId, issueId: handoffApprovalTaskId, approvalId: resolvedApprovalId, linkedByAgentId: agentId,
+      });
+
+      const resolvedPage = await receipts.list(companyId, conversationId, { actor, userId });
+      expect(new Set(resolvedPage.items.map((item) => item.id))).toEqual(new Set([
+        `issue_thread_interaction:${resolvedInteractionId}`,
+        `decision:${resolvedDecisionId}`,
+        `approval:${resolvedApprovalId}`,
+      ]));
+
+      // Seed 300 unrelated company tasks across another agent/user and prove with
+      // generic EXPLAIN plans that the combined UNION ALL taskScopes() query stays
+      // indexed (no Seq Scan on issues) on both the source() and preauthorized paths.
+      const unrelatedAgentId = randomUUID();
+      await db.insert(agents).values({
+        id: unrelatedAgentId, companyId, name: "Unrelated Agent", role: "engineer", adapterType: "codex_local",
+      });
+      await db.insert(issues).values(
+        Array.from({ length: 300 }, (_, i) => ({
+          id: randomUUID(),
+          companyId,
+          identifier: `CSP-${i + 200}`,
+          title: `Unrelated company task ${i}`,
+          assigneeAgentId: unrelatedAgentId,
+          createdByUserId: `other-user-${i % 10}`,
+          status: "done",
+        })),
+      );
+      await planDb.execute(sql`analyze issues`);
+      await planDb.execute(sql`analyze chat_task_handoffs`);
+
+      const sourceListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, { actor, userId }),
+      );
+      const sourceScopeQuery = sourceListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(sourceScopeQuery).toBeDefined();
+      expect(sourceScopeQuery!.query).not.toContain("conversation_issue");
+      const sourcePlan = (await explainGenericPlan(planDb, sourceScopeQuery!)).join("\n");
+      expect(sourcePlan).not.toMatch(/Seq Scan on issues\b/);
+
+      const preauthListCall = await captureClientQueries(planDb, () =>
+        receipts.list(companyId, conversationId, {
+          actor,
+          userId,
+          conversation: {
+            id: conversationId,
+            companyId,
+            conversationAgentId: agentId,
+            conversationUserId: userId,
+            conversationSessionGeneration: 1,
+            conversationBoundaryCommentId: boundaryCommentId,
+            createdAt: boundaryAt,
+          },
+        }),
+      );
+      expect(new Set(preauthListCall.result.items.map((item) => item.id))).toEqual(new Set([
+        `issue_thread_interaction:${resolvedInteractionId}`,
+        `decision:${resolvedDecisionId}`,
+        `approval:${resolvedApprovalId}`,
+      ]));
+      const preauthScopeQuery = preauthListCall.queries.find((q) => q.query.toLowerCase().includes("union all"));
+      expect(preauthScopeQuery).toBeDefined();
+      const preauthPlan = (await explainGenericPlan(planDb, preauthScopeQuery!)).join("\n");
+      expect(preauthPlan).not.toMatch(/Seq Scan on issues\b/);
 
       // Passing a stale conversation snapshot (generation 0) while the live DB
       // row is already on generation 1 must still exclude old-generation handoffs.

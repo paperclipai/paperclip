@@ -1431,12 +1431,13 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/issues/:issueId/inbox-archive` | Archive issue from responsible user's inbox; optional `userId` requires saved target-user opt-in or cross-user grant |
 | DELETE | `/api/issues/:issueId/inbox-archive` | Reverse inbox archive; same target and policy rules                                    |
 | GET    | `/api/issues/:issueId/interactions` | List issue-thread interactions                                                          |
-| POST   | `/api/issues/:issueId/interactions` | Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`) |
+| POST   | `/api/issues/:issueId/interactions` | Create issue-thread interaction (`suggest_tasks`, `ask_user_questions`, `request_confirmation`, `request_checkbox_confirmation`, `request_item_verdicts`, `request_decision_view`) |
 | POST | `/api/issues/:issueId/interactions/:interactionId/resolve-from-comment` | Resolve a confirmation from the latest user reply; body: commentId, decision (accept/reject), selectedOptionIds for checkbox acceptance, optional reason |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/accept` | Accept suggested tasks or confirmation (body: `selectedClientKeys` for `suggest_tasks`; `selectedOptionIds` for `request_checkbox_confirmation`) |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/reject` | Reject suggested tasks or confirmation                                       |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/respond` | Respond to structured questions                                             |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/verdicts` | Submit partial item verdicts for `request_item_verdicts`                 |
+| POST   | `/api/issues/:issueId/interactions/:interactionId/decision` | Submit structured decision `{ value, summary }` for `request_decision_view` |
 | POST   | `/api/issues/:issueId/interactions/:interactionId/withdraw` | Withdraw any pending interaction; optional `{ "reason": string }`; creator agent, current assignee agent, or user |
 | GET    | `/api/issues/:issueId/documents`   | List issue documents                                                                     |
 | GET    | `/api/issues/:issueId/documents/:key` | Get issue document by key                                                            |
@@ -1491,12 +1492,32 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/routine-triggers/public/:publicId/fire` | Fire webhook trigger from external system |
 | GET    | `/api/routines/:routineId/runs` | Run history (default 50) |
 | POST   | `/api/issues/:issueId/routine-suggestions` | Offer once to repeat the task you just finished as a routine (assignee agent only; experimental). See **Offer a routine after recurring work** in `SKILL.md` |
+| GET    | `/api/companies/:companyId/routine-templates` | Search the vetted installable routine template catalog with company connection readiness, suggested agent, and `alreadyInstalled` status (optional `q`, `category`, `connection`, `role`; requires `enableInstallableRoutines`) |
+| GET    | `/api/companies/:companyId/routine-templates/:ref` | Read one installable routine template in full (instructions, setup fields with auto-fill values, sample output, default policies, and connection status; `:ref` is slug or URL-encoded catalog key; requires `enableInstallableRoutines`) |
+| POST   | `/api/companies/:companyId/routine-templates/:ref/install` | Install a routine template into the company as a normal editable routine with schedule trigger (requires `enableInstallableRoutines`) |
+| POST   | `/api/issues/:issueId/routine-template-offers` | Post an inline, human-only routine template recommendation card on a task or chat (requires `enableInstallableRoutines`; prefer `recommend_routine_template` in Native Runner) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/accept` | Human-only acceptance of a routine template recommendation card (atomically installs the routine and settles the interaction) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/decline` | Human-only dismissal of a routine template recommendation card (`{ reason? }`) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/undo-decline` | Human-only reopen of a dismissed routine template recommendation card |
 
 Offer a routine after finishing recurring work (the person accepts or declines in the task conversation; you are not woken):
 
 ```
 POST /api/issues/{issueId}/routine-suggestions
 { "title": "Weekly competitor pricing summary", "instructions": "Check the pricing pages of Acme, Globex and Initech and summarize what changed since the last summary.", "cadence": { "frequency": "weekly", "dayOfWeek": "monday", "time": "09:00" }, "message": "Want me to put this summary together every Monday morning?" }
+```
+
+Recommend a vetted routine template inline (when `enableInstallableRoutines` is enabled; prefers `search_routine_templates` / `get_routine_template` / `recommend_routine_template` in Native Runner):
+
+```json
+POST /api/issues/{issueId}/routine-template-offers
+{
+  "templateRef": "hourly-pr-followup",
+  "reason": "Keeps open PR reviews and CI checks moving automatically every hour.",
+  "timezone": "America/Los_Angeles",
+  "setupValues": { "merge_mode": "ask" },
+  "idempotencyKey": "recommend:hourly-pr-followup:v1"
+}
 ```
 
 ### Areas and responsibilities

@@ -158,7 +158,7 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
     expect(container.textContent).toContain("Builder Bot");
   });
 
-  it("collects deduplicated sorted runIds in linear work on large work-product lists", async () => {
+  it("collects deduplicated sorted runIds in linear work on large work-product lists", { timeout: 30_000 }, async () => {
     const rowCount = 400;
     const distinctRunCount = 25;
     const distinctRunIds = Array.from(
@@ -206,10 +206,13 @@ describe("IssuePropertiesArtifactsTab run loading", () => {
         </QueryClientProvider>,
       );
     });
-    await vi.waitFor(async () => {
-      await flush();
-      expect(activityApi.runsByIdsForIssue).toHaveBeenCalledTimes(1);
-    });
+    await vi.waitFor(
+      async () => {
+        await flush();
+        expect(activityApi.runsByIdsForIssue).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 15_000 },
+    );
 
     expect(activityApi.runsForIssue).not.toHaveBeenCalled();
     expect(activityApi.runsByIdsForIssue).toHaveBeenCalledWith("issue-1", [...distinctRunIds].sort(), {

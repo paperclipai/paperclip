@@ -1,8 +1,9 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { useEffect, useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, ScrollText, ShieldAlert } from "lucide-react";
-import type { Agent, AiSignInRemoval, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
+import type { Agent, AiSignInRemoval, BoardBootstrapSession, ManagedGoogleAccessRemoval } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -17,17 +18,24 @@ import {
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Identity } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
-import { agentsApi } from "@/api/agents";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
+import {
+  boardAccessQueryOptions,
+  hasBoardAccessPermissions,
+  type BoardAccessCacheValue,
+} from "@/api/board-access-query";
 import { ApiError } from "@/api/client";
 import { describeError } from "@/api/errors";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useToastActions } from "@/context/ToastContext";
 import { aiSignInRemovalNotice, googleAccessRemovalNotice } from "@/features/connections/googleAccessRemoval";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -172,7 +180,7 @@ function AuditEntityNode({ record }: { record: AuditActionRecord }) {
   if (issueRef) {
     return (
       <Link to={`/issues/${issueRef}`} className="font-medium text-primary hover:underline">
-        {issue?.identifier ? `${issue.identifier}${issue.title ? ` · ${issue.title}` : ""}` : "the task"}
+        {issue?.identifier ? <>{issue.identifier}{issue.title ? <> · <span className={ANALYTICS_WORK_CONTENT_CLASS}>{issue.title}</span></> : null}</> : "the task"}
       </Link>
     );
   }
@@ -261,7 +269,7 @@ function AuditRow({
                 View run
               </Link>
             ) : null}
-            <span className="font-mono text-(length:--text-micro) opacity-70">{record.action}</span>
+            <span className={uiStyle("font-mono text-(length:--text-micro) opacity-70", "font-mono text-(length:--text-micro) text-muted-foreground")}>{record.action}</span>
           </div>
         </div>
         <time
@@ -331,28 +339,60 @@ export function AuditFeed({
   const [exporting, setExporting] = useState(false);
   const [downgradeRecoveryAttempted, setDowngradeRecoveryAttempted] = useState(false);
 
+  const queryClient = useQueryClient();
+  const sessionState = queryClient.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session);
+  const session = sessionState?.data ?? undefined;
+  const sessionUserId = session?.user.id ?? null;
+  const sharedBoardAccess = sessionUserId
+    ? boardAccessQueryOptions(
+        sessionUserId,
+        session?.boardBootstrap,
+        sessionState?.dataUpdatedAt ?? 0,
+        () => {
+          void queryClient.invalidateQueries({ queryKey: queryKeys.auth.session });
+        },
+      )
+    : null;
+  const cachedSharedBoardAccess = sharedBoardAccess
+    ? queryClient.getQueryData<BoardAccessCacheValue>(sharedBoardAccess.queryKey)
+    : undefined;
+  const sharedBootstrapAuthoritative = hasBoardAccessPermissions(
+    cachedSharedBoardAccess ?? sharedBoardAccess?.initialData,
+  );
+
   const boardAccess = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
+    queryKey: sharedBoardAccess ? sharedBoardAccess.queryKey : queryKeys.access.currentBoardAccess,
+    queryFn: sharedBoardAccess ? sharedBoardAccess.queryFn : () => accessApi.getCurrentBoardAccess(),
+    initialData: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialData : undefined,
+    initialDataUpdatedAt: sharedBootstrapAuthoritative ? sharedBoardAccess?.initialDataUpdatedAt : undefined,
     enabled: Boolean(companyId),
-    staleTime: 60_000,
+    staleTime: sharedBoardAccess && !sharedBootstrapAuthoritative ? 0 : 60_000,
+    refetchOnWindowFocus: false,
   });
+  const boardAccessAuthoritative = hasBoardAccessPermissions(boardAccess.data);
+  const boardAccessPending =
+    boardAccess.isLoading || (boardAccess.isFetching && !boardAccessAuthoritative);
   const lacksAgentAuditPermission =
-    evaluateBoardAccessPermission(boardAccess.data, companyId, "audit:view_agent_actions") === "denied";
+    evaluateBoardAccessPermission(
+      boardAccessAuthoritative ? boardAccess.data : undefined,
+      companyId,
+      "audit:view_agent_actions",
+    ) === "denied";
   const lockedScopePresent = Boolean(lockedAgentId || lockedRunId || lockedEntity);
   const skipLockedDirectoryReads = Boolean(
-    lockedScopePresent && (boardAccess.isLoading || lacksAgentAuditPermission),
+    lockedScopePresent && (boardAccessPending || lacksAgentAuditPermission),
   );
 
   const agents = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
+    ...companyAgentsQuery(companyId),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
   });
   const userDirectory = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
-    queryFn: () => accessApi.listUserDirectory(companyId),
+    queryFn: ({ signal }) => accessApi.listUserDirectory(companyId, { signal }),
     enabled: Boolean(companyId) && !skipLockedDirectoryReads,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
 
   const agentMap = useMemo(
@@ -402,7 +442,7 @@ export function AuditFeed({
       || filters.to !== undefined,
   );
   const requiresPrivilegedPermission = resolvedMode === "agents" || hasServerAttributionFilters;
-  const boardAccessPendingForPrivileged = boardAccess.isLoading && requiresPrivilegedPermission;
+  const boardAccessPendingForPrivileged = boardAccessPending && requiresPrivilegedPermission;
   const clientPermissionDenied = lacksAgentAuditPermission && requiresPrivilegedPermission;
 
   const feed = useInfiniteQuery({
@@ -484,6 +524,12 @@ export function AuditFeed({
       && onModeChange
       && !fallingBackToAllActivity
   );
+  const auditFeedReady =
+    !recoveringFromAccessDowngrade &&
+    !fallingBackToAllActivity &&
+    (permissionDenied ||
+      (!boardAccessPendingForPrivileged && isQueryViewSettled(feedView.kind)));
+  usePageContentReady(auditFeedReady, null, { enabled: Boolean(companyId) });
 
   useEffect(() => {
     if (fallingBackToAllActivity) onModeChange?.("all");
@@ -800,8 +846,11 @@ export function AuditFeed({
           <Button
             variant="outline"
             size="sm"
-            onClick={() => feed.fetchNextPage()}
-            disabled={feed.isFetchingNextPage}
+            onClick={() => {
+              if (feed.isFetching) return;
+              void feed.fetchNextPage();
+            }}
+            disabled={feed.isFetching}
           >
             {feed.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>

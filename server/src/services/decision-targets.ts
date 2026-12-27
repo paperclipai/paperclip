@@ -3,6 +3,7 @@ import { decisions, decisionTargetIssues, issues, type Db } from "@paperclipai/d
 import { decisionEffectTargetIssueIds } from "@paperclipai/shared";
 import type { decisionExpiryService } from "./decision-expiry.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { getDecisionPresenceCacheToken, hasAnyDecisionRow } from "./decision-presence-cache.js";
 
 type Decision = typeof decisions.$inferSelect;
 type Cursor = { expiresAt: string; id: string };
@@ -49,6 +50,18 @@ export function decisionTargetService(db: Db, expire: ReturnType<typeof decision
 
   async function sweep(now = new Date(), signal?: AbortSignal) {
     let expired = 0, inspected = 0;
+    if (signal?.aborted || scopes.size === 0) return { expired };
+    const snapshotEntries = [...scopes];
+    const tokenBefore = getDecisionPresenceCacheToken(db);
+    if (tokenBefore && !(await hasAnyDecisionRow(db))) {
+      const tokenAfter = getDecisionPresenceCacheToken(db);
+      if (tokenAfter && tokenAfter.version === tokenBefore.version && tokenAfter.peerEpoch === tokenBefore.peerEpoch) {
+        for (const [key, scope] of snapshotEntries) {
+          if (scopes.get(key) === scope) scopes.delete(key);
+        }
+        return { expired };
+      }
+    }
     const errors: unknown[] = [];
     for (const [key, scope] of [...scopes]) {
       if (signal?.aborted || inspected >= 100) break;

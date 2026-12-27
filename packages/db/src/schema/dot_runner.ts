@@ -85,4 +85,5 @@ export const dotMailboxItems = pgTable("dot_mailbox_items", {
 }, t => [
   uniqueIndex("dot_mailbox_event_uq").on(t.bindingId, t.bindingGeneration, t.sourceEventId),
   index("dot_mailbox_binding_cursor_idx").on(t.bindingId, t.bindingGeneration, t.id),
+  index("dot_mailbox_assignment_cursor_idx").on(t.assignmentId, t.id).where(sql`${t.assignmentId} is not null`),
 ]);

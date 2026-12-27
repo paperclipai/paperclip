@@ -25,16 +25,8 @@ import {
   upsertBudgetPolicySchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import {
-  budgetService,
-  costService,
-  financeService,
-  companyService,
-  agentService,
-  issueService,
-  heartbeatService,
-  accessService,
-} from "../services/index.js";
+import { budgetService, costService, financeService, companyService, agentService, issueService, heartbeatService, accessService } from "../services/index.js";
+import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
@@ -71,7 +63,7 @@ export function parseCostLimit(query: Record<string, unknown>) {
   return limit;
 }
 
-const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project"]);
+const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project", "team"]);
 const budgetOverviewScopeIdSchema = z.string().uuid();
 
 function parseBudgetOverviewScope(query: Record<string, unknown>) {
@@ -119,13 +111,14 @@ export function costRoutes(
   }
 
   function coalesceCostRead<T>(
-    endpoint: "by-provider" | "by-biller",
+    endpoint: "by-provider" | "by-biller" | "subscriptions",
     companyId: string,
     req: Parameters<typeof assertCompanyAccess>[0],
     range: ReturnType<typeof parseCostDateRange>,
     load: () => Promise<T>,
+    variant = "",
   ): Promise<T> {
-    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}`;
+    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}\0${variant}`;
     const existing = costReadInFlight.get(key);
     if (existing) return existing as Promise<T>;
     const pending = load().finally(() => {
@@ -170,7 +163,15 @@ export function costRoutes(
       assertCompanyCostReadAllowed(req, res, companyId),
     ]);
     if (!allowed) return;
-    res.json(await subscriptionCostReport(db, companyId, { ...reader, canManage }, parseCostDateRange(req.query)));
+    const range = parseCostDateRange(req.query);
+    res.json(await coalesceCostRead(
+      "subscriptions",
+      companyId,
+      req,
+      range,
+      () => subscriptionCostReport(db, companyId, { ...reader, canManage }, range),
+      `${canManage ? "1" : "0"}:${reader.readOnly ? "1" : "0"}`,
+    ));
   });
   router.post("/companies/:companyId/costs/subscriptions/refresh", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -420,7 +421,9 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const scope = parseBudgetOverviewScope(req.query);
-    const overview = await budgets.overview(companyId, scope);
+    const overview =
+      (await tryEmptyBudgetOverviewFastPath(db, companyId, scope)) ??
+      (await budgets.overview(companyId, scope));
     res.json(overview);
   });
 

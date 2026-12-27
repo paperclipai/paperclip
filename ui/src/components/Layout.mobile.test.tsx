@@ -7,7 +7,6 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
-import { Layout as ProductionLayout } from "./Layout.production";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
   accountSessionQueryOptions,
@@ -129,46 +128,6 @@ vi.mock("./Sidebar", () => ({
   },
 }));
 
-vi.mock("./Sidebar.production", () => ({
-  Sidebar: () => (
-    <nav data-testid="global-workspace-sidebar">
-      <button type="button">Global Workspace Sidebar</button>
-    </nav>
-  ),
-}));
-
-vi.mock("./CompanySettingsSidebar.production", () => ({
-  CompanySettingsSidebar: () => <div data-testid="settings-sidebar">Settings Sidebar</div>,
-}));
-
-vi.mock("./AppsSidebar.production", () => ({
-  AppsSidebar: () => <div data-testid="apps-sidebar">Apps Sidebar</div>,
-}));
-
-vi.mock("./AppConnectionSidebar.production", () => ({
-  AppDetailSidebar: () => <div data-testid="app-detail-sidebar">App Detail Sidebar</div>,
-}));
-
-vi.mock("./SidebarShell.production", () => ({
-  SidebarShell: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-}));
-
-vi.mock("./SecondarySidebar.production", () => ({
-  SecondarySidebar: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-}));
-
-vi.mock("./SidebarAccountMenu.production", () => ({
-  SidebarAccountMenu: () => <div data-testid="account-menu" />,
-}));
-
-vi.mock("./BreadcrumbBar.production", () => ({
-  BreadcrumbBar: () => (
-    <div data-testid="breadcrumb-bar">
-      <button type="button" aria-label="Open sidebar">Open sidebar</button>
-    </div>
-  ),
-}));
-
 vi.mock("./AgentContextualSidebar", () => ({
   AgentContextualSidebar: ({ agentRef }: { agentRef: string }) => (
     <div data-testid="agent-contextual-sidebar">Agent Sidebar: {agentRef}</div>
@@ -282,8 +241,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     });
   }
 
-  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", () => {
-    renderAt("/PAP/agents/codexcoder/overview");
+  it("renders inline mobile tabs on Agent Detail, opens drawer to global Workspace nav, and layers drawer backdrop above hidden MobileBottomNav", async () => {
+    await act(async () => {
+      renderAt("/PAP/agents/codexcoder/overview");
+    });
 
     expect(container.querySelector('[data-testid="agent-contextual-mobile-nav"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
@@ -293,7 +254,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     const buttons = Array.from(switcher!.querySelectorAll("button"));
     expect(buttons.map((b) => b.textContent)).toEqual(["Workspace", "Agent"]);
 
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
@@ -332,8 +293,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
   });
 
-  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", () => {
-    renderAt("/PAP/apps/chat/connect?provider=slack");
+  it("opens the mobile drawer to the contextual setup sidebar on /apps/chat/connect where no inline bar is rendered", async () => {
+    await act(async () => {
+      renderAt("/PAP/apps/chat/connect?provider=slack");
+    });
 
     expect(container.querySelector('[data-testid="apps-mobile-nav"]')).toBeNull();
     expect(container.querySelector('[data-testid="apps-sidebar"]')).not.toBeNull();
@@ -347,58 +310,6 @@ describe("Layout mobile drawer & contextual navigation", () => {
       workspaceBtn.click();
     });
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
-  });
-
-  it("marks closed mobile drawer inert in ProductionLayout and returns focus to menu button when closed", () => {
-    function renderProductionAt(path: string) {
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
-      if (!root) root = createRoot(container);
-      flushSync(() => {
-        root!.render(
-          <QueryClientProvider client={queryClient}>
-            <MemoryRouter initialEntries={[path]}>
-              <Routes>
-                <Route path="/:companyPrefix" element={<ProductionLayout />}>
-                  <Route path="tasks" element={<div>Tasks Page</div>} />
-                </Route>
-              </Routes>
-            </MemoryRouter>
-          </QueryClientProvider>,
-        );
-      });
-    }
-
-    mockSidebarState.sidebarOpen = false;
-    renderProductionAt("/PAP/tasks");
-
-    const closedDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement | null;
-    expect(closedDrawer).not.toBeNull();
-    expect(closedDrawer?.hasAttribute("inert") || Boolean(closedDrawer?.inert)).toBe(true);
-
-    mockSidebarState.setSidebarOpen.mockImplementation((next: boolean) => {
-      mockSidebarState.sidebarOpen = next;
-      renderProductionAt("/PAP/tasks");
-    });
-
-    const menuButton = container.querySelector('button[aria-label="Open sidebar"]') as HTMLButtonElement;
-    expect(menuButton).not.toBeNull();
-
-    mockSidebarState.sidebarOpen = true;
-    renderProductionAt("/PAP/tasks");
-    const openDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement;
-    expect(openDrawer.hasAttribute("inert")).toBe(false);
-
-    const drawerButton = openDrawer.querySelector("button") as HTMLButtonElement;
-    drawerButton.focus();
-    expect(document.activeElement).toBe(drawerButton);
-
-    const backdrop = container.querySelector('[data-slot="mobile-drawer-backdrop"]') as HTMLButtonElement;
-    expect(backdrop).not.toBeNull();
-    flushSync(() => {
-      backdrop.click();
-    });
-    expect(document.activeElement).toBe(menuButton);
   });
 
   it("closes mobile drawer on Escape and restores focus to menu button in Layout", () => {
@@ -423,12 +334,64 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(document.activeElement).toBe(menuButton);
   });
 
-  it.each([
-    ["Layout", Layout, "/PAP/agents/codexcoder/overview", "agents/:agentId/:tab"],
-    ["ProductionLayout", ProductionLayout, "/PAP/tasks", "tasks"],
-  ] as const)(
-    "keeps %s health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation",
-    async (_label, LayoutComponent, initialPath, childPath) => {
+  it("does not open the mobile sidebar on a left-edge swipe right in Layout, while preserving swipe-left to close", () => {
+      const dispatchTouch = (type: "touchstart" | "touchend" | "touchcancel", x: number, y: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
+        const point = [{ clientX: x, clientY: y }];
+        Object.defineProperty(event, "touches", { value: type === "touchstart" ? point : [] });
+        Object.defineProperty(event, "changedTouches", { value: point });
+        document.dispatchEvent(event);
+      };
+
+      const renderLayout = () => {
+        const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+        queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
+        if (!root) root = createRoot(container);
+        flushSync(() => {
+          root!.render(
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter initialEntries={["/PAP/tasks"]}>
+                <Routes>
+                  <Route path="/:companyPrefix" element={<Layout />}>
+                    <Route path="tasks" element={<div>Task Page</div>} />
+                  </Route>
+                </Routes>
+              </MemoryRouter>
+            </QueryClientProvider>,
+          );
+        });
+      };
+
+      // Closed sidebar: left-edge swipe right (browser back gesture) must NOT open the sidebar.
+      mockSidebarState.sidebarOpen = false;
+      mockSidebarState.isMobile = true;
+      renderLayout();
+
+      dispatchTouch("touchstart", 10, 200);
+      dispatchTouch("touchend", 140, 205);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: vertical swipe does not close it.
+      mockSidebarState.sidebarOpen = true;
+      renderLayout();
+
+      dispatchTouch("touchstart", 200, 100);
+      dispatchTouch("touchend", 120, 220);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: cancelled touch does not close it.
+      dispatchTouch("touchstart", 200, 200);
+      dispatchTouch("touchcancel", 150, 200);
+      dispatchTouch("touchend", 120, 205);
+      expect(mockSidebarState.setSidebarOpen).not.toHaveBeenCalled();
+
+      // Open sidebar: horizontal swipe left closes it.
+      dispatchTouch("touchstart", 200, 200);
+      dispatchTouch("touchend", 120, 205);
+      expect(mockSidebarState.setSidebarOpen).toHaveBeenCalledWith(false);
+    });
+
+  it("keeps Layout health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation", async () => {
       vi.useFakeTimers();
       try {
         mockHealthGet.mockReset();
@@ -444,10 +407,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
           flushSync(() => {
             root!.render(
               <QueryClientProvider client={queryClient}>
-                <MemoryRouter initialEntries={[initialPath]}>
+                <MemoryRouter initialEntries={["/PAP/agents/codexcoder/overview"]}>
                   <Routes>
-                    <Route path="/:companyPrefix" element={<LayoutComponent />}>
-                      <Route path={childPath} element={<div>Child Page</div>} />
+                    <Route path="/:companyPrefix" element={<Layout />}>
+                      <Route path="agents/:agentId/:tab" element={<div>Child Page</div>} />
                     </Route>
                   </Routes>
                 </MemoryRouter>
@@ -485,8 +448,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
       } finally {
         vi.useRealTimers();
       }
-    },
-  );
+    });
 
   it("keeps Sidebar mounted and hides it with hidden/inert/aria-hidden across mobile drawer pane and route transitions", async () => {
     let navigateFn: ReturnType<typeof useNavigate> | null = null;
@@ -525,7 +487,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
 
     // Switch mobile drawer to contextual pane -> Sidebar stays mounted, hidden + inert + aria-hidden
     const buttons = Array.from(container.querySelectorAll('[data-slot="mobile-drawer-switcher"] button')) as HTMLButtonElement[];
-    flushSync(() => {
+    await act(async () => {
       buttons[1]!.click();
     });
     expect(container.querySelector('[data-testid="agent-contextual-sidebar"]')).not.toBeNull();
@@ -601,6 +563,8 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(mockSidebarMount).toHaveBeenCalledTimes(1);
     expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
     expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.classList.contains("min-w-0")).toBe(true);
+    expect(getSidebarWrapper()?.parentElement?.classList.contains("min-w-0")).toBe(true);
     expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
 
     // Navigate to Company Settings (replacesPrimarySidebar === true)
@@ -622,6 +586,8 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(mockSidebarMount).toHaveBeenCalledTimes(1);
     expect(mockSidebarUnmount).toHaveBeenCalledTimes(0);
     expect(getSidebarWrapper()?.classList.contains("hidden")).toBe(false);
+    expect(getSidebarWrapper()?.classList.contains("min-w-0")).toBe(true);
+    expect(getSidebarWrapper()?.parentElement?.classList.contains("min-w-0")).toBe(true);
     expect(getSidebarWrapper()?.getAttribute("aria-hidden")).toBeNull();
     expect(Boolean(getSidebarWrapper()?.hasAttribute("inert") || getSidebarWrapper()?.inert)).toBe(false);
   });

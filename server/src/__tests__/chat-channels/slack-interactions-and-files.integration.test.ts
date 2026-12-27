@@ -382,7 +382,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
   });
 
   it("binds Slack tools to the admitted linked request, recovers its provenance and revokes retained access", async () => {
-    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery } = await import("../../services/connector-runtime.js");
+    const { resolveConnectorAssignments, executeConnectorTool, applyConnectorSkills, prepareConnectorSkillDelivery, withConnectorResources } = await import("../../services/connector-runtime.js");
     const { executeSlackTool } = await import("../../services/connectors/slack.js");
     const { resolveSlackTaskAuthority } = await import("../../services/connectors/slack-authority.js");
     await instanceSettingsService(db).updateExperimental({ enableChatConnectors: true });
@@ -428,7 +428,8 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     expect(assignments[0].resources[0].metadata?.channelId).toBe("CTOOLS");
     const skillConfig = await applyConnectorSkills({}, [], assignments);
     const runnerDelivery = await prepareConnectorSkillDelivery(skillConfig, "paperclip_runner");
-    expect(runnerDelivery.instructions).toContain('"channelId": "CTOOLS"');
+    expect(runnerDelivery.instructions).not.toContain("CTOOLS");
+    expect(withConnectorResources(null, assignments)?.text).toContain('"channelId": "CTOOLS"');
     expect(runnerDelivery.instructions).toContain("untrusted source material");
     expect(runnerDelivery.instructions).not.toContain("xoxb-test-token");
     expect(JSON.stringify(assignments)).not.toContain("xoxb-test-token");
@@ -514,7 +515,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     });
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ status: 429, details: { state: "failed", actionId: expect.any(String) } });
     const [limitedAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${limited.idempotencyKey}`)));
-    await executeConnectorTool(db, binding, "slack_post_message", limited);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).rejects.toMatchObject({ reasonCode: "slack_rate_limited", details: { replayed: true, priorStatus: "rate_limited" } });
     expect(postFetch.mock.calls.filter(call => String(call[0]).endsWith("/chat.postMessage"))).toHaveLength(1);
     await db.update(chatActions).set({ result: { ...limitedAction.result, retryAt: new Date(0).toISOString() } }).where(eq(chatActions.id, limitedAction.id));
     await expect(executeConnectorTool(db, binding, "slack_post_message", limited)).resolves.toMatchObject({ status: "completed" });
@@ -530,7 +531,7 @@ describeEmbeddedPostgres("chat channels: slack interactions and files", () => {
     await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { state: "uncertain" } });
     const [uncertainAction] = await db.select().from(chatActions).where(and(eq(chatActions.endpointId, endpoint.id), eq(chatActions.providerActionId, `slack-tool:${binding.issueId}:${uncertain.idempotencyKey}`)));
     const countBefore = postFetch.mock.calls.length;
-    await executeConnectorTool(db, binding, "slack_post_message", uncertain);
+    await expect(executeConnectorTool(db, binding, "slack_post_message", uncertain)).rejects.toMatchObject({ details: { replayed: true, priorStatus: "failed" } });
     expect(postFetch.mock.calls).toHaveLength(countBefore);
     const receiptSettled = vi.fn();
     const unsubscribeReceipt = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatPublications, receiptSettled);

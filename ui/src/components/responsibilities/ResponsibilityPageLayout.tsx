@@ -99,7 +99,7 @@ function SectionHeading({
       <div className="flex min-w-0 flex-col gap-1">
         <h2 id={id} className="text-base font-semibold text-foreground">
           {title}
-          {count !== undefined ? <> <span className="text-sm font-normal tabular-nums text-muted-foreground">{count}</span></> : null}
+          {count !== undefined ? <> <span className="count-badge text-sm font-normal tabular-nums text-muted-foreground">{count}</span></> : null}
         </h2>
         {question ? <p className="text-sm text-muted-foreground">{question}</p> : null}
       </div>

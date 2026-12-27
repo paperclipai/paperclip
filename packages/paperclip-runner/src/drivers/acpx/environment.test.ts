@@ -286,6 +286,23 @@ describe("ACPX launch environment", () => {
     }
   });
 
+  it("forwards CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT only for Claude launches", () => {
+    const source = {
+      PATH: "/bin",
+      ANTHROPIC_BASE_URL: "https://api.inference.boundless.network",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+    };
+    expect(createSanitizedAcpxSpawnInput(source, "claude").env).toMatchObject({
+      ANTHROPIC_BASE_URL: "https://api.inference.boundless.network",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1",
+    });
+    expect(createSanitizedAcpxSpawnInput(source, "codex").env).not.toHaveProperty(
+      "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
+    );
+  });
+
   it("rejects unsafe or unbounded retained values", () => {
     expect(() =>
       createSanitizedAcpxSpawnInput({ PATH: "bad\0path" }, "codex"),

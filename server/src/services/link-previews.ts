@@ -1,6 +1,7 @@
 import type { LinkPreviewResult, LinkPreviewTarget } from "@paperclipai/shared";
 import type { LinkPreviewStore, StoredLinkPreview } from "./link-preview-store.js";
 import { recognizeLinkPreview } from "@paperclipai/shared";
+import { isIdleTaskDrainActive, trackIdleWork } from "./task-admission.js";
 
 export interface LinkPreviewScope { companyId: string; userId: string | null }
 export interface LinkPreviewProvider {
@@ -96,8 +97,11 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
       if (!backgroundOnly && isStaleRevalidatable(previous, now())) {
         servedStale = true;
         resolveEarly(remaining(previous!));
-        if (revalidating.has(key)) return remaining(previous!);
-        if (bgTracker) revalidating.set(key, bgTracker);
+        if (isIdleTaskDrainActive() || revalidating.has(key)) return remaining(previous!);
+        if (bgTracker) {
+          revalidating.set(key, bgTracker);
+          void trackIdleWork(bgTracker);
+        }
       }
       providerStarted = true;
       const result = await provider.resolve(target, scope, controller.signal).catch(() => UNAVAILABLE);
@@ -106,7 +110,7 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
       // provider is pending. That result wins over this older lookup.
       previous = newest(previous, cache.get(key));
       if (previous && previous.checkedAt > checkedAt) return remaining(previous);
-      const bounded = { ...result, maxAgeMs: Math.max(1_000, Math.min(result.maxAgeMs, 60 * 60_000)) };
+      const bounded = { ...result, maxAgeMs: Math.max(1_000, Math.min(result.maxAgeMs, 24 * 60 * 60_000)) };
       if (!bounded.preview && previous?.result.preview) bounded.preview = previous.result.preview;
       const entry = { result: bounded, expiresAt: now() + bounded.maxAgeMs,
         checkedAt: durableReadSucceeded || result.preview ? checkedAt : previous?.checkedAt ?? 0 };
@@ -128,6 +132,7 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
     });
     if (backgroundOnly) {
       revalidating.set(key, bgTracker);
+      void trackIdleWork(bgTracker);
       return Promise.resolve(remaining(initialPrevious!));
     }
 
@@ -174,7 +179,12 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
         return { ...cached.result, maxAgeMs: cached.expiresAt - currentTime };
       }
       if (isStaleRevalidatable(cached, currentTime)) {
-        if (!inFlight.has(key) && !revalidating.has(key) && activeOperations < (options.maxConcurrent ?? 32)) {
+        if (
+          !isIdleTaskDrainActive() &&
+          !inFlight.has(key) &&
+          !revalidating.has(key) &&
+          activeOperations < (options.maxConcurrent ?? 32)
+        ) {
           void startLookup(scope, target, provider, key, cached, true);
         }
         return remaining(cached!);

@@ -286,7 +286,7 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
     expect(filteredRoutine.queries).toHaveLength(1);
   });
 
-  it("loads threads, comments, and reactions in 2 DB queries with exact ordering and reactedByMe parity", async () => {
+  it("loads threads, comments, and reactions in 1 DB query with exact ordering, Date types, and reactedByMe parity", async () => {
     const issueBody = "Alpha first beta second gamma";
     const routineBody = "One first two second three";
     const { issueId, document: issueDoc } = await seedIssueDocument(issueBody);
@@ -370,11 +370,16 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         viewer: { actorType: "user", actorId: "user-1" },
       }),
     );
-    expect(issueRes.queries).toHaveLength(2);
+    expect(issueRes.queries).toHaveLength(1);
     expect(issueRes.result.map((t) => t.id)).toEqual([t2.id, t1.id]);
 
     const loadedT1 = issueRes.result.find((t) => t.id === t1.id)! as DocumentAnnotationThreadWithComments;
     expect(loadedT1.comments.map((c) => c.id)).toEqual([t1.comments[0]!.id, t1c2.id]);
+    expect(loadedT1.comments[0]!.createdAt).toBeInstanceOf(Date);
+    expect(loadedT1.comments[0]!.updatedAt).toBeInstanceOf(Date);
+    expect(loadedT1.comments[0]!.createdAt.getTime()).toBe(t1.comments[0]!.createdAt.getTime());
+    expect(loadedT1.comments[0]!.updatedAt.getTime()).toBe(t1.comments[0]!.updatedAt.getTime());
+    expect("reactionRows" in loadedT1.comments[0]!).toBe(false);
     expect(loadedT1.comments[0]!.reactions).toEqual([
       {
         reaction: "done",
@@ -394,6 +399,42 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
     ]);
     expect(loadedT1.comments[1]!.reactions).toEqual([]);
 
+    const emptyCommentThreadId = randomUUID();
+    await db.insert(documentAnnotationThreads).values({
+      id: emptyCommentThreadId,
+      companyId: t1.companyId,
+      issueId,
+      documentId: issueDoc.id,
+      documentKey: "plan",
+      status: "open",
+      anchorState: "active",
+      anchorConfidence: "exact",
+      originalRevisionId: issueDoc.latestRevisionId!,
+      originalRevisionNumber: issueDoc.latestRevisionNumber,
+      currentRevisionId: issueDoc.latestRevisionId!,
+      currentRevisionNumber: issueDoc.latestRevisionNumber,
+      selectedText: "Alpha",
+      prefixText: "",
+      suffixText: " first",
+      normalizedStart: 0,
+      normalizedEnd: 5,
+      markdownStart: 0,
+      markdownEnd: 5,
+      anchorSelector: quoteSelector(issueBody, "Alpha"),
+      createdByUserId: "user-1",
+    });
+
+    const withEmptyThreadRes = await measureQueries(() =>
+      annotations.listThreadsForIssueDocument(issueId, "plan", {
+        status: "all",
+        includeComments: true,
+        viewer: { actorType: "user", actorId: "user-1" },
+      }),
+    );
+    expect(withEmptyThreadRes.queries).toHaveLength(1);
+    const loadedEmptyThread = withEmptyThreadRes.result.find((t) => t.id === emptyCommentThreadId)! as DocumentAnnotationThreadWithComments;
+    expect(loadedEmptyThread.comments).toEqual([]);
+
     const issueThreadsOnly = await measureQueries(() =>
       annotations.listThreadsForIssueDocument(issueId, "plan", {
         status: "all",
@@ -401,7 +442,10 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
       }),
     );
     expect(issueThreadsOnly.queries).toHaveLength(1);
-    expect(issueThreadsOnly.result.map((t) => t.id)).toEqual([t2.id, t1.id]);
+    expect(issueThreadsOnly.queries[0]).not.toMatch(/document_annotation_comments/i);
+    expect(issueThreadsOnly.queries[0]).not.toMatch(/document_annotation_comment_reactions/i);
+    expect(issueThreadsOnly.result.map((t) => t.id)).toEqual([emptyCommentThreadId, t2.id, t1.id]);
+    expect("comments" in issueThreadsOnly.result[0]!).toBe(false);
 
     const rt = await annotations.createRoutineThread(
       routineId,
@@ -430,9 +474,11 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         viewer: { actorType: "user", actorId: "user-1" },
       }),
     );
-    expect(routineRes.queries).toHaveLength(2);
+    expect(routineRes.queries).toHaveLength(1);
     expect(routineRes.result).toHaveLength(1);
     const loadedRt = routineRes.result[0]! as DocumentAnnotationThreadWithComments;
+    expect(loadedRt.comments[0]!.createdAt).toBeInstanceOf(Date);
+    expect(loadedRt.comments[0]!.updatedAt).toBeInstanceOf(Date);
     expect(loadedRt.comments[0]!.reactions).toEqual([
       {
         reaction: "check",
@@ -441,6 +487,17 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         actors: [{ actorType: "user", agentId: null, userId: "user-2" }],
       },
     ]);
+
+    const routineThreadsOnly = await measureQueries(() =>
+      annotations.listThreadsForRoutineDocument(routineId, "description", {
+        status: "all",
+        includeComments: false,
+      }),
+    );
+    expect(routineThreadsOnly.queries).toHaveLength(1);
+    expect(routineThreadsOnly.queries[0]).not.toMatch(/document_annotation_comments/i);
+    expect(routineThreadsOnly.result).toHaveLength(1);
+    expect("comments" in routineThreadsOnly.result[0]!).toBe(false);
 
     const routineMiss = await measureQueries(() =>
       annotations.getThreadForRoutineDocument(routineId, "description", randomUUID()),
@@ -454,7 +511,8 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         actorId: "user-2",
       }),
     );
-    expect(routineHit.queries).toHaveLength(2);
+    expect(routineHit.queries).toHaveLength(1);
+    expect(routineHit.result?.comments[0]!.createdAt).toBeInstanceOf(Date);
     expect(routineHit.result?.comments[0]!.reactions?.[0]?.reactedByMe).toBe(true);
 
     const issueHit = await measureQueries(() =>
@@ -463,7 +521,9 @@ describe.skipIf(!support.supported)("documentAnnotationService read query budget
         actorId: "user-1",
       }),
     );
-    expect(issueHit.queries).toHaveLength(2);
+    expect(issueHit.queries).toHaveLength(1);
     expect(issueHit.result?.comments).toHaveLength(2);
+    expect(issueHit.result?.comments[0]!.createdAt).toBeInstanceOf(Date);
+    expect(issueHit.result?.comments[0]!.reactions?.[0]?.reactedByMe).toBe(true);
   });
 });

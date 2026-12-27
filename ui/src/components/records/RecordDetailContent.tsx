@@ -53,14 +53,19 @@ import {
 } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link } from "@/lib/router";
+import { Link, useLocation } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { RecordDocumentSection } from "./RecordDocumentSection";
+import { RecordDocumentSection, type RecordDocumentDiffRequest } from "./RecordDocumentSection";
+import { RecordHistorySection } from "./RecordHistorySection";
 import { RecordRequirementsSection } from "@/components/coordination/RecordRequirementsSection";
 import { RecordColumnIcon } from "./RecordPrimitives";
 import { RecordPropertyCell } from "./RecordPropertyCell";
 import { RecordRelationTableSection } from "./RecordRelationTableSection";
+import type { RecordMarkdownImageCandidate } from "./record-markdown-images";
 import {
   buildColumnOptionsIndex,
   getRecordRelationItems,
@@ -109,7 +114,7 @@ export function RecordLinkedTasksSection({
         <span className="truncate">Tasks</span>
       </div>
 
-      <div className="w-full min-w-0 space-y-1 py-0.5 sm:flex-1">
+      <div className="w-full min-w-0 space-y-1 sm:flex-1">
         {linkedTasks.length > 0 ? (
           <ul className="space-y-0.5">
             {linkedTasks.map((task) => {
@@ -169,7 +174,7 @@ export function RecordLinkedTasksSection({
         ) : adding ? (
           <form
             onSubmit={handleSubmit}
-            className="flex flex-wrap items-center gap-1.5 px-1 pt-0.5"
+            className="flex flex-wrap items-center gap-1.5"
           >
             <Input
               value={taskRef}
@@ -224,7 +229,7 @@ export function RecordLinkedTasksSection({
             type="button"
             disabled={pending}
             onClick={() => setAdding(true)}
-            className="inline-flex min-h-6 items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+            className="inline-flex min-h-7 items-center gap-1 rounded-md border border-transparent px-1.5 py-0.5 text-xs text-muted-foreground/70 transition-colors hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
           >
             <Plus className="size-3" />
             <span>Link task</span>
@@ -243,6 +248,7 @@ export interface RecordDetailContentProps {
     | (Pick<RecordDatabase, "id" | "path" | "name"> &
         Partial<Pick<RecordDatabase, "accessMode" | "effectivePermissions">>)
     | null;
+  databaseLoading?: boolean;
   columns: readonly RecordColumn[];
   userLabels?: ReadonlyMap<string, string>;
   agentLabels?: ReadonlyMap<string, string>;
@@ -272,6 +278,7 @@ export interface RecordDetailContentProps {
   onLinkTask: (taskIdentifierOrId: string, relationship: RecordIssueLinkRelationship) => void;
   onUnlinkTask: (taskId: string) => void;
   onSaveDocumentBody: (body: string, changeSummary: string | null) => void | Promise<void>;
+  onRestoreDocumentRevision?: (revisionId: string) => void | Promise<void>;
   onToggleArchive: (archived: boolean) => void;
 }
 
@@ -280,6 +287,7 @@ export function RecordDetailContent({
   companyId,
   record,
   database,
+  databaseLoading = false,
   columns,
   userLabels,
   agentLabels,
@@ -299,15 +307,58 @@ export function RecordDetailContent({
   onLinkTask,
   onUnlinkTask,
   onSaveDocumentBody,
+  onRestoreDocumentRevision,
   onToggleArchive,
 }: RecordDetailContentProps) {
+  usePageContentReady(Boolean(database) || !databaseLoading, null, { enabled: mode === "page" });
+
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState(record.title);
+  const [diffRequest, setDiffRequest] = useState<RecordDocumentDiffRequest | null>(null);
+  const [relatedImageState, setRelatedImageState] = useState<{
+    recordId: string;
+    byColumn: Record<string, readonly RecordMarkdownImageCandidate[]>;
+  }>(() => ({ recordId: record.id, byColumn: {} }));
 
   useEffect(() => {
     setTitleDraft(record.title);
     setEditingTitle(false);
   }, [record.id, record.title]);
+
+  const handleRelatedImageCandidatesChange = useCallback(
+    (columnId: string, candidates: readonly RecordMarkdownImageCandidate[]) => {
+      setRelatedImageState((prev) => {
+        const baseByColumn = prev.recordId === record.id ? prev.byColumn : {};
+        const existing = baseByColumn[columnId];
+        if (prev.recordId === record.id && existing === candidates) return prev;
+        if (
+          prev.recordId === record.id &&
+          existing &&
+          existing.length === candidates.length &&
+          existing.every(
+            (item, idx) =>
+              item.attachment.assetId === candidates[idx]?.attachment.assetId &&
+              item.contextText === candidates[idx]?.contextText,
+          )
+        ) {
+          return prev;
+        }
+        return {
+          recordId: record.id,
+          byColumn: { ...baseByColumn, [columnId]: candidates },
+        };
+      });
+    },
+    [record.id],
+  );
+
+  const relatedImageCandidates = useMemo(
+    () =>
+      relatedImageState.recordId === record.id
+        ? Object.values(relatedImageState.byColumn).flat()
+        : [],
+    [record.id, relatedImageState],
+  );
 
   const activeColumns = useMemo(
     () =>
@@ -381,7 +432,7 @@ export function RecordDetailContent({
           <MoreHorizontal className="size-4" />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
         <DropdownMenuItem onClick={() => onToggleArchive(!isArchived)}>
           {isArchived ? (
             <>
@@ -399,8 +450,34 @@ export function RecordDetailContent({
     </DropdownMenu>
   ) : null;
 
+  const location = useLocation();
+  const minichatContext = useMemo(() => {
+    const params: Array<{ label: string; value: string; mono?: boolean }> = [];
+    if (databasePath) {
+      params.push({ label: "Database", value: databasePath, mono: true });
+    }
+    params.push({ label: "Record", value: record.title });
+    params.push({ label: "Record ID", value: record.id, mono: true });
+    for (const column of columns) {
+      if (params.length >= 6) break;
+      const raw = record.properties?.[column.key];
+      if (raw === null || raw === undefined || raw === "") continue;
+      if (typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean") {
+        params.push({ label: column.name, value: String(raw) });
+      }
+    }
+    return {
+      kind: "record" as const,
+      kindLabel: "Record",
+      entityTitle: record.title,
+      entityId: record.id,
+      pageUrl: `${location.pathname}${location.search}`,
+      params,
+    };
+  }, [columns, databasePath, location.pathname, location.search, record.id, record.properties, record.title]);
+
   return (
-    <div className={cn("space-y-5", mode === "page" && "record-page-layout")}>
+    <div className={cn("space-y-5", mode === "page" && "record-page-layout", ANALYTICS_WORK_CONTENT_CLASS)}>
       {mode === "drawer" ? (
         <div className="flex items-center justify-between gap-2 pr-8">
           <div className="flex min-w-0 flex-1 items-center gap-1">
@@ -420,7 +497,10 @@ export function RecordDetailContent({
             ) : null}
           </div>
 
-          {actionsMenu}
+          <div className="flex shrink-0 items-center gap-1">
+            <MinichatTrigger context={minichatContext} />
+            {actionsMenu}
+          </div>
         </div>
       ) : null}
 
@@ -447,7 +527,7 @@ export function RecordDetailContent({
                   aria-label="Edit record title"
                   autoFocus
                   className={cn(
-                    "px-1.5",
+                    "px-1.5 py-0.5",
                     mode === "page" ? "h-10" : "h-9",
                     detailTitleClassName(mode, { input: true }),
                   )}
@@ -459,7 +539,8 @@ export function RecordDetailContent({
                   type="button"
                   onClick={() => setEditingTitle(true)}
                   className={cn(
-                    "block w-full rounded-md px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    "block w-full rounded-md border border-transparent px-1.5 py-0.5 text-left transition-colors hover:bg-muted/40",
+                    mode === "page" ? "min-h-10" : "min-h-9",
                     detailTitleClassName(mode),
                   )}
                 >
@@ -469,8 +550,11 @@ export function RecordDetailContent({
             )}
           </div>
 
-          {mode === "page" && actionsMenu ? (
-            <div className="shrink-0 pt-1">{actionsMenu}</div>
+          {mode === "page" ? (
+            <div className="flex shrink-0 items-center gap-1 pt-1">
+              <MinichatTrigger context={minichatContext} />
+              {actionsMenu}
+            </div>
           ) : null}
         </div>
 
@@ -537,7 +621,7 @@ export function RecordDetailContent({
               </span>
             </div>
 
-            <div className="w-full min-w-0 py-0.5 sm:flex-1">
+            <div className="w-full min-w-0 sm:flex-1">
               <RecordPropertyCell
                 record={record}
                 column={col}
@@ -592,6 +676,7 @@ export function RecordDetailContent({
                 disabled={pending || !canUpdate}
                 fullBleed={mode === "page"}
                 onLink={onLinkRelation}
+                onRelatedImageCandidatesChange={handleRelatedImageCandidatesChange}
               />
             ))}
           </div>
@@ -600,16 +685,39 @@ export function RecordDetailContent({
 
       <div className="record-page-column border-t border-border/60 pt-4">
         <RecordDocumentSection
+          companyId={companyId}
           recordId={record.id}
           body={record.body}
           document={record.document}
           attachments={record.attachments}
+          relatedImageCandidates={relatedImageCandidates}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
           mentions={mentions}
           pending={pending}
           readOnly={!canUpdate}
+          externalDiffRequest={diffRequest}
           onSaveBody={onSaveDocumentBody}
+          onRestoreRevision={canUpdate ? onRestoreDocumentRevision : undefined}
           onUploadInlineAttachment={canUpdate ? onUploadInlineAttachment : undefined}
           onRemoveInlineAttachment={canUpdate ? onRemoveInlineAttachment : undefined}
+        />
+      </div>
+
+      <div className="record-page-column border-t border-border/60 pt-3">
+        <RecordHistorySection
+          companyId={companyId}
+          recordId={record.id}
+          columns={columns}
+          userLabels={userLabels}
+          agentLabels={agentLabels}
+          onOpenDocumentDiff={(fromRev, toRev) =>
+            setDiffRequest({
+              leftRevisionNumber: fromRev,
+              rightRevisionNumber: toRev,
+              nonce: Date.now(),
+            })
+          }
         />
       </div>
     </div>
@@ -893,6 +1001,7 @@ export function RecordDetailDrawer({
         className={cn(
           "w-full gap-0 p-0 sm:max-w-none",
           dragging && "transition-none",
+          ANALYTICS_WORK_CONTENT_CLASS,
         )}
         style={{ width: `${displayedWidth}px`, maxWidth: "100vw" }}
       >
@@ -928,7 +1037,7 @@ export function RecordDetailDrawer({
           <SheetTitle>{recordQuery.data?.title ?? "Record"}</SheetTitle>
         </SheetHeader>
 
-        <div className="min-h-0 flex-1 overflow-y-auto p-3.5 pt-3 sm:p-5 sm:pt-3.5">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3.5 pt-3 pb-(--sz-calc-19) sm:p-5 sm:pt-3.5">
           {recordQuery.isLoading || queryView.kind === "reconnecting" ? (
             <div className="space-y-4">
               <Skeleton className="h-8 w-2/3" />
@@ -977,6 +1086,7 @@ export function RecordDetailDrawer({
               onLinkTask={mutations.linkTask}
               onUnlinkTask={mutations.unlinkTask}
               onSaveDocumentBody={mutations.saveDocumentBody}
+              onRestoreDocumentRevision={mutations.restoreDocumentRevision}
               onToggleArchive={mutations.toggleArchive}
             />
           ) : null}

@@ -229,6 +229,43 @@ describeDatabase("Slack authorization revision", () => {
     expect(await f.revision()).toBe(before);
   });
 
+  it("ignores non-authorization timestamp and metadata churn on own links, grants, profiles, entries, bindings, and policies", async () => {
+    const f = await fixture();
+    const before = await f.revision();
+    const later = new Date(Date.now() + 60_000);
+    await db.update(chatIdentityLinks).set({ updatedAt: later }).where(eq(chatIdentityLinks.id, f.link.id));
+    await db.update(connectionGrants).set({ updatedAt: later }).where(eq(connectionGrants.id, f.grant.id));
+    await db.update(toolProfiles).set({ updatedAt: later, newToolsReviewedAt: later, metadata: { syncedAt: later.toISOString() }, description: "Refreshed" }).where(eq(toolProfiles.id, f.profile.id));
+    await db.update(toolProfileEntries).set({ updatedAt: later }).where(eq(toolProfileEntries.id, f.entry.id));
+    await db.update(toolProfileBindings).set({ updatedAt: later, metadata: { note: "touched" } }).where(eq(toolProfileBindings.id, f.binding.id));
+    await db.update(toolPolicies).set({ updatedAt: later, description: "Refreshed" }).where(eq(toolPolicies.id, f.policy.id));
+    expect(await f.revision()).toBe(before);
+  });
+
+  it("invalidates when access-controlling toolProfiles.metadata fields change", async () => {
+    const f = await fixture();
+    const [appProfile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `app:${f.connection.id}`,
+      name: `App profile ${randomUUID()}`,
+      metadata: { source: "app_gallery_finish", connectionId: f.connection.id, syncedAt: "2026-12-16T00:00:00.000Z" },
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: f.company.id,
+      profileId: appProfile.id,
+      targetType: "company",
+      targetId: f.company.id,
+    });
+    const before = await f.revision();
+    await db.update(toolProfiles).set({
+      metadata: { source: "app_gallery_finish", connectionId: f.connection.id, syncedAt: "2026-12-17T00:00:00.000Z" },
+    }).where(eq(toolProfiles.id, appProfile.id));
+    expect(await f.revision()).toBe(before);
+
+    await db.update(toolProfiles).set({ metadata: {} }).where(eq(toolProfiles.id, appProfile.id));
+    expect(await f.revision()).not.toBe(before);
+  });
+
   it("is stable across timezone, physical row order, and scan plans", async () => {
     const f = await fixture();
     const prefix = randomUUID().slice(0, -12);
@@ -363,6 +400,7 @@ describeDatabase("Slack authorization revision", () => {
       configMetadata: t3,
     });
     expect(t3Freshness.reset).toBe(true);
-    expect(t3Freshness.changedCategories).toEqual(["adapterConfig", "runtimeSkills"]);
+    // The assignment digest changes, while the static files stay identical.
+    expect(t3Freshness.changedCategories).toEqual(["adapterConfig"]);
   });
 });

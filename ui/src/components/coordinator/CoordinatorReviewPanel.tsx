@@ -17,6 +17,7 @@ import { useQueryView } from "@/components/QueryView";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
 import { isImageFilename } from "@/components/task-chat/task-chat-attachments";
+import { NeedsYouAnchor } from "./NeedsYouCardKit";
 
 /** The document a card asks you to review, when it has one (a plan approval today). */
 export function attentionReviewDocumentKey(item: AttentionItem): string | null {
@@ -39,7 +40,32 @@ export type NeedsYouArtifact =
 export function needsYouArtifact(item: AttentionItem): NeedsYouArtifact | null {
   const issueId = item.relatedIssue?.id ?? (typeof item.subject.metadata?.issueId === "string" ? item.subject.metadata.issueId : null);
   const key = attentionReviewDocumentKey(item);
-  if (key && issueId) return { kind: "document", key, issueId, requestIssueId: issueId };
+  if (key && issueId) {
+    const interaction = item.interaction && item.interaction.id === item.subject.id && isIssueThreadInteraction(item.interaction)
+      ? item.interaction
+      : null;
+    const target = interaction?.kind === "request_confirmation" && interaction.payload.target?.type === "issue_document"
+      ? interaction.payload.target
+      : null;
+    if (target) {
+      return {
+        kind: "document",
+        key: target.key,
+        issueId: target.issueId ?? issueId,
+        requestIssueId: issueId,
+        documentTarget: {
+          documentKey: target.key,
+          revisionId: target.revisionId,
+          interactionId: interaction!.id,
+          documentIssueId: target.issueId ?? issueId,
+          threadId: null,
+          commentId: null,
+          viewer: null,
+        },
+      };
+    }
+    return { kind: "document", key, issueId, requestIssueId: issueId };
+  }
   if (item.sourceKind === "approval") return { kind: "approval" };
   if (attentionDetailImages(item).length > 0) return { kind: "images" };
   return null;
@@ -92,7 +118,7 @@ export interface CoordinatorReviewPanelProps {
   agentMap: Map<string, Agent>;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string>;
-  onOpenTask: (href: string) => void;
+  onOpenTask?: (href: string) => void;
   onResolved: () => void;
 }
 
@@ -169,9 +195,9 @@ function CoordinatorReviewPanelContent({ companyId, item, artifact, agentMap, cu
     </div>
     {exactHref ? artifact.kind === "attachment" ? <a href={exactHref} target="_blank" rel="noreferrer" className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">Open file</span><ArrowUpRight className="size-4 shrink-0" />
-    </a> : <button type="button" onClick={() => onOpenTask(exactHref)} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
+    </a> : <NeedsYouAnchor href={exactHref} onPlainClick={onOpenTask ? (event) => { event.preventDefault(); onOpenTask(exactHref); } : undefined} className="flex max-w-full items-center gap-2 text-left text-sm text-muted-foreground hover:text-foreground">
       <span className="shrink-0">{`Open in ${artifact.kind === "approval" && !task ? "approvals" : artifact.kind === "document" && !ownDocument ? artifact.issueId : task?.identifier ?? "task"}`}</span><ArrowUpRight className="size-4 shrink-0" />
-    </button> : null}
+    </NeedsYouAnchor> : null}
     {/* The card's own actions, pinned to the bottom of the artifact. */}
     {/* Only the buttons the card itself offers (UX1). */}
     {sharedInteractionActions || (item.sourceKind === "approval" && isInlineResolvable(item)) ? <div className="coordinator-review-actions sticky bottom-0 -mx-4 border-t border-border bg-card px-4 py-3">

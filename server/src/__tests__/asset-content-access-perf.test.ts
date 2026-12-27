@@ -97,6 +97,22 @@ const ISSUE_A = "11111111-1111-4111-8111-111111111111";
 const ISSUE_B = "22222222-2222-4222-8222-222222222222";
 const ISSUE_C = "33333333-3333-4333-8333-333333333333";
 
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const agentActor = {
+  type: "agent" as const,
+  companyId: "company-1",
+  agentId: "agent-1",
+};
+
 const boardActor = {
   type: "board" as const,
   userId: "user-1",
@@ -296,5 +312,214 @@ describe("canActorReadAssetContent concurrency and ACL parity", () => {
     });
     expect(deniedOwner).toBe(false);
     expect(mockCanActorReadHeartbeatRun).not.toHaveBeenCalled();
+  });
+
+  it("overlaps resolveRecordServiceActorFromAuthorizationActor concurrently with wave-1 DB lookups when ns === records", async () => {
+    const wave1Barrier = createBarrier(4);
+
+    const db = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) return wave1Barrier.enter([]);
+      if (table === issueAttachments) return wave1Barrier.enter([]);
+      if (table === recordAttachments) return wave1Barrier.enter([{ database: { id: "db-1" } }]);
+      if (table === recordDatabasePermissions) return [];
+      return [];
+    });
+
+    mockResolveRecordServiceActor.mockImplementation(async () =>
+      wave1Barrier.enter({
+        actorType: "user",
+        actorId: "user-1",
+        userId: "user-1",
+        agentId: null,
+      }),
+    );
+
+    const allowed = await canActorReadAssetContent(db, boardActor, {
+      id: "asset-rec-1",
+      companyId: "company-1",
+      objectKey: "company-1/assets/records/rec-1/photo.png",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+
+    expect(allowed).toBe(true);
+    expect(wave1Barrier.maxConcurrent).toBe(4);
+    expect(mockResolveRecordServiceActor).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not prefetch record actor for non-records namespaces or unauthorized/restricted actors", async () => {
+    const dbGeneral = createFakeDb(async () => []);
+    const allowedGeneral = await canActorReadAssetContent(dbGeneral, boardActor, {
+      id: "asset-gen-1",
+      companyId: "company-1",
+      objectKey: "company-1/assets/general/photo.png",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(allowedGeneral).toBe(true);
+    expect(mockResolveRecordServiceActor).not.toHaveBeenCalled();
+
+    // Agent with non-standard keyScope on records namespace fails closed before DB or actor resolution.
+    const dbRestricted = createFakeDb(async () => []);
+    const deniedRestricted = await canActorReadAssetContent(
+      dbRestricted,
+      {
+        ...agentActor,
+        keyScope: { kind: "scoped", scopes: ["issues:read"] } as any,
+      },
+      {
+        id: "asset-rec-2",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-2/photo.png",
+        createdByAgentId: "agent-1",
+        createdByUserId: null,
+      },
+    );
+    expect(deniedRestricted).toBe(false);
+    expect(dbRestricted.select).not.toHaveBeenCalled();
+    expect(mockResolveRecordServiceActor).not.toHaveBeenCalled();
+
+    // Non-records asset bound to a record database still resolves record actor in wave 2 and enforces ACL.
+    const dbCrossBound = createFakeDb(async (table) => {
+      if (table === recordAttachments) return [{ database: { id: "db-2" } }];
+      if (table === recordDatabasePermissions) return [];
+      return [];
+    });
+    mockEvaluateEffectivePermissions.mockReturnValueOnce({ read: false });
+    const deniedCrossBound = await canActorReadAssetContent(dbCrossBound, boardActor, {
+      id: "asset-gen-2",
+      companyId: "company-1",
+      objectKey: "company-1/assets/general/shared.png",
+      createdByAgentId: null,
+      createdByUserId: "user-1",
+    });
+    expect(deniedCrossBound).toBe(false);
+    expect(mockResolveRecordServiceActor).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses prefetched record-actor errors on short-circuit denials or unbound board checks, and throws when record actor is actually needed", async () => {
+    const actorError = new Error("record actor lookup failed");
+
+    // 1. Short-circuit via capture ownership denial -> returns false without throwing.
+    mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
+    const dbCaptureDeny = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) {
+        return [{ run: { id: "run-1", agentId: "agent-other", responsibleUserId: "user-other" } }];
+      }
+      return [];
+    });
+    await expect(
+      canActorReadAssetContent(dbCaptureDeny, boardActor, {
+        id: "asset-rec-cap",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-cap/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(false);
+
+    // 2. Short-circuit via issue:read denial -> returns false without throwing.
+    mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
+    mockDecide.mockImplementation(async (input: { action: string }) => ({
+      allowed: input.action === "company_scope:read",
+    }));
+    const dbIssueDeny = createFakeDb(async (table) => {
+      if (table === issueAttachments) {
+        return [{ issueId: ISSUE_A }];
+      }
+      return [];
+    });
+    await expect(
+      canActorReadAssetContent(dbIssueDeny, boardActor, {
+        id: "asset-rec-issue",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-issue/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(false);
+
+    // 3. Unbound record asset for board actor does not need recordActor -> returns true for creator without throwing.
+    mockDecide.mockResolvedValue({ allowed: true });
+    mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
+    const dbUnbound = createFakeDb(async () => []);
+    await expect(
+      canActorReadAssetContent(dbUnbound, boardActor, {
+        id: "asset-rec-unbound",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-unbound/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(true);
+
+    // 4. Bound record asset actually needs recordActor -> rejects with actorError.
+    mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
+    const dbBound = createFakeDb(async (table) => {
+      if (table === recordAttachments) return [{ database: { id: "db-1" } }];
+      if (table === recordDatabasePermissions) return [];
+      return [];
+    });
+    await expect(
+      canActorReadAssetContent(dbBound, boardActor, {
+        id: "asset-rec-bound",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-bound/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).rejects.toThrow("record actor lookup failed");
+
+    // 5. Unbound record asset for agent actor needs recordActor -> rejects with actorError.
+    mockResolveRecordServiceActor.mockRejectedValueOnce(actorError);
+    await expect(
+      canActorReadAssetContent(dbUnbound, agentActor, {
+        id: "asset-rec-agent-unbound",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-agent/file.png",
+        createdByAgentId: "agent-1",
+        createdByUserId: null,
+      }),
+    ).rejects.toThrow("record actor lookup failed");
+  });
+
+  it("does not wait for a pending prefetched record-actor lookup when capture denial or unbound board check answers independently", async () => {
+    // 1. Capture ownership denial returns false immediately while record-actor lookup is still pending.
+    const pendingCaptureActor = createDeferred<unknown>();
+    mockResolveRecordServiceActor.mockReturnValueOnce(pendingCaptureActor.promise);
+    const dbCaptureDeny = createFakeDb(async (table) => {
+      if (table === runnerApiResponseReservations) {
+        return [{ run: { id: "run-1", agentId: "agent-other", responsibleUserId: "user-other" } }];
+      }
+      return [];
+    });
+    await expect(
+      canActorReadAssetContent(dbCaptureDeny, boardActor, {
+        id: "asset-rec-pending-cap",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-pending-cap/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(false);
+
+    // 2. Unbound board creator check returns true immediately while record-actor lookup is still pending.
+    const pendingUnboundActor = createDeferred<unknown>();
+    mockResolveRecordServiceActor.mockReturnValueOnce(pendingUnboundActor.promise);
+    const dbUnbound = createFakeDb(async () => []);
+    await expect(
+      canActorReadAssetContent(dbUnbound, boardActor, {
+        id: "asset-rec-pending-unbound",
+        companyId: "company-1",
+        objectKey: "company-1/assets/records/rec-pending-unbound/file.png",
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+      }),
+    ).resolves.toBe(true);
+
+    // Rejecting the unused pending promises afterwards must not trigger unhandled rejections.
+    pendingCaptureActor.reject(new Error("late unused actor failure 1"));
+    pendingUnboundActor.reject(new Error("late unused actor failure 2"));
+    await Promise.resolve();
   });
 });

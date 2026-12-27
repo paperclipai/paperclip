@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, type Db } from "@paperclipai/db";
 import { readWorkspaceProviderBinding, type Environment } from "@paperclipai/shared";
@@ -20,7 +19,17 @@ type ProviderRequest = Omit<PluginWorkspaceParams, "deadline">;
 type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 const legacyWorkspaceOperationMs = 300_000;
 const legacyRpcGraceMs = 10_000;
+const verifyExistingWorkspaceOperationMs = 60_000;
+const verifyExistingRpcGraceMs = 5_000;
 const prepareSubmitAttempts = 3;
+const workspacePreparePollIntervalMs = 1_000;
+const workspacePrepareMinPollGapMs = 100;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 /**
  * The run's environment as the provider's own driver sees it, or undefined when
@@ -59,6 +68,7 @@ export async function callWorkspaceProvider(
     /** The run's selected environment; forwarded only to an opted-in provider that owns its driver. */
     environment?: SelectedEnvironment | null;
     assertOwned?: () => void;
+    poolDb?: Db;
   },
 ) {
   const { workspace } = input;
@@ -66,7 +76,13 @@ export async function callWorkspaceProvider(
   const pluginId = binding?.pluginId ?? input.pluginId;
   if (!pluginId || !workspace.projectId)
     throw conflict("Workspace storage ownership is missing");
-  const selectedProvider = await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId, true);
+  const selectedProvider = await requireWorkspaceProviderWorker(
+    input.poolDb ?? db,
+    workers,
+    workspace.companyId,
+    pluginId,
+    true,
+  );
   const verifyExisting = input.operation.kind === "prepare" && input.operation.verifyExisting === true;
   if (verifyExisting && selectedProvider.manifestJson.workspaceProvider?.workspaceVerificationVersion !== 1)
     throw conflict("Workspace verification is unavailable");
@@ -127,16 +143,21 @@ export async function callWorkspaceProvider(
     throw workspaceProviderCallFailure(error);
   }
   // Recheck enablement and ownership after an external effect, including an ambiguous retry.
-  await requireWorkspaceProviderWorker(db, workers, workspace.companyId, pluginId);
-  const [fresh] = await db
-    .select()
-    .from(executionWorkspaces)
-    .where(
-      and(
-        eq(executionWorkspaces.id, workspace.id),
-        eq(executionWorkspaces.companyId, workspace.companyId),
+  const [providerRecheck, freshRowsResult] = await Promise.allSettled([
+    requireWorkspaceProviderWorker(input.poolDb ?? db, workers, workspace.companyId, pluginId),
+    db
+      .select()
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.id, workspace.id),
+          eq(executionWorkspaces.companyId, workspace.companyId),
+        ),
       ),
-    );
+  ]);
+  if (providerRecheck.status === "rejected") throw providerRecheck.reason;
+  if (freshRowsResult.status === "rejected") throw freshRowsResult.reason;
+  const [fresh] = freshRowsResult.value;
   if (
     !fresh ||
     fresh.status !== workspace.status ||
@@ -156,18 +177,22 @@ export async function invokeWorkspaceProvider(workers: WorkspaceWorkers, params:
     const result = await prepareWorkspaceWithPolling(workers, params);
     if (result) return result;
   }
-  const timeout = verifyExisting ? 10_000 : params.operation.kind === "finalize" ? 30_000 : legacyWorkspaceOperationMs;
+  const timeout = verifyExisting
+    ? verifyExistingWorkspaceOperationMs
+    : params.operation.kind === "finalize" ? 30_000 : legacyWorkspaceOperationMs;
   const request = { ...params, deadline: new Date(Date.now() + timeout).toISOString() };
   return parseWorkspaceProviderResult(request, await workers.call(
-    params.pluginId, "workspaceOperation", request, timeout + (verifyExisting ? 2_000 : legacyRpcGraceMs),
+    params.pluginId, "workspaceOperation", request, timeout + (verifyExisting ? verifyExistingRpcGraceMs : legacyRpcGraceMs),
   ));
 }
 
 async function submitWorkspacePrepare(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest, rpcTimeout: number) {
   for (let attempt = 1; ; attempt++) {
+    const startedAt = performance.now();
     const submit = { ...params, phase: "submit" as const, deadline: new Date(Date.now() + rpcTimeout).toISOString() };
     try {
-      return parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+      const receipt = parseWorkspacePrepareResult(submit, await workers.call(params.pluginId, "workspacePrepare", submit, rpcTimeout));
+      return { receipt, startedAt };
     } catch (error) {
       if (attempt >= prepareSubmitAttempts || workspaceProviderCallFailure(error).kind !== "timeout") throw error;
     }
@@ -176,7 +201,8 @@ async function submitWorkspacePrepare(workers: Pick<WorkspaceWorkers, "call">, p
 
 async function prepareWorkspaceWithPolling(workers: Pick<WorkspaceWorkers, "call">, params: ProviderRequest) {
   const rpcTimeout = 15_000;
-  const receipt = await submitWorkspacePrepare(workers, params, rpcTimeout);
+  const { receipt, startedAt: submitStartedAt } = await submitWorkspacePrepare(workers, params, rpcTimeout);
+  let lastAttemptStartedAt = submitStartedAt;
   if (receipt.kind === "unsupported") return null;
   if (receipt.kind === "prepared") return receipt;
   const offeredMs = Date.parse(receipt.deadline) - Date.now();
@@ -195,15 +221,25 @@ async function prepareWorkspaceWithPolling(workers: Pick<WorkspaceWorkers, "call
     return ms;
   };
   const poll = { ...params, phase: "poll" as const, deadline: receipt.deadline };
+  let lastAttemptFailed = false;
   for (;;) {
-    await delay(Math.min(1000, remaining()));
+    const elapsedSinceStart = Math.max(0, performance.now() - lastAttemptStartedAt);
+    const targetWait = lastAttemptFailed
+      ? workspacePreparePollIntervalMs
+      : Math.max(workspacePrepareMinPollGapMs, workspacePreparePollIntervalMs - elapsedSinceStart);
+    await delay(Math.min(targetWait, remaining()));
     const timeout = Math.min(rpcTimeout, remaining());
+    lastAttemptStartedAt = performance.now();
     let response: unknown;
     try {
       response = await workers.call(params.pluginId, "workspacePrepare", poll, timeout);
+      lastAttemptFailed = false;
     } catch (error) {
       const failure = workspaceProviderCallFailure(error);
-      if (failure.kind === "transport" || failure.kind === "timeout") continue;
+      if (failure.kind === "transport" || failure.kind === "timeout") {
+        lastAttemptFailed = true;
+        continue;
+      }
       throw failure;
     }
     remaining();

@@ -21,6 +21,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams } from "@/lib/router";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import {
   AskPrimaryAgentInput,
@@ -81,7 +82,10 @@ export function RequirementInspectPopover({
         side="right"
         align="start"
         collisionPadding={16}
-        className="flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0"
+        className={cn(
+          "flex max-h-(--sz-calc-20) w-104 max-w-(--sz-calc-4) flex-col gap-0 overflow-hidden p-0",
+          ANALYTICS_WORK_CONTENT_CLASS,
+        )}
       >
         <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 px-4 pt-3.5 pb-3">
           <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -640,36 +644,38 @@ export function RequirementDetail() {
               </span>
             </div>
 
-            {editingTitle ? (
-              <Input
-                value={titleDraft}
-                autoFocus
-                onChange={(event) => setTitleDraft(event.target.value)}
-                onBlur={() => {
-                  const trimmed = titleDraft.trim();
-                  setEditingTitle(false);
-                  if (trimmed && trimmed !== req.title) {
-                    updateMutation.mutate({ title: trimmed });
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") event.currentTarget.blur();
-                  if (event.key === "Escape") setEditingTitle(false);
-                }}
-                aria-label="Requirement title"
-                className="h-10 text-xl font-semibold"
-              />
-            ) : (
-              <h1
-                className="cursor-text text-2xl font-semibold tracking-tight text-foreground"
-                onClick={() => {
-                  setTitleDraft(req.title);
-                  setEditingTitle(true);
-                }}
-              >
-                {req.title}
-              </h1>
-            )}
+            <div className="-mx-1.5">
+              {editingTitle ? (
+                <Input
+                  value={titleDraft}
+                  autoFocus
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  onBlur={() => {
+                    const trimmed = titleDraft.trim();
+                    setEditingTitle(false);
+                    if (trimmed && trimmed !== req.title) {
+                      updateMutation.mutate({ title: trimmed });
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") event.currentTarget.blur();
+                    if (event.key === "Escape") setEditingTitle(false);
+                  }}
+                  aria-label="Requirement title"
+                  className="h-10 px-1.5 py-0.5 text-2xl md:text-2xl font-semibold tracking-tight"
+                />
+              ) : (
+                <h1
+                  className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
+                  onClick={() => {
+                    setTitleDraft(req.title);
+                    setEditingTitle(true);
+                  }}
+                >
+                  {req.title}
+                </h1>
+              )}
+            </div>
           </header>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

@@ -1,4 +1,7 @@
 import type {
+  RecordChangeActorType,
+  RecordChangeEntryDiff,
+  RecordChangeEventKind,
   RecordColumnConfig,
   RecordColumnKind,
   RecordDatabaseAccessMode,
@@ -7,6 +10,7 @@ import type {
   RecordPermissionPrincipalType,
   RecordSortClause,
   RecordViewLayout,
+  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
@@ -25,8 +29,11 @@ import {
 import { agents } from "./agents.js";
 import { assets } from "./assets.js";
 import { companies } from "./companies.js";
+import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
+import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issues } from "./issues.js";
+import { teams } from "./teams.js";
 
 export const recordDatabases = pgTable(
   "record_databases",
@@ -50,6 +57,9 @@ export const recordDatabases = pgTable(
       .$type<RecordDatabaseAccessMode>()
       .notNull()
       .default("company_open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, {
+      onDelete: "set null",
+    }),
     schemaVersion: integer("schema_version").notNull().default(1),
     createdByUserId: text("created_by_user_id"),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, {
@@ -75,6 +85,9 @@ export const recordDatabases = pgTable(
       table.companyId,
       table.updatedAt,
     ),
+    companyOwnerTeamIdx: index("record_databases_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
   }),
 );
 
@@ -159,6 +172,7 @@ export const records = pgTable(
       onDelete: "set null",
     }),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
+    sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -368,7 +382,7 @@ export const recordDatabasePermissions = pgTable(
   (table) => ({
     principalTypeCheck: check(
       "record_database_permissions_principal_type_check",
-      sql`${table.principalType} in ('user', 'agent', 'role')`,
+      sql`${table.principalType} in ('user', 'agent', 'role', 'team')`,
     ),
     databasePrincipalUq: uniqueIndex("record_database_permissions_database_principal_uq").on(
       table.databaseId,
@@ -427,6 +441,59 @@ export const recordAttachments = pgTable(
   }),
 );
 
+export const recordChanges = pgTable(
+  "record_changes",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    databaseId: uuid("database_id")
+      .notNull()
+      .references(() => recordDatabases.id, { onDelete: "cascade" }),
+    recordId: uuid("record_id")
+      .notNull()
+      .references(() => records.id, { onDelete: "cascade" }),
+    generation: integer("generation").notNull(),
+    eventKind: text("event_kind").$type<RecordChangeEventKind>().notNull(),
+    actorType: text("actor_type").$type<RecordChangeActorType>().notNull(),
+    actorUserId: text("actor_user_id"),
+    actorAgentId: uuid("actor_agent_id").references(() => agents.id, {
+      onDelete: "set null",
+    }),
+    actorRunId: uuid("actor_run_id").references(() => heartbeatRuns.id, {
+      onDelete: "set null",
+    }),
+    changes: jsonb("changes").$type<RecordChangeEntryDiff[]>().notNull().default([]),
+    documentRevisionId: uuid("document_revision_id").references(
+      () => documentRevisions.id,
+      { onDelete: "set null" },
+    ),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    eventKindCheck: check(
+      "record_changes_event_kind_check",
+      sql`${table.eventKind} in ('created', 'updated', 'archived', 'restored', 'document_updated', 'relations_changed', 'attachments_changed', 'issues_changed')`,
+    ),
+    actorTypeCheck: check(
+      "record_changes_actor_type_check",
+      sql`${table.actorType} in ('user', 'agent', 'system')`,
+    ),
+    recordGenIdx: index("record_changes_company_record_gen_idx").on(
+      table.companyId,
+      table.recordId,
+      table.generation,
+      table.id,
+    ),
+    databaseCreatedIdx: index("record_changes_company_database_created_idx").on(
+      table.companyId,
+      table.databaseId,
+      table.createdAt,
+    ),
+  }),
+);
+
 export type RecordDatabaseRow = typeof recordDatabases.$inferSelect;
 export type NewRecordDatabaseRow = typeof recordDatabases.$inferInsert;
 export type RecordColumnRow = typeof recordColumns.$inferSelect;
@@ -443,3 +510,5 @@ export type RecordDatabasePermissionRow = typeof recordDatabasePermissions.$infe
 export type NewRecordDatabasePermissionRow = typeof recordDatabasePermissions.$inferInsert;
 export type RecordAttachmentRow = typeof recordAttachments.$inferSelect;
 export type NewRecordAttachmentRow = typeof recordAttachments.$inferInsert;
+export type RecordChangeRow = typeof recordChanges.$inferSelect;
+export type NewRecordChangeRow = typeof recordChanges.$inferInsert;

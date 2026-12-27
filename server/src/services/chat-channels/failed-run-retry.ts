@@ -78,6 +78,7 @@ import {
   nativePreProviderRetryAfterCleanupStateIsSafe,
   nativeProviderRecoveryEvidence,
 } from "../native-runtime/native-session-executor.js";
+import { PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "../plugin-task-error-codes.js";
 
 import {
   HttpError,
@@ -646,6 +647,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       "provider_session_open_timeout",
       "local_runtime_api_listener_unavailable",
       "runner_ingress_startup_failed",
+      PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
     ];
     if (
       !coordinator ||

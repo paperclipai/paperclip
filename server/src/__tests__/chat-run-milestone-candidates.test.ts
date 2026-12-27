@@ -6,7 +6,7 @@ import {
   issues, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
+import { chatRunAutomaticMilestoneSource, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { enqueueChatRunMilestones, loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
@@ -35,7 +35,17 @@ const support = await getEmbeddedPostgresTestSupport();
     const [conversation] = await db.insert(chatConversations).values({ companyId, endpointId, issueId, externalConversationId: "settled", externalLabel: "Settled", state: "active" }).returning();
     const runIds = Array.from({ length: 6 }, () => randomUUID());
     for (const runId of runIds) {
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId, source: "chat:slack" }, resultJson: { presentationDecision: {}, output: Array.from({ length: 4000 }, () => randomUUID()).join("") } });
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        scopeKind: "issue",
+        issueId,
+        nativeIssueId: issueId,
+        contextSnapshot: { issueId, source: "chat:slack", payload: Array.from({ length: 4000 }, () => randomUUID()).join("") },
+        resultJson: { presentationDecision: {}, output: Array.from({ length: 4000 }, () => randomUUID()).join("") },
+      });
       await db.insert(chatPublications).values({ companyId, endpointId, conversationId: conversation.id, issueId, idempotencyKey: `run:${runId}:completed:${endpointId}`, state: "published", payload: { text: "Completed", progressState: "completed" } });
     }
     try {
@@ -157,6 +167,24 @@ const support = await getEmbeddedPostgresTestSupport();
       .from(chatRunMilestoneSource(since, { companyId: foreignCompanyId }))
       .orderBy(asc(heartbeatRuns.id));
     expect(scopedForeign).toEqual([]);
+
+    const autoFiltered = await db
+      .selectDistinctOn([heartbeatRuns.id], fields)
+      .from(chatRunAutomaticMilestoneSource(since))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoFiltered).toEqual(original);
+
+    const autoScopedIssue = await db
+      .selectDistinctOn([heartbeatRuns.id], fields)
+      .from(chatRunAutomaticMilestoneSource(since, { companyId, issueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoScopedIssue).toEqual(original);
+
+    const autoScopedClosed = await db
+      .select(fields)
+      .from(chatRunAutomaticMilestoneSource(since, { companyId, issueId: closedIssueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoScopedClosed).toEqual([]);
   });
 
   it("avoids sequential scans on heartbeat_runs under force_generic_plan", async () => {

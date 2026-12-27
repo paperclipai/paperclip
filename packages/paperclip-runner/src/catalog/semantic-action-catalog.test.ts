@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { describe, expect, it } from "vitest";
 import { createTaskAction } from "../protocol-actions/create-task.js";
+import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { createProjectAction } from "../protocol-actions/create-project.js";
 import { readDocumentAction } from "../protocol-actions/read-document.js";
 import { writeDocumentAction } from "../protocol-actions/write-document.js";
@@ -87,6 +88,22 @@ describe("semantic action catalog", () => {
     }
   });
 
+  it("shows a labeled task creation example that both native tool contracts accept", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
+    const example: Record<string, unknown> = createTaskAction.examples.call.input;
+    expect(example.kvLabels).toEqual([expect.objectContaining({
+      key: expect.any(String),
+      value: expect.any(String),
+    })]);
+    for (const schema of [createTaskAction.live.descriptor.inputSchema, paperclipSemanticAction("create_task")!.inputSchema]) {
+      expect(schema.properties?.kvLabels?.description).toContain(JSON.stringify(example.kvLabels));
+      const validate = ajv.compile(schema);
+      expect(validate(example), JSON.stringify(validate.errors)).toBe(true);
+      expect(validate({ ...example, kvLabels: { stage: "verify" } })).toBe(false);
+      expect(validate({ title: "Unlabeled task", idempotencyKey: "unlabeled-task" })).toBe(true);
+    }
+  });
+
   it("accepts project handoff receipts and preserves ordinary child task receipts", () => {
     const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
     const validate = ajv.compile(createTaskAction.live.descriptor.outputSchema);
@@ -107,7 +124,11 @@ describe("semantic action catalog", () => {
       (action) => action.operationId,
     );
 
-    expect(operationIds).toHaveLength(65);
+    expect(operationIds).toHaveLength(69);
+    expect(operationIds).toContain("search_routine_templates");
+    expect(operationIds).toContain("get_routine_template");
+    expect(operationIds).toContain("recommend_routine_template");
+    expect(operationIds).toContain("create_routine_template");
     expect(operationIds).toContain("set_task_monitor");
     expect(operationIds).toContain("send_chat_message");
     expect(new Set(operationIds).size).toBe(operationIds.length);
@@ -221,6 +242,60 @@ describe("semantic action catalog", () => {
     );
 
     expect(generated).toBe(canonicalPaperclipSemanticActionCatalog());
+  });
+
+  it("keeps finish_task optional output and schemaBlocks aligned across action, scenario, and semantic catalog", () => {
+    const ajv = new Ajv2020({ allErrors: true, allowUnionTypes: true, strict: true });
+    for (const schema of [
+      finishTaskAction.live.descriptor.inputSchema,
+      paperclipSemanticAction("finish_task")!.inputSchema,
+    ]) {
+      const validate = ajv.compile(schema);
+      expect(validate({ idempotencyKey: "fin-1", summary: "Done" })).toBe(true);
+      expect(validate({ idempotencyKey: "fin-2", summary: "Done", output: { passed: true, total: 1 } })).toBe(true);
+      expect(validate({
+        idempotencyKey: "fin-3",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "low", title: "Ok" } }],
+      })).toBe(true);
+      expect(validate({
+        idempotencyKey: "fin-4",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, dataJson: '{"severity":"low","title":"Ok"}' }],
+      })).toBe(true);
+      expect(validate({ idempotencyKey: "fin-5", summary: "Done", output: ["not-object"] })).toBe(false);
+      expect(validate({
+        idempotencyKey: "fin-6",
+        summary: "Done",
+        schemaBlocks: [{ schema: "finding", version: 1, data: {}, dataJson: "{}" }],
+      })).toBe(false);
+      expect(validate({
+        idempotencyKey: "fin-33",
+        summary: "Done",
+        schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+          schema: "finding",
+          version: 1,
+          data: { severity: "low", title: `Item ${idx}` },
+        })),
+      })).toBe(false);
+      expect(validate({ idempotencyKey: "fin-7", summary: "Done", undeclared: true })).toBe(false);
+    }
+    const validateScenario = ajv.compile(finishTaskAction.scenario.descriptor.inputSchema);
+    expect(validateScenario({ summary: "Done" })).toBe(true);
+    expect(validateScenario({ summary: "Done", output: { ok: true } })).toBe(true);
+    expect(validateScenario({
+      summary: "Done",
+      schemaBlocks: [{ schema: "finding", version: 1, dataJson: "{}" }],
+    })).toBe(true);
+    expect(validateScenario({ summary: "Done", output: "bad" })).toBe(false);
+    expect(validateScenario({
+      summary: "Done",
+      schemaBlocks: Array.from({ length: 33 }, (_, idx) => ({
+        schema: "finding",
+        version: 1,
+        data: { severity: "low", title: `Scenario item ${idx}` },
+      })),
+    })).toBe(false);
   });
 
   it("does not carry executable authorization or binding hooks", () => {

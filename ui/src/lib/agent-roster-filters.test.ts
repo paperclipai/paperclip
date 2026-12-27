@@ -185,4 +185,65 @@ describe("agent roster filters", () => {
     expect(connectionReads).toBe(500);
     expect(userReads).toBeLessThanOrEqual(400);
   });
+
+  it("displays a managed AI harness label and hides raw model/connection details in the roster", () => {
+    const managedConnectionId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const managedGrantId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const managedAgent = agent("managed", {
+      adapterType: "opencode_local",
+      adapterConfig: { model: "paperclip/default" },
+      runtimeConfig: {
+        aiConnection: {
+          mode: "shared",
+          provider: "openai",
+          method: "api_key",
+          connectionId: managedConnectionId,
+          grantId: managedGrantId,
+        },
+      },
+    });
+    const { byAgentId } = buildAgentRosterIndex([managedAgent], {
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pluginProviders: [
+        {
+          pluginKey: "fixture.managed-ai",
+          slug: "ai-provider-managed",
+          name: "Paperclip",
+          description: "Managed AI",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Paperclip AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+          },
+          managedConnection: {
+            connectionId: managedConnectionId,
+            grantId: managedGrantId,
+            provider: "openai",
+            method: "api_key",
+          },
+          available: true,
+          defaultModel: "default",
+          models: [{ id: "default", label: "Default" }],
+        },
+      ],
+    });
+    expect(byAgentId.get("managed")?.harness).toEqual({
+      value: "ai_plugin:fixture.managed-ai",
+      label: "Paperclip AI",
+    });
+    expect(byAgentId.get("managed")?.model).toEqual({
+      value: "managed",
+      label: "Managed",
+    });
+    expect(byAgentId.get("managed")?.connection).toEqual({
+      value: "managed:fixture.managed-ai",
+      label: "Managed",
+    });
+  });
 });

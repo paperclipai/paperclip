@@ -14,6 +14,7 @@ import type { DeadlineReconciliationSnapshot } from "../deadline-reconciliation.
 import { type ApiDispatch } from "./capabilities.js";
 import { PublicMcpDisabledError, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 import { boundedJson, callbackUrl, eventFetch, McpEventError, postEvent, signingKey, verifyCallback, type EventFetch } from "./event-webhooks.js";
+import { waitingForDotPickup } from "./idle-event-schedule.js";
 
 const names = ["paperclip.task.status_changed", "paperclip.task.comment_created", "paperclip.task.document_updated", "paperclip.dot.work_available", "paperclip.dot.mailbox_updated"] as const;
 const filters = z.object({ companyId: z.uuid(), taskId: z.uuid(), statuses: z.array(z.enum(ISSUE_STATUSES)).min(1).max(ISSUE_STATUSES.length).optional() }).strict();
@@ -25,6 +26,9 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_key, v) =>
 const hour = 3600_000;
 const lifetime = 24 * hour;
 const rotationMs = 5 * 60_000;
+const dotPickupGraceMs = 45_000;
+const dotPickupSourcePrefix = "dot-pickup-reminder:";
+const dotPickupEventPrefix = "evt_dot_pickup_";
 type Subscription = typeof subscriptions.$inferSelect;
 export type {CloudEventAuthority} from "./cloud-event-authority.js";
 type Destination = { url: string; secret: string; previousSecret?: string; previousUntil?: number; cloud?: CloudEventAuthority };
@@ -83,7 +87,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (options.enableDotRunner) {
       if (authority === undefined) return;
       if (authority.transport !== "tenant-dot-v1") throw new McpEventError(-32602, "Invalid hosted Dot subscription authority.");
-      await authorizeDotCloudEvent(oauth, principal, authority, fetcher, now);
+      await authorizeDotCloudEvent(oauth, principal, authority, fetcher, now, { db });
       return;
     }
     if (!cloudOrigin&&authority?.transport===undefined) return;
@@ -237,6 +241,52 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     return {};
   }
 
+  function dotMailboxEvent(s: Subscription, item: Pick<typeof dotMailboxItems.$inferSelect, "id" | "companyId" | "bindingId" | "bindingGeneration" | "kind">, pickupReminder = false) {
+    return { eventId: `${pickupReminder ? dotPickupEventPrefix : "evt_dot_"}${item.id}_${s.startsAt.getTime()}`,
+      name: names[4], timestamp: new Date(now()).toISOString(), data: {
+        companyId: item.companyId, bindingId: item.bindingId, bindingGeneration: item.bindingGeneration, mailboxItemId: item.id, kind: item.kind,
+      }, cursor: null };
+  }
+
+  async function readOpenDotOffer(query: Pick<Db, "select">, s: Subscription, itemId: number, at: number) {
+    if (!s.bindingId) return undefined;
+    const [offer] = await query.select({ assignmentId: dotRunnerAssignments.id, bindingId: dotMailboxItems.bindingId,
+      bindingGeneration: dotMailboxItems.bindingGeneration, references: dotMailboxItems.references })
+      .from(dotMailboxItems)
+      .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, dotMailboxItems.bindingId), eq(dotAgentBindings.companyId, s.companyId),
+        eq(dotAgentBindings.generation, dotMailboxItems.bindingGeneration), eq(dotAgentBindings.grantId, s.grantId), isNull(dotAgentBindings.revokedAt)))
+      .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId), eq(dotRunnerAssignments.companyId, s.companyId),
+        eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId), eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
+      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId), eq(heartbeatRuns.companyId, s.companyId), eq(heartbeatRuns.status, "running")))
+      .where(and(eq(dotMailboxItems.id, itemId), eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, s.bindingId),
+        eq(dotMailboxItems.kind, "assignment"), eq(dotRunnerAssignments.status, "offered"),
+        gt(dotRunnerAssignments.acceptBy, new Date(at)), gt(dotRunnerAssignments.expiresAt, new Date(at))));
+    return offer;
+  }
+
+  async function enqueueDotPickupReminder(s: Subscription, claimId: string, bindingId: string, itemId: number) {
+    await db.transaction(async tx => {
+      // All mailbox writers lock the binding before allocating a cursor. A new
+      // cursor also wakes a client that read the first item but never accepted it.
+      const [binding] = await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings)
+        .where(and(eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.companyId, s.companyId))).for("update");
+      const offer = binding && await readOpenDotOffer(tx, s, itemId, now());
+      if (offer) {
+        const sourceEventId = dotPickupSourcePrefix + offer.assignmentId;
+        const [existing] = await tx.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(eq(dotMailboxItems.companyId, s.companyId),
+          eq(dotMailboxItems.bindingId, offer.bindingId), eq(dotMailboxItems.bindingGeneration, offer.bindingGeneration), eq(dotMailboxItems.sourceEventId, sourceEventId)));
+        if (!existing) {
+          await notifyDeliveryWork(tx, queue, `binding:${offer.bindingId}`);
+          await tx.insert(dotMailboxItems).values({ companyId: s.companyId, bindingId: offer.bindingId,
+            bindingGeneration: offer.bindingGeneration, assignmentId: offer.assignmentId, kind: "assignment",
+            sourceEventId, references: offer.references }).onConflictDoNothing();
+        }
+      }
+      await tx.update(deliveries).set({ finishedAt: new Date(now()), outcome: "delivered" })
+        .where(and(eq(deliveries.id, claimId), eq(deliveries.outcome, waitingForDotPickup), isNull(deliveries.finishedAt)));
+    });
+  }
+
   async function enqueue(s: Subscription) {
     if (s.bindingId) {
       if (!options.enableDotRunner) return;
@@ -273,8 +323,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
           : item.kind === "authority_revoked" || (item.kind !== "follow_up" || item.references.consumed !== true)
             && !!assignment && ["offered", "accepted"].includes(assignment.status) && assignment.expiresAt > new Date(now());
         await db.insert(deliveries).values({ subscriptionId: s.id, mailboxItemId: item.id, nextAttemptAt: new Date(now()),
-          event: wanted ? { eventId: "evt_dot_" + item.id + "_" + s.startsAt.getTime(), name: names[4], timestamp: new Date(now()).toISOString(),
-            data: { companyId: b.companyId, bindingId: b.id, bindingGeneration: b.generation, mailboxItemId: item.id, kind: item.kind }, cursor: null } : {},
+          event: wanted ? dotMailboxEvent(s, item, item.sourceEventId.startsWith(dotPickupSourcePrefix)) : {},
           ...(!wanted ? { finishedAt: new Date(now()), outcome: "filtered" } : {}) }).onConflictDoNothing();
       }
       await db.update(subscriptions).set({ scannedAt: new Date(now()) }).where(eq(subscriptions.id, s.id));
@@ -316,6 +365,10 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       const [row] = await tx.select().from(deliveries).where(and(isNull(deliveries.finishedAt), lte(deliveries.nextAttemptAt, new Date(now())), inArray(deliveries.subscriptionId, db.select({ id: subscriptions.id }).from(subscriptions).where(options.enableDotRunner ? isNotNull(subscriptions.bindingId) : isNotNull(subscriptions.taskId)))))
         .orderBy(asc(deliveries.nextAttemptAt)).limit(1).for("update", { skipLocked: true });
       if (!row) return null;
+      if (row.outcome === waitingForDotPickup) {
+        await tx.update(deliveries).set({ nextAttemptAt: new Date(now() + 30_000) }).where(eq(deliveries.id, row.id));
+        return row;
+      }
       if (row.attempts >= 6) {
         await tx.update(deliveries).set({ finishedAt: new Date(now()), outcome: "delivery_exhausted" }).where(eq(deliveries.id, row.id));
         return { ...row, attempts: 7 };
@@ -327,8 +380,16 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (claim.attempts > 6) return true;
     const finish = (outcome: string) => db.update(deliveries).set({ finishedAt: new Date(now()), outcome }).where(eq(deliveries.id, claim.id));
     const [s] = await db.select().from(subscriptions).where(eq(subscriptions.id, claim.subscriptionId));
-    if (!s || s.stoppedAt || s.expiresAt.getTime() <= now()) { await finish("inactive"); return true; }
+    if (!s || s.stoppedAt || s.expiresAt.getTime() <= now()) { await finish(claim.outcome === waitingForDotPickup ? "delivered" : "inactive"); return true; }
+    if (claim.outcome === waitingForDotPickup && s.bindingId && claim.mailboxItemId !== null) {
+      await enqueueDotPickupReminder(s, claim.id, s.bindingId, claim.mailboxItemId);
+      return true;
+    }
     if (s.name === names[3] && !options.enableDotPrototype) { await finish("dot_prototype_disabled"); return true; }
+    const dotAssignmentItemId = s.bindingId && claim.mailboxItemId !== null
+      && (claim.event.data as { kind?: string } | undefined)?.kind === "assignment" ? claim.mailboxItemId : null;
+    const isPickupReminder = String(claim.event.eventId).startsWith(dotPickupEventPrefix);
+    if (dotAssignmentItemId !== null && isPickupReminder && !await readOpenDotOffer(db, s, dotAssignmentItemId, now())) { await finish("filtered"); return true; }
     let destination: Destination;
     try {
       const principal = await oauth.authorizeGrant(s.grantId);
@@ -355,7 +416,14 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       await response.body?.cancel();
     } catch { /* bounded retries; response details and callback secrets are never logged */ }
     const retry = status === 0 || status === 408 || status === 429 || status >= 500;
-    if (status >= 200 && status < 300) await finish("delivered");
+    if (status >= 200 && status < 300) {
+      const pickupAt = now() + dotPickupGraceMs;
+      // HTTP success acknowledges the notification, not execution. A single
+      // reminder of the existing offer leaves acceptance fenced and idempotent.
+      if (dotAssignmentItemId !== null && !isPickupReminder && s.expiresAt.getTime() > pickupAt && await readOpenDotOffer(db, s, dotAssignmentItemId, pickupAt)) {
+        await db.update(deliveries).set({ nextAttemptAt: new Date(pickupAt), outcome: waitingForDotPickup }).where(eq(deliveries.id, claim.id));
+      } else await finish("delivered");
+    }
     else if (!retry || claim.attempts >= 6) {
       await finish(status ? `http_${status}` : "delivery_exhausted");
       if (status === 410) await db.update(subscriptions).set({ stoppedAt: new Date(now()) }).where(eq(subscriptions.id, s.id));

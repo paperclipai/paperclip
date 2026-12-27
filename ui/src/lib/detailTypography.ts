@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { cn } from "./utils";
 
 export type DetailTitleSize = "page" | "drawer";
@@ -11,7 +12,7 @@ export function detailTitleClassName(
   options?: { input?: boolean },
 ): string {
   return cn(
-    "font-normal text-foreground",
+    uiStyle("font-normal text-foreground", "font-semibold tracking-title text-foreground"),
     size === "page"
       ? options?.input
         ? "text-2xl md:text-2xl"
@@ -19,6 +20,6 @@ export function detailTitleClassName(
       : options?.input
         ? "text-xl md:text-xl"
         : "text-xl text-balance",
-    "leading-normal",
+    uiStyle("leading-normal", "leading-snug"),
   );
 }

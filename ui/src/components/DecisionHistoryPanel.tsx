@@ -3,8 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
-import { projectsApi } from "@/api/projects";
-import { useNavigate } from "@/lib/router";
+import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { DECISION_HISTORY_OUTCOME_OPTIONS, DECISION_HISTORY_SCOPE_OPTIONS, DEFAULT_DECISION_HISTORY_SCOPE } from "@/lib/coordinator-attention";
 import { CoordinatorDecisionReceipt as Receipt } from "@/components/coordinator/CoordinatorDecisionReceipt";
@@ -39,7 +38,6 @@ export function DecisionHistoryPanel({
   afterControls?: ReactNode;
   onReadyChange?: (ready: boolean) => void;
 }) {
-  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [outcome, setOutcome] = useState("");
@@ -56,7 +54,7 @@ export function DecisionHistoryPanel({
     const timer = setTimeout(() => setDebouncedSearch(search), SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [search]);
-  const projects = useQuery({ queryKey: queryKeys.projects.list(companyId), queryFn: () => projectsApi.list(companyId) });
+  const projects = useQuery(companyProjectsQuery(companyId));
   const history = useInfiniteQuery({
     queryKey: [...queryKeys.attention(companyId), "history", { search: debouncedSearch, outcome, agentId, projectId, sort, scope }],
     queryFn: ({ pageParam, signal }) => attentionApi.history(
@@ -112,7 +110,7 @@ export function DecisionHistoryPanel({
     />}
     <div className="space-y-4">{[...groups].map(([label, entries]) => <section key={label} className="space-y-3">
       {label && <h3 className="text-sm font-medium text-muted-foreground">{label}</h3>}
-      {entries.map(item => <Receipt key={item.id} item={item} onOpen={navigate} userLabelMap={userLabelMap} showTimestamp />)}
+      {entries.map(item => <Receipt key={item.id} item={item} userLabelMap={userLabelMap} showTimestamp />)}
     </section>)}</div>
     {history.hasNextPage ? <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading…" : "Load more decisions"}</Button> : null}
   </div>;

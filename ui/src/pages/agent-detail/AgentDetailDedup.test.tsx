@@ -5,19 +5,115 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import { agentDetailQueryKey, fetchAgentDetailWithAliases } from "@/lib/agent-detail-query";
 import { shouldReconcileOnInitialHealthyOpen } from "@/lib/live-invalidation-policy";
 import { __liveUpdatesTestUtils } from "@/context/LiveUpdatesProvider";
 import { routineHistoryQueryKey } from "@/pages/RoutineDetail";
 import { useAgentLifecycleStatus } from "@/components/AgentLifecycleStatus";
+import { AgentDetail } from "@/pages/AgentDetail";
+import { resolveAgentDetailQueryGates } from "@/pages/agent-detail/overview-queries";
 
 const mockAgentsApi = vi.hoisted(() => ({
   get: vi.fn(),
+  list: vi.fn(),
+  runtimeState: vi.fn(),
+  skills: vi.fn(),
+  activitySummary: vi.fn(),
+}));
+
+const mockHeartbeatsApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
+const mockIssuesApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
+const mockAccessApi = vi.hoisted(() => ({
+  getCurrentBoardAccess: vi.fn(),
+  listUserDirectory: vi.fn(),
+}));
+
+const mockInstanceSettingsApi = vi.hoisted(() => ({
+  getExperimental: vi.fn(),
+}));
+
+const mockBuiltInAgentsApi = vi.hoisted(() => ({
+  list: vi.fn(),
+}));
+
+const mockResourceMembershipsApi = vi.hoisted(() => ({
+  listMine: vi.fn(),
+}));
+
+const mockCompanyState = vi.hoisted(() => ({
+  selectedCompanyId: "00000000-0000-4000-8000-000000000099" as string | null,
 }));
 
 vi.mock("@/api/agents", () => ({
   agentsApi: mockAgentsApi,
+}));
+
+vi.mock("@/api/heartbeats", () => ({
+  heartbeatsApi: mockHeartbeatsApi,
+}));
+
+vi.mock("@/api/issues", () => ({
+  issuesApi: mockIssuesApi,
+}));
+
+vi.mock("@/api/access", () => ({
+  accessApi: mockAccessApi,
+}));
+
+vi.mock("@/api/instanceSettings", () => ({
+  instanceSettingsApi: mockInstanceSettingsApi,
+}));
+
+vi.mock("@/api/builtInAgents", () => ({
+  builtInAgentsApi: mockBuiltInAgentsApi,
+}));
+
+vi.mock("@/api/resourceMemberships", () => ({
+  resourceMembershipsApi: mockResourceMembershipsApi,
+}));
+
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    companies: [],
+    selectedCompany: null,
+    selectedCompanyId: mockCompanyState.selectedCompanyId,
+    setSelectedCompanyId: vi.fn(),
+  }),
+  useOptionalCompany: () => ({
+    companies: [],
+    selectedCompany: null,
+    selectedCompanyId: mockCompanyState.selectedCompanyId,
+    setSelectedCompanyId: vi.fn(),
+  }),
+}));
+
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+}));
+
+vi.mock("@/context/PanelContext", () => ({
+  usePanel: () => ({ closePanel: vi.fn() }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/context/SidebarContext", () => ({
+  useSidebar: () => ({ isMobile: false }),
+}));
+
+vi.mock("@/context/DialogContext", () => ({
+  useDialogActions: () => ({ openNewIssue: vi.fn() }),
 }));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -661,5 +757,222 @@ describe("AgentDetail and RoutineDetail duplicate-fetch prevention", () => {
     resolveB(agentB);
     await expect(refreshA).resolves.toEqual(agentA);
     await expect(loadB).resolves.toEqual(agentB);
+  });
+
+  it("defers overview, heartbeat, skills, and metadata queries until /agents/:slug redirects to /agents/:slug/overview with zero aborted requests", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    mockCompanyState.selectedCompanyId = companyId;
+    const fry = makeAgent({
+      id: "00000000-0000-4000-8000-0000000000f1",
+      companyId,
+      name: "Fry",
+      urlKey: "fry",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: { canCreateAgents: false },
+    });
+
+    let resolveAgent!: (value: Agent) => void;
+    mockAgentsApi.get.mockImplementationOnce(
+      () => new Promise<Agent>((resolve) => { resolveAgent = resolve; }),
+    );
+    mockAgentsApi.list.mockResolvedValue([fry]);
+    mockAgentsApi.runtimeState.mockResolvedValue({ sessionId: null });
+    mockAgentsApi.activitySummary.mockResolvedValue({ count: 0, capped: false });
+    const skillsSignals: AbortSignal[] = [];
+    mockAgentsApi.skills.mockImplementation(
+      (_agentId: string, _companyId?: string, options?: { signal?: AbortSignal }) => {
+        if (options?.signal) skillsSignals.push(options.signal);
+        return Promise.resolve({
+          adapterType: "paperclip_runner",
+          supported: true,
+          mode: "ephemeral",
+          desiredSkills: [],
+          entries: [],
+          warnings: [],
+        });
+      },
+    );
+    mockHeartbeatsApi.list.mockResolvedValue([]);
+    mockIssuesApi.list.mockResolvedValue([]);
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ source: "local_implicit", isInstanceAdmin: true });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBuiltInAgents: false });
+    mockBuiltInAgentsApi.list.mockResolvedValue([]);
+    mockResourceMembershipsApi.listMine.mockResolvedValue({
+      projectMemberships: {},
+      agentMemberships: {},
+      starredProjectIds: [],
+      starredAgentIds: [],
+      starredDocumentIds: [],
+    });
+
+    let latestPathname = "";
+    function LocationProbe() {
+      const loc = useLocation();
+      latestPathname = loc.pathname;
+      return null;
+    }
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/agents/fry"]}>
+              <LocationProbe />
+              <Routes>
+                <Route path="agents/:agentId" element={<AgentDetail />} />
+                <Route path="agents/:agentId/:tab" element={<AgentDetail />} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(latestPathname).toBe("/agents/fry");
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.get).toHaveBeenCalledWith("fry", companyId);
+    expect(mockAgentsApi.list).toHaveBeenCalledTimes(0);
+    expect(mockAgentsApi.runtimeState).toHaveBeenCalledTimes(0);
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(0);
+    expect(mockHeartbeatsApi.list).toHaveBeenCalledTimes(0);
+    expect(mockIssuesApi.list).toHaveBeenCalledTimes(0);
+    expect(mockAccessApi.getCurrentBoardAccess).toHaveBeenCalledTimes(0);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(0);
+    expect(mockResourceMembershipsApi.listMine).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      resolveAgent(fry);
+    });
+    await flushReact();
+
+    expect(latestPathname).toBe("/agents/fry/overview");
+    expect(mockAgentsApi.get).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.list).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.runtimeState).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.runtimeState).toHaveBeenCalledWith(fry.id, companyId);
+    expect(mockAgentsApi.skills).toHaveBeenCalledTimes(1);
+    expect(mockAgentsApi.skills).toHaveBeenCalledWith(fry.id, companyId, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+    expect(skillsSignals).toHaveLength(1);
+    expect(skillsSignals[0]?.aborted).toBe(false);
+    expect(mockHeartbeatsApi.list).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatsApi.list).toHaveBeenCalledWith(companyId, fry.id, expect.any(Number), { summary: true });
+    expect(mockIssuesApi.list).toHaveBeenCalledTimes(1);
+    expect(mockIssuesApi.list).toHaveBeenCalledWith(
+      companyId,
+      expect.objectContaining({ participantAgentId: fry.id }),
+    );
+    expect(mockAccessApi.getCurrentBoardAccess).toHaveBeenCalledTimes(1);
+    expect(mockInstanceSettingsApi.getExperimental).toHaveBeenCalledTimes(1);
+    expect(mockResourceMembershipsApi.listMine).toHaveBeenCalledTimes(1);
+  });
+
+  it("computes AgentDetail redirect query gates cleanly for bare, overview, non-overview, and run-detail routes", () => {
+    expect(resolveAgentDetailQueryGates({ urlTab: undefined, urlRunId: undefined, activeView: "overview" })).toEqual({
+      isRedirectingToDefaultTab: true,
+      needsOverviewData: false,
+      shouldLoadHeartbeats: false,
+    });
+    expect(resolveAgentDetailQueryGates({ urlTab: "overview", urlRunId: undefined, activeView: "overview" })).toEqual({
+      isRedirectingToDefaultTab: false,
+      needsOverviewData: true,
+      shouldLoadHeartbeats: true,
+    });
+    expect(resolveAgentDetailQueryGates({ urlTab: "skills", urlRunId: undefined, activeView: "skills" })).toEqual({
+      isRedirectingToDefaultTab: false,
+      needsOverviewData: false,
+      shouldLoadHeartbeats: false,
+    });
+    expect(resolveAgentDetailQueryGates({ urlTab: undefined, urlRunId: "run-1", activeView: "run-detail" })).toEqual({
+      isRedirectingToDefaultTab: false,
+      needsOverviewData: false,
+      shouldLoadHeartbeats: true,
+    });
+  });
+
+  it("reads warm view=list company skills cache on AgentDetail overview without fetching", async () => {
+    const companyId = "00000000-0000-4000-8000-000000000099";
+    mockCompanyState.selectedCompanyId = companyId;
+    const fry = makeAgent({
+      id: "00000000-0000-4000-8000-0000000000f2",
+      companyId,
+      name: "Fry",
+      urlKey: "fry",
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+      updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      adapterType: "paperclip_runner",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: { canCreateAgents: false },
+    });
+    mockAgentsApi.get.mockResolvedValue(fry);
+    mockAgentsApi.list.mockResolvedValue([fry]);
+    mockAgentsApi.runtimeState.mockResolvedValue({ sessionId: null });
+    mockAgentsApi.activitySummary.mockResolvedValue({ count: 0, capped: false });
+    mockAgentsApi.skills.mockResolvedValue({
+      adapterType: "paperclip_runner",
+      supported: true,
+      mode: "ephemeral",
+      desiredSkills: ["org/deploy-tool"],
+      entries: [],
+      warnings: [],
+    });
+    mockHeartbeatsApi.list.mockResolvedValue([]);
+    mockIssuesApi.list.mockResolvedValue([]);
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({ source: "local_implicit", isInstanceAdmin: true });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableBuiltInAgents: false });
+    mockBuiltInAgentsApi.list.mockResolvedValue([]);
+    mockResourceMembershipsApi.listMine.mockResolvedValue({
+      projectMemberships: {},
+      agentMemberships: {},
+      starredProjectIds: [],
+      starredAgentIds: [],
+      starredDocumentIds: [],
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData([...queryKeys.companySkills.list(companyId), "list"], [
+      { key: "org/deploy-tool", name: "Deploy Helper" },
+    ]);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider>
+            <MemoryRouter initialEntries={["/agents/fry/overview"]}>
+              <Routes>
+                <Route path="agents/:agentId/:tab" element={<AgentDetail />} />
+              </Routes>
+            </MemoryRouter>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(container.textContent).toContain("Deploy Helper");
+    expect(container.textContent).not.toContain("org/deploy-tool");
   });
 });

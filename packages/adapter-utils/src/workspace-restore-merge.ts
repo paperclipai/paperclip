@@ -1,3 +1,4 @@
+import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "./repository-lock.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { constants as fsConstants, promises as fs } from "node:fs";
@@ -343,10 +344,11 @@ export type WorkspaceRestoreOutcome =
  * raw messages, paths or process IDs.
  */
 export function classifyWorkspaceRestoreFailure(error: unknown): WorkspaceRestoreFailureCode {
-  const code = error && typeof error === "object" ? (error as NodeJS.ErrnoException).code : undefined;
+  const given = error && typeof error === "object" ? error as NodeJS.ErrnoException : undefined;
+  const code = given?.code === REPOSITORY_NOT_WRITABLE_CODE ? (given.cause as NodeJS.ErrnoException | undefined)?.code : given?.code;
   if (code === "WORKSPACE_RESTORE_INVALID_GIT_METADATA") return "restore_invalid_metadata";
   if (code === "EACCES" || code === "EPERM") return "restore_permission_denied";
-  if (code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) return "restore_lock_timeout";
+  if (code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE || code === REPOSITORY_BUSY_CODE) return "restore_lock_timeout";
   const message = error instanceof Error ? error.message : "";
   const archiveRefused = /Daytona syncOut refusing (?:tarball (?:with an unparseable entry listing|(?:link whose target|member that) escapes the extraction dir)|unparseable or ambiguous (?:sym|hard)link entry)/.test(message);
   const outboundPathRefused = /Daytona sync source path (?:is not a confined absolute path|escapes the workspace remote dir):/.test(message);

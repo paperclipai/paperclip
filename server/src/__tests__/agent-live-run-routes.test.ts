@@ -283,15 +283,32 @@ async function requestApp(
 
 describe("agent live run routes", () => {
   it.each([
-    ["", 200], ["?limit=10&agentId=agent-1&summary=true", 10],
+    ["", 200], [`?limit=10&agentId=${routeAgentId}&summary=true`, 10],
     ["?limit=99999", 1000], ["?limit=invalid", 200], ["?limit=-10", 1],
   ])("bounds company history reads for %s", async (query, limit) => {
     const app = await createApp({});
     const response = await requestApp(app, baseUrl => request(baseUrl).get(`/api/companies/company-1/heartbeat-runs${query}`));
     expect(response.status).toBe(200);
-    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? "agent-1" : undefined,
+    expect(mockHeartbeatService.list).toHaveBeenCalledWith("company-1", query.includes("agentId") ? routeAgentId : undefined,
       limit, { summary: query.includes("summary=true") });
     expect(mockRunSecretRedactionRegistry.redactForRuns).toHaveBeenCalled();
+  });
+
+  // A truncated agent ID such as "f48ef3e2-" reached the uuid comparison in
+  // heartbeat.list, so PostgreSQL rejected it and the route answered 500.
+  it.each([
+    ["agentId=f48ef3e2-"],
+    ["agentId=eca31b20"],
+    ["agentId=not-a-uuid"],
+    ["agentId="],
+    [`agentId=${encodeURIComponent(` ${routeAgentId} `)}`],
+    [`agentId=${routeAgentId}&agentId=${routeAgentId}`],
+  ])("rejects a malformed agentId filter with 400 before querying runs (%s)", async (query) => {
+    const app = await createApp({});
+    const response = await requestApp(app, baseUrl => request(baseUrl).get(`/api/companies/company-1/heartbeat-runs?${query}`));
+    expect(response.status).toBe(400);
+    expect(response.body).toMatchObject({ error: "Agent ID filter must be an agent UUID" });
+    expect(mockHeartbeatService.list).not.toHaveBeenCalled();
   });
 
   it("pushes latestFailuresOnly down to heartbeat.list", async () => {

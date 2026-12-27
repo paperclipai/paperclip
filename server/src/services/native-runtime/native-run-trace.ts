@@ -223,6 +223,8 @@ const NOOP_SPAN: SpanHandle = {
 const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "adapter",
   "anchor",
+  // tool.execute phase totals (native-tool-trace.ts): numbers only.
+  "authorizeMs", "handlerMs", "receiptMs",
   "bytesTransferred",
   "cacheHit",
   "changedFields",

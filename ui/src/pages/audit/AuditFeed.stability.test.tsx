@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import type { AuditActionRecord } from "@/api/audit";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
+import { queryKeys } from "@/lib/queryKeys";
 import { AuditFeed } from "./AuditFeed";
 
 const getCurrentBoardAccessMock = vi.hoisted(() => vi.fn());
@@ -202,7 +203,7 @@ describe("AuditFeed infinite query stability", () => {
     expect(secondOptions?.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("does not refetch on window focus or immediate remount within staleTime", async () => {
+  it("does not refetch feed, agents, userDirectory, or boardAccess on window focus or immediate remount within staleTime", async () => {
     const getSpy = vi.spyOn(api, "get").mockResolvedValue({
       items: [],
       nextCursor: "cursor-2",
@@ -211,20 +212,133 @@ describe("AuditFeed infinite query stability", () => {
 
     const client = await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />);
     expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(listAgentsMock).toHaveBeenCalledTimes(1);
+    expect(listAgentsMock).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(listUserDirectoryMock).toHaveBeenCalledTimes(1);
+    expect(listUserDirectoryMock).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
 
-    // Simulate a window focus change; refetchOnWindowFocus: false + staleTime should prevent a refetch.
+    const boardAccessQuery = client.getQueryCache().find({
+      queryKey: queryKeys.access.currentBoardAccess,
+    });
+    expect(
+      (boardAccessQuery?.options as { refetchOnWindowFocus?: boolean } | undefined)
+        ?.refetchOnWindowFocus,
+    ).toBe(false);
+
+    await act(() => {
+      root.unmount();
+    });
+    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />, client);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(listAgentsMock).toHaveBeenCalledTimes(1);
+    expect(listUserDirectoryMock).toHaveBeenCalledTimes(1);
+    expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
+
+    await client.invalidateQueries({
+      queryKey: queryKeys.agents.list("company-1"),
+      refetchType: "none",
+    });
+    await client.invalidateQueries({
+      queryKey: queryKeys.access.companyUserDirectory("company-1"),
+      refetchType: "none",
+    });
+    await client.invalidateQueries({
+      queryKey: queryKeys.access.currentBoardAccess,
+      refetchType: "none",
+    });
     await act(async () => {
       focusManager.setFocused(false);
       focusManager.setFocused(true);
     });
     await flushReact();
     expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(listAgentsMock).toHaveBeenCalledTimes(1);
+    expect(listUserDirectoryMock).toHaveBeenCalledTimes(1);
+    expect(getCurrentBoardAccessMock).toHaveBeenCalledTimes(1);
+  });
 
-    // Unmount and remount with the same QueryClient within staleTime (30s): should stay cached.
-    await act(() => {
-      root.unmount();
-    });
-    await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />, client);
+  it("disables Load more and prevents aborting an in-flight refetch", async () => {
+    let resolveRefetch: ((value: { items: AuditActionRecord[]; nextCursor: string | null; accessTier: "full" }) => void) | undefined;
+    const getSpy = vi
+      .spyOn(api, "get")
+      .mockResolvedValueOnce({
+        items: [sampleAuditAction("act-1")],
+        nextCursor: "cursor-2",
+        accessTier: "full",
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveRefetch = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        items: [sampleAuditAction("act-2")],
+        nextCursor: null,
+        accessTier: "full",
+      });
+
+    const client = await renderFeed(<AuditFeed companyId="company-1" mode="all" hideHeader />);
     expect(getSpy).toHaveBeenCalledTimes(1);
+
+    const findLoadMoreButton = () =>
+      Array.from(container.querySelectorAll("button")).find(
+        (button) => button.textContent?.trim() === "Load more",
+      );
+
+    expect(findLoadMoreButton()?.disabled).toBe(false);
+
+    let refetchPromise: Promise<void> | undefined;
+    await act(async () => {
+      refetchPromise = client.refetchQueries({
+        queryKey: queryKeys.audit.agentActions("company-1", { actorScope: "all" }),
+      });
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    const refetchSignal = getSpy.mock.calls[1]?.[1]?.signal;
+    expect(refetchSignal).toBeInstanceOf(AbortSignal);
+    expect(refetchSignal?.aborted).toBe(false);
+
+    const loadMoreDuringRefetch = findLoadMoreButton();
+    expect(loadMoreDuringRefetch).toBeTruthy();
+    expect(loadMoreDuringRefetch?.disabled).toBe(true);
+
+    await act(async () => {
+      loadMoreDuringRefetch!.click();
+    });
+    await flushReact();
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(refetchSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveRefetch?.({
+        items: [sampleAuditAction("act-1")],
+        nextCursor: "cursor-2",
+        accessTier: "full",
+      });
+      await refetchPromise;
+    });
+    await flushReact();
+
+    const loadMoreAfterRefetch = findLoadMoreButton();
+    expect(loadMoreAfterRefetch?.disabled).toBe(false);
+    await act(async () => {
+      loadMoreAfterRefetch!.click();
+    });
+    await flushReact();
+
+    expect(getSpy).toHaveBeenCalledTimes(3);
+    expect(getSpy.mock.calls[2]?.[0]).toBe(
+      "/companies/company-1/audit/agent-actions?actorScope=all&cursor=cursor-2&limit=50",
+    );
   });
 });

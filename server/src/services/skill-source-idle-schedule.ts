@@ -1,5 +1,5 @@
 import { and, asc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
-import { companies, companySkillSources, projectSkillSources, type Db } from '@paperclipai/db';
+import { companies, companySkillSources, projectSkillSources, teams, teamSkillSources, type Db } from '@paperclipai/db';
 import type { DeadlineReconciliationSnapshot } from './deadline-reconciliation.js';
 import { idleDeadlineRowLimit, type IdleDeadlineSnapshot } from './idle-deadline-types.js';
 import { MAX_COMPANY_PENDING_SKILL_IMPORTS, MAX_PROJECT_PENDING_SKILL_IMPORTS, SKILL_IMPORT_CAPACITY_WAIT } from './skill-source-import-queue.js';
@@ -32,7 +32,7 @@ export function skillSourceIdleSchedule(bindings: Binding[], sources: Source[], 
     }
   }
   for (const source of sources) {
-    if (!['company', 'projects'].includes(source.accessScope)) blocked = true;
+    if (!['company', 'projects', 'teams'].includes(source.accessScope)) blocked = true;
     deadline(source);
   }
   return { blocked, state: { bindings, sources }, deadlines };
@@ -55,8 +55,14 @@ export async function readIdleSkillSourceSchedule(db: Pick<Db, 'select'>, now: n
     leaseToken: companySkillSources.leaseToken, leaseExpiresAt: companySkillSources.leaseExpiresAt }).from(companySkillSources)
     .innerJoin(companies, and(eq(companies.id, companySkillSources.companyId), eq(companies.status, 'active')))
     .where(and(eq(companySkillSources.enabled, true), eq(companySkillSources.automaticUpdates, true),
-      or(sql`${companySkillSources.accessScope} <> 'projects'`, sql`exists (select 1 from ${projectSkillSources} b
-        where b.source_id = ${companySkillSources.id} and b.company_id = ${companySkillSources.companyId} and b.active)`)))
+      or(
+        eq(companySkillSources.accessScope, 'company'),
+        and(eq(companySkillSources.accessScope, 'projects'), sql`exists (select 1 from ${projectSkillSources} b
+          where b.source_id = ${companySkillSources.id} and b.company_id = ${companySkillSources.companyId} and b.active)`),
+        and(eq(companySkillSources.accessScope, 'teams'), sql`exists (select 1 from ${teamSkillSources} tb
+          inner join ${teams} t on t.id = tb.team_id and t.company_id = tb.company_id
+          where tb.skill_source_id = ${companySkillSources.id} and tb.company_id = ${companySkillSources.companyId} and t.archived_at is null)`),
+      )))
     .orderBy(asc(companySkillSources.id)).limit(idleDeadlineRowLimit + 1);
   const after = reconciliationSnapshot();
   const snapshot = skillSourceIdleSchedule(bindings, sources, now);

@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
+import { AnimatePresence } from "motion/react";
 import type { AttentionItem, AttentionProviderLimit } from "@paperclipai/shared";
 import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { formatDateTime } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 
 function RetryStatus({ limit }: { limit: AttentionProviderLimit }) {
   if (limit.state === "needs_retry") return "Needs retry";
@@ -19,16 +21,16 @@ export function InboxLimitCards({ items, renderCard }: {
 }) {
   const chains = items.filter(item => item.providerLimit?.grouping === "retry_chain" && item.relatedIssue);
   const taskCount = new Set(chains.map(item => item.relatedIssue!.id)).size;
-  if (taskCount < 2) return items.map(renderCard);
+  if (taskCount < 2) return <AnimatePresence mode="popLayout" initial={false}>{items.map(renderCard)}</AnimatePresence>;
   const grouped = new Set(chains);
-  return items.map(item => {
+  return <AnimatePresence mode="popLayout" initial={false}>{items.map(item => {
     if (!grouped.has(item)) return renderCard(item);
     if (item !== chains[0]) return null;
     return <details key="usage-limits" className="coordinator-decision-card">
       <summary className="cursor-pointer font-medium">{taskCount} tasks hit usage limits</summary>
-      <div className="mt-3 space-y-3">{chains.map(renderCard)}</div>
+      <div className="mt-3 space-y-3"><AnimatePresence mode="popLayout" initial={false}>{chains.map(renderCard)}</AnimatePresence></div>
     </details>;
-  });
+  })}</AnimatePresence>;
 }
 
 export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; evidence: readonly AttentionItem[] }) {
@@ -36,7 +38,7 @@ export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; ev
   if (state.grouping === "retry_chain" && item.relatedIssue) {
     const task = item.relatedIssue;
     return <div className="space-y-2">
-      <h2><Link to={task.href!}>{task.identifier} {task.title}</Link></h2>
+      <h2><Link to={task.href!}>{task.identifier} <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></Link></h2>
       <p className="text-sm"><RetryStatus limit={state} /></p>
       <p className="text-sm text-muted-foreground">{state.attempts} {state.attempts === 1 ? "attempt" : "attempts"} · {state.resetAt
         ? <>Provider reset at <time dateTime={state.resetAt}>{formatDateTime(state.resetAt)}</time></>
@@ -70,7 +72,7 @@ export function InboxProviderLimit({ item, evidence }: { item: AttentionItem; ev
         const task = member.relatedIssue!;
         const limit = member.providerLimit!;
         return <li key={task.id} className="flex flex-wrap items-center gap-2 text-sm">
-          <Link to={task.href!} className="underline">{task.identifier} {task.title}</Link>
+          <Link to={task.href!} className="underline">{task.identifier} <span className={ANALYTICS_WORK_CONTENT_CLASS}>{task.title}</span></Link>
           <span>{limit.agentName} · <RetryStatus limit={limit} /></span>
           <Link to={`/agents/${limit.agentId}/runs/${limit.runId}`} className="underline">Run log</Link>
         </li>;

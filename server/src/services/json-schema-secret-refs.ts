@@ -1,3 +1,5 @@
+import { unprocessable } from "../errors.js";
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -101,4 +103,37 @@ export function writeConfigValueAtPath(
     cursor[leafKey] = value;
   }
   return result;
+}
+
+/**
+ * Secret pickers submit `{ type: "secret_ref", secretId, version }` binding
+ * objects for `format: "secret-ref"` fields, while persisted configs and
+ * plugin validators expect bare secret-id strings. Collapse binding objects to
+ * the secret id and reject pinned versions rather than silently resolving
+ * `"latest"`.
+ */
+export function canonicalizeSecretRefValue(value: unknown, path: string): unknown {
+  const binding = parseSecretRefBindingObject(value);
+  if (!binding) return value;
+  if (binding.version !== "latest") {
+    throw unprocessable(
+      `Secret binding at ${path} pins version ${binding.version}; sandbox provider secret references always resolve the latest version.`,
+    );
+  }
+  return binding.secretId;
+}
+
+export function canonicalizeSchemaSecretRefBindings(
+  config: Record<string, unknown>,
+  schema: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  let nextConfig = config;
+  for (const path of collectSecretRefPaths(schema)) {
+    const rawValue = readConfigValueAtPath(nextConfig, path);
+    const canonicalValue = canonicalizeSecretRefValue(rawValue, path);
+    if (canonicalValue !== rawValue) {
+      nextConfig = writeConfigValueAtPath(nextConfig, path, canonicalValue);
+    }
+  }
+  return nextConfig;
 }

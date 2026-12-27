@@ -22,6 +22,10 @@ import { test, expect } from "@playwright/test";
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("create-company path: naming creates the company, and no goal is invented", async ({
     page,
   }) => {
@@ -218,6 +222,7 @@ test.describe("Onboarding wizard", () => {
       expect(bounds.width).toBeCloseTo(resting[index]!.width, 1);
       expect(bounds.height).toBeCloseTo(resting[index]!.height, 1);
     }
+    await page.unrouteAll({ behavior: "wait" });
   });
 
   test("connect step starts the sign-in when the source is chosen, rather than hiring, when the signal reports no credential", async ({
@@ -458,11 +463,14 @@ test.describe("Onboarding wizard", () => {
       await pendingPrompt;
       await route.fulfill({ json: { authorizationUrl: "https://claude.ai/oauth/authorize?late=true", transportAdvisory: null } }).catch(() => {});
     });
-    await source.click();
-    await promptRequest;
-    await back.click();
-    await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
-    finishPrompt();
+    try {
+      await source.click();
+      await promptRequest;
+      await back.click();
+      await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
+    } finally {
+      finishPrompt();
+    }
     await expect(source).toHaveAttribute("aria-checked", "false");
     await expect.poll(() => cancellations).toBe(2);
     await expect(cardInstruction).toHaveCount(0);

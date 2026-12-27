@@ -5,6 +5,7 @@ import {
   recordDatabases,
   records,
   recordViews,
+  teams,
   type Db,
   type RecordColumnRow,
   type RecordDatabaseRow,
@@ -25,17 +26,20 @@ import {
   type UpdateRecordColumnInput,
   type UpdateRecordDatabaseInput,
 } from "@paperclipai/shared";
-import { badRequest, conflict, notFound } from "../../errors.js";
+import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
+import { isLowTrustRecordActor } from "./trust-policy.js";
+import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
   assertDatabasePermission,
-  evaluateEffectivePermissions,
+  evaluateEffectivePermissionsForActor,
   isUuid,
   loadDatabasePermissionRows,
   mapDatabaseRow,
   mapPermissionRow,
   mapViewRow,
+  toAuthorizationActorForRecords,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -126,10 +130,60 @@ function resolveNaturalKeySpec(params: {
   };
 }
 
+export function assembleRecordDatabaseDetail(params: {
+  databaseRow: RecordDatabaseRow;
+  activeColRows: readonly RecordColumnRow[];
+  enrichedActive: import("@paperclipai/shared").RecordColumn[];
+  enrichedArchived?: import("@paperclipai/shared").RecordColumn[];
+  viewRows: readonly (typeof recordViews.$inferSelect)[];
+  recordCount: number;
+  permRows: readonly (typeof recordDatabasePermissions.$inferSelect)[];
+  effectivePermissions: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+}): RecordDatabaseDetail {
+  const {
+    databaseRow,
+    activeColRows,
+    enrichedActive,
+    enrichedArchived,
+    viewRows,
+    recordCount,
+    permRows,
+    effectivePermissions,
+  } = params;
+  const views = viewRows.map((row) => mapViewRow(row, activeColRows));
+  const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
+  const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
+
+  const base = mapDatabaseRow(databaseRow, {
+    columns: enrichedActive,
+    views,
+    defaultViewId,
+    recordCount,
+    columnCount: enrichedActive.length,
+  });
+
+  return {
+    ...base,
+    columns: enrichedActive,
+    ...(enrichedArchived !== undefined ? { archivedColumns: enrichedArchived } : {}),
+    views,
+    derivedJsonSchema,
+    recordCount,
+    permissions: permRows.map(mapPermissionRow),
+    effectivePermissions,
+  };
+}
+
 export async function buildDatabaseDetailInTx(
   tx: DbOrTx,
   databaseRow: RecordDatabaseRow,
-  opts?: { includeArchivedColumns?: boolean },
+  opts?: {
+    includeArchivedColumns?: boolean;
+    preloadedPermissions?: {
+      permRows: readonly (typeof recordDatabasePermissions.$inferSelect)[];
+      effectivePermissions: Record<import("@paperclipai/shared").RecordPermissionAction, boolean>;
+    };
+  },
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const companyId = databaseRow.companyId;
@@ -165,41 +219,33 @@ export async function buildDatabaseDetailInTx(
           isNull(records.archivedAt),
         ),
       ),
-    loadDatabasePermissionRows(tx, companyId, databaseRow.id),
+    opts?.preloadedPermissions
+      ? Promise.resolve(opts.preloadedPermissions.permRows)
+      : loadDatabasePermissionRows(tx, companyId, databaseRow.id),
   ]);
 
   const activeColRows = allColumnRows.filter((c) => c.archivedAt === null);
-  const archivedColRows = allColumnRows.filter((c) => c.archivedAt !== null);
-
-  const enrichedActive = await enrichColumnRows(tx, companyId, activeColRows);
+  const rowsToEnrich = opts?.includeArchivedColumns ? allColumnRows : activeColRows;
+  const enrichedRows = await enrichColumnRows(tx, companyId, rowsToEnrich);
+  const enrichedActive = opts?.includeArchivedColumns
+    ? enrichedRows.filter((c) => c.archivedAt === null)
+    : enrichedRows;
   const enrichedArchived = opts?.includeArchivedColumns
-    ? await enrichColumnRows(tx, companyId, archivedColRows)
+    ? enrichedRows.filter((c) => c.archivedAt !== null)
     : undefined;
 
-  const views = viewRows.map((row) => mapViewRow(row, activeColRows));
-  const defaultViewId = views.find((v) => v.isDefault)?.id ?? views[0]?.id ?? null;
-  const recordCount = countRows[0]?.cnt ?? 0;
-  const derivedJsonSchema = deriveRecordDatabaseJsonSchema(databaseRow, activeColRows);
-  const effectivePermissions = evaluateEffectivePermissions(actor, databaseRow, permRows);
-
-  const base = mapDatabaseRow(databaseRow, {
-    columns: enrichedActive,
-    views,
-    defaultViewId,
-    recordCount,
-    columnCount: enrichedActive.length,
+  return assembleRecordDatabaseDetail({
+    databaseRow,
+    activeColRows,
+    enrichedActive,
+    enrichedArchived,
+    viewRows,
+    recordCount: countRows[0]?.cnt ?? 0,
+    permRows,
+    effectivePermissions:
+      opts?.preloadedPermissions?.effectivePermissions ??
+      (await evaluateEffectivePermissionsForActor(tx, actor, databaseRow, permRows)),
   });
-
-  return {
-    ...base,
-    columns: enrichedActive,
-    ...(enrichedArchived !== undefined ? { archivedColumns: enrichedArchived } : {}),
-    views,
-    derivedJsonSchema,
-    recordCount,
-    permissions: permRows.map(mapPermissionRow),
-    effectivePermissions,
-  };
 }
 
 export async function getDatabase(
@@ -210,11 +256,21 @@ export async function getDatabase(
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseDetail> {
   const databaseRow = await resolveDatabaseOrThrow(db, companyId, dbRef);
-  await assertDatabasePermission(db, databaseRow, actor, "read");
+  const permRows = await loadDatabasePermissionRows(db, companyId, databaseRow.id);
+  const effectivePermissions = await assertDatabasePermission(
+    db,
+    databaseRow,
+    actor,
+    "read",
+    permRows,
+  );
   return buildDatabaseDetailInTx(
     db,
     databaseRow,
-    { includeArchivedColumns: query?.includeArchivedColumns ?? false },
+    {
+      includeArchivedColumns: query?.includeArchivedColumns ?? false,
+      preloadedPermissions: { permRows, effectivePermissions },
+    },
     actor,
   );
 }
@@ -253,6 +309,39 @@ export async function createDatabase(
       );
     }
 
+    let resolvedAccessMode = input.accessMode;
+    const ownerTeamId = input.ownerTeamId ?? null;
+    if (ownerTeamId) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", via: "owner_team" },
+        });
+      }
+      if (resolvedAccessMode === undefined) {
+        resolvedAccessMode =
+          ownerTeam.defaultResourceVisibility === "team_private"
+            ? "restricted"
+            : "company_open";
+      }
+    }
+
     const now = new Date();
     let createdDb: RecordDatabaseRow;
     try {
@@ -268,7 +357,8 @@ export async function createDatabase(
           instructions: input.instructions ?? null,
           useTitleInNaturalKey: input.useTitleInNaturalKey ?? false,
           naturalKeyColumnIds: [],
-          accessMode: input.accessMode ?? "company_open",
+          accessMode: resolvedAccessMode ?? "company_open",
+          ownerTeamId,
           schemaVersion: 1,
           createdByUserId: actor?.userId ?? null,
           createdByAgentId: actor?.agentId ?? null,
@@ -469,6 +559,31 @@ export async function updateDatabase(
       nextArchivedAt = null;
     }
 
+    if (input.ownerTeamId !== undefined && input.ownerTeamId !== null) {
+      const [ownerTeam] = await tx
+        .select({ id: teams.id })
+        .from(teams)
+        .where(
+          and(
+            eq(teams.companyId, companyId),
+            eq(teams.id, input.ownerTeamId),
+            isNull(teams.archivedAt),
+          ),
+        )
+        .limit(1);
+      if (!ownerTeam) {
+        throw unprocessable("Owner team must be an active team in this company");
+      }
+      if (actor && input.ownerTeamId !== (existing.ownerTeamId ?? null)) {
+        await teamService(tx as unknown as Db).assertTeamGrantAllowed({
+          companyId,
+          teamId: input.ownerTeamId,
+          actor: toAuthorizationActorForRecords(actor, companyId),
+          target: { resourceType: "record_database", resourceId: existing.id, via: "owner_team" },
+        });
+      }
+    }
+
     const [updatedDb] = await tx
       .update(recordDatabases)
       .set({
@@ -481,6 +596,7 @@ export async function updateDatabase(
         useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
         naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
         ...(input.accessMode !== undefined ? { accessMode: input.accessMode } : {}),
+        ...(input.ownerTeamId !== undefined ? { ownerTeamId: input.ownerTeamId } : {}),
         archivedAt: nextArchivedAt,
         updatedAt: now,
       })
@@ -570,6 +686,12 @@ export async function renameFolder(
   input: RenameRecordDatabaseFolderInput,
   actor?: RecordServiceActor,
 ): Promise<RenameRecordDatabaseFolderResponse> {
+  if (isLowTrustRecordActor(actor)) {
+    throw forbidden("Permission denied: low-trust agents cannot rename record database folders", {
+      code: "record_database_permission_denied",
+      action: "manage_schema",
+    });
+  }
   return db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
     await acquireCompanyDatabasePathLockInTx(tx, companyId);

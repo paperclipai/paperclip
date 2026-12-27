@@ -205,8 +205,8 @@ export function browserUseService(
       ),
     };
   }
-  async function owned(binding: Binding, grant: Grant, id: string) {
-    const [s] = await db
+  async function owned(binding: Binding, grant: Grant, id: string, queryDb: Db = db) {
+    const [s] = await queryDb
       .select()
       .from(sessions)
       .where(
@@ -546,7 +546,7 @@ export function browserUseService(
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.browser);
       let row: Session;
       if (sid) {
-        await owned(binding, grant, sid);
+        await owned(binding, grant, sid, tx);
         const [updated] = await tx
           .update(sessions)
           .set({

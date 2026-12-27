@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import { History } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
 import { PageTabBar } from "@/components/PageTabBar";
@@ -24,7 +24,12 @@ export function AuditHub({ section }: { section: AuditSection }) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const [searchParams, setSearchParams] = useSearchParams();
-  const scope = auditScopeFromSearchParams(searchParams);
+  const searchKey = searchParams.toString();
+  const scope = useMemo(() => auditScopeFromSearchParams(new URLSearchParams(searchKey)), [searchKey]);
+  const lockedEntity = useMemo(
+    () => (scope.entityType && scope.entityId ? { type: scope.entityType, id: scope.entityId } : undefined),
+    [scope.entityId, scope.entityType],
+  );
   const mode: AuditFeedMode = scope.mode === "agents" ? "agents" : "all";
   const routineId = scope.entityType === "routine" ? scope.entityId ?? undefined : undefined;
   const actionParam = searchParams.get("action");
@@ -101,9 +106,10 @@ export function AuditHub({ section }: { section: AuditSection }) {
   const handleSectionChange = useCallback(
     (value: string) => {
       const next = value as AuditSection;
+      if (next === section) return;
       navigate(auditSectionHref(next, scope));
     },
-    [navigate, scope],
+    [navigate, scope, section],
   );
 
   if (!selectedCompanyId) {
@@ -140,11 +146,7 @@ export function AuditHub({ section }: { section: AuditSection }) {
           onClearFilters={handleClearFilters}
           lockedAgentId={scope.agentId ?? undefined}
           lockedRunId={scope.runId ?? undefined}
-          lockedEntity={
-            scope.entityType && scope.entityId
-              ? { type: scope.entityType, id: scope.entityId }
-              : undefined
-          }
+          lockedEntity={lockedEntity}
         />
       ) : section === "runs" ? (
         <AuditRuns companyId={selectedCompanyId} routineId={routineId} />

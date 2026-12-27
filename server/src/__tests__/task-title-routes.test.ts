@@ -247,7 +247,7 @@ describe("task titles", () => {
     await expect(rename(f, { title: "  " })).rejects.toThrow();
     await server.db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
     await expect(rename(f)).rejects.toThrow(/authorized/);
-    expect((await request(f, `/issues/${f.issueId}/title`, "PUT", { title: "Stale" })).status).toBe(403);
+    expect((await request(f, `/issues/${f.issueId}/title`, "PUT", { title: "Stale" })).status).toBe(401);
     expect(await issueService(server.db).getById(f.issueId)).toMatchObject({ title: "Please investigate", titleNeedsGeneration: true });
   });
 });

@@ -4,9 +4,9 @@ import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.j
 
 export class NativeExecutionContext {
   readonly id = randomUUID();
-  readonly deadlineAtMs: number;
   readonly signal: AbortSignal;
   readonly execution: NativeExecutionInput;
+  #deadlineAtMs: number;
   #abort = new AbortController();
   #timer: ReturnType<typeof setTimeout>;
   #calls = new Set<object>();
@@ -20,9 +20,25 @@ export class NativeExecutionContext {
 
   constructor(execution: NativeExecutionInput, timeoutMs: number) {
     this.execution = execution;
-    this.deadlineAtMs = Date.now() + timeoutMs;
+    this.#deadlineAtMs = Date.now() + timeoutMs;
     this.signal = this.#abort.signal;
     this.#timer = setTimeout(() => this.abort(new Error("native_execution_startup_expired")), timeoutMs);
+    this.#timer.unref?.();
+  }
+
+  get deadlineAtMs(): number { return this.#deadlineAtMs; }
+
+  /** Refresh the startup expiration timer after completing pre-attach recovery (for example released runner registration). */
+  extendDeadline(timeoutMs: number): void {
+    if (this.#finished || this.signal.aborted) return;
+    clearTimeout(this.#timer);
+    const nextTimeoutMs = Math.max(0, timeoutMs);
+    this.#deadlineAtMs = Date.now() + nextTimeoutMs;
+    if (nextTimeoutMs === 0) {
+      this.abort(new Error("native_execution_startup_expired"));
+      return;
+    }
+    this.#timer = setTimeout(() => this.abort(new Error("native_execution_startup_expired")), nextTimeoutMs);
     this.#timer.unref?.();
   }
 

@@ -1,3 +1,13 @@
+import { CatalogTile } from "@/components/CatalogTile";
+import {
+  DiscoveryLoadMoreFooter,
+  INITIAL_VISIBLE_CARDS,
+  useFolderLookupMap,
+  useProgressiveDiscoveryBatch,
+  useStableCallback,
+  useStableOptionalCallback,
+} from "./company-skills-discovery-batching";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { SkillsNavigationTabs } from "@/components/skill-studio/SkillsNavigationTabs";
 import { SkillsToolbar, type DiscoverySort } from "@/components/skill-studio/SkillsToolbar";
 import { SkillBinaryFile } from "../components/SkillBinaryFile";
@@ -5,8 +15,9 @@ import { skillFileLinkHref } from "@/lib/skill-file-links";
 import { SkillSourceProvenance } from "../components/SkillSourceProvenance";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
+import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   AgentDesiredSkillEntry,
@@ -31,6 +42,7 @@ import type {
 import { api } from "../api/client";
 import { companySkillsApi, isSkillFileLinkError } from "../api/companySkills";
 import { ConnectedAppSkills } from "../components/skills/ConnectedAppSkills";
+import { mcpSkillsListQuery } from "../lib/mcp-skills-query";
 import { foldersApi } from "../api/folders";
 import { agentsApi } from "../api/agents";
 import { useCompany } from "../context/CompanyContext";
@@ -42,14 +54,22 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { useCopyAction } from "../lib/use-copy-action";
 import { EmptyState } from "../components/EmptyState";
 import { MarkdownBody } from "../components/MarkdownBody";
-import { MarkdownEditor } from "../components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor } from "../components/LazyMarkdownEditor";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView, type QueryViewSource } from "@/components/QueryView";
 import { CopyText } from "../components/CopyText";
 import { Identity } from "../components/Identity";
 import { AgentMultiSelect } from "../components/AgentMultiSelect";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
+import {
+  buildSyntheticSkillMarkdownFile,
+  isCompanySkillsPageContentReady,
+  resolveCompanySkillsSurface,
+  resolveSkillDetailRequestRef,
+} from "./company-skills-readiness";
 import {
   SkillPolicyDenialNotice,
   useSkillPolicyDenial,
@@ -105,6 +125,7 @@ import {
 import { SkillCardIcon } from "../components/SkillCardIcon";
 import { ImportSkillsFromProjectDialog } from "./skills/ImportSkillsFromProjectDialog";
 import { Button } from "@/components/ui/button";
+import { ColorSwatch } from "@/components/ui/color-swatch";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
@@ -400,12 +421,12 @@ function SourceFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -446,12 +467,12 @@ function CatalogFilterMenu({
         <Button
           variant="ghost"
           size="icon-sm"
-          className={cn("relative shrink-0", activeFilterCount > 0 && "text-blue-600 dark:text-blue-400")}
+          className={cn("relative shrink-0", activeFilterCount > 0 && uiStyle("text-blue-600 dark:text-blue-400", "text-info"))}
           title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
         >
           <Filter className="h-3.5 w-3.5" />
           {activeFilterCount > 0 ? (
-            <span className="absolute -right-0.5 -top-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white">
+            <span className={`absolute -right-0.5 -top-0.5 ${uiStyle("flex h-3.5 w-3.5 items-center justify-center rounded-full bg-blue-600 text-(length:--text-nano) font-bold text-white", "count-badge count-compact count-filter")}`}>
               {activeFilterCount}
             </span>
           ) : null}
@@ -497,7 +518,7 @@ function TrustChip({ level }: { level: CompanySkillTrustLevel }) {
       icon: AlertTriangle,
       label: "Includes scripts",
       tooltip: "Ships executable scripts. Review before installing.",
-      className: "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200",
+      className: uiStyle("border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-warning"),
     },
   } as const;
   const config = map[level] ?? map.markdown_only;
@@ -522,7 +543,7 @@ function CompatChip({ compatibility }: { compatibility: CompanySkillCompatibilit
       icon: HelpCircle,
       label: "Unknown format",
       tooltip: "Paperclip could not validate this skill as Agent Skills markdown. Install at your own risk.",
-      className: "border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200",
+      className: uiStyle("border-yellow-500/40 bg-yellow-500/10 text-yellow-800 dark:text-yellow-200", "border-warning/30 bg-warning-surface text-warning"),
     },
     invalid: {
       icon: XOctagon,
@@ -571,7 +592,7 @@ function formatBytes(bytes: number) {
 // Skills Store discovery grid (PAP-10879)
 // ---------------------------------------------------------------------------
 
-export type DiscoveryTab = "installed" | "discover";
+export type DiscoveryTab = "installed" | "discover" | "review";
 
 export function resolveDiscoveryTab(tabParam: string | null): DiscoveryTab {
   return resolveSkillsDiscoveryView(tabParam);
@@ -753,6 +774,7 @@ export function buildDiscoveryCards(
 }
 
 function cardsForTab(cards: DiscoveryCard[], tab: DiscoveryTab): DiscoveryCard[] {
+  if (tab === "review") return [];
   return tab === "installed" ? cards.filter((card) => card.installed) : cards;
 }
 
@@ -809,9 +831,10 @@ function SkillCategoryChip({ label }: { label: string }) {
   );
 }
 
-function SkillCard({
+const SkillCard = memo(function SkillCard({
   card,
   folders,
+  foldersById,
   selected = false,
   selectMode = false,
   showFolderBadge = false,
@@ -823,6 +846,7 @@ function SkillCard({
 }: {
   card: DiscoveryCard;
   folders?: FolderListItem[];
+  foldersById?: ReadonlyMap<string, FolderListItem>;
   selected?: boolean;
   selectMode?: boolean;
   /** Show the card's folder so search results reveal where an item lives (user story 5). */
@@ -833,15 +857,123 @@ function SkillCard({
   onCreateFolderAndMove?: (card: DiscoveryCard) => void;
   onOpenMove?: (card: DiscoveryCard) => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
   const source = sourceMeta(card.sourceBadge ?? "catalog", card.sourceLabel ?? null);
   const SourceIcon = source.icon;
-  const badgeFolder = showFolderBadge && card.installed
-    ? (card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null)
-    : undefined;
-  const cardFolder = card.folderId ? folders?.find((folder) => folder.id === card.folderId) ?? null : null;
+  const cardFolder = card.folderId
+    ? (foldersById ? foldersById.get(card.folderId) ?? null : folders?.find((folder) => folder.id === card.folderId) ?? null)
+    : null;
+  const badgeFolder = showFolderBadge && card.installed ? cardFolder : undefined;
   const canMove = card.installed
     && !card.required
     && !(cardFolder && isBundledFolder(cardFolder));
+  const checkbox = selectMode && canMove ? (
+    <input
+      type="checkbox"
+      className={uiStyle("mt-1 h-4 w-4 rounded border-border", "relative z-10 size-4 shrink-0 rounded border-border")}
+      checked={selected}
+      aria-label={`Select ${card.name}`}
+      onClick={(event) => event.stopPropagation()}
+      onChange={(event) => onSelectChange?.(card, event.target.checked)}
+    />
+  ) : null;
+  const menu = canMove && folders && onMove && onCreateFolderAndMove ? (
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          className={uiStyle("-mr-1 -mt-1 opacity-70 group-hover:opacity-100", "relative z-10 size-8 rounded-lg bg-foreground/5 hover:bg-foreground/10")}
+          aria-label={`More actions for ${card.name}`}
+          onClick={(event) => event.stopPropagation()}
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </Button>
+      </DropdownMenuTrigger>
+      {menuOpen ? (
+        <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
+          {onOpenMove ? (
+            <>
+              <DropdownMenuItem onSelect={() => onOpenMove(card)}>
+                <FolderInput className="h-3.5 w-3.5" />
+                Move to folder…
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+            </>
+          ) : null}
+          <MoveToMenu
+            folders={folders}
+            currentFolderId={card.folderId}
+            onMove={(folderId) => onMove(card, folderId)}
+            onCreateAndMove={() => onCreateFolderAndMove(card)}
+          />
+        </DropdownMenuContent>
+      ) : null}
+    </DropdownMenu>
+  ) : null;
+  const folder = badgeFolder !== undefined ? (
+    <div className={cn("flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground", !uiRefresh && "mt-1")}>
+      <FolderSwatch color={badgeFolder?.color} className="h-2 w-2" />
+      <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
+    </div>
+  ) : null;
+  const summary = useMemo(
+    () =>
+      resolveSkillSummaryText({
+        tagline: card.tagline,
+        description: card.description,
+        key: card.key,
+        name: card.name,
+      }) ?? "",
+    [card.tagline, card.description, card.key, card.name],
+  );
+  const enablement = card.installed
+    ? card.agentCount > 0
+      ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
+      : "Not enabled for any agents"
+    : "Available to install";
+
+  if (uiRefresh) {
+    const credit = [source.label, card.author !== source.label && card.author, card.version].filter(Boolean).join(" · ");
+    return (
+      <CatalogTile
+        name={card.name}
+        icon={<SkillCardIcon card={card} size={32} />}
+        onOpen={() => onOpen(card)}
+        description={summary}
+        actions={<>
+          {checkbox}
+          {menu}
+          {card.installed && !menu && (
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-(--status-task-done)/15 text-(--status-task-icon-done)" title="Installed">
+              <Check className="size-4" aria-hidden />
+              <span className="sr-only">Installed</span>
+            </span>
+          )}
+        </>}
+      >
+        <div className="mt-auto flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+          <span className="flex min-w-0 items-center gap-1" title={credit}>
+            <SourceIcon className="size-3 shrink-0" aria-hidden />
+            <span className="truncate">{credit}</span>
+          </span>
+          <span className="ml-auto shrink-0">{enablement}</span>
+        </div>
+        {(folder || card.forkedFrom || card.starCount > 0 || card.forkCount > 0 || card.categories.length > 0 || card.required || card.sourceKind === "optional") && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            {folder}
+            {card.forkedFrom && <span>Forked</span>}
+            {card.starCount > 0 && <SkillStat icon={Star} value={String(card.starCount)} />}
+            {card.forkCount > 0 && <SkillStat icon={GitFork} value={String(card.forkCount)} />}
+            {card.categories.slice(0, 2).map(category => <SkillCategoryChip key={category} label={category} />)}
+            {card.required ? <span className="inline-flex items-center gap-1"><Lock className="size-3" aria-hidden />Bundled</span>
+              : card.sourceKind === "optional" && <span>Optional</span>}
+          </div>
+        )}
+      </CatalogTile>
+    );
+  }
+
   return (
     <div
       onClick={() => onOpen(card)}
@@ -857,66 +989,21 @@ function SkillCard({
       className={cn(
         // Quiet interactive-card affordance (DECISION-SHEET: one recipe for
         // clickable cards): pointer cursor, border darkens, slight lift.
-        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "group flex h-full min-h-(--sz-11_5rem) flex-col rounded-lg border border-border bg-card p-4 text-left cursor-pointer transition-colors hover:border-foreground/20 hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [content-visibility:auto] [contain-intrinsic-size:auto_var(--sz-11_5rem)]",
         card.required && "bg-muted/30",
       )}
     >
       <div className="flex items-start gap-3">
-        {selectMode && canMove ? (
-          <input
-            type="checkbox"
-            className="mt-1 h-4 w-4 rounded border-border"
-            checked={selected}
-            aria-label={`Select ${card.name}`}
-            onClick={(event) => event.stopPropagation()}
-            onChange={(event) => onSelectChange?.(card, event.target.checked)}
-          />
-        ) : null}
+        {checkbox}
         <SkillCardIcon card={card} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-mono text-sm font-medium text-foreground">{card.name}</div>
           <div className="truncate text-xs text-muted-foreground">
             by {card.author}{card.version ? ` · ${card.version}` : ""}
           </div>
-          {badgeFolder !== undefined ? (
-            <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <FolderSwatch color={badgeFolder?.color} className="h-2 w-2" />
-              <span className="truncate">{badgeFolder ? badgeFolder.name : "Unfiled"}</span>
-            </div>
-          ) : null}
+          {folder}
         </div>
-        {canMove && folders && onMove && onCreateFolderAndMove ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                className="-mr-1 -mt-1 opacity-70 group-hover:opacity-100"
-                aria-label={`More actions for ${card.name}`}
-                onClick={(event) => event.stopPropagation()}
-              >
-                <MoreHorizontal className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onClick={(event) => event.stopPropagation()}>
-              {onOpenMove ? (
-                <>
-                  <DropdownMenuItem onSelect={() => onOpenMove(card)}>
-                    <FolderInput className="h-3.5 w-3.5" />
-                    Move to folder…
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                </>
-              ) : null}
-              <MoveToMenu
-                folders={folders}
-                currentFolderId={card.folderId}
-                onMove={(folderId) => onMove(card, folderId)}
-                onCreateAndMove={() => onCreateFolderAndMove(card)}
-              />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
+        {menu}
       </div>
 
       {card.forkedFrom ? (
@@ -928,23 +1015,14 @@ function SkillCard({
 
       {/* Always reserve two lines so cards line up even without a description. */}
       <p className="mt-2 line-clamp-2 min-h-8 text-xs text-muted-foreground">
-        {resolveSkillSummaryText({
-          tagline: card.tagline,
-          description: card.description,
-          key: card.key,
-          name: card.name,
-        }) ?? ""}
+        {summary}
       </p>
 
       <div className="mt-auto pt-3">
         {/* Installation and agent enablement are separate states. */}
         <div className="flex items-center gap-2 text-(length:--text-micro) text-muted-foreground">
           <span>
-            {card.installed
-              ? card.agentCount > 0
-                ? `Enabled for ${card.agentCount} ${card.agentCount === 1 ? "agent" : "agents"}`
-                : "Not enabled for any agents"
-              : "Available to install"}
+            {enablement}
           </span>
           {card.starCount > 0 ? (
             <>
@@ -986,7 +1064,9 @@ function SkillCard({
       </div>
     </div>
   );
-}
+});
+
+export { INITIAL_VISIBLE_CARDS };
 
 export type DiscoveryCategory = { slug: string; count: number };
 
@@ -1187,11 +1267,26 @@ export function DiscoveryGrid({
   const showFolderRail = Boolean(
     showBrowseRails && folderResult && folderResult.folders.length > 0 && onFolderSelect && folderActionsReady,
   );
+  const foldersById = useFolderLookupMap(folderResult?.folders);
+  const selectedSkillIdSet = useMemo(() => new Set(selectedSkillIds), [selectedSkillIds]);
+  const stableOnOpenCard = useStableCallback(onOpenCard);
+  const stableOnSelectCard = useStableOptionalCallback(onSelectCard);
+  const stableOnMoveCard = useStableOptionalCallback(onMoveCard);
+  const stableOnCreateFolderAndMoveCard = useStableOptionalCallback(onCreateFolderAndMoveCard);
+  const stableOnOpenMoveCard = useStableOptionalCallback(onOpenMoveCard);
+  const batchResetKey = `${collectionView ?? ""}\0${tab}\0${sourceBadgeFilter}\0${activeCategory ?? ""}\0${search}\0${sort}\0${folderSelection}`;
+  const {
+    visibleItems: visibleCards,
+    remainingCount,
+    gridRef,
+    setLoadMoreEl,
+    handleManualShowMore,
+  } = useProgressiveDiscoveryBatch(sourceFilteredCards, batchResetKey);
   const activeProjectFolder = useMemo(() => {
     if (!folderResult || folderSelection === "all" || folderSelection === "unfiled") return null;
-    const folder = folderResult.folders.find((candidate) => candidate.id === folderSelection);
+    const folder = foldersById.get(folderSelection);
     return folder?.systemKey?.startsWith("project:") ? folder : null;
-  }, [folderResult, folderSelection]);
+  }, [folderResult, folderSelection, foldersById]);
   const activeProjectId = activeProjectFolder?.systemKey?.slice("project:".length) || null;
 
   return (
@@ -1379,23 +1474,33 @@ export function DiscoveryGrid({
                 {sourceFilteredCards.length} {sourceFilteredCards.length === 1 ? "skill" : "skills"}
                 {activeCategory ? <span className="capitalize"> · {activeCategory}</span> : null}
               </p>
-              <div className="grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]">
-                {sourceFilteredCards.map((card) => (
+              <div
+                ref={gridRef}
+                role={uiRefresh ? "list" : undefined}
+                className={uiStyle("grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(19rem,1fr))]", "grid gap-3 [grid-template-columns:repeat(auto-fill,minmax(min(100%,19rem),1fr))]")}
+              >
+                {visibleCards.map((card) => (
                   <SkillCard
                     key={card.key}
                     card={card}
                     folders={folderResult?.folders}
-                    selected={selectedSkillIds.includes(card.skillId ?? "")}
+                    foldersById={foldersById}
+                    selected={Boolean(card.skillId && selectedSkillIdSet.has(card.skillId))}
                     selectMode={selectMode}
                     showFolderBadge={Boolean(folderResult && search.trim())}
-                    onOpen={onOpenCard}
-                    onSelectChange={onSelectCard}
-                    onMove={onMoveCard}
-                    onCreateFolderAndMove={onCreateFolderAndMoveCard}
-                    onOpenMove={onOpenMoveCard}
+                    onOpen={stableOnOpenCard}
+                    onSelectChange={stableOnSelectCard}
+                    onMove={stableOnMoveCard}
+                    onCreateFolderAndMove={stableOnCreateFolderAndMoveCard}
+                    onOpenMove={stableOnOpenMoveCard}
                   />
                 ))}
               </div>
+              <DiscoveryLoadMoreFooter
+                remainingCount={remainingCount}
+                sentinelRef={setLoadMoreEl}
+                onShowMore={handleManualShowMore}
+              />
             </>
           )}
         </div>
@@ -1529,19 +1634,17 @@ function NewSkillWizard({
             <label className="mb-2 block text-xs font-medium uppercase tracking-wide text-muted-foreground">Color</label>
             <div className="flex flex-wrap gap-2">
               {SKILL_CREATE_ACCENTS.map((color) => (
-                <button
+                <ColorSwatch
+                  variant="skill"
                   key={color}
-                  type="button"
-                  onClick={() => patchDraft({ color })}
-                  className={cn(
-                    "h-7 w-7 rounded-md border",
-                    draft.color === color ? "border-foreground" : "border-border",
-                  )}
-                  style={{ backgroundColor: color }}
-                  aria-label={`Use ${color}`}
+                  color={color}
+                  selected={draft.color === color}
+                  label={`Use ${color}`}
+                  onSelect={() => patchDraft({ color })}
                 />
               ))}
               <Input
+                aria-label={uiRefresh ? "Hex color" : undefined}
                 value={draft.color}
                 onChange={(event) => patchDraft({ color: event.target.value })}
                 className="h-7 w-28 font-mono text-xs"
@@ -1840,7 +1943,7 @@ function CatalogDetailPane({
     );
   } else if (hashOutOfSync) {
     cta = (
-      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className="border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30">
+      <Button onClick={onUpdate} disabled={loadingPrimaryAction} className={uiStyle("border-amber-500/40 bg-amber-500/20 text-amber-900 dark:text-amber-100 hover:bg-amber-500/30", "border-warning/30 bg-warning-surface text-warning hover:bg-warning/15")}>
         <ArrowUpCircle className="mr-1.5 h-3.5 w-3.5" />
         Update from catalog
       </Button>
@@ -1883,7 +1986,7 @@ function CatalogDetailPane({
           {hashOutOfSync ? (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Badge variant="outline" className="border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200">
+                <Badge variant="outline" className={uiStyle("border-amber-500/40 bg-amber-500/10 text-(length:--text-micro) text-amber-800 dark:text-amber-200", "border-warning/30 bg-warning-surface text-(length:--text-micro) text-warning")}>
                   <ArrowUpCircle className="h-3 w-3" aria-hidden="true" />
                   Update available
                 </Badge>
@@ -2052,7 +2155,7 @@ export function InstallPreviewDialog({
                 {skill.trustLevel === "markdown_only" ? (
                   <span className="text-muted-foreground">Safe</span>
                 ) : skill.trustLevel === "scripts_executables" ? (
-                  <span className="text-amber-800 dark:text-amber-200">Review required</span>
+                  <span className={uiStyle("text-amber-800 dark:text-amber-200", "text-warning")}>Review required</span>
                 ) : (
                   <span className="text-muted-foreground">Non-script assets</span>
                 )}
@@ -2096,7 +2199,7 @@ export function InstallPreviewDialog({
           </div>
 
           {conflict ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+            <div className={uiStyle("rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200", "rounded-md border border-warning/30 bg-warning-surface p-3 text-xs text-warning")}>
               An existing skill with key <span className="font-mono">{conflict.key}</span> is installed (
               {conflict.sourceLabel ?? conflict.sourceType}). Installing will {defaultAction === "update" ? "overwrite the catalog content" : "replace the existing skill"}.
             </div>
@@ -2240,7 +2343,7 @@ function AttachAgentsPopover({
           <select
             value={draftVersionId ?? "__latest__"}
             onChange={(event) => setDraftVersionId(event.target.value === "__latest__" ? null : event.target.value)}
-            className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs text-foreground"
+            className={`h-8 min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs text-foreground`}
           >
             <option value="__latest__">Latest</option>
             {sortedVersions.map((version) => (
@@ -2261,7 +2364,7 @@ function AttachAgentsPopover({
         return `${option.adapterType}${option.required ? " · required" : ""}${!option.supportsSkills ? " · skills not supported" : ""}`;
       }}
       renderNameSuffix={(agent) => (agent as AttachAgentOption).paused ? (
-        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
           Paused
         </Badge>
@@ -2571,8 +2674,8 @@ function SkillVersionDiffDialog({
   );
   const lineClassesByKind: Record<DiffRow["kind"], string> = {
     context: "bg-transparent",
-    removed: "bg-red-500/10 text-red-900 dark:text-red-100",
-    added: "bg-green-500/10 text-green-900 dark:text-green-100",
+    removed: uiStyle("bg-red-500/10 text-red-900 dark:text-red-100", "bg-danger-surface text-destructive"),
+    added: uiStyle("bg-green-500/10 text-green-900 dark:text-green-100", "bg-success-surface text-success"),
   };
   const markerByKind: Record<DiffRow["kind"], string> = {
     context: " ",
@@ -2597,11 +2700,11 @@ function SkillVersionDiffDialog({
           </DialogHeader>
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="flex min-w-0 items-center gap-2">
-              <Badge variant="outline" className="border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400">Old</Badge>
+              <Badge variant="outline" className={uiStyle("border-red-500/30 bg-red-500/10 uppercase tracking-wider text-red-400", "border-destructive/30 bg-danger-surface uppercase tracking-wider text-destructive")}>Old</Badge>
               <select
                 value={leftVersionId ?? ""}
                 onChange={(event) => onLeftVersionChange(event.target.value || null)}
-                className="h-8 w-full max-w-44 rounded-md border border-border bg-background px-2 text-xs sm:w-44"
+                className={`h-8 w-full max-w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs sm:w-44`}
               >
                 <option value="">Initial</option>
                 {sorted.map((version) => (
@@ -2610,11 +2713,11 @@ function SkillVersionDiffDialog({
               </select>
             </label>
             <label className="flex min-w-0 items-center gap-2">
-              <Badge variant="outline" className="border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400">New</Badge>
+              <Badge variant="outline" className={uiStyle("border-green-500/30 bg-green-500/10 uppercase tracking-wider text-green-400", "border-success/30 bg-success-surface uppercase tracking-wider text-success")}>New</Badge>
               <select
                 value={right?.id ?? ""}
                 onChange={(event) => onRightVersionChange(event.target.value || null)}
-                className="h-8 w-full max-w-44 rounded-md border border-border bg-background px-2 text-xs sm:w-44"
+                className={`h-8 w-full max-w-44 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 text-xs sm:w-44`}
               >
                 {sorted.map((version) => (
                   <option key={version.id} value={version.id}>{versionLabel(version)}</option>
@@ -2631,7 +2734,7 @@ function SkillVersionDiffDialog({
                 aria-label="Diff file"
                 value={effectivePath}
                 onChange={(event) => setSelectedPath(event.target.value)}
-                className="h-8 min-w-0 flex-1 rounded-md border border-border bg-background px-2 font-mono text-xs text-foreground"
+                className={`h-8 min-w-0 flex-1 rounded-md border ${uiStyle("border-border", "field-outline")} bg-background px-2 font-mono text-xs text-foreground`}
               >
                 {allPaths.map((path) => (
                   <option key={path} value={path}>{path}</option>
@@ -3227,7 +3330,7 @@ export function SkillDetailPage({
                     <div className="flex items-center gap-1.5">
                       <span className="truncate font-medium">{agent.name}</span>
                       {meta?.paused ? (
-                        <Badge variant="outline" className="[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500">
+                        <Badge variant="outline" className={uiStyle("[&>svg]:size-2.5 border-amber-500/30 bg-amber-500/10 px-1.5 text-(length:--text-nano) uppercase tracking-wide text-amber-500", "[&>svg]:size-2.5 border-warning/30 bg-warning-surface px-1.5 text-(length:--text-nano) uppercase tracking-wide text-warning")}>
                           <Pause className="h-2.5 w-2.5" aria-hidden="true" />
                           Paused
                         </Badge>
@@ -3331,6 +3434,26 @@ export function SkillDetailPage({
               "Installs" counts agents that currently have this skill attached
               (PAP-10907); stars and fork are interactive. */}
           <div className="flex flex-wrap items-center justify-end gap-1">
+            <MinichatTrigger
+              context={{
+                kind: "skill",
+                kindLabel: "Skill",
+                entityTitle: detail.name,
+                entityId: detail.key,
+                pageUrl:
+                  typeof window !== "undefined"
+                    ? `${window.location.pathname}${window.location.search}`
+                    : `/skills/${detail.slug}`,
+                params: [
+                  { label: "Skill", value: detail.name },
+                  { label: "Source", value: source.label },
+                  {
+                    label: "Assigned",
+                    value: `${detail.attachedAgentCount} ${detail.attachedAgentCount === 1 ? "agent" : "agents"}`,
+                  },
+                ],
+              }}
+            />
             <Button variant="outline" size="sm" asChild>
               <Link to={resolvedStudioHref}>
                 <FlaskConical className="mr-1.5 h-3.5 w-3.5" />
@@ -3355,7 +3478,7 @@ export function SkillDetailPage({
                 className="inline-flex items-center gap-1.5 border-l border-border px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground disabled:opacity-50"
                 title={detail.starredByCurrentActor ? "Unstar this skill" : "Star this skill"}
               >
-                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && "fill-current text-yellow-400")} />
+                <Star className={cn("h-3.5 w-3.5", detail.starredByCurrentActor && uiStyle("fill-current text-yellow-400", "fill-current text-warning"))} />
                 <span className="hidden sm:inline">{detail.starredByCurrentActor ? "Starred" : "Star"}</span>
                 <span className="font-medium text-foreground">{detail.starCount}</span>
               </button>
@@ -3435,7 +3558,7 @@ export function SkillDetailPage({
                         <AgentAvatar agent={meta} size={16} className="h-4 w-4 shrink-0 text-muted-foreground"/>
                         <span className="min-w-0 flex-1 truncate text-foreground">{agent.name}</span>
                         {meta?.paused ? (
-                          <Pause className="h-3 w-3 shrink-0 text-amber-500" aria-label="Paused" />
+                          <Pause className={uiStyle("h-3 w-3 shrink-0 text-amber-500", "h-3 w-3 shrink-0 text-warning")} aria-label="Paused" />
                         ) : null}
                       </Link>
                     );
@@ -4070,16 +4193,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const selectedCatalogRef = searchParams.get("catalog");
   const tabParam = searchParams.get("tab");
   const discoveryTab = resolveDiscoveryTab(tabParam ?? (viewParam === "catalog" ? "catalog" : null));
-  const legacyDiscoveryTab = (["all", "installed", "catalog", "bundled"] as const).includes(
-    tabParam as "all" | "installed" | "catalog" | "bundled",
+  const legacyDiscoveryTab = (["all", "installed", "catalog", "bundled", "review"] as const).includes(
+    tabParam as "all" | "installed" | "catalog" | "bundled" | "review",
   )
-    ? (tabParam as "all" | "installed" | "catalog" | "bundled")
+    ? (tabParam as "all" | "installed" | "catalog" | "bundled" | "review")
     : "installed";
   const effectiveDiscoveryTab: DiscoveryTab = collectionView === "authored" ? "installed" : streamlinedUiEnabled
     ? discoveryTab
-    : legacyDiscoveryTab === "installed"
-      ? "installed"
-      : "discover";
+    : legacyDiscoveryTab === "review"
+      ? "review"
+      : legacyDiscoveryTab === "installed"
+        ? "installed"
+        : "discover";
   const detailTab: SkillDetailTab = (["overview", "files", "versions", "agents"] as SkillDetailTab[]).includes(tabParam as SkillDetailTab)
     ? (tabParam as SkillDetailTab)
     : parsedRoute.hasExplicitFilePath || selectedPath !== "SKILL.md"
@@ -4134,17 +4259,21 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   }, [effectiveDiscoveryTab, discoverySearch, visibleDiscoveryCategory, sourceFilter, discoverySort]);
 
   function setDiscoveryTab(tab: DiscoveryTab) {
-    setSearchParams((current) => withDiscoveryTab(current, tab));
+    startTransition(() => {
+      setSearchParams((current) => withDiscoveryTab(current, tab));
+    });
   }
 
-  function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled") {
-    setSearchParams((current) => {
-      const params = new URLSearchParams(current);
-      if (tab === "installed") params.delete("tab");
-      else params.set("tab", tab);
-      params.delete("category");
-      if (tab !== "installed") params.delete("folder");
-      return params;
+  function setLegacyDiscoveryTab(tab: "all" | "installed" | "catalog" | "bundled" | "review") {
+    startTransition(() => {
+      setSearchParams((current) => {
+        const params = new URLSearchParams(current);
+        if (tab === "installed") params.delete("tab");
+        else params.set("tab", tab);
+        params.delete("category");
+        if (tab !== "installed") params.delete("folder");
+        return params;
+      });
     });
   }
 
@@ -4242,10 +4371,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
 
   const skillsQuery = useQuery({
     queryKey: [...queryKeys.companySkills.list(selectedCompanyId ?? ""), "list"],
-    queryFn: ({ signal }) =>
+    queryFn: () =>
       api.get<CompanySkillListItem[]>(
         `/companies/${encodeURIComponent(selectedCompanyId!)}/skills?view=list`,
-        { signal },
       ),
     enabled: Boolean(selectedCompanyId),
     staleTime: 60_000,
@@ -4286,29 +4414,22 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   );
 
   const resolvedRouteSkillId = routeResolution.skill?.id ?? null;
-  const tokenCachedDetail = selectedCompanyId && routeSkillToken
-    ? queryClient.getQueryData<CompanySkillDetail>(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
-    : undefined;
-  const canonicalSkillId = resolvedRouteSkillId
-    ?? (tokenCachedDetail && typeof tokenCachedDetail.id === "string" ? tokenCachedDetail.id : null);
-  const tokenDetailState = selectedCompanyId && routeSkillToken
-    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, routeSkillToken))
-    : undefined;
-  const canonicalDetailState = selectedCompanyId && canonicalSkillId
-    ? queryClient.getQueryState(queryKeys.companySkills.detail(selectedCompanyId, canonicalSkillId))
-    : undefined;
-  // Unblock detailQuery from skillsQuery on direct /skills/:skillRef navigation while
-  // keeping the in-flight token request intact until it seeds the canonical UUID cache key.
-  const detailRequestRef = !routeSkillToken
-    ? null
-    : canonicalSkillId && (canonicalDetailState?.data !== undefined || tokenDetailState?.fetchStatus !== "fetching")
-      ? canonicalSkillId
-      : routeSkillToken;
+  const { canonicalSkillId, detailRequestRef } = resolveSkillDetailRequestRef(
+    queryClient,
+    selectedCompanyId,
+    routeSkillToken,
+    resolvedRouteSkillId,
+  );
+  const getSkillDetailSignal = useScopedRequestSignal(
+    selectedCompanyId && detailRequestRef ? `${selectedCompanyId}\0${detailRequestRef}` : "",
+  );
 
   const detailQuery = useQuery({
     queryKey: queryKeys.companySkills.detail(selectedCompanyId ?? "", detailRequestRef ?? ""),
-    queryFn: async ({ signal }) => {
-      const detail = await companySkillsApi.detail(selectedCompanyId!, detailRequestRef!, { signal });
+    queryFn: async () => {
+      const detail = await companySkillsApi.detail(selectedCompanyId!, detailRequestRef!, {
+        signal: getSkillDetailSignal("detail"),
+      });
       if (detail && typeof detail.id === "string" && detail.id !== detailRequestRef) {
         queryClient.setQueryData(queryKeys.companySkills.detail(selectedCompanyId!, detail.id), detail);
       }
@@ -4320,8 +4441,6 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   });
   const detailView = useQueryView(detailQuery);
 
-  // At `/skills` root the discovery grid is shown, so we no longer auto-select
-  // the first skill; a skill is only "selected" once it is in the route.
   const selectedSkillId = routeSkillToken
     ? (canonicalSkillId ?? (detailQuery.data && typeof detailQuery.data.id === "string" ? detailQuery.data.id : null))
     : null;
@@ -4330,64 +4449,34 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
   const matchingDetail = activeDetail && (!selectedSkillId || activeDetail.id === selectedSkillId)
     ? activeDetail
     : null;
-  const matchingDetailId = matchingDetail?.id ?? null;
-  const matchingDetailVersionId = matchingDetail?.currentVersionId ?? null;
-  const matchingDetailMarkdown = matchingDetail?.markdown;
-  const matchingDetailEditable = matchingDetail?.editable ?? false;
-  const isDiskBackedLocalSkill = Boolean(
-    matchingDetail
-    && (matchingDetail.sourceType === "local_path" || matchingDetail.sourceType === "catalog")
-    && !(
-      matchingDetail.currentVersionId
-      && (
-        matchingDetail.metadata?.skillSourceId
-        || matchingDetail.metadata?.sourceKind === "paperclip_bundled"
-      )
-    ),
+  const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(
+    () => buildSyntheticSkillMarkdownFile(matchingDetail, selectedPath),
+    [matchingDetail, selectedPath],
   );
-  const syntheticSkillMarkdownFile = useMemo<CompanySkillFileDetail | null>(() => {
-    if (
-      selectedPath !== "SKILL.md"
-      || !matchingDetailId
-      || isDiskBackedLocalSkill
-      || typeof matchingDetailMarkdown !== "string"
-    ) {
-      return null;
-    }
-    return {
-      skillId: matchingDetailId,
-      versionId: matchingDetailVersionId,
-      path: "SKILL.md",
-      kind: "skill",
-      content: matchingDetailMarkdown,
-      language: "markdown",
-      markdown: true,
-      editable: matchingDetailEditable,
-    };
-  }, [
-    isDiskBackedLocalSkill,
-    matchingDetailEditable,
-    matchingDetailId,
-    matchingDetailMarkdown,
-    matchingDetailVersionId,
-    selectedPath,
-  ]);
 
   const skipFileQueryForSkillMd = selectedPath === "SKILL.md"
     && (Boolean(syntheticSkillMarkdownFile) || detailQuery.isLoading || !matchingDetail);
 
+  const fileQueryEnabled = Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd);
+  const getSkillFileSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}\0${selectedPath}` : "",
+  );
   const fileQuery = useQuery({
     queryKey: queryKeys.companySkills.file(selectedCompanyId ?? "", selectedSkillId ?? "", selectedPath),
-    queryFn: ({ signal }) => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal }),
-    enabled: Boolean(selectedCompanyId && selectedSkillId && selectedPath && !skipFileQueryForSkillMd),
+    queryFn: () => companySkillsApi.file(selectedCompanyId!, selectedSkillId!, selectedPath, { signal: getSkillFileSignal("file") }),
+    enabled: fileQueryEnabled,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
   });
+  const fileView = useQueryView(fileQuery);
 
   const shouldLoadVersions = detailTab === "versions" || detailTab === "agents" || attachVersionsRequested;
+  const getSkillVersionsSignal = useScopedRequestSignal(
+    selectedCompanyId && selectedSkillId ? `${selectedCompanyId}\0${selectedSkillId}` : "",
+  );
   const versionsQuery = useQuery({
     queryKey: queryKeys.companySkills.versions(selectedCompanyId ?? "", selectedSkillId ?? ""),
-    queryFn: ({ signal }) => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal }),
+    queryFn: () => companySkillsApi.versions(selectedCompanyId!, selectedSkillId!, { signal: getSkillVersionsSignal("versions") }),
     enabled: Boolean(selectedCompanyId && selectedSkillId && shouldLoadVersions),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -4398,6 +4487,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     queryFn: () => companySkillsApi.detail(selectedCompanyId!, studioForkFromId!),
     enabled: Boolean(selectedCompanyId && isStudioNew && studioForkFromId),
   });
+  const studioForkDetailView = useQueryView(studioForkDetailQuery);
 
   const studioDraft = useMemo(() => {
     if (!isStudioNew) return buildBlankSkillDraft();
@@ -4728,10 +4818,11 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     },
   });
 
+  const isReviewSurface = isDiscovery && effectiveDiscoveryTab === "review";
   const catalogListQuery = useQuery({
     queryKey: queryKeys.companySkills.catalog(),
     queryFn: () => companySkillsApi.catalogList(),
-    enabled: Boolean(selectedCompanyId),
+    enabled: Boolean(selectedCompanyId) && !isReviewSurface,
     staleTime: 60_000,
   });
   const catalogListView = useQueryView(catalogListQuery);
@@ -4757,13 +4848,50 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
     staleTime: 60_000,
   });
   const catalogDetailView = useQueryView(catalogDetailQuery);
-
+  const catalogFileQueryEnabled = Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath);
   const catalogFileQuery = useQuery({
     queryKey: queryKeys.companySkills.catalogFile(selectedCatalogRef ?? "", catalogSelectedPath),
     queryFn: () => companySkillsApi.catalogFile(selectedCatalogRef!, catalogSelectedPath),
-    enabled: Boolean(selectedCompanyId && selectedCatalogRef && catalogSelectedPath),
+    enabled: catalogFileQueryEnabled,
     staleTime: 60_000,
   });
+  const catalogFileView = useQueryView(catalogFileQuery);
+  const discoveryNeedsCatalog = effectiveDiscoveryTab === "discover";
+  const mcpSkillsQuery = useQuery(mcpSkillsListQuery(selectedCompanyId));
+  const mcpSkillsView = useQueryView(mcpSkillsQuery);
+  const pendingReviewCount = useMemo(
+    () => (mcpSkillsQuery.data ?? []).filter((skill) => skill.status === "pending_review").length,
+    [mcpSkillsQuery.data],
+  );
+  const activeSurface = resolveCompanySkillsSurface({
+    isStudioNew,
+    isDiscovery,
+    isReview: isReviewSurface,
+    activeView,
+    selectedSkillId,
+    selectedCatalogRef,
+  });
+  usePageContentReady(
+    isCompanySkillsPageContentReady({
+      surface: activeSurface,
+      studioForkFromId,
+      studioForkDetailViewKind: studioForkDetailView.kind,
+      detailQueryEnabled: Boolean(selectedCompanyId && detailRequestRef),
+      detailViewKind: detailView.kind,
+      fileQueryEnabled,
+      hasActiveFile: Boolean(syntheticSkillMarkdownFile ?? fileQuery.data ?? (displayedFile && (!selectedSkillId || displayedFile.skillId === selectedSkillId) && displayedFile.path === selectedPath ? displayedFile : null)),
+      fileViewKind: fileView.kind,
+      catalogDetailViewKind: catalogDetailView.kind,
+      catalogFileQueryEnabled,
+      catalogFileViewKind: catalogFileView.kind,
+      discoveryNeedsCatalog,
+      skillsViewKind: skillsView.kind,
+      catalogListViewKind: catalogListView.kind,
+      mcpSkillsViewKind: mcpSkillsView.kind,
+    }),
+    null,
+    { enabled: Boolean(selectedCompanyId) },
+  );
 
   const agentsQuery = useQuery({
     queryKey: queryKeys.agents.list(selectedCompanyId ?? ""),
@@ -5445,24 +5573,10 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           <DialogHeader>
             <DialogTitle>Add a skill source</DialogTitle>
             <DialogDescription>
-              Paste a local path, GitHub URL, or `skills.sh` command into the field first.
+              Paste a local path, GitHub URL, or HTTPS URL into the field first.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 text-sm">
-            <a
-              href="https://skills.sh"
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-start justify-between rounded-md border border-border px-3 py-3 text-foreground no-underline transition-colors hover:bg-accent/40"
-            >
-              <span>
-                <span className="block font-medium">Browse skills.sh</span>
-                <span className="mt-1 block text-muted-foreground">
-                  Find install commands and paste one here.
-                </span>
-              </span>
-              <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-            </a>
             <a
               href="https://github.com/search?q=SKILL.md&type=code"
               target="_blank"
@@ -5511,7 +5625,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           <DialogHeader>
             <DialogTitle>Import a skill</DialogTitle>
             <DialogDescription>
-              Paste a local path, GitHub URL, or `skills.sh` command to import a skill into this organization.
+              Paste a local path, GitHub URL, or HTTPS URL to import a skill into this organization.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
@@ -5519,25 +5633,13 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
               <Input
                 value={source}
                 onChange={(event) => setSource(event.target.value)}
-                placeholder="Paste path, GitHub URL, or skills.sh command"
+                placeholder="Paste path, GitHub URL, or HTTPS URL"
                 className="h-9 rounded-none border-0 px-0 shadow-none focus-visible:ring-0"
               />
               <Button size="sm" onClick={handleAddSkillSource} disabled={importSkill.isPending}>
                 {importSkill.isPending ? <RefreshCw className="h-4 w-4 animate-spin" /> : "Import"}
               </Button>
             </div>
-            <a
-              href="https://skills.sh"
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-start justify-between rounded-md border border-border px-3 py-3 text-sm text-foreground no-underline transition-colors hover:bg-accent/40"
-            >
-              <span>
-                <span className="block font-medium">Browse skills.sh</span>
-                <span className="mt-1 block text-muted-foreground">Find install commands and paste one here.</span>
-              </span>
-              <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
-            </a>
             <a
               href="https://github.com/search?q=SKILL.md&type=code"
               target="_blank"
@@ -5614,7 +5716,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
         onCreateFolder={createFolderInline}
       />
 
-      {isStudioNew ? (
+      {activeSurface.kind === "studio-new" ? (
         <div className="min-h-(--sz-calc-30)">
           <div className="border-b border-border px-4 py-5">
             <Link
@@ -5645,24 +5747,53 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
             </div>
           </div>
         </div>
-      ) : isDiscovery ? (
+      ) : activeSurface.kind === "discovery" || activeSurface.kind === "review" ? (
         <>
         {!streamlinedUiEnabled ? (
           <div className="px-4 pt-4">
-            <Tabs value={legacyDiscoveryTab} onValueChange={(value) => setLegacyDiscoveryTab(value as "all" | "installed" | "catalog" | "bundled")}>
+            <Tabs value={legacyDiscoveryTab} onValueChange={(value) => setLegacyDiscoveryTab(value as "all" | "installed" | "catalog" | "bundled" | "review")}>
               <TabsList variant="line" aria-label="Skills view">
                 <TabsTrigger value="all">All</TabsTrigger>
                 <TabsTrigger value="installed">Installed</TabsTrigger>
                 <TabsTrigger value="catalog">Catalog</TabsTrigger>
                 <TabsTrigger value="bundled">Bundled</TabsTrigger>
+                <TabsTrigger value="review">
+                  <span>Review</span>
+                  {pendingReviewCount > 0 ? (
+                    <Badge className="count-unread count-compact ml-1.5" data-skills-review-badge>
+                      {pendingReviewCount > 99 ? "99+" : pendingReviewCount}
+                    </Badge>
+                  ) : null}
+                </TabsTrigger>
               </TabsList>
             </Tabs>
           </div>
         ) : null}
-        {collectionView !== "authored" ? <ConnectedAppSkills companyId={selectedCompanyId} /> : null}
+        {activeSurface.kind === "review" ? (
+          <div className="flex min-h-(--sz-calc-30) md:h-(--sz-calc-33) md:min-h-0 md:overflow-hidden">
+            <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+              <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+                <div className="w-full">
+                  <h1 className="text-lg font-semibold text-foreground">Skill reviews</h1>
+                  <p className="text-xs text-muted-foreground">
+                    Review and approve skills published by connected apps before agents can use them.
+                  </p>
+                </div>
+                {streamlinedUiEnabled ? (
+                  <div className="w-full">
+                    <SkillsNavigationTabs activeView="review" reviewCount={pendingReviewCount} />
+                  </div>
+                ) : null}
+              </div>
+              <div className="min-h-0 flex-1 overflow-auto p-4 sm:p-6">
+                <ConnectedAppSkills companyId={selectedCompanyId} />
+              </div>
+            </div>
+          </div>
+        ) : (
         <DiscoveryGrid
           collectionView={collectionView}
-          navigation={streamlinedUiEnabled ? <SkillsNavigationTabs activeView={collectionView ?? effectiveDiscoveryTab} /> : undefined}
+          navigation={streamlinedUiEnabled ? <SkillsNavigationTabs activeView={collectionView ?? effectiveDiscoveryTab} reviewCount={pendingReviewCount} /> : undefined}
           tab={effectiveDiscoveryTab}
           categories={discoveryCategoryCounts}
           categoryTotal={discoveryTabCards.length}
@@ -5676,9 +5807,8 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onOpenCard={openDiscoveryCard}
           loading={
             skillsQuery.isLoading
-            || catalogListQuery.isLoading
             || skillsView.kind === "reconnecting"
-            || catalogListView.kind === "reconnecting"
+            || (discoveryNeedsCatalog && (catalogListQuery.isLoading || catalogListView.kind === "reconnecting"))
             || (activeSearchQueryPending && visibleDiscoveryCards.length === 0)
           }
           error={discoveryFailure?.error}
@@ -5756,8 +5886,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           folderNudgeStorageKey={showInstalledFolders ? `paperclip:skills-folder-nudge:${selectedCompanyId ?? "none"}` : undefined}
           showBrowseRails={browseRailsEnabled}
         />
+        )}
         </>
-      ) : activeView === "installed" && selectedSkillId ? (
+      ) : activeSurface.kind === "skill-detail" ? (
         <SkillDetailPage
           detail={activeDetail}
           folderDisplayPath={activeSkillFolderDisplayPath}
@@ -5784,18 +5915,18 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           onSubmitAttach={handleAttachSubmit}
           onAttachPopoverOpen={() => setAttachVersionsRequested(true)}
           attachPending={attachAgentsMutation.isPending}
-          expandedDirs={expandedDirs[selectedSkillId] ?? new Set<string>()}
+          expandedDirs={expandedDirs[activeSurface.skillId] ?? new Set<string>()}
           onToggleDir={(path) => {
             setExpandedDirs((current) => {
-              const next = new Set(current[selectedSkillId] ?? []);
+              const next = new Set(current[activeSurface.skillId] ?? []);
               if (next.has(path)) next.delete(path);
               else next.add(path);
-              return { ...current, [selectedSkillId]: next };
+              return { ...current, [activeSurface.skillId]: next };
             });
           }}
           onSelectPath={(path) => {
             setDetailTab("files");
-            navigate(routeForSkillId(selectedSkillId, path));
+            navigate(routeForSkillId(activeSurface.skillId, path));
           }}
           updateStatus={updateStatusQuery.data}
           updateStatusLoading={updateStatusQuery.isLoading}
@@ -5818,9 +5949,9 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
           updateSettingsPending={updateSkillSettings.isPending}
           onDelete={openDeleteDialog}
           deletePending={deleteSkill.isPending}
-          studioHref={skillStudioRoute(selectedSkillId)}
+          studioHref={skillStudioRoute(activeSurface.skillId)}
         />
-      ) : selectedCatalogRef ? (
+      ) : activeSurface.kind === "catalog-detail" ? (
         // Catalog / optional / bundled skills open as a regular full page in the
         // new store — no modal, no legacy split view (PAP-10907).
         <div className="min-h-(--sz-calc-30)">
@@ -5855,7 +5986,7 @@ export function CompanySkills({ collectionView }: { collectionView?: "authored" 
                     })
                   }
                   onSelectPath={(path) => setCatalogSelectedPath(path)}
-                  fileHref={() => `/skills?catalog=${encodeURIComponent(selectedCatalogRef)}`}
+                  fileHref={() => `/skills?catalog=${encodeURIComponent(activeSurface.catalogRef)}`}
                 />
               </aside>
               <div className="min-w-0">

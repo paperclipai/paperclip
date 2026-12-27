@@ -1,29 +1,39 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
+  BatchHydrateCompanyRecordsDto,
+  BatchHydrateCompanyRecordsResponse,
   CompanyRecordDetail,
   CreateCompanyRecordDto,
   CreateRecordColumnDto,
   CreateRecordDatabaseDto,
   CreateRecordViewDto,
+  ExportRecordDatabaseDto,
   IssueLinkedRecordSummary,
   LinkRecordIssueDto,
   ListCompanyRecordsQueryDto,
   ListRecordDatabasesResponse,
+  ListRecordDocumentRevisionsResponse,
+  ListRecordHistoryResponse,
   ModifyRecordRelationsDto,
   PutRecordDatabasePermissionsDto,
   PutRecordDocumentBodyDto,
   PutRecordDocumentBodyResponse,
   QueryCompanyRecordsDto,
   QueryCompanyRecordsResponse,
+  RecordChangeActorType,
+  RecordChangeEventKind,
   RecordColumn,
   RecordDatabaseDetail,
   RecordDatabasePermissionsResponse,
+  RecordDocumentRevisionSummary,
   RecordHydratedAttachment,
   RecordIssueLinkRelationship,
   RecordView,
   RenameRecordDatabaseFolderDto,
   RenameRecordDatabaseFolderResponse,
+  RestoreRecordDocumentRevisionDto,
+  RestoreRecordDocumentRevisionResponse,
   UpdateCompanyRecordDto,
   UpdateRecordColumnDto,
   UpdateRecordDatabaseDto,
@@ -33,7 +43,7 @@ import type {
   UpsertCompanyRecordResponse,
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { ApiError, api, type RequestOptions } from "./client";
+import { ApiError, api, requestResponse, type RequestOptions } from "./client";
 import { describeError } from "./errors";
 
 export interface ListRecordDatabasesParams {
@@ -54,6 +64,29 @@ export interface AddRecordColumnResponse {
 export interface UpdateRecordColumnResponse {
   column: RecordColumn;
   database: RecordDatabaseDetail;
+}
+
+export interface ExportRecordDatabaseResponse {
+  blob: Blob;
+  filename: string;
+  recordCount: number | null;
+  skippedAttachments: number;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // fall through to ascii filename
+    }
+  }
+  const quotedMatch = /filename\s*=\s*"([^"]+)"/i.exec(header);
+  if (quotedMatch?.[1]) return quotedMatch[1];
+  const bareMatch = /filename\s*=\s*([^;\s]+)/i.exec(header);
+  return bareMatch?.[1] ?? null;
 }
 
 function buildQueryString(
@@ -131,6 +164,38 @@ export const recordsApi = {
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}`,
       body,
     ),
+
+  exportDatabase: async (
+    companyId: string,
+    dbRef: string,
+    body: ExportRecordDatabaseDto,
+    options?: Pick<RequestOptions, "signal">,
+  ): Promise<ExportRecordDatabaseResponse> => {
+    const res = await requestResponse(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/export`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: options?.signal,
+      },
+    );
+    const blob = await res.blob();
+    const fallbackExt =
+      body.format === "csv" ? "csv" : body.format === "json" ? "json" : "zip";
+    const filename =
+      parseContentDispositionFilename(res.headers.get("Content-Disposition")) ??
+      `database.${fallbackExt}`;
+    const rawCount = res.headers.get("X-Export-Record-Count");
+    const rawSkipped = res.headers.get("X-Export-Skipped-Attachments");
+    const parsedCount = rawCount !== null ? Number(rawCount) : Number.NaN;
+    const parsedSkipped = rawSkipped !== null ? Number(rawSkipped) : 0;
+    return {
+      blob,
+      filename,
+      recordCount: Number.isFinite(parsedCount) ? parsedCount : null,
+      skippedAttachments: Number.isFinite(parsedSkipped) ? parsedSkipped : 0,
+    };
+  },
 
   addColumn: (companyId: string, dbRef: string, body: CreateRecordColumnDto) =>
     api.post<AddRecordColumnResponse>(
@@ -261,6 +326,17 @@ export const recordsApi = {
     );
   },
 
+  batchHydrate: (
+    companyId: string,
+    body: BatchHydrateCompanyRecordsDto,
+    options?: RequestOptions,
+  ) =>
+    api.post<BatchHydrateCompanyRecordsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/batch-hydrate`,
+      body,
+      options,
+    ),
+
   updateRecord: (companyId: string, recordId: string, body: UpdateCompanyRecordDto) =>
     api.patch<CompanyRecordDetail>(
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}`,
@@ -272,6 +348,68 @@ export const recordsApi = {
       `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document`,
       body,
     ),
+
+  listDocumentRevisions: (
+    companyId: string,
+    recordId: string,
+    opts?: { includeBody?: boolean; limit?: number; cursor?: string } & RequestOptions,
+  ) => {
+    const query = buildQueryString([
+      ["includeBody", opts?.includeBody],
+      ["limit", opts?.limit],
+      ["cursor", opts?.cursor],
+    ]);
+    return api.get<ListRecordDocumentRevisionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document/revisions${query}`,
+      pickRequestOptions(opts),
+    );
+  },
+
+  getDocumentRevision: (
+    companyId: string,
+    recordId: string,
+    revisionId: string,
+    opts?: RequestOptions,
+  ) =>
+    api.get<RecordDocumentRevisionSummary>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document/revisions/${encodeURIComponent(revisionId)}`,
+      pickRequestOptions(opts),
+    ),
+
+  restoreDocumentRevision: (
+    companyId: string,
+    recordId: string,
+    revisionId: string,
+    body?: RestoreRecordDocumentRevisionDto,
+  ) =>
+    api.post<RestoreRecordDocumentRevisionResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/document/revisions/${encodeURIComponent(revisionId)}/restore`,
+      body ?? {},
+    ),
+
+  listHistory: (
+    companyId: string,
+    recordId: string,
+    opts?: {
+      kind?: RecordChangeEventKind;
+      columnId?: string;
+      actorType?: RecordChangeActorType;
+      limit?: number;
+      cursor?: string;
+    } & RequestOptions,
+  ) => {
+    const query = buildQueryString([
+      ["kind", opts?.kind],
+      ["columnId", opts?.columnId],
+      ["actorType", opts?.actorType],
+      ["limit", opts?.limit],
+      ["cursor", opts?.cursor],
+    ]);
+    return api.get<ListRecordHistoryResponse>(
+      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/history${query}`,
+      pickRequestOptions(opts),
+    );
+  },
 
   linkRelations: (companyId: string, recordId: string, body: ModifyRecordRelationsDto) =>
     api.post<CompanyRecordDetail>(
@@ -466,6 +604,17 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
+  const restoreDocumentRevisionMutation = useMutation({
+    mutationFn: (revisionId: string) =>
+      recordsApi.restoreDocumentRevision(companyId, record!.id, revisionId, {
+        expectedGeneration: record?.generation,
+      }),
+    onSuccess: async (result) => {
+      await syncUpdatedRecord(result.record);
+    },
+    onError: handleMutationError,
+  });
+
   const uploadPropertyFilesMutation = useMutation({
     mutationFn: async ({
       columnKey,
@@ -543,6 +692,7 @@ export function useRecordDetailMutations({
     linkTaskMutation.isPending ||
     unlinkTaskMutation.isPending ||
     putDocumentMutation.isPending ||
+    restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
     removeAttachmentMutation.isPending;
 
@@ -575,6 +725,8 @@ export function useRecordDetailMutations({
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
     saveDocumentBody: (body: string, changeSummary: string | null) =>
       putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
+    restoreDocumentRevision: (revisionId: string) =>
+      restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
     toggleArchive: (archived: boolean) =>
       updateRecordMutation.mutate({ archived }),
   };

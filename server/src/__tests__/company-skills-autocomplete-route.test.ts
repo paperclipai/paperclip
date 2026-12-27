@@ -1,7 +1,8 @@
+import { companySkillService } from "../services/company-skills.js";
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   companySkills,
@@ -87,11 +88,11 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .expect(400);
   }, 60_000);
 
-  it("returns only lightweight { id, key, name, slug, description } fields sorted by name and key, supports ETag 304, and seeds unseeded companies", async () => {
+  it("returns only lightweight { id, key, name, slug, description } fields sorted by name and key, supports ETag 304, and lists initialized skills", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Autocomplete Projection");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
-    // Brand-new unseeded company should seed bundled core skills and return lightweight items
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
     const seededRes = await request(app)
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
@@ -509,7 +510,7 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
     expect(afterDeleteIds).not.toContain(secretSkillId);
   }, 60_000);
 
-  it("repairs missing bundled skills for an existing company on view=autocomplete", async () => {
+  it("only reflects bundled skill upgrades after explicit sync", async () => {
     const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Bundled Repair");
     const app = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
 
@@ -536,10 +537,12 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
 
     const keys = (res.body as Array<{ key: string }>).map((item) => item.key);
     expect(keys).toContain(`company/${company.companyId}/existing-custom-skill`);
-    expect(keys).toContain("paperclipai/paperclip/paperclip");
-    expect(keys).toContain("paperclipai/paperclip/first-task");
+    expect(keys).toHaveLength(1);
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
+    const upgraded = await request(app).get(`/api/companies/${company.companyId}/skills?view=autocomplete`).expect(200);
+    expect(upgraded.body.map((item: { key: string }) => item.key)).toContain("paperclipai/paperclip/first-task");
 
-    // Also repairs when a single bundled skill is missing from an already-seeded company
+    // Reads cannot install a missing bundle, even in an initialized company.
     await ctx.db
       .delete(companySkills)
       .where(eq(companySkills.key, "paperclipai/paperclip/first-task"));
@@ -548,6 +551,84 @@ describeEmbeddedPostgres("GET /api/companies/:companyId/skills?view=autocomplete
       .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
       .expect(200);
     const repairedKeys = (repairedRes.body as Array<{ key: string }>).map((item) => item.key);
-    expect(repairedKeys).toContain("paperclipai/paperclip/first-task");
+    expect(repairedKeys).not.toContain("paperclipai/paperclip/first-task");
+  }, 60_000);
+
+  it("keeps restricted bundled skills hidden on repeated autocomplete reads", async () => {
+    const company = await seedCompanyWithBoardAccess(ctx.db, "Skills Restricted Bundled");
+    const adminApp = routeApp(ctx.db, company.actor, (db) => companySkillRoutes(db));
+
+    await companySkillService(ctx.db).syncBundledSkills(company.companyId);
+    const initialRes = await request(adminApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const initialKeys = (initialRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(initialKeys).toContain("paperclipai/paperclip/first-task");
+
+    // Restrict a bundled skill to a private project so non-member actors cannot see it
+    const [privateProject] = await ctx.db
+      .insert(projects)
+      .values({
+        companyId: company.companyId,
+        name: "Private Bundled Project",
+        status: "in_progress",
+        visibility: "private",
+      })
+      .returning();
+
+    const [restrictedSource] = await ctx.db
+      .insert(companySkillSources)
+      .values({
+        companyId: company.companyId,
+        repositoryUrl: "https://github.com/example/private-bundled",
+        fullName: "example/private-bundled",
+        trackingRef: "main",
+        accessScope: "projects",
+        enabled: true,
+        automaticUpdates: false,
+      })
+      .returning();
+
+    await ctx.db.insert(projectSkillSources).values({
+      companyId: company.companyId,
+      projectId: privateProject!.id,
+      sourceId: restrictedSource!.id,
+      repositoryUrl: restrictedSource!.repositoryUrl,
+      trackingRef: restrictedSource!.trackingRef,
+      active: true,
+      status: "ready",
+    });
+
+    await ctx.db
+      .update(companySkills)
+      .set({ accessSourceId: restrictedSource!.id })
+      .where(
+        and(
+          eq(companySkills.companyId, company.companyId),
+          eq(companySkills.key, "paperclipai/paperclip/first-task"),
+        ),
+      );
+
+    const restrictedMemberActor = {
+      type: "board" as const,
+      userId: "member-without-bundled-access",
+      source: "session" as const,
+      isInstanceAdmin: false,
+      companyIds: [company.companyId],
+      memberships: [{ companyId: company.companyId, membershipRole: "member", status: "active" }],
+    };
+    const restrictedApp = routeApp(ctx.db, restrictedMemberActor, (db) => companySkillRoutes(db));
+
+    const restrictedRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    const restrictedKeys = (restrictedRes.body as Array<{ key: string }>).map((item) => item.key);
+    expect(restrictedKeys).not.toContain("paperclipai/paperclip/first-task");
+    expect(restrictedRes.headers["server-timing"]).toContain("paperclip_skills;dur=");
+
+    const secondRes = await request(restrictedApp)
+      .get(`/api/companies/${company.companyId}/skills?view=autocomplete`)
+      .expect(200);
+    expect(secondRes.body).toEqual(restrictedRes.body);
   }, 60_000);
 });

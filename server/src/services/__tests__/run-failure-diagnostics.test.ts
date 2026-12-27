@@ -5,6 +5,8 @@ import type { heartbeatRuns } from "@paperclipai/db";
 import { UNCONNECTED_AUTHORITY_RELAUNCH_REFUSALS } from "../native-runtime/native-bootstrap-proof.js";
 import { attachRemoteRunnerRecoveryDiagnostic, RemoteRunnerRecoveryError } from "../native-runtime/remote-runner-recovery-diagnostics.js";
 import { nativeSupervisorBusyError } from "../native-runtime/native-supervisor-busy-diagnostics.js";
+import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
+import { attachNativeHarnessRestoreProgress } from "../native-runtime/native-harness-restore-diagnostics.js";
 import { NATIVE_STAGED_ATTACHMENT_REFUSALS, nativeStagedAttachmentRefusal } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import { collectRunFailureDiagnostics, collectRunFailureHostTokenSecrets, collectRunFailureSecretValues, redactRunFailureSecretValues, sanitizeRunFailureDiagnostics, sanitizeRunFailureText } from "../run-failure-diagnostics.js";
 
@@ -326,6 +328,32 @@ describe("run failure diagnostics", () => {
       .execution.nativeSupervisorBusyOwner).toBeUndefined();
   });
 
+  it("exports which part of the predecessor status left an exact resume checkpoint unconfirmed", () => {
+    const running = createUnconfirmedPluginCheckpointError({ executionStopped: false, phase: "running" });
+    expect(collect(Object.assign(new Error("exact resume failed"), { cause: running })).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: false, pluginCheckpointSessionStateAvailable: "unreported", pluginCheckpointPhase: "running",
+    });
+    const stoppedUnreported = createUnconfirmedPluginCheckpointError({ executionStopped: true, phase: "completed" });
+    expect(collect(stoppedUnreported).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: true, pluginCheckpointSessionStateAvailable: "unreported", pluginCheckpointPhase: "completed",
+    });
+    const notStatus = createUnconfirmedPluginCheckpointError({ executionStopped: false });
+    expect(collect(notStatus).execution).toMatchObject({ pluginCheckpointExecutionStopped: false, pluginCheckpointPhase: "not_status" });
+    expect(collectRunFailureDiagnostics(run({ resultJson: { pluginTaskCheckpointStatus: {
+      executionStopped: true, sessionStateAvailable: true, phase: "failed",
+    } } }), {}).execution).toMatchObject({
+      pluginCheckpointExecutionStopped: true, pluginCheckpointSessionStateAvailable: true, pluginCheckpointPhase: "failed",
+    });
+    const forged = Object.assign(new Error("refused"), { pluginTaskCheckpointStatus: {
+      executionStopped: "yes", sessionStateAvailable: true, phase: "running" } });
+    expect(collect(forged).execution.pluginCheckpointExecutionStopped).toBeUndefined();
+    const unknownPhase = Object.assign(new Error("refused"), { pluginTaskCheckpointStatus: {
+      executionStopped: true, phase: "Bearer private-token" } });
+    expect(collect(unknownPhase).execution).toMatchObject({ pluginCheckpointPhase: "not_status" });
+    expect(JSON.stringify(collect(unknownPhase))).not.toContain("private-token");
+    expect(collect(new Error("Plugin Runner retained session is not authorized (reason: checkpoint_status_unconfirmed)"))
+      .execution.pluginCheckpointExecutionStopped).toBeUndefined();
+  });
   it("exports which staged attachment restart check refused and why", () => {
     const thrown = nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: ["sandbox_replaced", "provider_lease_changed"] });
     expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: thrown })).execution)
@@ -341,6 +369,39 @@ describe("run failure diagnostics", () => {
       error: nativeStagedAttachmentRefusal({ check: "restart_proof", refusedBy: [...NATIVE_STAGED_ATTACHMENT_REFUSALS] }) }));
     expect(every.execution.nativeStagedAttachmentRefusedBy).toBe(NATIVE_STAGED_ATTACHMENT_REFUSALS.join(","));
     expect(every.truncatedFields).toEqual([]);
+  });
+
+  it("exports which harness restore phase an interrupted start was in when its restore limit fired", () => {
+    const deadline = new Error("native_harness_storage_restore_deadline_exceeded");
+    attachNativeHarnessRestoreProgress(deadline, { phase: "provider_artifacts", receivedBytes: 4096, byteSize: 4096 });
+    const thrown = new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: deadline });
+    expect(sanitizeRunFailureDiagnostics(collectRunFailureDiagnostics(
+      run({ errorCode: "native_continuation_requires_reconciliation" }), { error: thrown })).execution).toEqual({
+      nativeHarnessRestoreLimit: "native_harness_storage_restore_deadline_exceeded", nativeHarnessRestorePhase: "provider_artifacts",
+      nativeHarnessRestoreReceivedBytes: 4096, nativeHarnessRestoreByteSize: 4096,
+    });
+    const stalled = new Error("native_harness_storage_download_stalled");
+    attachNativeHarnessRestoreProgress(stalled, { phase: "download", receivedBytes: 10, byteSize: null });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }), { error: stalled }).execution)
+      .toEqual({ nativeHarnessRestoreLimit: "native_harness_storage_download_stalled", nativeHarnessRestorePhase: "download",
+        nativeHarnessRestoreReceivedBytes: 10 });
+    const other = new Error("native_harness_storage_hash_mismatch");
+    attachNativeHarnessRestoreProgress(other, { phase: "download", receivedBytes: 10, byteSize: 10 });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: other }).execution).toEqual({});
+    const forged = Object.assign(new Error("native_harness_storage_restore_deadline_exceeded"),
+      { nativeHarnessRestore: { phase: "/tmp/private", receivedBytes: 1, byteSize: 1 } });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "adapter_failed" }), { error: forged }).execution).toEqual({});
+  });
+
+  it("exports the harness restore phase the executor reports as its close failure", () => {
+    const deadline = new Error("native_harness_storage_restore_deadline_exceeded");
+    attachNativeHarnessRestoreProgress(deadline, { phase: "unpack", receivedBytes: 2048, byteSize: 2048 });
+    const closeFailure = new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: deadline });
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_continuation_requires_reconciliation" }),
+      { error: new Error("native run failed"), nativeCloseFailure: closeFailure }).execution).toEqual({
+      nativeHarnessRestoreLimit: "native_harness_storage_restore_deadline_exceeded", nativeHarnessRestorePhase: "unpack",
+      nativeHarnessRestoreReceivedBytes: 2048, nativeHarnessRestoreByteSize: 2048,
+    });
   });
 
   it("exports staged attachment refusals the executor reports as its close failure", () => {

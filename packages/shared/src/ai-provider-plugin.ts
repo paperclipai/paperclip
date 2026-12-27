@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE = "ai_provider_budget_exhausted" as const;
+
 export const AI_PROVIDER_PLUGIN_PROTOCOLS = ["chat", "responses", "messages"] as const;
 export type AiProviderPluginProtocol = (typeof AI_PROVIDER_PLUGIN_PROTOCOLS)[number];
 
@@ -11,13 +13,69 @@ export const AI_PROVIDER_PLUGIN_HARNESSES = [
 ] as const;
 export type AiProviderPluginHarness = (typeof AI_PROVIDER_PLUGIN_HARNESSES)[number];
 
+const aiProviderPluginLogoUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^\/[a-zA-Z0-9._/-]+$/)
+  .refine((value) => !value.includes("..") && !value.startsWith("//"), {
+    message: "Logo URL must be a root-relative path without traversal.",
+  });
+
+export const aiProviderPluginManagedHarnessSchema = z.object({
+  baseHarness: z.enum(AI_PROVIDER_PLUGIN_HARNESSES),
+  label: z.string().trim().min(1).max(100).optional(),
+  hideFromPlugins: z.boolean().default(true),
+  hideModelSelector: z.boolean().default(true),
+  autoEnable: z.boolean().default(true),
+  hideFromProviderPicker: z.boolean().optional(),
+  onboardingAutoAssign: z.boolean().optional(),
+}).strict();
+export type AiProviderPluginManagedHarness = z.infer<typeof aiProviderPluginManagedHarnessSchema>;
+
+function isManagedHarnessProtocolCompatible(
+  protocol: AiProviderPluginProtocol,
+  baseHarness: AiProviderPluginHarness,
+): boolean {
+  if (protocol === "responses") return baseHarness === "codex_local";
+  if (protocol === "messages") return baseHarness === "claude_local";
+  return baseHarness === "opencode_local" || baseHarness === "hermes_local";
+}
+
 export const aiProviderPluginDescriptorSchema = z.object({
   name: z.string().trim().min(1).max(100),
   description: z.string().trim().min(1).max(500),
   protocol: z.enum(AI_PROVIDER_PLUGIN_PROTOCOLS),
-  logoUrl: z.string().trim().min(1).max(256).regex(/^\/[a-zA-Z0-9._/-]+$/).optional(),
+  logoUrl: aiProviderPluginLogoUrlSchema.optional(),
+  darkLogoUrl: aiProviderPluginLogoUrlSchema.optional(),
   harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
-}).strict();
+  managedHarness: aiProviderPluginManagedHarnessSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.darkLogoUrl && !value.logoUrl) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "logoUrl is required when darkLogoUrl is set.",
+      path: ["darkLogoUrl"],
+    });
+  }
+  if (value.managedHarness) {
+    if (!isManagedHarnessProtocolCompatible(value.protocol, value.managedHarness.baseHarness)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "managedHarness.baseHarness is incompatible with protocol.",
+        path: ["managedHarness", "baseHarness"],
+      });
+    }
+    if (value.harnesses?.length && !value.harnesses.includes(value.managedHarness.baseHarness)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "managedHarness.baseHarness must be included in harnesses.",
+        path: ["managedHarness", "baseHarness"],
+      });
+    }
+  }
+});
 export type AiProviderPluginDescriptor = z.infer<typeof aiProviderPluginDescriptorSchema>;
 
 export const aiProviderCatalogModelSchema = z.object({
@@ -30,6 +88,7 @@ export const aiProviderCatalogResultSchema = z.object({
   available: z.boolean(),
   reason: z.string().trim().max(300).optional(),
   defaultModel: z.string().trim().min(1).max(256).optional(),
+  budgetExhausted: z.boolean().optional(),
   models: z.array(aiProviderCatalogModelSchema).max(200).default([]),
 }).strict();
 export type AiProviderCatalogResult = z.infer<typeof aiProviderCatalogResultSchema>;
@@ -63,17 +122,63 @@ export const aiProviderRevokeRequestSchema = z.object({
 }).strict();
 export type AiProviderRevokeRequest = z.infer<typeof aiProviderRevokeRequestSchema>;
 
+export const aiProviderFastResponseRequestSchema = z.object({
+  companyId: z.string().min(1),
+  purpose: z.literal("fast_response").optional(),
+}).strict();
+export type AiProviderFastResponseRequest = z.infer<typeof aiProviderFastResponseRequestSchema>;
+
+export const aiProviderFastResponseResultSchema = z.object({
+  baseUrl: z.string().trim().min(1).max(2048),
+  apiKey: z.string().trim().min(1).max(32768),
+  model: z.string().trim().min(1).max(256),
+  sponsored: z.boolean().optional(),
+  headers: z.record(z.string().trim().min(1).max(128), z.string().max(4096)).optional(),
+  expiresAt: z.string().trim().min(1).max(128).optional(),
+}).strict();
+export type AiProviderFastResponseResult = z.infer<typeof aiProviderFastResponseResultSchema>;
+
+export interface AiProviderPluginManagedConnection {
+  connectionId: string;
+  grantId: string;
+  provider: "openai" | "anthropic";
+  method: "api_key";
+}
+
 export interface AiProviderPluginSummary {
   pluginKey: string;
   slug: string;
   name: string;
   description: string;
   protocol: AiProviderPluginProtocol;
+  logoUrl?: string;
+  darkLogoUrl?: string;
   harnesses?: AiProviderPluginHarness[];
+  managedHarness?: AiProviderPluginManagedHarness;
+  managedConnection?: AiProviderPluginManagedConnection;
   available: boolean;
   reason?: string;
   defaultModel?: string;
+  budgetExhausted?: boolean;
   models: AiProviderCatalogModel[];
+}
+
+export const MANAGED_AI_HARNESS_CHOICE_PREFIX = "ai_plugin:";
+
+export function managedAiHarnessChoiceId(pluginKey: string): string {
+  return `${MANAGED_AI_HARNESS_CHOICE_PREFIX}${pluginKey}`;
+}
+
+export function parseManagedAiHarnessChoiceId(choice: string): string | null {
+  if (!choice.startsWith(MANAGED_AI_HARNESS_CHOICE_PREFIX)) return null;
+  const pluginKey = choice.slice(MANAGED_AI_HARNESS_CHOICE_PREFIX.length).trim();
+  return pluginKey.length > 0 ? pluginKey : null;
+}
+
+export function managedAiHarnessLabel(
+  provider: Pick<AiProviderPluginSummary, "name" | "managedHarness">,
+): string {
+  return provider.managedHarness?.label ?? provider.name;
 }
 
 /** Stable, collision-free catalog identity across plugin reinstallations. */
@@ -92,7 +197,10 @@ export function aiProviderPluginAppDefinition(
     name: descriptor.name,
     description: descriptor.description,
     categories: ["ai"],
-    branding: { logoUrl: descriptor.logoUrl ?? "/brands/apps/api-key-generic.svg" },
+    branding: {
+      logoUrl: descriptor.logoUrl ?? "/brands/apps/api-key-generic.svg",
+      ...(descriptor.darkLogoUrl ? { darkLogoUrl: descriptor.darkLogoUrl } : {}),
+    },
     urlPatterns: [],
     aiProvider: { pluginKey, protocol: descriptor.protocol },
     availability,

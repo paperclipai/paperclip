@@ -12,6 +12,13 @@ export const PERSON_WAKE_REASONS: ReadonlySet<string> = new Set([
   EXTERNAL_CHAT_MESSAGE_WAKE_REASON,
 ]);
 
+export const BACKGROUND_AUTOMATION_WAKE_REASONS: ReadonlySet<string> = new Set([
+  "issue_monitor_due",
+  "heartbeat_timer",
+  "routine_triggered",
+  "routine_scheduled",
+]);
+
 export const RECOVERY_BACKLOG_AGE_MS = 30 * 60_000;
 
 export const RECOVERY_DISPATCH_SHARE = 4;
@@ -53,6 +60,14 @@ export function isSystemRecoveryRun(run: Pick<QueuedRunDispatchFacts, "wakeReaso
 
 export function isPersonRequestedRun(run: Pick<QueuedRunDispatchFacts, "wakeReason" | "requestedByUser">) {
   return run.requestedByUser || Boolean(run.wakeReason && PERSON_WAKE_REASONS.has(run.wakeReason));
+}
+
+export function isBackgroundAutomationWakeReason(reason: string | null | undefined) {
+  return Boolean(reason && BACKGROUND_AUTOMATION_WAKE_REASONS.has(reason));
+}
+
+export function isBackgroundAutomationRun(run: Pick<QueuedRunDispatchFacts, "wakeReason" | "requestedByUser">) {
+  return !isPersonRequestedRun(run) && isBackgroundAutomationWakeReason(run.wakeReason);
 }
 
 export function queuedRunDispatchClass(run: QueuedRunDispatchFacts, now: Date): QueuedRunDispatchClass {
@@ -181,8 +196,10 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
     // Old backlog that has waited past the aging bound rejoins the other recovery, never more.
     return runClass === "recovery_backlog" && hasQueuedRunAged(run, now) ? CLASS_TIER.recovery : CLASS_TIER[runClass];
   };
+  const backgroundRank = (run: T) => (isBackgroundAutomationRun(run) ? 1 : 0);
   return [...runs].sort((left, right) =>
     tier(left) - tier(right)
+    || backgroundRank(left) - backgroundRank(right)
     || left.readinessRank - right.readinessRank
     || left.priorityRank - right.priorityRank
     || left.createdAt.getTime() - right.createdAt.getTime());

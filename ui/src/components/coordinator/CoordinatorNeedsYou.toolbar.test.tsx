@@ -9,6 +9,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({
+  resolverRendered: vi.fn(),
   byView: {} as Record<string, AttentionItem[]>,
   listCalls: [] as Array<{ view?: string }>,
   agents: [] as Agent[] | null,
@@ -50,13 +51,17 @@ vi.mock("@/api/attention", () => ({ attentionApi: {
   runHistory: async () => ({ items: [], nextCursor: null }),
 } }));
 vi.mock("motion/react", () => ({
+  AnimatePresence: ({ children }: { children: ReactNode }) => children,
   LayoutGroup: ({ children }: { children: ReactNode }) => children,
   useReducedMotion: () => true,
   motion: { div: ({ children, id, tabIndex }: { children: ReactNode; id?: string; tabIndex?: number }) => <div id={id} tabIndex={tabIndex}>{children}</div> },
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
-vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span> }));
+vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => {
+  fixture.resolverRendered(interactionId);
+  return <span>{interactionId}</span>;
+} }));
 
 function Location() { return <output data-location>{useLocation().search}</output>; }
 
@@ -83,7 +88,7 @@ beforeEach(() => {
 });
 afterEach(async () => { await act(async () => root.unmount()); client?.clear(); client = null; container.remove(); vi.restoreAllMocks(); });
 async function flush() { await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); }); }
-async function visit(url: string) {
+async function visit(url: string, threeColumn = false) {
   if (client) {
     await act(async () => root.unmount());
     client.clear();
@@ -91,7 +96,7 @@ async function visit(url: string) {
   }
   fixture.listCalls = [];
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client!}><MemoryRouter initialEntries={[url]}><CoordinatorNeedsYou /><Location /></MemoryRouter></QueryClientProvider>));
+  await act(async () => root.render(<QueryClientProvider client={client!}><MemoryRouter initialEntries={[url]}><CoordinatorNeedsYou threeColumn={threeColumn} /><Location /></MemoryRouter></QueryClientProvider>));
   await flush(); await flush();
 }
 const filterTrigger = () => container.querySelector<HTMLButtonElement>("button[data-decisions-filter-trigger]")!;
@@ -145,6 +150,48 @@ const location = () => container.querySelector("[data-location]")?.textContent;
 const listedViews = () => fixture.listCalls.map((call) => call.view);
 
 describe("Needs You keeps its toolbar between visits", () => {
+  it("bounds resolver work when paging through 320 requests and changing rows", async () => {
+    fixture.byView = { mine: Array.from({ length: 320 }, (_, i) => card(String(i), i)) };
+    let renders = 0;
+    fixture.resolverRendered.mockImplementation(() => {
+      if (++renders > 32) throw new Error("Inactive decision rows mounted resolvers");
+    });
+    try {
+      await visit("/decisions", true);
+      const rows = () => container.querySelectorAll<HTMLButtonElement>("[data-decision-row]");
+      await vi.waitFor(() => expect(rows()).toHaveLength(40));
+      for (let page = 2; page <= 8; page++) {
+        const more = Array.from(container.querySelectorAll("button")).find(el => el.textContent === "Show more decisions");
+        await act(async () => more!.click());
+        expect(rows()).toHaveLength(40 * page);
+      }
+      await act(async () => rows()[319].click());
+      expect(cards()).toEqual([rows()[319].dataset.decisionRow]);
+      expect(renders).toBeGreaterThan(0);
+      expect(renders).toBeLessThanOrEqual(32);
+    } finally {
+      fixture.resolverRendered.mockReset();
+    }
+  });
+
+  it("lists the authorized feed and opens only the selected card in the experimental inbox", async () => {
+    fixture.byView = { mine: [card("one", 1), card("two", 2)] };
+    await visit("/decisions", true);
+    const rows = () => Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-row]"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+    expect(cards()).toEqual([rows()[0].dataset.decisionRow]);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "j" })); });
+    expect(cards()).toEqual([rows()[1].dataset.decisionRow]);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "k" })); });
+    expect(cards()).toEqual([rows()[0].dataset.decisionRow]);
+    await act(async () => rows()[1].click());
+    expect(cards()).toEqual([rows()[1].dataset.decisionRow]);
+    expect(rows()[1].getAttribute("aria-current")).toBe("true");
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toHaveLength(2));
+    expect(rows()).toHaveLength(0);
+  });
+
   it("opens Assigned to you for a board member with no kept choice, and keeps the chosen assignee, agent, project and grouping on the next visit", async () => {
     fixture.boardAccess = member("admin");
     const ours = card("ours", 1, { agentId: "agent-cos", project: website });
@@ -463,12 +510,14 @@ describe("Needs You keeps its toolbar between visits", () => {
     await chooseSectionOption("projects", "Website");
     await closeFilters();
 
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent?.startsWith("Waiting"))!;
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent?.startsWith("Waiting"))!;
+    expect(waitingTab.getAttribute("href")).toBe("/decisions?folder=waiting");
     await act(async () => waitingTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
     expect(folderDescription()).toContain("snoozed");
 
-    const needsTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')].find((button) => button.textContent === "Needs attention")!;
+    const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs attention")!;
+    expect(needsTab.getAttribute("href")).toBe("/decisions");
     await act(async () => needsTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["dottas"]));
     await openFilters();
@@ -549,8 +598,8 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 7"]);
 
     await closeFilters();
-    const waitingTab = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Inbox views"] button')]
-      .find((button) => button.textContent?.startsWith("Waiting"))!;
+    const waitingTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')]
+      .find((link) => link.textContent?.startsWith("Waiting"))!;
     await act(async () => { waitingTab.click(); });
     await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["wait-1", "wait-2"]));

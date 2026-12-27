@@ -61,8 +61,8 @@ export function createMaintenanceIdleWorkCapture(actual: Pick<Admission, 'beginI
       if (tail.length > 64) tail.shift();
     } catch { observerErrors++; }
   }
-  const beginIdleTrackedWork: Admission['beginIdleTrackedWork'] = () => {
-    const originalFinish = actual.beginIdleTrackedWork(); const id = start('begin');
+  const beginIdleTrackedWork: Admission['beginIdleTrackedWork'] = (owner?: object) => {
+    const originalFinish = actual.beginIdleTrackedWork(owner); const id = start('begin');
     return () => { try { return originalFinish(); } finally { finish(id); } };
   };
   const trackIdleWork: Admission['trackIdleWork'] = <T>(work: Promise<T>) => {

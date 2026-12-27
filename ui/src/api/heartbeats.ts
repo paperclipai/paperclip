@@ -148,7 +148,10 @@ export const heartbeatsApi = {
       ? api.get<HeartbeatRun[]>(path, { signal: options.signal })
       : api.get<HeartbeatRun[]>(path);
   },
-  get: (runId: string) => api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
+  get: (runId: string, options?: RequestOptions) =>
+    options
+      ? api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`, options)
+      : api.get<HeartbeatRun>(`/heartbeat-runs/${runId}`),
   conversationEvents: (runId: string, afterSeq = 0, limit = 200, options?: RequestOptions) =>
     api.get<HeartbeatRunEvent[]>(
       `/heartbeat-runs/${runId}/events?view=conversation&afterSeq=${encodeURIComponent(String(afterSeq))}&limit=${encodeURIComponent(String(limit))}`,
@@ -169,21 +172,21 @@ export const heartbeatsApi = {
       content: string;
       nextOffset?: number;
     }>(
-      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord ? "&alignStartToRecord=true" : ""}`,
+      `/heartbeat-runs/${runId}/log?offset=${encodeURIComponent(String(offset))}&limitBytes=${encodeURIComponent(String(limitBytes))}${options?.alignStartToRecord && offset > 0 ? "&alignStartToRecord=true" : ""}`,
       options,
     ),
-  workspaceOperations: (runId: string) =>
-    api.get<WorkspaceOperation[]>(
-      `/heartbeat-runs/${runId}/workspace-operations`,
-    ),
+  workspaceOperations: (runId: string, options?: RequestOptions) =>
+    options
+      ? api.get<WorkspaceOperation[]>(`/heartbeat-runs/${runId}/workspace-operations`, options)
+      : api.get<WorkspaceOperation[]>(`/heartbeat-runs/${runId}/workspace-operations`),
   providerTrace: (runId: string) =>
     api.get<ProviderTraceInspection>(`/heartbeat-runs/${runId}/provider-trace`),
   providerTraceMetadata: (companyId: string, runIds: string[], options?: RequestOptions) => {
     const params = new URLSearchParams({ runIds: runIds.slice(0, 100).join(",") });
-    return api.get<ProviderTraceMetadata[]>(
-      `/companies/${companyId}/provider-traces?${params.toString()}`,
-      options,
-    );
+    const path = `/companies/${companyId}/provider-traces?${params.toString()}`;
+    return options
+      ? api.get<ProviderTraceMetadata[]>(path, options)
+      : api.get<ProviderTraceMetadata[]>(path);
   },
   revealProviderTraceFrame: (runId: string, frameId: number) =>
     api.post<ProviderTraceFrame>(

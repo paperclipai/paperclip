@@ -447,9 +447,14 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const query = companyArtifactsQuerySchema.parse(req.query);
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    if (query.view === "picker") {
+      res.json(await artifacts.listPicker(companyId, query, { readCondition }));
+      return;
+    }
     res.json(await artifacts.list(companyId, query, {
       userId: query.starred && req.actor.type === "board" ? req.actor.userId : undefined,
-      readCondition: await issueReadSqlCondition(db, req.actor),
+      readCondition,
     }));
   });
 

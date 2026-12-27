@@ -1,3 +1,5 @@
+import { runUndoneFrom } from "./message-undo.js";
+import { GIT_CACHE_RESTORATION_FAILED_CODE } from "./git-workspace-restoration.js";
 import { and, desc, eq, inArray, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { alias, union } from "drizzle-orm/pg-core";
 import {
@@ -164,7 +166,12 @@ export async function loadLatestInterruptionRuns(
     "providerFailure" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
-    "workspaceRestoreRecovery" jsonb
+    "workspaceRestoreRecovery" jsonb,
+    "failureCause" jsonb,
+    "continuationScheduling" jsonb,
+    "preDispatchTaskWait" jsonb,
+    "predecessorRetirementFallback" jsonb,
+    "nativePreDispatchFailure" jsonb
   )`;
   const rjCol = (name: string) => sql.raw(`"rj"."${name}"`);
 
@@ -285,6 +292,8 @@ export async function loadLatestInterruptionRuns(
       setupFailureRunId: sql<string>`case when ${heartbeatRuns.status} = 'scheduled_retry' and ${heartbeatRuns.retryOfRunId} is not null
         and ${rjCol("setupCommandFailure")} is null
         then ${heartbeatRuns.retryOfRunId} else ${selectedRunId} end`,
+      undone: sql<boolean>`case when ${needsResultJson} then coalesce(${runUndoneFrom()} <= ${heartbeatRuns.createdAt}, false) else false end`,
+      aiConnectionId: sql<string | null>`case when ${needsResultJson} then coalesce(${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'aiRouterSelection'->'poolId'`, 160)}, ${boundedJsonString(sql`${heartbeatRuns.contextSnapshot}->'aiConnection'->'connectionId'`, 160)}, ${boundedJsonString(sql`${rjCol("configurationIncomplete")}->'selectionFailure'->'connectionId'`, 160)}, ${boundedJsonString(sql`${heartbeatRuns.resultJson}->'aiProviderBudgetExhausted'->'connectionId'`, 160)}) else null end`,
       agentBlockerHandoff: sql<boolean>`${agentBlockerDecision.runId} is not null`,
       liveOwnerStopRequired: sql<boolean>`${liveOwnerStop.id} is not null`,
       redactionRegistry: sql<unknown>`case when ${needsResultJson}
@@ -319,7 +328,13 @@ export async function loadLatestInterruptionRuns(
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
-        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")}
+        'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
+        'failureCause', ${boundedJsonString(rjCol("failureCause"), 80)},
+        'continuationScheduling', ${boundedJsonString(rjCol("continuationScheduling"), 32)},
+        'preDispatchTaskWait', ${rjCol("preDispatchTaskWait")},
+        'predecessorRetirementFallback', ${rjCol("predecessorRetirementFallback")},
+        'nativePreDispatchFailure', ${rjCol("nativePreDispatchFailure")},
+        'savedCommitsNotRestored', coalesce(${rjCol("failureCause")} = to_jsonb(${GIT_CACHE_RESTORATION_FAILED_CODE}::text), false)
       ) else '{}'::jsonb end`.as("result_json"),
     })
     .from(requested)
@@ -697,6 +712,7 @@ export function deriveRecoveryActionViews(params: {
         if (row.status !== "active" && row.status !== "escalated" && !row.hasReplayBlocked) return false;
         const aiOwnedCause =
           row.cause === "configuration_incomplete"
+          || row.cause === "dot_remote_workspace_access_unavailable"
           || row.cause === "stranded_assigned_issue"
           || row.cause === "native_provider_terminal_failed"
           || isAiAuthenticationFailure(row.cause);

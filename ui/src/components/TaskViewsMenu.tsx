@@ -91,7 +91,7 @@ export function TaskViewsMenu({
             <DropdownMenuLabel className="flex items-center justify-between gap-2">
               <span>{group.label}</span>
               {groupIndex === 0 && badgeCount != null && badgeCount > 0 ? (
-                <span className="rounded-full bg-primary px-1.5 text-(length:--text-nano) leading-tight text-primary-foreground">
+                <span className="count-badge count-unread rounded-full bg-primary px-1.5 text-(length:--text-nano) leading-tight text-primary-foreground">
                   {badgeCount > 99 ? "99+" : badgeCount}
                 </span>
               ) : null}

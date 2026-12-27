@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Loader2, Package } from "lucide-react";
-import { api } from "@/api/client";
 import { companySkillsApi } from "@/api/companySkills";
-import { mcpSkillsApi } from "@/api/mcpSkills";
+import { companySkillsAutocompleteQueryOptions } from "@/lib/companySkillsAutocompleteQuery";
+import { mcpSkillsListQuery } from "@/lib/mcp-skills-query";
+import { Link } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { describeError } from "@/api/errors";
 import { QueryErrorState } from "@/components/QueryView";
@@ -23,15 +24,6 @@ const CATALOG_SKILL_IDS: Record<string, string[]> = {
 };
 
 const CATALOG_QUERY_KEY = ["company-skills", "catalog", "plugin-bundles"] as const;
-const INSTALLED_SKILLS_STALE_TIME_MS = 5 * 60_000;
-
-interface SkillAutocompleteItem {
-  id: string;
-  key: string;
-  name: string;
-  slug: string;
-  description: string | null;
-}
 
 const ROW = "flex min-h-14 items-center gap-3 px-4 py-2.5";
 
@@ -56,36 +48,29 @@ export function PluginSkills({
   slug,
   name,
   connectionIds,
-  onNavigate,
 }: {
   companyId: string;
   slug: string;
   name: string;
   connectionIds: readonly string[];
-  onNavigate: (href: string) => void;
 }) {
   const queryClient = useQueryClient();
   const builtIn = BUILT_IN_SKILLS[slug];
   const catalogIds = CATALOG_SKILL_IDS[slug] ?? [];
+  const publishedQueryOptions = mcpSkillsListQuery(companyId);
   const publishedQuery = useQuery({
-    queryKey: queryKeys.mcpSkills.list(companyId),
-    queryFn: () => mcpSkillsApi.list(companyId),
-    enabled: connectionIds.length > 0,
+    ...publishedQueryOptions,
+    enabled: publishedQueryOptions.enabled && connectionIds.length > 0,
   });
   const catalogQuery = useQuery({
     queryKey: CATALOG_QUERY_KEY,
     queryFn: () => companySkillsApi.catalogList(),
     enabled: catalogIds.length > 0,
   });
+  const installedAutocompleteQuery = companySkillsAutocompleteQueryOptions(companyId);
   const installedQuery = useQuery({
-    queryKey: [...queryKeys.companySkills.list(companyId), "autocomplete"],
-    queryFn: () =>
-      api.get<SkillAutocompleteItem[]>(
-        `/companies/${encodeURIComponent(companyId)}/skills?view=autocomplete`,
-      ),
-    enabled: catalogIds.length > 0,
-    staleTime: INSTALLED_SKILLS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
+    ...installedAutocompleteQuery,
+    enabled: installedAutocompleteQuery.enabled && catalogIds.length > 0,
   });
   const install = useMutation({
     mutationFn: (catalogSkillId: string) => companySkillsApi.installCatalog(companyId, { catalogSkillId }),
@@ -109,7 +94,7 @@ export function PluginSkills({
   return (
     <section aria-labelledby="plugin-skills-title" className="flex flex-col gap-2">
       <h2 id="plugin-skills-title" className="flex items-baseline gap-2 px-4 text-sm text-muted-foreground">
-        Skills {count > 0 ? <span className="tabular-nums">{count}</span> : null}
+        Skills {count > 0 ? <span className="count-badge tabular-nums">{count}</span> : null}
       </h2>
       {failed.length > 0 ? (
         <QueryErrorState
@@ -133,8 +118,15 @@ export function PluginSkills({
                 Approved
               </span>
             ) : (
-              <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => onNavigate("/skills")}>
-                {skill.status === "pending_review" ? "Review" : "Open in Skills"}
+              <Button
+                asChild
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+              >
+                <Link to="/skills?tab=review">
+                  {skill.status === "pending_review" ? "Review" : "Open in Skills"}
+                </Link>
               </Button>
             )}
           </SkillRow>
@@ -145,9 +137,11 @@ export function PluginSkills({
           return (
             <SkillRow key={skill.id} name={skill.name} detail={skill.description}>
               {!installedKnown ? null : installed ? (
-                <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={() => onNavigate("/skills")}>
-                  <Check aria-hidden />
-                  Added · choose agents
+                <Button asChild variant="ghost" size="sm" className="shrink-0">
+                  <Link to="/skills">
+                    <Check aria-hidden />
+                    Added · choose agents
+                  </Link>
                 </Button>
               ) : (
                 <Button type="button" variant="outline" size="sm" className="shrink-0" disabled={pending} aria-label={`Add ${skill.name}`} onClick={() => install.mutate(skill.id)}>

@@ -35,6 +35,7 @@ import {
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   AskPrimaryAgentInput,
   CoordinationMarkdownSection,
@@ -306,7 +307,7 @@ export function RoutineCoordinationDrawerContent({
                   <span className="font-mono text-muted-foreground">
                     {task.identifier ?? task.id.slice(0, 8)}
                   </span>
-                  <span className="truncate">{task.title}</span>
+                  <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
                 </Link>
               </li>
             ))}

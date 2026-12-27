@@ -24,6 +24,8 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { NativeDeliverableEvidenceError, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { assertNativeResultSchemaSatisfied } from "./native-task-metadata.js";
+import { computeMaterializedIssueSchemaBlocks } from "../issue-structured-fields.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
@@ -36,7 +38,7 @@ import { isConversation } from "../agent-conversations.js";
 import { hasPendingNativeChildCompletion, type NativeChildCompletionRecipient } from "./native-child-completion-delivery.js";
 import { and, asc, desc, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import type { CreateIssueThreadInteraction } from "@paperclipai/shared";
+import type { CreateIssueThreadInteraction, SchemaBlock } from "@paperclipai/shared";
 import {
   agentWakeupRequests,
   agents,
@@ -1128,11 +1130,7 @@ async function materializeDecisionEffect(input: {
       .where(
         and(
           eq(agentWakeupRequests.companyId, input.companyId),
-          inArray(agentWakeupRequests.status, [
-            "queued",
-            "deferred_issue_execution",
-            "claimed",
-          ]),
+          sql`${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')`,
           sql`coalesce(
           ${agentWakeupRequests.payload} ->> 'issueId',
           ${agentWakeupRequests.payload} ->> 'taskId',
@@ -1729,6 +1727,33 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/**
+ * Reset `ask`/`planning` work mode back to `standard` only when the
+ * mode-bearing turn genuinely finishes (task done or entering completion
+ * review) without an internal continuation or retry. Passive waits (such as
+ * `native_plan_accepted_waiting_for_continuation`, `governed_gate_pending`,
+ * `board_response_waiting`, `external_chat_response_waiting`, and
+ * `scheduled_monitor_waiting`) and preserved/superseded runs keep their mode.
+ */
+export function shouldResetIssueWorkModeAfterDecision(
+  workMode: string | null | undefined,
+  decision: Pick<NativeStatusDecision, "statusAction" | "reasonCode" | "effects">,
+): boolean {
+  if (workMode !== "ask" && workMode !== "planning") return false;
+  const continuesTurn = decision.effects.some(
+    (effect) =>
+      effect.kind === "enqueue_continuation" ||
+      effect.kind === "schedule_retry" ||
+      effect.kind === "record_recovery" ||
+      effect.kind === "record_finalization_error",
+  );
+  if (continuesTurn) return false;
+  return (
+    decision.statusAction === "done" ||
+    decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
+  );
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -1995,7 +2020,12 @@ export async function commitNativeStatusDecision(input: {
         completionReviewStageEntry(issue, originRun?.agentId ?? "").kind !== "none") {
       throw new NativeStatusRaceError();
     }
-    if (input.decision.statusAction === "done") {
+    let validatedResultSchemaBlock: SchemaBlock | null = null;
+    const enteringConfiguredReviewWithSchema =
+      input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON &&
+      Boolean(issue.resultSchemaRef) &&
+      !isConversation(issue);
+    if (input.decision.statusAction === "done" || enteringConfiguredReviewWithSchema) {
       try {
         const [saved] = await tx.select({ context: heartbeatRuns.contextSnapshot, receipts: heartbeatRuns.resultJson,
           envelope: nativeRunResults.resultJson }).from(heartbeatRuns)
@@ -2006,12 +2036,27 @@ export async function commitNativeStatusDecision(input: {
             eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.runtimeMode, "native")))
           .limit(1).for("share", { of: [heartbeatRuns, nativeRunResults], noWait: true });
         if (!saved) throw new NativeStatusRaceError();
-        const continuation = record(saved.context?.executionContinuation);
-        const objective = typeof continuation.objective === "string" ? continuation.objective
-          : [issue.title, issue.description].filter(Boolean).join("\n");
-        await validateNativeDeliverableEvidence(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
-          runId: input.runId, objective, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
-          authoritativeDone: true, verifiedMergedPullRequests }, record(saved.envelope).result);
+        if (input.decision.statusAction === "done") {
+          const continuation = record(saved.context?.executionContinuation);
+          const objective = typeof continuation.objective === "string" ? continuation.objective
+            : [issue.title, issue.description].filter(Boolean).join("\n");
+          await validateNativeDeliverableEvidence(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId,
+            runId: input.runId, objective, semanticToolReceipts: saved.receipts?.semanticToolReceipts, lockSources: true,
+            authoritativeDone: true, verifiedMergedPullRequests,
+            onResultSchemaBlock: (block) => { validatedResultSchemaBlock = block; } }, record(saved.envelope).result);
+        } else if (enteringConfiguredReviewWithSchema) {
+          validatedResultSchemaBlock = await assertNativeResultSchemaSatisfied(
+            tx as unknown as Db,
+            {
+              companyId: input.companyId,
+              issueId: input.issueId,
+              runId: input.runId,
+              lockSources: true,
+            },
+            record(saved.envelope).result,
+            (message) => new NativeDeliverableEvidenceError(message),
+          );
+        }
       } catch (error) {
         if (error instanceof NativeDeliverableEvidenceError || record(error).code === "55P03" ||
             record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
@@ -2477,6 +2522,11 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
+    const shouldResetWorkMode = shouldResetIssueWorkModeAfterDecision(
+      issue.workMode,
+      input.decision,
+    );
+
     let updated: typeof issues.$inferSelect;
     if (input.decision.statusAction === "preserve") {
       updated = (await tx
@@ -2498,10 +2548,22 @@ export async function commitNativeStatusDecision(input: {
       const reviewStage = input.decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
         ? completionReviewStageEntry(issue, originRun?.agentId ?? "") : null;
       if (reviewStage && reviewStage.kind !== "starts") throw new NativeStatusRaceError();
+      const materializedSchemaBlocks =
+        validatedResultSchemaBlock !== null
+          ? computeMaterializedIssueSchemaBlocks({
+              existingSchemaBlocks: issue.schemaBlocks,
+              existingSourceTrust: issue.sourceTrust,
+              blocksToMaterialize: [validatedResultSchemaBlock],
+            })
+          : null;
       const projected = await issueService(tx as unknown as Db).update(
         input.issueId,
         {
           ...(reviewStage?.kind === "starts" ? reviewStage.patch : {}),
+          ...(materializedSchemaBlocks !== null
+            ? { schemaBlocks: materializedSchemaBlocks }
+            : {}),
+          ...(shouldResetWorkMode ? { workMode: "standard" as const } : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,

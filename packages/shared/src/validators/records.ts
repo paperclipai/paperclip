@@ -2,6 +2,9 @@ import { z } from "zod";
 import {
   RECORD_COLUMN_KINDS,
   RECORD_DATABASE_ACCESS_MODES,
+  RECORD_DATABASE_EXPORT_CONTENT_MODES,
+  RECORD_DATABASE_EXPORT_FORMATS,
+  RECORD_DATABASE_EXPORT_VIEW_SCOPES,
   RECORD_DATABASE_MAX_PATH_SEGMENTS,
   RECORD_DATABASE_RESERVED_ROOT_SEGMENTS,
   RECORD_FILES_ACCEPT_KINDS,
@@ -349,6 +352,7 @@ export const createRecordDatabaseSchema = z
     naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
     naturalKeyColumnIds: z.array(z.string().guid()).max(16).optional(),
     accessMode: recordDatabaseAccessModeSchema.optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
   })
   .strict();
 
@@ -364,6 +368,7 @@ export const updateRecordDatabaseSchema = z
     naturalKeyColumns: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
     naturalKeyColumnIds: z.array(z.string().guid()).max(16).optional(),
     accessMode: recordDatabaseAccessModeSchema.optional(),
+    ownerTeamId: z.string().guid().nullable().optional(),
     archived: z.boolean().optional(),
   })
   .strict()
@@ -599,6 +604,74 @@ export const linkRecordIssueSchema = z
   })
   .strict();
 
+const booleanQueryParamSchema = z
+  .union([z.boolean(), z.enum(["true", "false", "1", "0"])])
+  .transform((value) => value === true || value === "true" || value === "1");
+
+export const recordChangeEventKindSchema = z.enum([
+  "created",
+  "updated",
+  "archived",
+  "restored",
+  "document_updated",
+  "relations_changed",
+  "attachments_changed",
+  "issues_changed",
+]);
+
+export const recordChangeActorTypeSchema = z.enum(["user", "agent", "system"]);
+
+export const listRecordDocumentRevisionsQuerySchema = z.object({
+  includeBody: booleanQueryParamSchema.optional().default(false),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  cursor: z.string().trim().min(1).max(200).optional(),
+});
+
+export const restoreRecordDocumentRevisionSchema = z
+  .object({
+    expectedGeneration: z.number().int().min(1).optional(),
+  })
+  .strict();
+
+export const promoteCompanyRecordSchema = z
+  .object({
+    expectedGeneration: z.number().int().min(1),
+  })
+  .strict();
+
+export const listRecordHistoryQuerySchema = z.object({
+  kind: recordChangeEventKindSchema.optional(),
+  columnId: z.string().uuid().optional(),
+  actorType: recordChangeActorTypeSchema.optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional().default(30),
+  cursor: z.string().trim().min(1).max(200).optional(),
+});
+
+export const batchHydrateCompanyRecordsSchema = z
+  .object({
+    recordIds: z.array(z.string().uuid()).max(50).default([]),
+    databaseIds: z.array(z.string().uuid()).max(50).default([]),
+    includeArchived: z.boolean().default(false),
+  })
+  .strict();
+
+export const recordDatabaseExportFormatSchema = z.enum(RECORD_DATABASE_EXPORT_FORMATS);
+export const recordDatabaseExportContentModeSchema = z.enum(RECORD_DATABASE_EXPORT_CONTENT_MODES);
+export const recordDatabaseExportViewScopeSchema = z.enum(RECORD_DATABASE_EXPORT_VIEW_SCOPES);
+
+export const exportRecordDatabaseSchema = z
+  .object({
+    format: recordDatabaseExportFormatSchema.default("markdown_csv"),
+    includeContent: recordDatabaseExportContentModeSchema.default("everything"),
+    viewScope: recordDatabaseExportViewScopeSchema.default("all"),
+    includeArchived: z.boolean().default(false),
+    search: z.string().trim().max(500).optional(),
+    filters: z.array(recordFilterClauseSchema).max(50).optional(),
+    sorts: z.array(recordSortClauseSchema).max(20).optional(),
+    visibleColumnIds: z.array(z.string().guid()).max(200).nullable().optional(),
+  })
+  .strict();
+
 export type ListRecordDatabasesQueryInput = z.infer<typeof listRecordDatabasesQuerySchema>;
 export type GetRecordDatabaseQueryInput = z.infer<typeof getRecordDatabaseQuerySchema>;
 export type CreateRecordDatabaseInput = z.infer<typeof createRecordDatabaseSchema>;
@@ -618,3 +691,9 @@ export type UpdateCompanyRecordInput = z.infer<typeof updateCompanyRecordSchema>
 export type PutRecordDocumentBodyInput = z.infer<typeof putRecordDocumentBodySchema>;
 export type ModifyRecordRelationsInput = z.infer<typeof modifyRecordRelationsSchema>;
 export type LinkRecordIssueInput = z.infer<typeof linkRecordIssueSchema>;
+export type ListRecordDocumentRevisionsQueryInput = z.infer<typeof listRecordDocumentRevisionsQuerySchema>;
+export type RestoreRecordDocumentRevisionInput = z.infer<typeof restoreRecordDocumentRevisionSchema>;
+export type PromoteCompanyRecordInput = z.infer<typeof promoteCompanyRecordSchema>;
+export type ListRecordHistoryQueryInput = z.infer<typeof listRecordHistoryQuerySchema>;
+export type BatchHydrateCompanyRecordsInput = z.infer<typeof batchHydrateCompanyRecordsSchema>;
+export type ExportRecordDatabaseInput = z.infer<typeof exportRecordDatabaseSchema>;

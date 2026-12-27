@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import {
   useCallback,
   useEffect,
@@ -517,8 +518,10 @@ function VirtualRow({
       onClick={onSelect}
     >
       <span className="flex h-4 w-4 items-center justify-center">{icon}</span>
-      <span className="truncate">{label}</span>
-      <span className="text-right text-xs tabular-nums text-muted-foreground">{count}</span>
+      <span className="flex h-6 min-w-0 items-center rounded-sm border border-transparent px-1">
+        <span className="truncate">{label}</span>
+      </span>
+      <span className="count-badge text-right text-xs tabular-nums text-muted-foreground">{count}</span>
       <span className="h-6 w-6" aria-hidden="true" />
     </button>
   );
@@ -617,14 +620,16 @@ function TreeBranch({
                 if (event.key === "Escape") onRenameCancel();
               }}
               onBlur={() => onRenameCommit(folder)}
-              className="h-6 min-w-0 flex-1 rounded-sm border border-border bg-background px-1 text-sm outline-none"
+              className={`h-6 min-w-0 flex-1 rounded-sm border ${uiStyle("border-border bg-background px-1 text-sm outline-none", "field-outline bg-background px-1 text-sm")}`}
               autoFocus
             />
           ) : (
-            <span className="truncate">{label}</span>
+            <span className="flex h-6 min-w-0 flex-1 items-center rounded-sm border border-transparent px-1">
+              <span className="truncate">{label}</span>
+            </span>
           )}
         </button>
-        <span className="text-right text-xs tabular-nums text-muted-foreground">{folder.itemCount}</span>
+        <span className="count-badge text-right text-xs tabular-nums text-muted-foreground">{folder.itemCount}</span>
         {editable || canNest ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
