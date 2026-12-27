@@ -2376,9 +2376,8 @@ describe("trial-inference-plugin", () => {
       ]);
     });
 
-    it("resolves migration targets from plugin migrationTargetModels/defaultModel, honors env overrides, and falls back when omitted", () => {
-      const stateWithoutEnv = createCloudTrialState({ env: {} });
-      const pluginTargets = resolveEffectiveMigrationTargets(stateWithoutEnv, {
+    it("resolves migration targets from plugin migrationTargetModels/defaultModel and falls back to empty overrides when omitted", () => {
+      const pluginTargets = resolveEffectiveMigrationTargets({
         defaultModel: "anthropic/claude-sonnet-4-6",
         migrationTargetModels: [
           {
@@ -2400,36 +2399,8 @@ describe("trial-inference-plugin", () => {
         },
       });
 
-      // Operator env override layers cleanly over plugin policy
-      const stateWithEnv = createCloudTrialState({
-        env: {
-          PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS: JSON.stringify({
-            openai: { model: "gpt-7-ops-override" },
-          }),
-        },
-      });
-      const mergedTargets = resolveEffectiveMigrationTargets(stateWithEnv, {
-        defaultModel: "anthropic/claude-sonnet-4-6",
-        migrationTargetModels: [
-          {
-            provider: "openai",
-            model: "gpt-6.5-plugin",
-            adapterType: "paperclip_runner",
-            runnerProvider: "codex",
-          },
-        ],
-      });
-      expect(mergedTargets.openai).toEqual({
-        adapterType: "paperclip_runner",
-        runnerProvider: "codex",
-        model: "gpt-7-ops-override",
-      });
-      expect(mergedTargets.openrouter).toEqual({
-        model: "openrouter/anthropic/claude-sonnet-4-6",
-      });
-
-      // Omitted plugin policy falls back cleanly to empty overrides (static shared defaults)
-      expect(resolveEffectiveMigrationTargets(stateWithoutEnv, undefined)).toEqual({});
+      // Omitted plugin policy falls back cleanly to empty overrides
+      expect(resolveEffectiveMigrationTargets(undefined)).toEqual({});
     });
 
     it("preserves status-only custom upstreamBaseUrl across fast-response credential refresh and strips OpenRouter vendor headers on custom gateways", async () => {

@@ -323,11 +323,10 @@ export function MinichatHost() {
       }}
       context={minichat.context}
       messages={messages}
-      onSendMessage={(body, attachContext) => {
-        const pageContext =
-          attachContext && minichat.context
-            ? toMinichatPageContextPayload(minichat.context)
-            : null;
+      onSendMessage={(body) => {
+        const pageContext = minichat.context
+          ? toMinichatPageContextPayload(minichat.context)
+          : null;
         sendMutation.mutate({
           body,
           clientRequestId: createClientRequestId(),

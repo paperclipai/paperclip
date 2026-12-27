@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, Profiler, type ComponentType } from "react";
+import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
@@ -7,7 +7,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { agentCompanySkillsListQueryOptions } from "./agent-detail/overview-queries";
 import { CompanySkills } from "./CompanySkills";
-import { CompanySkills as ProductionCompanySkills } from "./CompanySkills.production";
 
 const ERROR = "This file points outside the project, so Paperclip doesn't use it.";
 const skill = {
@@ -30,8 +29,7 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 afterEach(() => { document.body.innerHTML = ""; });
 
-it.each<[string, ComponentType]>([["current", CompanySkills], ["production", ProductionCompanySkills]])(
-  "shows why a link is not used, and keeps the loaded file after any other error, on the %s page", async (_name, Page) => {
+it("shows why a link is not used, and keeps the loaded file after any other error", async () => {
     let refused = false;
     let failing = false;
     let failures = 0;
@@ -63,7 +61,7 @@ it.each<[string, ComponentType]>([["current", CompanySkills], ["production", Pro
         <MemoryRouter initialEntries={["/skills/example/files/SKILL.md?tab=files"]}>
           <Navigate />
           <TooltipProvider>
-            <Routes><Route path="/skills/*" element={<Page />} /></Routes>
+            <Routes><Route path="/skills/*" element={<CompanySkills />} /></Routes>
           </TooltipProvider>
         </MemoryRouter>
       </QueryClientProvider>,

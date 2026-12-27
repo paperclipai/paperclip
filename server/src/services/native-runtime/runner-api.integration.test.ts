@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, writeFile, symlink, mkdir, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentWakeupRequests, activityLog, assets, authUsers, issueAttachments, companyLogos, toolRuntimeMetricCounters, documents, heartbeatRuns, issues, projects, routineDocuments, routineRevisions, routines, runnerApiResponseReservations, companySkills, companySkillVersions, companySkillTestRuns, companyMemberships, principalPermissionGrants, budgetPolicies, companies } from "@paperclipai/db";
 import { issueComments, issueWorkProducts } from "@paperclipai/db";
 import { initializeRunIdentity } from "../run-identity.js";
@@ -1792,4 +1792,61 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect(treatmentTools.filter(name => !originalTools.includes(name))).toEqual(apiTools);
     expect(treatmentTools.filter(name => !apiTools.includes(String(name)))).toEqual(originalTools);
   });
+
+  async function titleFixture() {
+    const f = await server.fixture();
+    await server.db.update(issues).set({ title: "Provisional" }).where(eq(issues.id, f.issueId));
+    return { ...f, authority: new PaperclipRunnerToolAuthority(server.db, { ...f, workspaceRoot: f.workspace }) };
+  }
+
+  it("runner title tool: sets the title without a deadlock against a transaction that references the agent and then the run", async () => {
+    const f = await titleFixture();
+    let referenced!: () => void;
+    const agentReferenced = new Promise<void>(resolve => { referenced = resolve; });
+    let titled!: () => void;
+    const titleSettled = new Promise<void>(resolve => { titled = resolve; });
+    const writer = server.db.transaction(async tx => {
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.agent",
+        entityType: "agent", entityId: f.agentId, agentId: f.agentId });
+      referenced();
+      let settled = false;
+      void titleSettled.then(() => { settled = true; });
+      while (!settled) {
+        const [blocked] = await server.db.execute<{ blocked: boolean }>(sql`select exists (select 1 from pg_stat_activity
+          where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0) as blocked`);
+        if (blocked?.blocked) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "system", actorId: "test", action: "test.run",
+        entityType: "heartbeat_run", entityId: f.runId, agentId: f.agentId, runId: f.runId });
+    });
+    await Promise.race([agentReferenced, writer]);
+    const title = f.authority.execute({ tool: "set_task_title", callId: "title",
+      arguments: { title: "Settled title", idempotencyKey: "title" } }).finally(titled);
+    const [written, saved] = await Promise.allSettled([writer, title]);
+    expect(written).toMatchObject({ status: "fulfilled" });
+    expect(saved).toMatchObject({ status: "fulfilled" });
+    expect(await server.db.select({ title: issues.title }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ title: "Settled title" }]);
+  }, 60_000);
+
+  it("runner title tool: still refuses the title when the run ends before the locks are taken", async () => {
+    const f = await titleFixture();
+    let ended!: () => void;
+    const runEnded = new Promise<void>(resolve => { ended = resolve; });
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const finisher = server.db.transaction(async tx => {
+      await tx.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.runId));
+      ended();
+      await released;
+    });
+    await runEnded;
+    const title = f.authority.execute({ tool: "set_task_title", callId: "late", arguments: { title: "Too late", idempotencyKey: "late" } })
+      .then(() => "saved", () => "refused");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    release();
+    await finisher;
+    expect(await title).toBe("refused");
+    expect(await server.db.select({ title: issues.title }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ title: "Provisional" }]);
+  }, 60_000);
 });

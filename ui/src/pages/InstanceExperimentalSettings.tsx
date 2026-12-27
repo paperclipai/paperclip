@@ -685,7 +685,7 @@ export function InstanceExperimentalSettings() {
           <ExperimentalToggleCard
             heading="h3"
             title="Paperclip Developer Mode"
-            description="Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages."
+            description="Show internal Paperclip maintainer tools and observability links on run pages."
             checked={enablePaperclipDeveloperMode}
             onCheckedChange={(checked) =>
               toggleMutation.mutate({ enablePaperclipDeveloperMode: checked })

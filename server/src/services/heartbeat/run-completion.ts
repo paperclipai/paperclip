@@ -1074,6 +1074,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       keepIdleOnFailure:
         outcome === "failed" &&
         (autoRetryScheduled ||
+          runErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE ||
           (finalizedRun
             ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
             : runErrorCode === "provider_quota") ||
@@ -2596,6 +2597,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(isAiProviderBudgetExhaustedError(outerErr)
+        ? {
+            aiProviderBudgetExhausted: {
+              pluginKey: outerErr.pluginKey,
+              ...(outerErr.connectionId ? { connectionId: outerErr.connectionId } : {}),
+            },
+          }
+        : {}),
       ...(failureCause ? { failureCause } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
@@ -2835,7 +2844,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        keepIdleOnFailure:
+          Boolean(nonRetryablePreflightCode) ||
+          controllerLeaseLost ||
+          setupRetryScheduled ||
+          setupFailureErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
       }).catch(() => undefined);
     }
     } finally {

@@ -1259,7 +1259,6 @@ function OnboardingWizardInner({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(runnerDiscovery.data ?? allAdapters, {
-    cloud: cloudInstance,
     harnessPolicy,
   });
 
@@ -1267,11 +1266,10 @@ function OnboardingWizardInner({
     () =>
       resolveCoreModelSources({
         adapters: runnerDiscovery.data ?? allAdapters,
-        cloud: cloudInstance,
         harnessPolicy,
         disabledTypes,
       }),
-    [runnerDiscovery.data, allAdapters, cloudInstance, harnessPolicy, disabledTypes],
+    [runnerDiscovery.data, allAdapters, harnessPolicy, disabledTypes],
   );
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
   const availableManagedBaseHarnesses = useMemo(() => {
@@ -1284,7 +1282,7 @@ function OnboardingWizardInner({
             !adapter.disabled &&
             adapter.supportedRunners?.length !== 0 &&
             !disabledTypes.has(adapter.type) &&
-            (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+            harnessPolicy.isCloudHarnessAllowed(adapter.type),
         )
         .map((adapter) => adapter.type);
     }
@@ -1292,10 +1290,10 @@ function OnboardingWizardInner({
       .filter(
         (adapter) =>
           !disabledTypes.has(adapter.type) &&
-          (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+          harnessPolicy.isCloudHarnessAllowed(adapter.type),
       )
       .map((adapter) => adapter.type);
-  }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
+  }, [allAdapters, disabledTypes, harnessPolicy, runnerDiscovery.data]);
   const managedHarnesses = useManagedAiHarnessChoices({
     companyId: createdCompanyId,
     open: effectiveOnboardingOpen && step >= 3,

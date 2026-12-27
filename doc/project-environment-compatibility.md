@@ -84,7 +84,9 @@ runs in a workspace-storage plugin environment that cannot consume Core storage
 task workspace reservation is created); generic task-only plugin environments,
 disabled storage plugins, and project-less tasks keep their existing behavior
 and `plugin_workspace_strategy_unsupported` for Core Git worktrees. The task notice
-names the owner action, and run-failure reporting does not send it to Sentry.
+names the owner action, and run-failure reporting does not forward it to the
+external error reporter (see
+[doc/observability.md](observability.md#external-error-reporting-hooks)).
 A task that moves to another project keeps its selected source, so the source
 project's storage still decides compatibility.
 

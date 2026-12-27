@@ -23,16 +23,20 @@ export class AiProviderBudgetExhaustedError extends Error {
   readonly companyId: string;
   readonly agentId: string;
   readonly pluginKey: string;
+  readonly connectionId?: string;
 
   constructor(
     message: string,
-    context: { companyId: string; agentId: string; pluginKey: string },
+    context: { companyId: string; agentId: string; pluginKey: string; connectionId?: string },
   ) {
     super(message);
     this.name = "AiProviderBudgetExhaustedError";
     this.companyId = context.companyId;
     this.agentId = context.agentId;
     this.pluginKey = context.pluginKey;
+    if (context.connectionId) {
+      this.connectionId = context.connectionId;
+    }
   }
 }
 
@@ -50,6 +54,12 @@ export function isAiProviderBudgetExhaustedError(
 const AI_PROVIDER_BUDGET_CHECKABLE_ERROR_CODES = new Set([
   "adapter_failed",
   "acpx_turn_failed",
+  "acpx_auth_required",
+  "codex_auth_required",
+  "native_provider_terminal_failed",
+  "native_session_interrupted",
+  "provider_session_open_rejected",
+  "provider_invalid_credentials",
   "provider_quota",
   "provider_rate_limited",
   "provider_error",
@@ -92,6 +102,7 @@ export function throwAiProviderBudgetExhausted(input: {
   companyId: string;
   agentId: string;
   pluginKey: string;
+  connectionId?: string;
   message: string;
 }): never {
   publishAiProviderBudgetExhaustedEvent({
@@ -103,6 +114,7 @@ export function throwAiProviderBudgetExhausted(input: {
     companyId: input.companyId,
     agentId: input.agentId,
     pluginKey: input.pluginKey,
+    ...(input.connectionId ? { connectionId: input.connectionId } : {}),
   });
 }
 
