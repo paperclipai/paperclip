@@ -3049,6 +3049,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             interruption={interruption}
             retryPreparing={retryPreparing}
             key={conversationMode ? draftKey : issueId}
+            // An Inbox card links to its spot in a chat (PAP-15194). The thread
+            // scrolls there itself, including rows the virtualizer has not mounted.
+            autoScrollToHashOnInitialLoad={!!conversationMode}
             {...(!classicTaskInterfaceEnabled ? { creationActivity: resolvedActivity, createdTasks } : {})}
             onOpenSkill={onOpenSkill}
             browsers={browsers}
