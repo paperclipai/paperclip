@@ -14,6 +14,7 @@ import {
 import {
   githubCompleteCoverageGap,
   githubManualMessagePrompt,
+  githubCommentGuidanceBoundaries,
   githubConfiguredInstructionSources,
   GITHUB_CONFIGURED_SKILL_GUIDANCE,
   githubReviewPrompt,
@@ -392,6 +393,7 @@ describe("GitHub task message guidance", () => {
       issue: { id: "review-issue" },
       commentIds: [current.id],
       comments: [current],
+      commentGuidanceBoundaries: githubCommentGuidanceBoundaries(messages),
       executionContinuation: { version: 1, issueId: "review-issue", messages },
     });
     expect(prompt.length).toBeLessThanOrEqual(1_048_576);

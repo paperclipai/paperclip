@@ -838,6 +838,7 @@ function normalizePaperclipWakeAddressedInteraction(
 }
 
 type PaperclipWakePayload = {
+  commentGuidanceBoundaries?: Record<string, number>;
   addressedInteraction: PaperclipWakeAddressedInteraction | null;
   githubReviewConfigurations: Array<{ key: string; instructions: string }>;
   executionContinuation: ExecutionContinuationEnvelope | null;
@@ -2007,6 +2008,13 @@ export function normalizePaperclipWakePayload(
 
   return {
     reason: asString(payload.reason, "").trim() || null,
+    ...(payload.commentGuidanceBoundaries
+      ? { commentGuidanceBoundaries: Object.fromEntries(
+          Object.entries(parseObject(payload.commentGuidanceBoundaries)).flatMap(([digest, boundary]) =>
+            /^[a-f0-9]{64}$/.test(digest) && typeof boundary === "number" && Number.isSafeInteger(boundary) && boundary > 0
+              ? [[digest, boundary]] : []),
+        ) }
+      : {}),
     // Server-owned delivery snapshots also restore instructions for board wakes.
     // This field does not authenticate an external-chat turn or grant tools.
     githubReviewConfigurations: Array.isArray(payload.githubReviewConfigurations)
@@ -2449,33 +2457,6 @@ export function renderPaperclipWakePrompt(
   ]);
 }
 
-const githubManualMessageSeparator = "\n\nGitHub message context:\n\n";
-
-function compactGitHubManualMessage(body: string, id: string | null, shown: Map<string, string>): string {
-  if (!id || !/^You (?:were mentioned|received a message) on GitHub\. Your task is to respond to the authorized person \(/.test(body)) {
-    return body;
-  }
-  const boundary = body.lastIndexOf(githubManualMessageSeparator);
-  if (boundary < 0) return body;
-  const payload = body.slice(boundary + githubManualMessageSeparator.length);
-  try {
-    const value = parseObject(JSON.parse(payload));
-    if (typeof value.message !== "string" || typeof value.repository !== "string" || typeof value.thread !== "string") {
-      return body;
-    }
-  } catch {
-    return body;
-  }
-  const guidance = body.slice(0, boundary);
-  const previousId = shown.get(guidance);
-  if (previousId === undefined) {
-    shown.set(guidance, id);
-    return body;
-  }
-  if (previousId === id) return body;
-  return `GitHub review guidance is shown with comment ${previousId}.${githubManualMessageSeparator}${payload}`;
-}
-
 function renderPaperclipWakePromptBody(
   value: unknown,
   options: {
@@ -2497,9 +2478,21 @@ function renderPaperclipWakePromptBody(
 ): string {
   const normalized = normalizePaperclipWakePayload(value);
   if (!normalized) return "";
-  const shownGitHubGuidance = new Map<string, string>();
-  const renderCommentBody = (body: string, id: string | null) =>
-    normalized.externalChatProvider === "github" ? compactGitHubManualMessage(body, id, shownGitHubGuidance) : body;
+  const shownCommentGuidance = new Map<string, string>();
+  const renderCommentBody = (body: string, id: string | null) => {
+    if (!id || !normalized.commentGuidanceBoundaries) return body;
+    const trimmed = body.trim();
+    const digest = createHash("sha256").update(trimmed).digest("hex");
+    const boundary = normalized.commentGuidanceBoundaries[digest];
+    if (!boundary || boundary >= trimmed.length) return body;
+    const guidance = trimmed.slice(0, boundary);
+    const previousId = shownCommentGuidance.get(guidance);
+    if (previousId === undefined || previousId === id) {
+      shownCommentGuidance.set(guidance, id);
+      return body;
+    }
+    return `Review guidance is shown with comment ${previousId}.${trimmed.slice(boundary)}`;
+  };
   const resumedSession = options.resumedSession === true;
   const externalChatTurn = isNormalizedPaperclipExternalChatTurn(normalized);
   const externalChatReaderTurn =
@@ -2870,10 +2863,13 @@ function renderPaperclipWakePromptBody(
     }
     const historyContext = {
       ...requestContext,
-      messages: requestContext.messages.map(({ body, ...message }) =>
-        shownAbove.has(message.id)
-          ? { ...message, bodyShownAbove: true }
-          : { ...message, body: renderCommentBody(body, message.id) }),
+      messages: requestContext.messages.map((message) => {
+        if (!shownAbove.has(message.id)) {
+          return { ...message, body: renderCommentBody(message.body, message.id) };
+        }
+        const { body: _body, ...metadata } = message;
+        return { ...metadata, bodyShownAbove: true };
+      }),
     };
     const encodeData = (data: unknown) => markdownFencedText(JSON.stringify(withoutModelHiddenRunIds(data), (_key, value) =>
       typeof value === "string" ? value.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "") : value,

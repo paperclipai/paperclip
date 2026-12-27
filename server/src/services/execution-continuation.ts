@@ -491,8 +491,6 @@ export async function buildExecutionContinuation(input: {
   const priorInputRejected = previousRun?.status === "failed" &&
     isProviderInputLimitError(previousRun.errorCode, previousRun.error);
   const priorDelta = object(priorEnvelope.resumeDelta).messages;
-  // A rejected turn adds nothing to provider history. Only its earlier baseline
-  // can still be present in the provider session.
   const rejectedMessageIds = priorInputRejected && Array.isArray(priorDelta)
     ? new Set(priorDelta.map(message => object(message).id))
     : null;
