@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import { parseFrontmatterMarkdown } from "@paperclipai/shared";
 import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -957,6 +958,40 @@ describeEmbeddedPostgres("companySkillService.list", () => {
 
     await svc.syncBundledSkills(companyId);
     expect(await versionsOf(bundled.id)).toHaveLength(seededCount + 1);
+  });
+
+  it("reads bundled head state in one statement when several bundled skills change", async () => {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Bundled meter",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await svc.syncBundledSkills(companyId);
+    const bundledCount = (await db.select({ id: companySkills.id }).from(companySkills)
+      .where(and(eq(companySkills.companyId, companyId),
+        sql`${companySkills.metadata}->>'sourceKind' = 'paperclip_bundled'`))).length;
+    expect(bundledCount).toBeGreaterThan(1);
+    // Stale every bundled snapshotHash so the refresh routes all of them
+    // through the changed path and its batched head-state read.
+    await db.execute(sql`update company_skills set metadata = metadata || '{"snapshotHash":"stale"}'::jsonb
+      where company_id = ${companyId}`);
+
+    const meter = meterDatabaseStatements(db, tempDb!.connectionString);
+    try {
+      meter.startLog();
+      await svc.syncBundledSkills(companyId);
+      const log = meter.stopLog();
+      // The batched read resolves every changed bundled skill's head state in
+      // one select whose per-key CASE probes file_inventory / snapshot
+      // content_hash; a per-skill probe would add one such select per key.
+      const headStateReads = log.filter((entry) =>
+        /^select\b/i.test(entry.sql.trim()) && /select 1 from company_skill_versions/.test(entry.sql));
+      expect(headStateReads).toHaveLength(1);
+    } finally {
+      meter.uninstall();
+    }
   });
 
   it("keeps a bundled head a user or release chose and does not roll back to older shipped content", async () => {
