@@ -1,4 +1,141 @@
-import type { Environment } from "@paperclipai/shared";
+import type { Environment, JsonSchema } from "@paperclipai/shared";
+
+const AZURE_FOUNDRY_CONNECTION_HIDDEN_SECRET_KEYS = new Set([
+  "clientSecret",
+  "apiKey",
+]);
+
+const AZURE_FOUNDRY_CONNECTION_READONLY_KEYS = new Set([
+  "connectionId",
+  "projectEndpoint",
+  "authMode",
+  "tenantId",
+  "clientId",
+  "aksResourceId",
+  "blobContainerUrl",
+]);
+
+const AZURE_FOUNDRY_CONNECTION_OWNED_KEYS = [
+  "connectionId",
+  "projectEndpoint",
+  "authMode",
+  "tenantId",
+  "clientId",
+  "clientSecret",
+  "apiKey",
+  "aksResourceId",
+  "blobContainerUrl",
+] as const;
+
+export interface AzureFoundrySavedConnectionSummary {
+  projectEndpoint: string;
+  authMode: string;
+  tenantId?: string | null;
+  clientId?: string | null;
+  aksResourceId?: string | null;
+  blobAccountUrl?: string | null;
+  blobContainer?: string | null;
+}
+
+export function hasLinkedAzureFoundryConnection(
+  provider: string,
+  sandboxConfig: Record<string, unknown> | null | undefined,
+): boolean {
+  return (
+    provider === "azure-foundry" &&
+    typeof sandboxConfig?.connectionId === "string" &&
+    sandboxConfig.connectionId.trim().length > 0
+  );
+}
+
+/**
+ * When a Saved Microsoft Foundry Connection (`connectionId`) is selected on an
+ * `azure-foundry` environment, the linked connection owns the Entra client secret
+ * or API key and resolves it at runtime. Hide redundant `clientSecret` / `apiKey`
+ * secret pickers and mark connection-derived metadata fields read-only.
+ */
+export function buildEffectiveSandboxConfigSchema(
+  provider: string,
+  schema: JsonSchema | null,
+  sandboxConfig: Record<string, unknown> | null | undefined,
+): JsonSchema | null {
+  if (!schema || !hasLinkedAzureFoundryConnection(provider, sandboxConfig)) {
+    return schema;
+  }
+  const rawProps =
+    schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+      ? (schema.properties as Record<string, Record<string, unknown>>)
+      : null;
+  if (!rawProps) return schema;
+
+  const nextProps: Record<string, Record<string, unknown>> = {};
+  for (const [key, propSchema] of Object.entries(rawProps)) {
+    if (AZURE_FOUNDRY_CONNECTION_HIDDEN_SECRET_KEYS.has(key)) {
+      continue;
+    }
+    if (
+      AZURE_FOUNDRY_CONNECTION_READONLY_KEYS.has(key) &&
+      propSchema &&
+      typeof propSchema === "object" &&
+      !Array.isArray(propSchema)
+    ) {
+      nextProps[key] = { ...propSchema, readOnly: true };
+    } else {
+      nextProps[key] = propSchema;
+    }
+  }
+
+  const nextSchema: Record<string, unknown> = {
+    ...schema,
+    properties: nextProps,
+  };
+  if (Array.isArray(schema.required)) {
+    nextSchema.required = schema.required.filter(
+      (reqKey) =>
+        typeof reqKey !== "string" ||
+        !AZURE_FOUNDRY_CONNECTION_HIDDEN_SECRET_KEYS.has(reqKey),
+    );
+  }
+  return nextSchema as JsonSchema;
+}
+
+export function applyAzureFoundrySavedConnectionSelection(
+  currentSandboxConfig: Record<string, unknown>,
+  nextConnectionId: string,
+  matchedConnection?: AzureFoundrySavedConnectionSummary | null,
+): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = { ...currentSandboxConfig };
+  for (const ownedKey of AZURE_FOUNDRY_CONNECTION_OWNED_KEYS) {
+    delete cleaned[ownedKey];
+  }
+
+  const trimmedId = nextConnectionId.trim();
+  if (!trimmedId) {
+    return {
+      ...cleaned,
+      authMode: "entra_service_principal",
+    };
+  }
+
+  return {
+    ...cleaned,
+    connectionId: trimmedId,
+    ...(matchedConnection
+      ? {
+          projectEndpoint: matchedConnection.projectEndpoint,
+          authMode: matchedConnection.authMode,
+          ...(matchedConnection.tenantId ? { tenantId: matchedConnection.tenantId } : {}),
+          ...(matchedConnection.clientId ? { clientId: matchedConnection.clientId } : {}),
+          ...(matchedConnection.aksResourceId ? { aksResourceId: matchedConnection.aksResourceId } : {}),
+          ...(matchedConnection.blobAccountUrl && matchedConnection.blobContainer
+            ? {
+                blobContainerUrl: `${matchedConnection.blobAccountUrl.replace(/\/+$/, "")}/${matchedConnection.blobContainer.replace(/^\/+/, "")}`,
+              }
+            : {}),
+        }
+      : {}),
+  };
+}
 
 export interface AzureFoundryTopologyInfo {
   mode: "computer" | "sandbox";
