@@ -25954,6 +25954,77 @@ describe("runnerd provider runtime wiring", () => {
     expect(saved).toMatchObject({ runId: priorId, lifecycle: "suspended" });
   });
 
+  it.each([
+    { name: "with an archived epoch path", archived: "unavailable", complete: true, probe: "01", stateDirectory: "absent", sessionRoot: "present" },
+    { name: "without an addressable archive", archived: "unaddressable", complete: false, probe: "00", stateDirectory: "absent", sessionRoot: "absent" },
+  ])("names the retained Runner state evidence when restoreRemoteSuspendedRunnerCheckpoint cannot read it ($name)", async scenario => {
+    const priorId = `prior-unavailable-${randomUUID()}`;
+    const current = scopedNativeExecution(`retained-state-unavailable-${scenario.archived}`);
+    const priorIdentity: Record<string, string> = {
+      runId: priorId,
+      normalizedSessionId: current.session.normalizedSessionId!,
+      runnerInstanceId: "unavailable-codex",
+      environmentLeaseId: "unavailable-lease",
+      turnId: `turn-${priorId}`,
+      itemId: `item-${priorId}`,
+    };
+    if (!scenario.complete) delete priorIdentity.itemId;
+    const root = await initializeScopedRunnerRoot(current, priorIdentity.runnerInstanceId);
+    await mkdir(join(root, "control-plane"), { recursive: true });
+    await writeFile(join(root, "control-plane", "control-plane-state.json"), JSON.stringify(durableControlPlaneState(priorIdentity as never)));
+    const baseDb = leaseDb(current);
+    const db = new Proxy(baseDb as unknown as Record<string | symbol, unknown>, {
+      get(target, prop) {
+        if (prop === "select") {
+          return () => ({
+            from: (table: unknown) => ({
+              where: () => {
+                const rows = table === nativeRunFinalizations
+                  ? [{
+                      companyId: current.binding.companyId, issueId: current.binding.issueId, runId: priorId,
+                      phase: "committed", resultId: "res-1", leaseOwner: null, leaseExpiresAt: null, recoveryState: null,
+                    }]
+                  : table === environmentLeases
+                    ? [{
+                        status: "released", metadata: { remoteCwd: "/workspace" },
+                        providerLeaseId: "sandbox", releasedAt: null, cleanupStatus: null,
+                      }]
+                    : [];
+                return Object.assign(Promise.resolve(rows), { limit: async () => rows });
+              },
+            }),
+          });
+        }
+        return target[prop];
+      },
+    }) as never;
+    const execute = vi.fn(async (req: { args?: string[] }) => {
+      const script = (req.args ?? []).join(" ");
+      if (script.includes("runner-state.json")) return { exitCode: 1, timedOut: false, stderr: "", stdout: "" };
+      if (script.includes("test -d")) return { exitCode: 0, timedOut: false, stderr: "", stdout: scenario.probe };
+      return { exitCode: 0, timedOut: false, stderr: "", stdout: "" };
+    });
+    const error = await restoreRemoteSuspendedRunnerCheckpoint({
+      db,
+      execution: { ...current, session: { ...current.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } },
+      runnerExecutionTarget: {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        remoteCwd: "/workspace",
+        environmentId: "environment",
+        leaseId: priorIdentity.environmentLeaseId,
+        providerKey: "daytona",
+        sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: "sandbox" },
+        runner: { execute } as never,
+      } as never,
+    }, root).then(() => null, (caught: unknown) => caught as Error);
+    expect(error?.message).toBe(
+      `runner_remote_state_unavailable: exit=1 timedOut=false source=retained_suspended_checkpoint archived=${scenario.archived} movedAllocation=false leaseStatus=released stateDirectory=${scenario.stateDirectory} sessionRoot=${scenario.sessionRoot}`,
+    );
+    expect((error?.cause as Error | undefined)?.message).toBe("runner_remote_state_unavailable: exit=1 timedOut=false");
+    expect(execute.mock.calls.every(([req]) => (req as { bypassSession?: boolean }).bypassSession === true)).toBe(true);
+  });
+
   it.each(["progressing", "wedged"] as const)("reattaches a live %s Runner whose recovery read went unanswered on a resumed sandbox lease", async mode => {
     const current = scopedNativeExecution(`unanswered-live-runner-${mode}`);
     const identity = { runId: current.binding.runId, normalizedSessionId: current.session.normalizedSessionId!,

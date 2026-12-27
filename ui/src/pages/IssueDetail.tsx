@@ -2035,9 +2035,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       hasStoredOutput: (run.logBytes ?? 0) > 0,
     }));
   }, [liveRunIds, resolvedLinkedRuns]);
-  const liveRunAgent = liveRuntimeRun?.adapterType === "paperclip_runner" ? agentMap.get(liveRuntimeRun.agentId) : null;
-  const liveRunUsuallySteers = agentUsuallySteers(liveRunAgent);
-  const liveRuntimeRunId = liveRuntimeRun?.id ?? null;
+  const runUsuallySteers = useCallback((runId: string) => {
+    const run = resolvedActiveRun?.id === runId ? resolvedActiveRun : resolvedLiveRuns.find((candidate) => candidate.id === runId);
+    return run ? run.adapterType === "paperclip_runner" && agentUsuallySteers(agentMap.get(run.agentId))
+      : agentUsuallySteers(agentMap.get(issueAssigneeAgentId ?? ""));
+  }, [agentMap, issueAssigneeAgentId, resolvedActiveRun, resolvedLiveRuns]);
   const joiningPlacements = useMemo(() => !queuedCommentQueueEnabled ? new Map<string, LivePlacement>() :
     liveSteeringPlacements({
       comments,
@@ -2046,13 +2048,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       activeRun: interruptibleIssueRun,
       currentUserId,
       liveRunIds,
-      expectsSteering: (runId) => liveRunUsuallySteers && runId === liveRuntimeRunId,
+      expectsSteering: runUsuallySteers,
       failedKeys: liveSteering.failedKeys,
       endedKeys: liveSteering.endedKeys,
       editingCommentId: editingQueuedCommentId,
       graceExpired: liveSteering.graceExpired,
-    }), [authoritativeQueuedCommentQueue, comments, currentUserId, editingQueuedCommentId, interruptibleIssueRun, liveRunIds, liveRunUsuallySteers,
-    liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
+    }), [authoritativeQueuedCommentQueue, comments, currentUserId, editingQueuedCommentId, interruptibleIssueRun, liveRunIds, runUsuallySteers,
+    liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
   const withdrawnCommentIds = useMemo(() => new Set(resolvedActivity.flatMap((event) =>
     (event.action === "issue.queued_comment_discarded" || event.action === "issue.comment_cancelled") &&
       typeof event.details?.commentId === "string" ? [event.details.commentId] : [])), [resolvedActivity]);

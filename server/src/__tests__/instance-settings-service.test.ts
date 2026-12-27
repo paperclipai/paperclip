@@ -10,6 +10,14 @@ import {
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
+  it("keeps the three-column inbox opt-in independent from sidebar visibility", () => {
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableThreeColumnDecisionInbox).toBe(false);
+    const enabled = applyExperimentalSettingsPatch({}, { enableThreeColumnDecisionInbox: true });
+    const saved = JSON.parse(JSON.stringify(enabled));
+    expect(applyExperimentalSettingsPatch(saved, { enableGoalsSidebarLink: false }).enableThreeColumnDecisionInbox).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableThreeColumnDecisionInbox: false }).enableThreeColumnDecisionInbox).toBe(false);
+  });
+
   it("retains the legacy composer preference through saved and unrelated settings updates", () => {
     expect(normalizeExperimentalSettings({}).enableLegacyComposerSubmit).toBe(false);
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
@@ -199,6 +207,7 @@ describe("instance settings service", () => {
       enableStatusCards: false,
       enableResponsibilities: false,
       enableRecords: false,
+      enableThreeColumnDecisionInbox: false,
       enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,

@@ -108,6 +108,7 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  enableThreeColumnDecisionInbox: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
   enableInstallableRoutines: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */
@@ -231,6 +232,7 @@ export interface ManagedSettingMetadata {
  * whose value is overlaid by the harness; self-hosted responses omit it.
  */
 export interface InstanceExperimentalSettingsWithManaged extends InstanceExperimentalSettings {
+  canUseThreeColumnDecisionInbox?: true;
   managedKeys?: Partial<Record<ManagedExperimentalFeatureKey, ManagedSettingMetadata>>;
 }
 
