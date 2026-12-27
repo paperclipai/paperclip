@@ -139,6 +139,8 @@ interface AcpxRuntimeExtensionBoundary {
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
 
+const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
+
 function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
   method: string;
   params: Record<string, unknown>;
@@ -147,7 +149,10 @@ function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnContr
   if (agent === "claude") return {
     method: "_session/steering",
     params: {
-      sessionId, prompt: [{ type: "text", text: text.trimStart().startsWith("/") ? `Message:\n${text}` : text }],
+      sessionId, prompt: [
+        { type: "text", text: text.trimStart().startsWith("/") ? `Message:\n${text}` : text },
+        { type: "text", text: CLAUDE_STEERING_REMINDER },
+      ],
       _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } },
     },
     accepted: (response) => response.outcome === "injected",

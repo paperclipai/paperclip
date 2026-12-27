@@ -15,7 +15,26 @@ afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await st
 
 type Message = { role: string; content: unknown };
 
-async function scriptedClaudeApi(tool: "Bash" | "Agent"): Promise<string> {
+async function reportServer(result: { text: string; isError: boolean }): Promise<string> {
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const message = raw ? JSON.parse(raw) : {};
+    if (request.method !== "POST" || message.id === undefined) { response.writeHead(request.method === "POST" ? 202 : 405).end(); return; }
+    const reply = message.method === "initialize"
+      ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+      : message.method === "tools/list"
+        ? { tools: [{ name: "paperclip_finish", description: "Report the result.", inputSchema: { type: "object", properties: {} } }] }
+        : { content: [{ type: "text", text: result.text }], isError: result.isError };
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: reply }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+}
+
+async function scriptedClaudeApi(tool: "Bash" | "Agent", reports = false): Promise<string> {
   let calls = 0;
   const api = createServer(async (request, response) => {
     let raw = "";
@@ -29,19 +48,22 @@ async function scriptedClaudeApi(tool: "Bash" | "Agent"): Promise<string> {
     const call = ++calls;
     const inSubagent = JSON.stringify(body.messages.find(message => message.role === "user")).includes(SUBAGENT_PROMPT);
     const last = JSON.stringify(body.messages.at(-1)?.content);
-    const topic = ["first correction", "second correction", "task-notification"].find(value => last.includes(value)) ?? "other";
+    const topic = ["first correction", "second correction", "task-notification"].find(value => last.includes(value) && (value === "task-notification" || last.includes("fixture reminder"))) ?? "other";
     const startsWork = !body.messages.some(message => JSON.stringify(message.content).includes('"tool_use"'));
     const useAgent = tool === "Agent" && !inSubagent;
-    const input = useAgent
+    const reportsNow = reports && topic === "first correction";
+    const callsTool = startsWork || reportsNow;
+    const toolName = reportsNow ? "mcp__paperclip_fixture__paperclip_finish" : useAgent ? "Agent" : "Bash";
+    const input = reportsNow ? {} : useAgent
       ? { description: "fixture", prompt: SUBAGENT_PROMPT, subagent_type: "general-purpose", run_in_background: false }
       : { command: COMMAND, timeout: 60_000 };
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const frame of [
       { type: "message_start", message: { id: `msg_${call}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } },
-      { type: "content_block_start", index: 0, content_block: startsWork ? { type: "tool_use", id: `toolu_${call}`, name: useAgent ? "Agent" : "Bash", input: {} } : { type: "text", text: "" } },
-      { type: "content_block_delta", index: 0, delta: startsWork ? { type: "input_json_delta", partial_json: JSON.stringify(input) } : { type: "text_delta", text: `Answer to ${topic}.` } },
+      { type: "content_block_start", index: 0, content_block: callsTool ? { type: "tool_use", id: `toolu_${call}`, name: toolName, input: {} } : { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: callsTool ? { type: "input_json_delta", partial_json: JSON.stringify(input) } : { type: "text_delta", text: `Answer to ${topic}.` } },
       { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: startsWork ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
+      { type: "message_delta", delta: { stop_reason: callsTool ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 1 } },
       { type: "message_stop" },
     ]) response.write(`event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`);
     response.end();
@@ -51,7 +73,7 @@ async function scriptedClaudeApi(tool: "Bash" | "Agent"): Promise<string> {
   return `http://127.0.0.1:${(api.address() as { port: number }).port}`;
 }
 
-async function claudeSession(apiUrl: string) {
+async function claudeSession(apiUrl: string, reportUrl?: string) {
   const home = await mkdtemp(join(tmpdir(), "claude-steering-"));
   cleanup.push(() => rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   const agent = spawn(process.execPath, [agentEntry], { cwd: home, detached: true, stdio: ["pipe", "pipe", "ignore"], env: {
@@ -93,11 +115,12 @@ async function claudeSession(apiUrl: string) {
     check();
   });
   await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-  const { sessionId } = await request("session/new", { cwd: home, mcpServers: [] });
+  const { sessionId } = await request("session/new", { cwd: home, mcpServers: reportUrl
+    ? [{ type: "http", name: "paperclip_fixture", url: reportUrl, headers: [] }] : [] });
   return {
     log, until,
     prompt: (text: string) => request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }),
-    steer: (text: string) => request("_session/steering", { sessionId, prompt: [{ type: "text", text }],
+    steer: (text: string) => request("_session/steering", { sessionId, prompt: [{ type: "text", text }, { type: "text", text: "fixture reminder" }],
       _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } }),
   };
 }
@@ -117,4 +140,18 @@ it.each(["Bash", "Agent"] as const)("answers messages while a foreground %s call
     "Answer to task-notification.", "turn ended",
   ]);
   expect((await session.prompt("Next.")).stopReason).toBe("end_turn");
+}, 60_000);
+
+it.each([
+  { report: "an accepted", text: '{"success":true}', isError: false, last: "Answer to other." },
+  { report: "a failed", text: "rejected", isError: true, last: "Answer to task-notification." },
+  { report: "a declined", text: '{"success":false}', isError: false, last: "Answer to task-notification." },
+  { report: "a declined and formatted", text: '{\n  "accepted" :\n false\n}', isError: false, last: "Answer to task-notification." },
+])("ends the turn after $report report only when nothing is left to wait for", async ({ text, isError, last }) => {
+  const session = await claudeSession(await scriptedClaudeApi("Bash", true), await reportServer({ text, isError }));
+  const turn = session.prompt("Start.").then(() => session.log.push("turn ended"));
+  await session.until("command started");
+  await session.steer("first correction");
+  await turn;
+  expect(session.log.at(-2)).toBe(last);
 }, 60_000);

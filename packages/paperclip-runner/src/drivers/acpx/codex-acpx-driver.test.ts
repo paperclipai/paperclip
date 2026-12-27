@@ -293,7 +293,8 @@ describe("Codex ACPX harness driver", () => {
 
   it("records each user message that Claude reads as a userMessage item", async () => {
     const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
-    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, read] as never });
+    const direct = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, direct] as never });
     const session = await fixture.driver.openSession({ runId: "run-reads", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
     await session.startTurn({ message: { role: "user", text: "Work" } });
     fixture.finishTurn({ status: "completed" });

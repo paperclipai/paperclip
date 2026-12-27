@@ -371,8 +371,7 @@ export function claudeHookCanonicalEvent(
   return { eventType: started ? "hook.started" : "hook.completed", payload, itemId: String(payload.hookId) };
 }
 
-/** Claude's adapter reports a read message in `_meta`; the runner's Antigravity and Grok drivers mark the event itself. */
-export function acpxUserInputRead(event: unknown): boolean {
+export function claudeUserInputRead(event: unknown): boolean {
   const runtime = record(event);
   return runtime.type === "status" && runtime.tag === "session_info_update"
     && (runtime.userInputRead === true || record(record(runtime._meta).claudeCode).userInputRead === true);

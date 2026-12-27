@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { canonicalProviderEventsFromAcpxRuntimeEvent, canonicalProviderEventsFromCodex } from "./provider-events.js";
-import { acpxUserInputRead } from "./governance-events.js";
+import { claudeUserInputRead } from "./governance-events.js";
 import { validatePrpEvent } from "./protocol/replay-contract.js";
 
 type Mapped = ReturnType<typeof canonicalProviderEventsFromCodex>[number];
@@ -304,9 +304,10 @@ describe("Claude hook rich activity from the ACPX sidecar", () => {
 describe("Claude user input reads", () => {
   it("accepts only the adapter's own session update", () => {
     const read = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
-    expect(acpxUserInputRead(read)).toBe(true);
-    expect(acpxUserInputRead({ ...read, tag: "usage_update" })).toBe(false);
-    expect(acpxUserInputRead({ ...read, _meta: { claudeCode: { userInputRead: "yes" } } })).toBe(false);
-    expect(acpxUserInputRead({ type: "status", tag: "session_info_update", text: "title" })).toBe(false);
+    expect(claudeUserInputRead(read)).toBe(true);
+    expect(claudeUserInputRead({ type: "status", tag: "session_info_update", text: "", userInputRead: true })).toBe(true);
+    expect(claudeUserInputRead({ ...read, tag: "usage_update" })).toBe(false);
+    expect(claudeUserInputRead({ ...read, _meta: { claudeCode: { userInputRead: "yes" } } })).toBe(false);
+    expect(claudeUserInputRead({ type: "status", tag: "session_info_update", text: "title" })).toBe(false);
   });
 });
