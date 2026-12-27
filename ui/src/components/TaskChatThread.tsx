@@ -2812,6 +2812,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const settlingIsPaperclipRunner = settlingRun != null && tailOwnerIsNative;
   // A stopped turn posts no reply, so its settled turn is already complete.
   const settlingRunStopped = settlingRunSource?.status === "cancelled";
+  const settlingRunFailed = settlingRunSource?.status === "failed" || settlingRunSource?.status === "timed_out";
   const settlingCanonicalCommentId = requireMatchingFinalText && settlingRun
     ? presentationDecisionCommentId(linkedRunMetaById.get(settlingRun.id)?.resultJson)
     : null;
@@ -2844,6 +2845,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         (settlingHasComment ||
           settlingHasDurableInteraction ||
           settlingRunStopped ||
+          settlingRunFailed ||
           // A projected terminal answer can already own the response while
           // the canonical comment request is still in flight. Do not show a
           // second activity tail just because that fetch is slower.

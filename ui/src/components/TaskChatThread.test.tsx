@@ -3951,6 +3951,27 @@ describe("TaskChatThread runtime transcript selection", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it.each(["progress", "final"] as const)("shows a failed run's text once when it saved no reply (channel=%s)", async (channel) => {
+    vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
+    try {
+      const runId = "native-failed", text = "Checking the build logs";
+      const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+      nativeTranscriptState.transcriptByRun.set(runId, [assistantEntry(at(2), text, channel)]);
+      const run = { runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: at(0), startedAt: at(0) };
+      const show = (live: boolean) => renderThread({
+        comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+        activeRun: live ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: live ? [] : [{ ...run, runId, status: "failed", finishedAt: at(3), resultJson: {} }],
+      });
+      show(true);
+      show(false);
+      expect(container.textContent!.split(text).length - 1).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(container.textContent!.split(text).length - 1).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("shows a finished answer once when the last live copy of its run still said legacy", async () => {
     vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
     try {
