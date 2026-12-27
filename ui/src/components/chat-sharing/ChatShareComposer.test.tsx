@@ -1,0 +1,123 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TaskChatItem } from "../task-chat/task-chat-model";
+import { ChatShareComposer } from "./ChatShareComposer";
+import { ChatShareSelectionProvider, useChatShareSelection } from "./selection";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const api = vi.hoisted(() => ({
+  checkRecipients: vi.fn(),
+  create: vi.fn(),
+  ensure: vi.fn(),
+  addComment: vi.fn(),
+  issue: vi.fn(),
+  pushToast: vi.fn(),
+}));
+vi.mock("@/api/chatShares", () => ({ chatSharesApi: { checkRecipients: api.checkRecipients, create: api.create } }));
+vi.mock("@/api/agentChats", () => ({ agentChatsApi: { ensure: api.ensure } }));
+vi.mock("@/api/issues", () => ({ issuesApi: { get: api.issue, addComment: api.addComment } }));
+vi.mock("@/api/access", () => ({
+  accessApi: { listUserDirectory: async () => ({ users: [{ principalId: "maya", status: "active", membershipRole: "operator", user: { id: "maya", name: "Maya Okafor", email: null, image: null } }] }) },
+}));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [{ id: "buyer", name: "Print Buyer", status: "idle" }] } }));
+vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: api.pushToast }) }));
+vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
+
+const COMMENT = "11111111-1111-4111-8111-111111111111";
+const ITEMS: TaskChatItem[] = [{ id: COMMENT, kind: "message", author: "agent", authorName: "Designer", text: "Approved." }];
+
+function Begin() {
+  const selection = useChatShareSelection()!;
+  return selection.stage === "rest" ? <button onClick={() => selection.begin(COMMENT)}>begin</button> : <span data-stage={selection.stage} />;
+}
+
+describe("chat share composer", () => {
+  let container: HTMLDivElement;
+  let root: ReturnType<typeof createRoot>;
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  const click = async (element: Element | null | undefined) => {
+    await act(async () => { element!.dispatchEvent(new MouseEvent("click", { bubbles: true })); });
+    await settle();
+  };
+  const type = async (value: string) => {
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Add a person or agent"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const add = async (needle: string, name: string) => {
+    await type(needle);
+    await click([...container.querySelectorAll("li button")].find((button) => button.textContent?.includes(name)));
+  };
+  const mount = async (visibility: "open" | "private") => {
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ChatShareSelectionProvider items={ITEMS}>
+            <Begin />
+            <ChatShareComposer companyId="c1" issueId="i1" currentUserId="me" mobile={false} streamlined selectionText={() => "**Designer**\n\nApproved."} />
+          </ChatShareSelectionProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await click(container.querySelector("button"));
+  };
+
+  beforeEach(() => {
+    Object.values(api).forEach((mock) => mock.mockReset());
+    api.checkRecipients.mockResolvedValue({ blocked: [] });
+    api.create.mockResolvedValue({ id: "s1" });
+    api.ensure.mockResolvedValue({ id: "chat-1" });
+    api.addComment.mockResolvedValue({ id: "c-new" });
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it("sends people a share and posts the excerpt into the chat with each agent", async () => {
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await add("print", "Print Buyer");
+    expect(container.querySelector("[data-testid=chat-share-warning]")).toBeNull();
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledWith("c1", {
+      issueId: "i1",
+      items: [{ type: "comment", id: COMMENT }],
+      recipients: [{ type: "user", id: "maya" }],
+      note: null,
+    });
+    expect(api.ensure).toHaveBeenCalledWith("c1", "buyer");
+    expect(api.addComment.mock.calls[0]![0]).toBe("chat-1");
+    expect(api.addComment.mock.calls[0]![1]).toBe("Shared from ACM-3 · Brand deck:\n\n> **Designer**\n>\n> Approved.");
+    expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor and Print Buyer" }));
+    expect(container.querySelector("[data-stage]")).toBeNull();
+  });
+
+  it("warns and holds back a person the server says cannot open the task", async () => {
+    api.checkRecipients.mockResolvedValue({ blocked: [{ type: "user", id: "maya" }] });
+    await mount("open");
+    await add("may", "Maya Okafor");
+    expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("Maya Okafor can't open ACM-3");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
+  });
+
+  it("never posts private task messages to an agent chat", async () => {
+    await mount("private");
+    await add("print", "Print Buyer");
+    expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("can't be posted to an agent chat");
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
+    expect(api.ensure).not.toHaveBeenCalled();
+  });
+});

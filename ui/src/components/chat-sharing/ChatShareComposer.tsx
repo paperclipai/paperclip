@@ -1,11 +1,15 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
+import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
 import { issuesApi } from "@/api/issues";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { isAgentTaskTarget } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
@@ -14,9 +18,11 @@ import { useChatShareSelection } from "./selection";
 import { describeSelection, shareRefsForItem } from "./share-items";
 
 interface Person {
+  kind: "user" | "agent";
   id: string;
   name: string;
   image: string | null;
+  agent?: AvatarAgent;
 }
 
 function initials(name: string): string {
@@ -30,6 +36,7 @@ function listNames(names: string[]): string {
 }
 
 function PersonAvatar({ person }: { person: Person }) {
+  if (person.kind === "agent") return <AgentAvatar agent={person.agent} name={person.name} size={20} />;
   return (
     <Avatar size="xs">
       {person.image ? <AvatarImage src={person.image} alt="" /> : null}
@@ -65,10 +72,13 @@ export function ChatShareComposer({
   currentUserId,
   mobile,
   streamlined,
+  selectionText,
 }: {
   companyId: string;
   issueId: string;
   currentUserId: string | null;
+  /** The picked rows as text, for the message posted to an agent's chat. */
+  selectionText: () => string;
   mobile: boolean;
   streamlined: boolean;
 }) {
@@ -80,40 +90,66 @@ export function ChatShareComposer({
 
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const issue = useQuery({ queryKey: queryKeys.issues.detail(issueId), queryFn: () => issuesApi.get(issueId), staleTime: 60_000 });
+  const agents = useQuery(companyAgentsQuery(companyId));
   const people = useMemo<Person[]>(
     () =>
       (directory.data?.users ?? [])
         .filter((entry) => entry.principalId !== currentUserId)
-        .map((entry) => ({
+        .map((entry): Person => ({
+          kind: "user",
           id: entry.principalId,
           name: entry.user?.name?.trim() || entry.user?.email?.trim() || entry.principalId.slice(0, 5),
           image: entry.user?.image ?? null,
         }))
+        .concat(
+          (agents.data ?? [])
+            .filter(isAgentTaskTarget)
+            .map((agent): Person => ({ kind: "agent", id: agent.id, name: agent.name, image: null, agent })),
+        )
         .sort((a, b) => a.name.localeCompare(b.name)),
-    [directory.data, currentUserId],
+    [directory.data, agents.data, currentUserId],
   );
 
   const recipientIds = recipients.map((person) => person.id);
   const access = useQuery({
     queryKey: [...queryKeys.chatShares.received(companyId), "check", issueId, [...recipientIds].sort()],
     queryFn: () =>
-      chatSharesApi.checkRecipients(companyId, { issueId, recipients: recipientIds.map((id) => ({ type: "user" as const, id })) }),
+      chatSharesApi.checkRecipients(companyId, { issueId, recipients: recipients.map((person) => ({ type: person.kind, id: person.id })) }),
     enabled: recipientIds.length > 0,
     staleTime: 30_000,
   });
-  const blockedIds = new Set((access.data?.blocked ?? []).map((ref) => ref.id));
+  const privateTask = issue.data?.visibility === "private";
+  const blockedIds = new Set([
+    ...(access.data?.blocked ?? []).map((ref) => ref.id),
+    ...(privateTask ? recipients.filter((person) => person.kind === "agent").map((person) => person.id) : []),
+  ]);
   const held = recipients.filter((person) => blockedIds.has(person.id));
   const reachable = recipients.filter((person) => !blockedIds.has(person.id));
   const checking = recipientIds.length > 0 && access.isPending;
 
   const send = useMutation({
-    mutationFn: () =>
-      chatSharesApi.create(companyId, {
-        issueId,
-        items: selection.picked.flatMap(shareRefsForItem),
-        recipients: reachable.map((person) => ({ type: "user" as const, id: person.id })),
-        note: note.trim() || null,
-      }),
+    mutationFn: async () => {
+      const toPeople = reachable.filter((person) => person.kind === "user");
+      const toAgents = reachable.filter((person) => person.kind === "agent");
+      if (toPeople.length) {
+        await chatSharesApi.create(companyId, {
+          issueId,
+          items: selection.picked.flatMap(shareRefsForItem),
+          recipients: toPeople.map((person) => ({ type: "user" as const, id: person.id })),
+          note: note.trim() || null,
+        });
+      }
+      if (!toAgents.length) return;
+      const quoted = selectionText()
+        .split("\n")
+        .map((line) => (line ? `> ${line}` : ">"))
+        .join("\n");
+      const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
+      for (const agent of toAgents) {
+        const chat = await agentChatsApi.ensure(companyId, agent.id);
+        await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, crypto.randomUUID());
+      }
+    },
     onSuccess: () => {
       pushToast({ title: `Sent to ${listNames(reachable.map((person) => person.name))}`, tone: "success" });
       selection.cancel();
@@ -172,8 +208,8 @@ export function ChatShareComposer({
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
-          aria-label="Add a person"
-          placeholder={recipients.length ? "Add another" : "Add a person"}
+          aria-label="Add a person or agent"
+          placeholder={recipients.length ? "Add another" : "A person or an agent"}
           autoFocus
           className="h-7 min-w-24 flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
         />
@@ -192,6 +228,7 @@ export function ChatShareComposer({
               >
                 <PersonAvatar person={person} />
                 <span className="text-sm font-medium text-foreground">{person.name}</span>
+                {person.kind === "agent" ? <span className="text-xs text-muted-foreground">Agent</span> : null}
               </button>
             </li>
           ))}
@@ -201,8 +238,10 @@ export function ChatShareComposer({
         <p role="status" data-testid="chat-share-warning" className="flex items-start gap-2 rounded-lg bg-warning-surface px-3 py-2 text-label text-warning">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
           <span>
-            {listNames(held.map((person) => person.name))} can't open {taskName}, so they won't get this. Give them access to the task first, or
-            remove them.
+            {listNames(held.map((person) => person.name))} can't open {taskName}, so they won't get this.{" "}
+            {privateTask && held.every((person) => person.kind === "agent")
+              ? "Messages from a private task can't be posted to an agent chat."
+              : "Give them access to the task first, or remove them."}
           </span>
         </p>
       ) : null}

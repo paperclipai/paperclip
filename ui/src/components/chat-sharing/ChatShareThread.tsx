@@ -19,6 +19,25 @@ export function ChatShareScope({ items, children }: { items: readonly TaskChatIt
   return <ChatShareSelectionProvider items={items}>{children}</ChatShareSelectionProvider>;
 }
 
+function useSelectionText(attachments: readonly IssueAttachment[]): () => string {
+  const selection = useChatShareSelection()!;
+  const attachmentsByComment = useMemo(() => {
+    const map = new Map<string, Array<{ name: string; contentType: string | null }>>();
+    for (const attachment of attachments) {
+      if (!attachment.issueCommentId) continue;
+      const list = map.get(attachment.issueCommentId) ?? [];
+      list.push({ name: attachment.originalFilename ?? "Attachment", contentType: attachment.contentType });
+      map.set(attachment.issueCommentId, list);
+    }
+    return map;
+  }, [attachments]);
+  return () =>
+    selectionAsMarkdown(selection.picked, {
+      attachmentsByComment,
+      authorName: (item: TaskChatMessageItem) => (item.isCurrentUser ? "You" : (item.authorName ?? "Someone")),
+    });
+}
+
 function ActionBar({
   mobile,
   streamlined,
@@ -31,23 +50,8 @@ function ActionBar({
   const selection = useChatShareSelection()!;
   const text = useCopyAction(2000);
   const none = selection.count === 0;
-  const attachmentsByComment = useMemo(() => {
-    const map = new Map<string, Array<{ name: string; contentType: string | null }>>();
-    for (const attachment of attachments) {
-      if (!attachment.issueCommentId) continue;
-      const list = map.get(attachment.issueCommentId) ?? [];
-      list.push({ name: attachment.originalFilename ?? "Attachment", contentType: attachment.contentType });
-      map.set(attachment.issueCommentId, list);
-    }
-    return map;
-  }, [attachments]);
-  const copy = () =>
-    void text.copy(
-      selectionAsMarkdown(selection.picked, {
-        attachmentsByComment,
-        authorName: (item: TaskChatMessageItem) => (item.isCurrentUser ? "You" : (item.authorName ?? "Someone")),
-      }),
-    );
+  const selectionText = useSelectionText(attachments);
+  const copy = () => void text.copy(selectionText());
   const surface = taskChatComposerSurfaceClasses(mobile, streamlined, true);
   if (mobile) {
     const item =
@@ -109,9 +113,13 @@ export function ChatShareDock({
   const selection = useChatShareSelection();
   if (!selection || selection.stage === "rest") return null;
   if (selection.stage === "share" && companyId && issueId) {
-    return <ChatShareComposer companyId={companyId} issueId={issueId} currentUserId={currentUserId ?? null} mobile={mobile} streamlined={streamlined} />;
+    return <ShareStep companyId={companyId} issueId={issueId} currentUserId={currentUserId ?? null} mobile={mobile} streamlined={streamlined} attachments={attachments} />;
   }
   return <ActionBar mobile={mobile} streamlined={streamlined} attachments={attachments} />;
+}
+
+function ShareStep({ attachments, ...props }: Omit<Parameters<typeof ChatShareComposer>[0], "selectionText"> & { attachments: readonly IssueAttachment[] }) {
+  return <ChatShareComposer {...props} selectionText={useSelectionText(attachments)} />;
 }
 
 /**
