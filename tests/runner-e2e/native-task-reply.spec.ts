@@ -92,7 +92,7 @@ test("requires two consecutive bound plan replies across a thread remount", asyn
     knownCompanyPrefixes: ["QA"], deadlineAt: Date.now() + 5000,
     load: async () => {
       reads++;
-      await page.getByTestId("task-chat-thread").evaluate((thread, hidden) => { thread.hidden = hidden; }, reads === 2);
+      await page.getByTestId("task-chat-thread").evaluate((thread, hidden) => { thread.toggleAttribute("hidden", hidden); }, reads === 2);
       return { run, comments: [{ ...comment, body: marker }], events: [] };
     },
   });
