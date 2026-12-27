@@ -50,8 +50,8 @@ export function ChatShareStack({ count }: { count: number }) {
       data-chat-share-stack={Math.min(Math.max(count, 1), 3)}
       className={cn("relative block h-16 shrink-0", left && right ? "w-(--sz-60px)" : right ? "w-13" : "w-11")}
     >
-      {left ? <span className={cn(SHEET, "top-3 left-1 -rotate-[11deg]")} /> : null}
-      {right ? <span className={cn(SHEET, "top-3 rotate-[7deg]", left ? "left-3.5" : "left-1.5")} /> : null}
+      {left ? <span className={cn(SHEET, "top-3 left-1 rotate-(--chat-share-tilt-left)")} /> : null}
+      {right ? <span className={cn(SHEET, "top-3 rotate-(--chat-share-tilt-right)", left ? "left-3.5" : "left-1.5")} /> : null}
       <span className={cn(SHEET, "top-2.5 flex items-center justify-center text-(--chat-share-ink)", left ? "left-2" : "left-0")}>
         <MessageSquareQuote className="size-5" />
       </span>

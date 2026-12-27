@@ -5,6 +5,8 @@ import { expect, it } from "vitest";
 import {
   agents,
   approvals,
+  chatShareRecipients,
+  chatShares,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -22,6 +24,7 @@ import {
   sidebarBadgeRoutes,
 } from "../routes/sidebar-badges.js";
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
@@ -692,6 +695,70 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("counts unread received shares only while Chat sharing is on, within the statement concurrency budget", async () => {
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar shares");
+    const issueId = randomUUID();
+    await ctx.db.insert(issues).values({ id: issueId, companyId, title: "Shared from", createdByUserId: "sender" });
+    const t0 = new Date("2026-10-01T00:00:00.000Z");
+    const shareIds = { unread: randomUUID(), read: randomUUID(), dismissed: randomUUID(), other: randomUUID() };
+    await ctx.db.insert(chatShares).values(
+      Object.values(shareIds).map((id) => ({ id, companyId, issueId, createdByUserId: "sender", createdAt: t0 })),
+    );
+    await ctx.db.insert(chatShareRecipients).values([
+      { companyId, shareId: shareIds.unread, subjectType: "user", subjectId: userId, createdAt: t0 },
+      { companyId, shareId: shareIds.read, subjectType: "user", subjectId: userId, createdAt: t0, readAt: t0 },
+      { companyId, shareId: shareIds.dismissed, subjectType: "user", subjectId: userId, createdAt: t0 },
+      { companyId, shareId: shareIds.other, subjectType: "user", subjectId: "someone-else", createdAt: t0 },
+    ]);
+    await ctx.db.insert(inboxDismissals).values({
+      companyId,
+      userId,
+      itemKey: `share:${shareIds.dismissed}`,
+      dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
+    });
+
+    const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
+    const url = `/api/companies/${companyId}/sidebar-badges`;
+
+    // The first request may load the instance settings into their cache.
+    await request(app).get(url).expect(200);
+    const offQueries: string[] = [];
+    const restoreOff = countExecutedQueries(ctx.db, offQueries);
+    try {
+      const off = await request(app).get(url).expect(200);
+      expect(off.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });
+    } finally {
+      restoreOff();
+    }
+    expect(offQueries.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"instance_settings"'))).toHaveLength(0);
+
+    const settings = instanceSettingsService(ctx.db);
+    await settings.updateExperimental({ enableChatSharing: true });
+    try {
+      const warm = await request(app).get(url).expect(200);
+      expect(warm.body).toEqual({ inbox: 1, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, unreadIssueIds: [] });
+
+      const onQueries: string[] = [];
+      const concurrency = { active: 0, max: 0 };
+      const restoreOn = countExecutedQueries(ctx.db, onQueries, concurrency);
+      try {
+        const on = await request(app).get(url).expect(200);
+        expect(on.body).toEqual(warm.body);
+      } finally {
+        restoreOn();
+      }
+      expect(concurrency.max).toBeLessThanOrEqual(3);
+      expect(onQueries.filter((q) => q.includes('"chat_share_recipients"'))).toHaveLength(1);
+      expect(onQueries.filter((q) => q.includes('"instance_settings"'))).toHaveLength(0);
+      expect(onQueries.length).toBe(offQueries.length + 1);
+
+      const joins = await request(app).get(`${url}?scope=joins`).expect(200);
+      expect(joins.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });
+    } finally {
+      await settings.updateExperimental({ enableChatSharing: false });
     }
   });
 });

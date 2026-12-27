@@ -454,6 +454,19 @@ export function setupLiveEventsWebSocketServer(
           ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
+      if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("chat_share.")) {
+        // A share is between its sender and the people it names: only their
+        // connections receive it, with no details, so their Inbox refetches.
+        const details = event.payload.details && typeof event.payload.details === "object" && !Array.isArray(event.payload.details)
+          ? event.payload.details as Record<string, unknown> : {};
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        const recipientUserIds = Array.isArray(details.recipientUserIds) ? details.recipientUserIds : [];
+        const isSender = event.payload.actorType === "user" && event.payload.actorId === viewerId;
+        if (!viewerId || (!isSender && !recipientUserIds.includes(viewerId))) return null;
+        return { ...event, payload: {
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+        } };
+      }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
           const identity = await readActivityIdentity(event);

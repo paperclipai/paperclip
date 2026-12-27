@@ -98,6 +98,7 @@ const Artifacts = lazy(() => import("./pages/Artifacts").then((module) => ({ def
 const GoalDetail = lazy(() => import("./pages/GoalDetail").then((module) => ({ default: module.GoalDetail })));
 const Approvals = lazy(() => import("./pages/Approvals").then((module) => ({ default: module.Approvals })));
 const ApprovalDetail = lazy(() => import("./pages/ApprovalDetail").then((module) => ({ default: module.ApprovalDetail })));
+const ChatShareDetail = lazy(() => import("./pages/ChatShareDetail").then((module) => ({ default: module.ChatShareDetail })));
 const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then((module) => ({ default: module.CompanyActivity })));
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
@@ -373,6 +374,7 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       <Route path="approvals/pending" element={<Approvals />} />
       <Route path="approvals/all" element={<Approvals />} />
       <Route path="approvals/:approvalId" element={<ApprovalDetail />} />
+      <Route path="shares/:shareId" element={<ChatShareDetail />} />
       <Route path="activity" element={<CompanyActivity />} />
       <Route path="activity/commentary" element={<AuditHub section="commentary" />} />
       <Route path="activity/runs" element={<AuditHub section="runs" />} />
@@ -841,6 +843,7 @@ export function App() {
           <Route path="tasks" element={<UnprefixedBoardRedirect />} />
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
+          <Route path="shares/:shareId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />

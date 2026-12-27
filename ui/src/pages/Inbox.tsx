@@ -14,6 +14,9 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryLine } from "@paperclipai/shared";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
+import { chatSharesApi } from "../api/chatShares";
+import { ChatShareInboxRow, chatShareDetailPath } from "../components/inbox/ChatShareInboxRow";
+import { useChatSharingEnabled } from "../hooks/useChatSharingEnabled";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
 import { ApiError } from "../api/client";
@@ -154,7 +157,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, Issue, JoinRequest } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShare } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -164,6 +167,9 @@ import {
   getAvailableInboxIssueColumns,
   getInboxWorkItemKey,
   getApprovalsForTab,
+  getChatSharesForTab,
+  isChatShareUnread,
+  matchesChatShareSearch,
   getArchivedInboxSearchIssues,
   getInboxKeyboardSelectionIndex,
   getInboxWorkItems,
@@ -229,6 +235,7 @@ const INBOX_HOT_PATH_STALE_MS = 30_000;
 // Stable fallback so memos over unloaded or disabled issue reads do not rerun on every render.
 const NO_ISSUES: Issue[] = [];
 const NO_JOIN_REQUESTS: JoinRequest[] = [];
+const NO_CHAT_SHARES: ReceivedChatShare[] = [];
 /** Bounds an optional read that can hold task rows hidden; a timeout reveals rows and retries in the background. */
 const INBOX_OPTIONAL_READ_TIMEOUT_MS = 10_000;
 const INBOX_COLLECTION_KEY = "inbox";
@@ -254,6 +261,7 @@ function normalizeInboxCollectionViewState(value: unknown): StreamlinedInboxView
     allCategoryFilter:
       category === "issues_i_touched"
       || category === "join_requests"
+      || category === "shared_messages"
       || category === "approvals"
       || category === "failed_runs"
       || category === "alerts"
@@ -892,7 +900,11 @@ function StreamlinedInbox({
   );
   const { dismissed: dismissedAlerts, dismiss: dismissAlert } = useDismissedInboxAlerts();
   const { readItems, markRead: markItemRead, markUnread: markItemUnread } = useReadInboxItems();
-  const { allCategoryFilter, allApprovalFilter, issueFilters } = filterPreferences;
+  const chatSharingEnabled = useChatSharingEnabled();
+  const { allCategoryFilter: savedAllCategoryFilter, allApprovalFilter, issueFilters } = filterPreferences;
+  // A saved Shared messages category has nothing to show once Chat sharing is off.
+  const allCategoryFilter = savedAllCategoryFilter === "shared_messages" && !chatSharingEnabled
+    ? "everything" : savedAllCategoryFilter;
 
   const pathSegment = location.pathname.split("/").pop() ?? "mine";
   const pathTab: InboxTab =
@@ -1012,6 +1024,31 @@ function StreamlinedInbox({
     },
     enabled: !!selectedCompanyId,
   });
+
+  // Shares sent to this person. Nothing is requested while Chat sharing is off.
+  // Rows fill in when the read answers; the first reveal does not wait for it.
+  const { data: receivedChatShares } = useQuery({
+    queryKey: queryKeys.chatShares.received(selectedCompanyId ?? "__disabled__"),
+    queryFn: () => chatSharesApi.listReceived(selectedCompanyId!),
+    enabled: chatSharingEnabled && !!selectedCompanyId,
+  });
+  // Archived shares are hidden by their dismissals, so shares wait for that read.
+  const chatShares = chatSharingEnabled && !isDismissalsLoading
+    ? receivedChatShares ?? NO_CHAT_SHARES : NO_CHAT_SHARES;
+  const markChatShareReadMutation = useMutation({
+    mutationFn: (shareId: string) => chatSharesApi.markRead(selectedCompanyId!, shareId),
+    onSuccess: ({ readAt }, shareId) => {
+      if (!selectedCompanyId) return;
+      queryClient.setQueryData<ReceivedChatShare[]>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
+        current?.map((share) => (share.id === shareId ? { ...share, readAt } : share)));
+    },
+    onSettled: () => {
+      if (!selectedCompanyId) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(selectedCompanyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(selectedCompanyId) });
+    },
+  });
+  const markChatShareRead = markChatShareReadMutation.mutate;
 
   // Saved values stand in while a read is pending or after a transient failure;
   // a refusal (403/404) or a server answer replaces them.
@@ -1525,6 +1562,8 @@ function StreamlinedInbox({
   }, [candidateApprovals, tab, dismissedAtByKey]);
   const showJoinRequestsCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "join_requests";
+  const showSharedMessagesCategory =
+    allCategoryFilter === "everything" || allCategoryFilter === "shared_messages";
   const showTouchedCategory =
     allCategoryFilter === "everything" || allCategoryFilter === "issues_i_touched";
   const showApprovalsCategory =
@@ -1557,6 +1596,11 @@ function StreamlinedInbox({
     return joinRequests;
   }, [joinRequests, tab, showJoinRequestsCategory, dismissedAtByKey]);
 
+  const chatSharesForTab = useMemo(() => {
+    if (tab === "all" && !showSharedMessagesCategory) return NO_CHAT_SHARES;
+    return getChatSharesForTab(chatShares, tab, dismissedAtByKey);
+  }, [chatShares, tab, showSharedMessagesCategory, dismissedAtByKey]);
+
   const workItemsToRender = useMemo(
     () =>
       getInboxWorkItems({
@@ -1564,8 +1608,10 @@ function StreamlinedInbox({
         approvals: tab === "all" && !showApprovalsCategory ? [] : approvalsToRender,
         failedRuns: failedRunsForTab,
         joinRequests: joinRequestsForTab,
+        chatShares: chatSharesForTab,
       }),
-    [approvalsToRender, issuesToRender, showApprovalsCategory, showTouchedCategory, tab, failedRunsForTab, joinRequestsForTab],
+    [approvalsToRender, issuesToRender, showApprovalsCategory, showTouchedCategory, tab, failedRunsForTab, joinRequestsForTab,
+      chatSharesForTab],
   );
 
   const matchingWorkItems = useFilteredInboxWorkItems(
@@ -1612,11 +1658,16 @@ function StreamlinedInbox({
         if (jr.capabilities?.toLowerCase().includes(q)) return true;
         return false;
       }
+      if (item.kind === "chat_share") {
+        if (companyUserLabelMap.get(item.share.createdByUserId)?.toLowerCase().includes(q)) return true;
+        return matchesChatShareSearch(item.share, q);
+      }
       return false;
     });
   }, [
     matchingWorkItems,
     agentById,
+    companyUserLabelMap,
     defaultProjectWorkspaceIdByProjectId,
     executionWorkspaceById,
     issueById,
@@ -2257,7 +2308,9 @@ function StreamlinedInbox({
 
   const handleMarkNonIssueRead = useCallback((key: string) => {
     setFadingNonIssueItems((prev) => new Set(prev).add(key));
-    markItemRead(key);
+    // The server holds a share's read state; other rows keep theirs in this browser.
+    if (key.startsWith("share:")) markChatShareRead(key.slice("share:".length));
+    else markItemRead(key);
     setTimeout(() => {
       setFadingNonIssueItems((prev) => {
         const next = new Set(prev);
@@ -2265,7 +2318,12 @@ function StreamlinedInbox({
         return next;
       });
     }, 300);
-  }, [markItemRead]);
+  }, [markItemRead, markChatShareRead]);
+
+  // A share cannot be marked unread again: the server only records that it was opened.
+  const handleMarkNonIssueUnread = useCallback((key: string) => {
+    if (!key.startsWith("share:")) markItemUnread(key);
+  }, [markItemUnread]);
 
   const handleArchiveNonIssue = useCallback((key: string) => {
     noteInboxSortInteraction();
@@ -2291,6 +2349,11 @@ function StreamlinedInbox({
     if (isFading) return "fading";
     if (!isRead) return "visible";
     return "hidden";
+  };
+  const chatShareUnreadState = (share: ReceivedChatShare): NonIssueUnreadState => {
+    if (!canArchiveFromTab) return null;
+    if (fadingNonIssueItems.has(`share:${share.id}`)) return "fading";
+    return isChatShareUnread(share) ? "visible" : "hidden";
   };
 
   // Keep selection on the same logical item when the list shape changes —
@@ -2383,7 +2446,7 @@ function StreamlinedInbox({
     markRead: (id: string) => markReadMutation.mutate(id),
     markUnreadIssue: (id: string) => markUnreadMutation.mutate(id),
     markNonIssueRead: handleMarkNonIssueRead,
-    markNonIssueUnread: markItemUnread,
+    markNonIssueUnread: handleMarkNonIssueUnread,
     setGroupCollapsed,
     setInboxParentCollapsed,
     navigate,
@@ -2395,7 +2458,7 @@ function StreamlinedInbox({
     markRead: (id: string) => markReadMutation.mutate(id),
     markUnreadIssue: (id: string) => markUnreadMutation.mutate(id),
     markNonIssueRead: handleMarkNonIssueRead,
-    markNonIssueUnread: markItemUnread,
+    markNonIssueUnread: handleMarkNonIssueUnread,
     setGroupCollapsed,
     setInboxParentCollapsed,
     navigate,
@@ -2552,7 +2615,9 @@ function StreamlinedInbox({
               if (item.issue.isUnreadForMe && !st.fadingOutIssues.has(item.issue.id)) act.markRead(item.issue.id);
             } else {
               const key = getInboxWorkItemKey(item);
-              if (!st.readItems.has(key)) act.markNonIssueRead(key);
+              if (item.kind === "chat_share" ? isChatShareUnread(item.share) : !st.readItems.has(key)) {
+                act.markNonIssueRead(key);
+              }
             }
           }
           break;
@@ -2580,6 +2645,8 @@ function StreamlinedInbox({
               act.navigate(`/approvals/${item.approval.id}`);
             } else if (item.kind === "failed_run") {
               act.navigate(`/agents/${item.run.agentId}/runs/${item.run.id}`);
+            } else if (item.kind === "chat_share") {
+              act.navigate(chatShareDetailPath(item.share.id));
             }
           }
           break;
@@ -2947,6 +3014,7 @@ function StreamlinedInbox({
                 presentation={streamlinedUiEnabled ? "streamlined" : "legacy"}
                 inboxScopeFilters={tab === "all" ? {
                   category: allCategoryFilter,
+                  showSharedMessagesCategory: chatSharingEnabled,
                   approvalStatus: allApprovalFilter,
                   showApprovalStatus: showApprovalsCategory,
                   onCategoryChange: updateAllCategoryFilter,
@@ -3552,6 +3620,39 @@ function StreamlinedInbox({
                           selected={isSelected}
                           disabled={isArchiving}
                           onArchive={() => handleArchiveNonIssue(joinKey)}
+                        >
+                          {row}
+                        </SwipeToArchive>
+                      ) : <InboxRowSurface selected={isSelected}>{row}</InboxRowSurface>));
+                      continue;
+                    }
+
+                    if (item.kind === "chat_share") {
+                      const shareKey = `share:${item.share.id}`;
+                      const isArchiving = archivingNonIssueIds.has(shareKey);
+                      const row = (
+                        <ChatShareInboxRow
+                          key={shareKey}
+                          share={item.share}
+                          selected={isSelected}
+                          senderName={companyUserLabelMap.get(item.share.createdByUserId) ?? "Someone"}
+                          unreadState={chatShareUnreadState(item.share)}
+                          onMarkRead={() => handleMarkNonIssueRead(shareKey)}
+                          onArchive={canArchiveFromTab ? () => handleArchiveNonIssue(shareKey) : undefined}
+                          archiveDisabled={isArchiving}
+                          className={
+                            isArchiving
+                              ? "pointer-events-none -translate-x-4 scale-(--s-0_98) opacity-0 transition-all duration-200 ease-out"
+                              : "transition-all duration-200 ease-out"
+                          }
+                        />
+                      );
+                      elements.push(wrapItem(shareKey, isSelected, canArchiveFromTab ? (
+                        <SwipeToArchive
+                          key={shareKey}
+                          selected={isSelected}
+                          disabled={isArchiving}
+                          onArchive={() => handleArchiveNonIssue(shareKey)}
                         >
                           {row}
                         </SwipeToArchive>

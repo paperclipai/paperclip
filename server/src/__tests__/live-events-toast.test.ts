@@ -281,6 +281,47 @@ describe("authenticated activity notifications", () => {
     }
   });
 
+  it("delivers a chat share only to its sender and recipients, without details", async () => {
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, database() as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => ({ userId: String(req.headers["x-test-viewer"]), companyIds: ["company"] }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const sender = new WebSocket(url, { headers: { "x-test-viewer": "alice" } });
+    const recipient = new WebSocket(url, { headers: { "x-test-viewer": "bob" } });
+    const bystander = new WebSocket(url, { headers: { "x-test-viewer": "carol" } });
+    try {
+      await Promise.all([once(sender, "open"), once(recipient, "open"), once(bystander, "open")]);
+      const bystanderMessages: Array<{ payload: Record<string, unknown> }> = [];
+      bystander.on("message", (data) => bystanderMessages.push(JSON.parse(data.toString())));
+      const senderMessage = once(sender, "message");
+      const recipientMessage = once(recipient, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "chat_share.created", entityType: "chat_share", entityId: "share-1", issueId: "task",
+        actorType: "user", actorId: "alice",
+        details: { issueId: "task", itemCount: 2, recipientUserIds: ["bob"] },
+      } });
+      const expected = { action: "chat_share.created", entityType: "chat_share", entityId: "share-1" };
+      expect(JSON.parse((await senderMessage)[0].toString()).payload).toEqual(expected);
+      expect(JSON.parse((await recipientMessage)[0].toString()).payload).toEqual(expected);
+      // A later event for the bystander proves the share was withheld, not just slow.
+      const bystanderMessage = once(bystander, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "chat_share.created", entityType: "chat_share", entityId: "share-2", issueId: "task",
+        actorType: "user", actorId: "alice", details: { recipientUserIds: ["carol"] },
+      } });
+      await bystanderMessage;
+      expect(bystanderMessages).toHaveLength(1);
+      expect(bystanderMessages[0]!.payload).toEqual({ action: "chat_share.created", entityType: "chat_share", entityId: "share-2" });
+    } finally {
+      sender.terminate(); recipient.terminate(); bystander.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("uses the persisted local-board user identity for local task eligibility", async () => {
     vi.mocked(taskToastEligible).mockImplementation(async (_db, _event, userId) => userId === "local-board");
     const server = createServer();

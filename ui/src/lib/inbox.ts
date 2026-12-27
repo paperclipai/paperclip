@@ -1,9 +1,11 @@
 import type {
   Approval,
+  ChatShareItem,
   HeartbeatRun,
   InboxDismissal,
   Issue,
   JoinRequest,
+  ReceivedChatShare,
 } from "@paperclipai/shared";
 import {
   applyIssueFilters,
@@ -52,6 +54,7 @@ export type InboxCategoryFilter =
   | "everything"
   | "issues_i_touched"
   | "join_requests"
+  | "shared_messages"
   | "approvals"
   | "failed_runs"
   | "alerts";
@@ -95,6 +98,11 @@ export type InboxWorkItem =
       kind: "join_request";
       timestamp: number;
       joinRequest: JoinRequest;
+    }
+  | {
+      kind: "chat_share";
+      timestamp: number;
+      share: ReceivedChatShare;
     };
 
 export interface InboxWorkItemGroup {
@@ -183,6 +191,7 @@ const defaultInboxFilterPreferences: InboxFilterPreferences = {
 function normalizeInboxCategoryFilter(value: unknown): InboxCategoryFilter {
   return value === "issues_i_touched"
     || value === "join_requests"
+    || value === "shared_messages"
     || value === "approvals"
     || value === "failed_runs"
     || value === "alerts"
@@ -761,11 +770,13 @@ export function getInboxWorkItems({
   approvals,
   failedRuns = [],
   joinRequests = [],
+  chatShares = [],
 }: {
   issues: Issue[];
   approvals: Approval[];
   failedRuns?: HeartbeatRun[];
   joinRequests?: JoinRequest[];
+  chatShares?: ReceivedChatShare[];
 }): InboxWorkItem[] {
   return [
     ...issues.map((issue) => ({
@@ -788,6 +799,11 @@ export function getInboxWorkItems({
       timestamp: normalizeTimestamp(joinRequest.createdAt),
       joinRequest,
     })),
+    ...chatShares.map((share) => ({
+      kind: "chat_share" as const,
+      timestamp: normalizeTimestamp(share.createdAt),
+      share,
+    })),
   ].sort((a, b) => {
     const timestampDiff = b.timestamp - a.timestamp;
     if (timestampDiff !== 0) return timestampDiff;
@@ -808,6 +824,7 @@ const inboxWorkItemKindOrder: InboxWorkItem["kind"][] = [
   "approval",
   "failed_run",
   "join_request",
+  "chat_share",
 ];
 
 const inboxWorkItemKindLabels: Record<InboxWorkItem["kind"], string> = {
@@ -815,6 +832,7 @@ const inboxWorkItemKindLabels: Record<InboxWorkItem["kind"], string> = {
   approval: "Approvals",
   failed_run: "Failed runs",
   join_request: "Join requests",
+  chat_share: "Shared messages",
 };
 
 function resolveIssueAssigneeGroup(
@@ -1128,7 +1146,57 @@ export function getInboxWorkItemKey(item: InboxWorkItem): string {
   if (item.kind === "issue") return `issue:${item.issue.id}`;
   if (item.kind === "approval") return `approval:${item.approval.id}`;
   if (item.kind === "failed_run") return `run:${item.run.id}`;
+  if (item.kind === "chat_share") return `share:${item.share.id}`;
   return `join:${item.joinRequest.id}`;
+}
+
+/** A share is unread until its recipient opens it; the server holds that state. */
+export function isChatShareUnread(share: Pick<ReceivedChatShare, "readAt">): boolean {
+  return share.readAt === null;
+}
+
+/**
+ * What a share carries, in the words the share flow uses: "3 messages and
+ * 1 artifact". Comments are messages; documents, work products and files are
+ * artifacts.
+ */
+export function describeChatShareItems(items: ReadonlyArray<Pick<ChatShareItem, "type">>): string {
+  const messages = items.filter((item) => item.type === "comment").length;
+  const artifacts = items.length - messages;
+  const parts = [
+    messages > 0 ? `${messages} ${messages === 1 ? "message" : "messages"}` : null,
+    artifacts > 0 ? `${artifacts} ${artifacts === 1 ? "artifact" : "artifacts"}` : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length > 0 ? parts.join(" and ") : "0 messages";
+}
+
+/** Whether a share matches an Inbox search: its note, its source task, or what was shared. */
+export function matchesChatShareSearch(share: ReceivedChatShare, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return true;
+  const haystack = [
+    share.note,
+    share.issueIdentifier,
+    share.issueTitle,
+    ...share.items.flatMap((item) => [item.snapshot.body, item.snapshot.title, item.snapshot.detail]),
+  ];
+  return haystack.some((value) => value?.toLowerCase().includes(normalizedQuery));
+}
+
+/**
+ * The shares a tab shows. Mine hides archived shares, Unread keeps the ones
+ * not opened yet, and Blocked never lists shares.
+ */
+export function getChatSharesForTab(
+  shares: ReadonlyArray<ReceivedChatShare>,
+  tab: InboxTab,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): ReceivedChatShare[] {
+  if (tab === "blocked") return [];
+  if (tab === "unread") return shares.filter(isChatShareUnread);
+  if (tab === "mine") {
+    return shares.filter((share) => !isInboxEntityDismissed(dismissedAtByKey, `share:${share.id}`, share.createdAt));
+  }
+  return [...shares];
 }
 
 export function buildInboxKeyboardNavEntries(

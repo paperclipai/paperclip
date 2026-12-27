@@ -230,6 +230,19 @@ describeEmbeddedPostgres("inbox dismissals", () => {
       .expect(204);
 
     await expect(dismissalsSvc.list(companyId, userId)).resolves.toEqual([]);
+
+    // A received share is archived from the Inbox by its `share:` key.
+    await request(app)
+      .post(`/api/companies/${companyId}/inbox-dismissals`)
+      .send({ itemKey: "share:share-1" })
+      .expect(201);
+    await request(app)
+      .delete(`/api/companies/${companyId}/inbox-dismissals/${encodeURIComponent("share:share-1")}`)
+      .expect(204);
+    await request(app)
+      .post(`/api/companies/${companyId}/inbox-dismissals`)
+      .send({ itemKey: "issue:issue-1" })
+      .expect(400);
   });
 
   it("stores an attention card fingerprint and rejects one on other inbox items", async () => {

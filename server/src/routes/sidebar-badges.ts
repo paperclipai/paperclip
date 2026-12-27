@@ -9,6 +9,8 @@ import {
   authUsers,
   channelAccessMembers,
   channels,
+  chatShareRecipients,
+  chatShares,
   companies,
   companyMemberships,
   heartbeatRunEvents,
@@ -31,9 +33,11 @@ import {
 } from "@paperclipai/db";
 import {
   countUndismissedSidebarJoinRequests,
+  loadUnreadSidebarChatShares,
   sidebarBadgeService,
 } from "../services/sidebar-badges.js";
 import { accessService } from "../services/access.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { collapseDuplicatePendingHumanJoinRequests } from "../lib/join-request-dedupe.js";
 import { assertCompanyAccess } from "./authz.js";
 import { issueService } from "../services/issues.js";
@@ -78,6 +82,8 @@ type SidebarBadgePayload = {
   approvals: number;
   failedRuns: number;
   joinRequests: number;
+  /** Present only while Chat sharing is on, so the payload is unchanged when it is off. */
+  chatShares?: number;
   unreadIssueIds: string[];
 };
 
@@ -99,6 +105,8 @@ const SIDEBAR_BADGE_WATCHED_TABLES = new Set<unknown>([
   authUsers,
   channelAccessMembers,
   channels,
+  chatShareRecipients,
+  chatShares,
   companies,
   companyMemberships,
   heartbeatRunEvents,
@@ -260,6 +268,7 @@ export function sidebarBadgeRoutes(db: Db) {
   const svc = sidebarBadgeService(db);
   const access = accessService(db);
   const issueSvc = issueService(db);
+  const instanceSettings = instanceSettingsService(db);
 
   function canActorApproveJoins(req: Request, companyId: string): Promise<boolean> {
     if (req.actor.type === "board") {
@@ -412,13 +421,28 @@ export function sidebarBadgeRoutes(db: Db) {
         return { body, etag: computeStrongJsonEtag(body) };
       }
 
-      const [visibleJoinRequests, dismissedAtByKey, readConditions] = await Promise.all([
+      // Shares are received by people. The setting comes from the instance
+      // settings read-through cache, so this adds no statement once it is warm,
+      // and nothing about shares is read while Chat sharing is off.
+      const shareUserId = req.actor.type === "board" ? req.actor.userId ?? null : null;
+      const chatSharingEnabled = shareUserId
+        ? (await instanceSettings.getExperimental()).enableChatSharing === true
+        : false;
+      const dismissedAtByKeyPromise = req.actor.type === "board" && req.actor.userId
+        ? loadDismissedAtByKey(companyId, req.actor.userId)
+        : Promise.resolve(new Map<string, number>());
+      // Sent after the dismissals statement returns, not beside it, so the
+      // route keeps at most three statements in flight.
+      const unreadChatSharesPromise = chatSharingEnabled && shareUserId
+        ? dismissedAtByKeyPromise.then(() => loadUnreadSidebarChatShares(db, companyId, shareUserId))
+        : Promise.resolve(undefined);
+
+      const [visibleJoinRequests, dismissedAtByKey, unreadChatShares, readConditions] = await Promise.all([
         canActorApproveJoins(req, companyId).then((canApproveJoins) =>
           canApproveJoins ? loadVisibleJoinRequests(companyId) : [],
         ),
-        req.actor.type === "board" && req.actor.userId
-          ? loadDismissedAtByKey(companyId, req.actor.userId)
-          : Promise.resolve(new Map<string, number>()),
+        dismissedAtByKeyPromise,
+        unreadChatSharesPromise,
         (async () => {
           const issueReadCondition = await issueReadSqlCondition(db, req.actor);
           const approvalReadCondition = await approvalReadSqlCondition(db, req.actor);
@@ -440,6 +464,7 @@ export function sidebarBadgeRoutes(db: Db) {
           verifiedCompanyScopeReadId: companyId,
           dismissals: dismissedAtByKey,
           joinRequests: visibleJoinRequests,
+          unreadChatShares,
           approvalReadCondition: readConditions.approvalReadCondition,
           promises: {
             unreadTouchedIssues: unreadIssueIdsPromise.then((ids) => ids.length),

@@ -804,6 +804,9 @@
   --chat-share-sheet-edge: color-mix(in srgb, var(--foreground) 10%, transparent);
   --chat-share-sheet-shadow: drop-shadow(0 2px 5px rgba(26, 26, 26, 0.12));
   --chat-share-check-edge: color-mix(in srgb, var(--foreground) 32%, transparent);
+  --chat-share-row-cols: 2.25rem minmax(0, 1fr);
+  --chat-share-tilt-left: -11deg;
+  --chat-share-tilt-right: 7deg;
   --review: #6841ad;
   --review-surface: #f2edfb;
   --destructive: #b62f38;

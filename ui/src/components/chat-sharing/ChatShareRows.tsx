@@ -36,7 +36,7 @@ export function ChatShareRow({ item, children }: { item: TaskChatItem; children:
       onClick={interactive ? (event) => selection.toggle(item.id, event.shiftKey) : undefined}
       onKeyDown={interactive ? onKeyDown : undefined}
       className={cn(
-        "-mx-3 grid grid-cols-[2.25rem_minmax(0,1fr)] items-start rounded-xl px-3 py-2 outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
+        "-mx-3 grid grid-cols-(--chat-share-row-cols) items-start rounded-xl px-3 py-2 outline-none transition-colors motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-ring",
         interactive && "cursor-pointer select-none",
         interactive && !checked && "hover:bg-(--selected)/45",
         checked && "bg-(--selected)",
