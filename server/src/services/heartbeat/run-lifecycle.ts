@@ -1251,7 +1251,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     failureReport?: RunFailureReportOptions,
     options?: { setupFailure?: true; deferLiveStatusBroadcast?: true },
   ) {
-    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
+    return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, {
+      ...options,
+      preservePendingUserStop: status === "failed",
+    });
   }
 
   // Move a run to a new status only when its current status is one of
@@ -1268,6 +1271,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
     options?: {
       setupFailure?: true;
+      preservePendingUserStop?: boolean;
       deferLiveStatusBroadcast?: true;
       /**
        * Write only while no native executor lease on the run is live. Locks the
@@ -1399,6 +1403,11 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               and(
                 eq(heartbeatRuns.id, runId),
                 inArray(heartbeatRuns.status, fromStatuses),
+                ...(options?.preservePendingUserStop ? [sql`(
+                  ${heartbeatRuns.runtimeMode} is distinct from 'native'
+                  or ${heartbeatRuns.resultJson}->>'cancelledByActorType' is distinct from 'user'
+                  or ${heartbeatRuns.resultJson}->'executionCancellation'->>'state' is distinct from 'requested'
+                )`] : []),
                 // A result can commit after the orphan candidate was read.
                 // Reject that stale process-loss transition before reporting,
                 // issue promotion, or release of the unfinished source lease.
