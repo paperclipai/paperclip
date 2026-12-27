@@ -15080,6 +15080,175 @@ describe("native warm session supervision", () => {
         await reservation!.release();
       }
     });
+
+    it("releases entry.busy when claimWarmNativeInstructionCopy fails after closeOnReleaseReason is already set", async () => {
+      const name = "managed-claim-close-reason-busy";
+      const current = {
+        ...execution,
+        binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+      } as NativeExecutionInputV1;
+      const close = vi.fn(async () => undefined);
+      const session = { close };
+      const collectStopped = vi.fn(async () => undefined);
+      const target = {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        environmentId: name,
+        remoteCwd: `/tmp/${name}`,
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name },
+      };
+      const copy = {
+        runId: current.binding.runId,
+        root: `/tmp/${name}/home`,
+        collectStopped,
+        hasChanges: vi.fn(async () => false),
+      };
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        await options.onSession?.(session);
+        return result;
+      });
+      await executePaperclipNativeSession({
+        db: leaseDb(current),
+        execution: current,
+        runnerInstanceId: name,
+        runnerExecutionTarget: target,
+        instructionWorkingCopy: copy,
+      });
+
+      const originalWait = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.timeoutMs = 50;
+      const sweepPromiseRef: { current?: Promise<unknown> } = {};
+      try {
+        const failedClaim = claimWarmNativeInstructionCopy({
+          priorExecution: current,
+          companyId: current.binding.companyId,
+          agentId: current.binding.agentId,
+          executionWorkspaceId: current.binding.executionWorkspaceId,
+          workspace: current.workspace,
+          environmentId: target.environmentId,
+          runId: `${name}-two`,
+          preparationKey: "same",
+          target,
+          adopt: async () => {
+            sweepPromiseRef.current = closeWarmNativeSessionsForEnvironment({
+              environmentId: target.environmentId,
+              reason: "sweep while adopting",
+            });
+            await sweepPromiseRef.current;
+            throw new Error("adopt_handoff_failed");
+          },
+        });
+        await expect(failedClaim).rejects.toThrow("adopt_handoff_failed");
+        await sweepPromiseRef.current;
+
+        state.execute.mockImplementationOnce(async options => {
+          expect(options.existingSession).toBeUndefined();
+          return result;
+        });
+        const thirdRun = {
+          ...current,
+          binding: { ...current.binding, runId: `${name}-three` },
+        };
+        await expect(
+          executePaperclipNativeSession({
+            db: leaseDb(thirdRun),
+            execution: thirdRun,
+            runnerInstanceId: name,
+            runnerExecutionTarget: target,
+            instructionWorkingCopy: { ...copy, runId: thirdRun.binding.runId },
+          }),
+        ).resolves.toMatchObject({ exitCode: 0 });
+      } finally {
+        Object.assign(warmSessionReleaseWait, originalWait);
+      }
+    });
+
+    it("releases warm entry.busy when a follow-up attempt throws after adopting the warm entry before releaseWarmNativeSession", async () => {
+      const f = await start("managed-followup-abort-release");
+      const brokenRun = { ...f.current, binding: { ...f.current.binding, runId: "managed-followup-abort-release-two" } };
+      state.execute.mockImplementationOnce(async () => {
+        throw new NativePredecessorRetirementUnprovenError(
+          brokenRun.binding.runId,
+          f.target.sandboxLeaseAcquisition.providerLeaseId,
+          new Error("predecessor_retirement_unproven"),
+        );
+      });
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(brokenRun),
+        execution: brokenRun,
+        runnerInstanceId: "managed-followup-abort-release",
+        runnerExecutionTarget: f.target,
+        instructionWorkingCopy: { ...f.copy, runId: brokenRun.binding.runId },
+      })).rejects.toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+
+      const thirdRun = { ...f.current, binding: { ...f.current.binding, runId: "managed-followup-abort-release-three" } };
+      state.execute.mockImplementationOnce(async options => {
+        expect(options.existingSession).toBeUndefined();
+        return result;
+      });
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(thirdRun),
+        execution: thirdRun,
+        runnerInstanceId: "managed-followup-abort-release",
+        runnerExecutionTarget: f.target,
+        instructionWorkingCopy: { ...f.copy, runId: thirdRun.binding.runId },
+      })).resolves.toMatchObject({ exitCode: 0 });
+    });
+
+    it("waits for an in-flight closingWarmNativeSessions sweep on the same sandbox target", async () => {
+      const name = "managed-same-sandbox-close-wait";
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      const close = vi.fn(async () => { closeStarted(); await closeGate; });
+      const session = { close };
+      const current = {
+        ...execution,
+        binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: name, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+      } as NativeExecutionInputV1;
+      const target = {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        environmentId: name,
+        remoteCwd: `/tmp/${name}`,
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: name },
+      };
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => { await options.onSession?.(session); return result; })
+        .mockImplementationOnce(async options => {
+          expect(options.existingSession).toBeUndefined();
+          return result;
+        });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.closeTimeoutMs = 5_000;
+      try {
+        await executePaperclipNativeSession({
+          db: leaseDb(current),
+          execution: current,
+          runnerInstanceId: name,
+          runnerExecutionTarget: target,
+        });
+        const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "same sandbox sweep" });
+        await closing;
+        setTimeout(finishClose, 60);
+        const followUp = { ...current, binding: { ...current.binding, runId: `${name}-two` } };
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(followUp),
+          execution: followUp,
+          runnerInstanceId: name,
+          runnerExecutionTarget: {
+            ...target,
+            sandboxLeaseAcquisition: { outcome: "resumed" as const, providerLeaseId: name },
+          },
+        })).resolves.toMatchObject({ exitCode: 0 });
+        await sweep;
+      } finally {
+        finishClose();
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
   });
   it.each([
     { changed: false, closeFails: false },
@@ -35583,6 +35752,19 @@ it("classifies underlying transport cause preserved on Plugin Runner operation f
   expect(nativeSessionFailureSourceCode(new Error(
     "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed",
   ))).toBe("provider_transport_failed");
+});
+it("preserves native_session_supervisor_busy in nativeSessionFailureSourceCode and keeps it retryable pre-session", () => {
+  const code = nativeSessionFailureSourceCode(new Error("native_session_supervisor_busy"));
+  expect(code).toBe("native_session_supervisor_busy");
+  expect(nativeSessionFailureDisposition(1, new Date("2026-12-05T14:25:24Z"), code)).toMatchObject({
+    phase: "retryable_failure",
+    failureCode: "native_session_interrupted",
+  });
+  expect(nativeSessionFailureDisposition(3, new Date("2026-12-05T14:25:24Z"), code)).toMatchObject({
+    phase: "terminal_failure",
+    failureCode: "native_session_retry_exhausted",
+    nextAttemptAt: null,
+  });
 });
 it("classifies a startup session.open timeout as a bounded transient startup failure", () => {
   for (const startupCode of ["runner_local_connect_failed", "runner_direct_wss_failed", "runner_ingress_unavailable"]) {
