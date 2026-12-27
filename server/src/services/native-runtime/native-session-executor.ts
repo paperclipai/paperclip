@@ -192,7 +192,7 @@ import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, run
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
-import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, isSettledPluginRunnerControlState, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
@@ -7183,7 +7183,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
     NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8");
   const control = record(JSON.parse(controlBytes));
   const pendingSuspend = pendingPluginRunnerSuspend(control, identity);
-  if (!isSettledRemoteWarmControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
+  if (!isSettledPluginRunnerControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
   const journalUnchanged = () => {
     try {
       return readBoundedNativeFile(controlPath,
@@ -10456,8 +10456,14 @@ async function restoreWarmRunnerdController(input: {
           prior.companyId !== input.execution.binding.companyId || prior.agentId !== input.execution.binding.agentId ||
           prior.sessionId !== nativeSessionKey(input.execution) || typeof prior.runId !== "string" || !prior.runId ||
           typeof prior.issueId !== "string" || !prior.issueId) throw new Error("native_session_supervisor_checkpoint_mismatch");
-      runId = prior.runId;
-      issueId = prior.issueId;
+      const attachedAfterSnapshot = prior.runId !== reference.runId
+        && prior.issueId === input.execution.binding.issueId
+        && reference.runId !== input.execution.binding.runId
+        && pluginRunnerdAuthorityLifecycle(root, reference as RunnerdDurableIdentity) === "suspended";
+      if (!attachedAfterSnapshot) {
+        runId = prior.runId;
+        issueId = prior.issueId;
+      }
     }
   }
   // A prior admission can leave a full projection before later commits under

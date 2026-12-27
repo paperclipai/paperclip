@@ -202,7 +202,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
         restoreAdoption?.(); preparation.mockRestore();
       }
     };
-    const providerStarts = async () => (await readFile(calls, "utf8")).trim().split(/\r?\n/)
+    const providerStarts = async () => (await readFile(calls, "utf8")).split(/\r?\n/).slice(0, -1)
       .filter(line => harness === "codex" ? line === "process-start" : JSON.parse(line).processStart).length;
     const state = async () => JSON.parse(await readFile(join(runnerRoot, "runner-state.json"), "utf8"));
     const sameSource = (a: DurableRecoveryIdentity, b: DurableRecoveryIdentity) => Object.entries(a).every(([key, value]) => b[key as keyof DurableRecoveryIdentity] === value);
