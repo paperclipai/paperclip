@@ -880,11 +880,32 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     input.task.context = { issueId: task.id };
     input.agent.adapterType = "paperclip_runner";
 
-    const env1 = { ...input.environment.localEnvironment, driver: "plugin" as const,
-      config: { pluginKey: "test.computer", driverKey: "tasks" } };
-    const env2 = { ...env1, id: randomUUID(), config: { pluginKey: "test.computer", driverKey: "unikraft-tasks" } };
-    const env3 = { ...env1, id: randomUUID(), config: { pluginKey: "test.computer", driverKey: "daytona-tasks" } };
-    const otherPluginEnv = { ...env1, id: randomUUID(), config: { pluginKey: "other.plugin", driverKey: "tasks" } };
+    const environmentsSvc = environmentService(db);
+    const instanceSettingsSvc = instanceSettingsService(db);
+    const env1 = (await environmentsSvc.getById(
+      (await environmentsSvc.create({
+        name: `Computer ${task.id}`, driver: "plugin", status: "active", envVars: {},
+        config: { pluginKey: "test.computer", driverKey: "tasks" },
+      })).id,
+    ))!;
+    const env2 = (await environmentsSvc.getById(
+      (await environmentsSvc.create({
+        name: `Sandbox ${task.id}`, driver: "plugin", status: "active", envVars: {},
+        config: { pluginKey: "test.computer", driverKey: "unikraft-tasks" },
+      })).id,
+    ))!;
+    const env3 = (await environmentsSvc.getById(
+      (await environmentsSvc.create({
+        name: `Daytona ${task.id}`, driver: "plugin", status: "active", envVars: {},
+        config: { pluginKey: "test.computer", driverKey: "daytona-tasks" },
+      })).id,
+    ))!;
+    const otherPluginEnv = (await environmentsSvc.getById(
+      (await environmentsSvc.create({
+        name: `Other Plugin ${task.id}`, driver: "plugin", status: "active", envVars: {},
+        config: { pluginKey: "other.plugin", driverKey: "tasks" },
+      })).id,
+    ))!;
 
     // Seed a bound fresh plugin task directory owned by Agent A on env1.
     const freshId = randomUUID();
@@ -913,9 +934,10 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
 
     const [agentB] = await db.insert(agents).values({
       companyId: task.companyId, name: "Agent B", adapterType: "paperclip_runner", status: "active",
+      defaultEnvironmentId: env2.id,
     }).returning();
     const [runB] = await db.insert(heartbeatRuns).values({
-      companyId: task.companyId, agentId: agentB.id, invocationSource: "assignment", status: "running",
+      companyId: task.companyId, agentId: agentB.id, issueId: task.id, invocationSource: "assignment", status: "running",
     }).returning();
 
     const stopped = new Error("Reached plugin acquisition");
@@ -934,7 +956,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       const currentIssue = await readIssue(task.id);
       return {
         ...input,
-        agent: agentB,
+        agent: { ...agentB, defaultEnvironmentId: env.id },
         run: runB,
         task: {
           ...input.task,
@@ -952,6 +974,113 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
           nativeRecoveryExecutionWorkspaceId: overrides?.nativeRecoveryExecutionWorkspaceId ?? null,
         },
       };
+    };
+
+    const runThroughEnvironmentSelection = async (params: {
+      env: typeof env2;
+      wasIssueAssignee: boolean;
+    }) => {
+      const currentIssue = await readIssue(task.id);
+      const agentRow = { ...agentB, defaultEnvironmentId: params.env.id };
+      const issueSettings = currentIssue.executionWorkspaceSettings ?? { mode: "isolated_workspace" as const };
+      const mode = "isolated_workspace" as const;
+      const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+        agentConfig: (agentRow.adapterConfig ?? {}) as Record<string, unknown>,
+        projectPolicy: null,
+        issueSettings,
+        mode,
+        legacyUseProjectWorkspace: null,
+      });
+      const selection = await selectHeartbeatEnvironment(db, {
+        run: runB,
+        agent: agentRow,
+        task: {
+          issueRef: currentIssue,
+          issueContext: currentIssue,
+          issueId: currentIssue.id,
+          context: { issueId: currentIssue.id },
+          executionProjectId: null,
+          workspaceProjectContext: { hasWorkspace: false },
+          boundSourceWorkspace: null,
+          hasSelectedWorkspaceSource: false,
+          taskWorkspaceIntent: currentIssue.workspaceSelection,
+          responsibleUserId: null,
+        },
+        policy: {
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          isolatedWorkspacesEnabled: true,
+          projectExecutionWorkspacePolicy: null,
+          issueExecutionWorkspaceSettings: issueSettings,
+          requestedExecutionWorkspaceMode: mode,
+        },
+        config: {
+          config: (agentRow.adapterConfig ?? {}) as Record<string, unknown>,
+          sourceWorkspaceConfig,
+          issueAssigneeOverrides: null,
+        },
+        services: {
+          environmentsSvc,
+          executionWorkspacesSvc: executionWorkspaceService(db),
+          instanceSettings: instanceSettingsSvc,
+          findSharedWorkspaceHolder: async () => null,
+          findExecutionWorkspaceHolder: async () => null,
+        },
+      });
+      const { mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(
+        sourceWorkspaceConfig,
+        {
+          trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+          useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+          explicitTaskDirectory: selection.explicitTaskDirectory,
+          requestedExecutionWorkspaceMode: mode,
+        },
+        selection.selectedEnvironmentId,
+      );
+      await expect(prepareHeartbeatWorkspace(db, {
+        ...input,
+        agent: agentRow,
+        run: runB,
+        task: {
+          ...input.task,
+          issueRef: currentIssue,
+          issueId: currentIssue.id,
+          wasIssueAssignee: params.wasIssueAssignee,
+          context: { issueId: currentIssue.id },
+          workspaceSelection: currentIssue.workspaceSelection,
+        },
+        policy: {
+          ...input.policy,
+          effectiveExecutionWorkspaceMode: selection.effectiveExecutionWorkspaceMode,
+          requestedExecutionWorkspaceMode: mode,
+          useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+          nativeChatWorkspaceScope: selection.nativeChatWorkspaceScope,
+          projectExecutionWorkspacePolicy: null,
+          issueExecutionWorkspaceSettings: issueSettings,
+          executionPolicy: selection.executionPolicy,
+        },
+        reuse: {
+          ...input.reuse,
+          existingExecutionWorkspace: selection.existingExecutionWorkspace,
+          reusableExistingExecutionWorkspace: selection.reusableExistingExecutionWorkspace,
+          requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
+          workspaceReuseRequest: selection.workspaceReuseRequest,
+          nativeRecoveryExecutionWorkspaceId: selection.nativeRecoveryExecutionWorkspaceId,
+          persistedNativeExecutionInput: selection.persistedNativeExecutionInput,
+        },
+        environment: {
+          ...input.environment,
+          localEnvironment: selection.localEnvironment,
+          selectedEnvironmentId: selection.selectedEnvironmentId,
+          selectedEnvironmentForConfig: selection.selectedEnvironmentForConfig,
+          environmentResolution: selection.environmentResolution,
+        },
+        config: {
+          ...input.config,
+          mergedConfig,
+          configSnapshot,
+        },
+      })).rejects.toBe(stopped);
+      return selection;
     };
 
     // Safety: explicit selection, immutable recovery, different plugin, and malformed fresh metadata still fail closed.
@@ -975,14 +1104,16 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
     expect(acquire).not.toHaveBeenCalled();
 
-    // Reviewer case on env2: Agent B gets a separate workspace; Agent A's workspace remains active and bound to the issue.
-    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({ wasIssueAssignee: false }))).rejects.toBe(stopped);
+    // Reviewer case on env2 via selectHeartbeatEnvironment: Agent B gets an isolated task directory; Agent A's workspace remains active and bound to the issue.
+    const reviewerSelection = await runThroughEnvironmentSelection({ env: env2, wasIssueAssignee: false });
+    expect(reviewerSelection.useIsolatedTaskDirectory).toBe(true);
     expect((await readIssue(task.id)).executionWorkspaceId).toBe(freshId);
     expect((await input.services.executionWorkspacesSvc.getStoredById(task.companyId, freshId))?.status).toBe("active");
 
-    // Reassignment case on env2: detaches Agent A's fresh task directory, marks it idle, and binds a new workspace for Agent B.
+    // Reassignment case on env2 via selectHeartbeatEnvironment: detaches Agent A's fresh task directory, marks it idle, and binds a new workspace for Agent B.
     await db.update(issues).set({ assigneeAgentId: agentB.id }).where(eq(issues.id, task.id));
-    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({ wasIssueAssignee: true }))).rejects.toBe(stopped);
+    const reassignedSelection = await runThroughEnvironmentSelection({ env: env2, wasIssueAssignee: true });
+    expect(reassignedSelection.useIsolatedTaskDirectory).toBe(true);
     const agentBWorkspaceId = (await readIssue(task.id)).executionWorkspaceId!;
     expect(agentBWorkspaceId).not.toBe(freshId);
     const agentBWorkspace = (await input.services.executionWorkspacesSvc.getStoredById(task.companyId, agentBWorkspaceId))!;
@@ -995,16 +1126,14 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     });
 
     // Follow-up run for Agent B on env2 reuses Agent B's newly bound workspace cleanly.
-    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
-      wasIssueAssignee: true,
-      workspace: agentBWorkspace,
-    }))).rejects.toBe(stopped);
+    const followUpSelection = await runThroughEnvironmentSelection({ env: env2, wasIssueAssignee: true });
+    expect(followUpSelection.useIsolatedTaskDirectory).toBe(true);
     expect((await readIssue(task.id)).executionWorkspaceId).toBe(agentBWorkspaceId);
 
     // Same-agent environment switch (env2 -> env3) from a fresh plugin task directory also detaches cleanly.
     const freshBId = randomUUID();
     const freshBOwner = { agentId: agentB.id, environmentId: env2.id, pluginKey: "test.computer", driverKey: "unikraft-tasks" };
-    const [freshBWs] = await db.insert(executionWorkspaces).values({
+    await db.insert(executionWorkspaces).values({
       id: freshBId,
       companyId: task.companyId,
       sourceIssueId: task.id,
@@ -1023,13 +1152,10 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
           recoverySnapshots: [],
         },
       },
-    }).returning();
+    });
     await db.update(issues).set({ executionWorkspaceId: freshBId }).where(eq(issues.id, task.id));
-    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
-      wasIssueAssignee: true,
-      env: env3,
-      workspace: toExecutionWorkspace(freshBWs),
-    }))).rejects.toBe(stopped);
+    const env3Selection = await runThroughEnvironmentSelection({ env: env3, wasIssueAssignee: true });
+    expect(env3Selection.useIsolatedTaskDirectory).toBe(true);
     const env3WorkspaceId = (await readIssue(task.id)).executionWorkspaceId!;
     expect(env3WorkspaceId).not.toBe(freshBId);
     expect((await input.services.executionWorkspacesSvc.getStoredById(task.companyId, env3WorkspaceId))?.metadata?.runnerTaskWorkspaceOwner).toEqual({
