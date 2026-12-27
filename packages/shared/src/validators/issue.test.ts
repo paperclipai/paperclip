@@ -503,6 +503,8 @@ describe("issue validators", () => {
     ["Option A:\\nFirst\\nOption B:\\nSecond", "Option A:\nFirst\nOption B:\nSecond"],
     ["Part a:\\nfirst\\nPart b:\\nsecond", "Part a:\nfirst\nPart b:\nsecond"],
     ["Choice X:\\r\\n- first\\r\\n- second", "Choice X:\n- first\n- second"],
+    ["Choice X:\\r\\n- Open report.md\\r\\n- Done", "Choice X:\n- Open report.md\n- Done"],
+    ["Option A:\\nOpen report.md\\nOption B:\\nReview notes.txt", "Option A:\nOpen report.md\nOption B:\nReview notes.txt"],
   ])("still decodes legacy line breaks after a label in %s", (body, expected) => {
     expect(addIssueCommentSchema.parse({ body }).body).toBe(expected);
   });
