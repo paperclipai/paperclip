@@ -558,6 +558,108 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
   });
 
+  it("preserves focal-point math for off-center moving pinches and re-baselines cleanly on three-finger handoff", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const stage = getZoomStage();
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // Off-center pinch: midpoint (260, 340) -> (+60, +40) relative to stage center (200, 300), distance = 100
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "touch",
+        button: 0,
+        clientX: 210,
+        clientY: 340,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 2,
+        pointerType: "touch",
+        button: 0,
+        clientX: 310,
+        clientY: 340,
+        bubbles: true,
+      }));
+    });
+
+    // Spread to distance 200 (2x) while shifting midpoint to (290, 320) -> (+90, +20)
+    // Expected: nextX = 90 - 60 * 2 = -30, nextY = 20 - 40 * 2 = -60, zoom = 2
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 190,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 390,
+        clientY: 320,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toBe("translate(-30px, -60px) scale(2)");
+
+    // Add a third finger at (290, 320), lift finger 1, then translate both remaining fingers (2 & 3) by (+10, +15)
+    // Re-baselining prevents any zoom/position jump when the active pair changes from [1, 2] to [2, 3].
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+        clientX: 290,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 190,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 400,
+        clientY: 335,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 335,
+        bubbles: true,
+      }));
+    });
+
+    // Same distance (100px) with midpoint shifted by (+10, +15) -> translate(-20px, -45px) scale(2)
+    expect(getZoomCanvas().style.transform).toBe("translate(-20px, -45px) scale(2)");
+  });
+
   it("prevents Safari gesturestart and gesturechange defaults on the zoom stage", async () => {
     await renderModal(
       <ImageGalleryModal

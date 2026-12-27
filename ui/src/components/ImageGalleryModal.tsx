@@ -85,6 +85,7 @@ export function ImageGalleryModal({
   }, []);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStateRef = useRef<{
+    pointerIds: [number, number];
     initialDistance: number;
     initialMidpointX: number;
     initialMidpointY: number;
@@ -259,6 +260,24 @@ export function ImageGalleryModal({
     };
   }, []);
 
+  const startPinchFromActivePointers = useCallback(() => {
+    const entries = Array.from(activePointersRef.current.entries());
+    if (entries.length < 2) {
+      pinchStateRef.current = null;
+      return;
+    }
+    const [[id1, p1], [id2, p2]] = entries;
+    const initialDistance = Math.max(Math.hypot(p2.x - p1.x, p2.y - p1.y), 1);
+    const midpoint = getStageRelativePoint((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
+    pinchStateRef.current = {
+      pointerIds: [id1, id2],
+      initialDistance,
+      initialMidpointX: midpoint.x,
+      initialMidpointY: midpoint.y,
+      initialTransform: transformRef.current,
+    };
+  }, [getStageRelativePoint]);
+
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!isZoomable) return;
@@ -291,18 +310,16 @@ export function ImageGalleryModal({
             // Ignore capture errors when pointer is no longer active
           }
         }
-        const [p1, p2] = Array.from(activePointersRef.current.values());
-        const initialDistance = Math.max(Math.hypot(p2.x - p1.x, p2.y - p1.y), 1);
-        const midpoint = getStageRelativePoint((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
-        pinchStateRef.current = {
-          initialDistance,
-          initialMidpointX: midpoint.x,
-          initialMidpointY: midpoint.y,
-          initialTransform: transformRef.current,
-        };
+        startPinchFromActivePointers();
+      } else if (activePointersRef.current.size > 2) {
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Ignore capture errors when pointer is no longer active
+        }
       }
     },
-    [isZoomable, getStageRelativePoint],
+    [isZoomable, startPinchFromActivePointers],
   );
 
   const handlePointerMove = useCallback(
@@ -313,7 +330,15 @@ export function ImageGalleryModal({
 
       const pinch = pinchStateRef.current;
       if (pinch && activePointersRef.current.size >= 2) {
-        const [p1, p2] = Array.from(activePointersRef.current.values());
+        const p1 = activePointersRef.current.get(pinch.pointerIds[0]);
+        const p2 = activePointersRef.current.get(pinch.pointerIds[1]);
+        if (!p1 || !p2) {
+          startPinchFromActivePointers();
+          return;
+        }
+        if (e.pointerId !== pinch.pointerIds[0] && e.pointerId !== pinch.pointerIds[1]) {
+          return;
+        }
         const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y);
         const midpoint = getStageRelativePoint((p1.x + p2.x) / 2, (p1.y + p2.y) / 2);
         const nextZoom = clampZoom(pinch.initialTransform.zoom * (distance / pinch.initialDistance));
@@ -350,24 +375,30 @@ export function ImageGalleryModal({
         }));
       }
     },
-    [capturePreviewBaseSize, getStageRelativePoint, updateTransform],
+    [capturePreviewBaseSize, getStageRelativePoint, startPinchFromActivePointers, updateTransform],
   );
 
-  const handlePointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    const wasPinching = pinchStateRef.current !== null;
-    activePointersRef.current.delete(e.pointerId);
+  const handlePointerEnd = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const pinch = pinchStateRef.current;
+      activePointersRef.current.delete(e.pointerId);
 
-    try {
-      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore release errors when pointer capture was already lost
       }
-    } catch {
-      // Ignore release errors when pointer capture was already lost
-    }
 
-    if (wasPinching) {
-      suppressBackdropClickRef.current = true;
-      if (activePointersRef.current.size < 2) {
+      if (pinch) {
+        suppressBackdropClickRef.current = true;
+        if (activePointersRef.current.size >= 2) {
+          if (e.pointerId === pinch.pointerIds[0] || e.pointerId === pinch.pointerIds[1]) {
+            startPinchFromActivePointers();
+          }
+          return;
+        }
         pinchStateRef.current = null;
         if (activePointersRef.current.size === 1) {
           const [[remainingId, remainingPos]] = Array.from(activePointersRef.current.entries());
@@ -383,18 +414,19 @@ export function ImageGalleryModal({
           dragStateRef.current = null;
           setIsDragging(false);
         }
+        return;
       }
-      return;
-    }
 
-    const drag = dragStateRef.current;
-    if (!drag || drag.pointerId !== e.pointerId) return;
-    if (drag.moved) {
-      suppressBackdropClickRef.current = true;
-    }
-    dragStateRef.current = null;
-    setIsDragging(false);
-  }, []);
+      const drag = dragStateRef.current;
+      if (!drag || drag.pointerId !== e.pointerId) return;
+      if (drag.moved) {
+        suppressBackdropClickRef.current = true;
+      }
+      dragStateRef.current = null;
+      setIsDragging(false);
+    },
+    [startPinchFromActivePointers],
+  );
 
   const handleDoubleClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
