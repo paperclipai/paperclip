@@ -12965,10 +12965,6 @@ export function firstMeaningfulAgentEventKind(
   return text ? kind : null;
 }
 
-/**
- * Whether a `session.reconciled` event confirms a turn is already in flight
- * on the reattached provider session (no terminal turn settled yet).
- */
 function reconciledActiveTurn(
   event: Pick<PrpEvent, "eventType" | "payload">,
 ): boolean {
@@ -16109,9 +16105,8 @@ async function executePaperclipNativeSessionAttempt(
             { deferRunLog: true },
           );
         }
-        // Agent output or a reconciled in-flight turn means the turn is under
-        // way, even for an attempt that reattached past a restart without
-        // replaying turn.started.
+        // Agent output means the turn is under way, even for an attempt that
+        // reattached to a turn whose start was saved before a restart.
         if (firstMeaningfulAgentEventKind(event) || reconciledActiveTurn(event)) {
           endRunStartup(input.execution.binding.runId);
         }
@@ -16263,9 +16258,8 @@ async function executePaperclipNativeSessionAttempt(
         );
       },
       onDuplicateEvent: async (event, cursor) => {
-        // A replayed turn start, reconciled in-flight turn, or agent output
-        // after a restart shows the turn was already under way, so the run is
-        // past startup.
+        // A replayed turn start or agent output, after a restart, shows the
+        // turn was already under way, so the run is past startup.
         if (
           event.eventType === "turn.submitted" ||
           event.eventType === "turn.started" ||
