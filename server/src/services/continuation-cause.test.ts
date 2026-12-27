@@ -311,4 +311,33 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       expect(continuesAutomatically(stagingRefusalRun)).toBe(false);
     }
   });
+
+  it.each([
+    "secret_inactive",
+    "version_inactive",
+    "secret_deleted",
+    "version_missing",
+    "secret_team_access_denied",
+    "secret_system_only",
+    "secret_connection_oauth",
+    "secret_scope_invalid",
+    "binding_missing",
+    "responsible_user_missing",
+    "user_secret_missing",
+  ] as const)("excludes %s recovery runs from automatic continuation", errorCode => {
+    const recoveryRun = {
+      status: "failed",
+      errorCode,
+      error: "Secret preflight failed",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "issue_continuation_needed" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSystemOwnedFailureCode(errorCode)).toBe(false);
+    expect(continuationCauseIsSystemOwned(recoveryRun)).toBe(false);
+    expect(canContinueRecoveryRunAutomatically(recoveryRun)).toBe(false);
+    expect(continuesAutomatically(recoveryRun)).toBe(false);
+  });
 });
