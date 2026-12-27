@@ -16828,6 +16828,7 @@ async function executePaperclipNativeSessionAttempt(
           liveQuestions.close();
           liveQuestions = createLiveQuestionsBridge();
           controlPlane = createControlPlanePort();
+          producerUsage = await initProducerUsage();
         }
         remoteWarmRecovery = undefined;
         remoteWarmRecoveryPending = false;

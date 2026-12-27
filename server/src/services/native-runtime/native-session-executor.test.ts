@@ -39618,6 +39618,8 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         });
         let run2PersistedSession: unknown = "unset";
         let run2RunnerInstanceId: string | undefined;
+        let run2AccountingAccepted = false;
+        const nextRunnerId = randomUUID();
         state.createBackend.mockImplementationOnce((backendExec, backendOpts) => {
           state.createTransport.mockClear();
           backendOpts.codexTransportFactory!();
@@ -39652,6 +39654,23 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         state.execute.mockImplementationOnce(async options => {
           run2PersistedSession = options.persistedSession;
           run2RunnerInstanceId = options.runnerInstanceId;
+          state.createTransport.mockClear();
+          state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+          const replacementTransport = state.createTransport.mock.calls.at(-1)![0] as {
+            onAccountingEvent?: (event: PrpEvent) => Promise<void>;
+          };
+          await replacementTransport.onAccountingEvent!({
+            schema: "paperclip.prp.event.v3",
+            eventType: "turn.started",
+            sourceEventId: randomUUID(),
+            runId: fixture.run2Id,
+            sourceInstanceId: nextRunnerId,
+            sourceSeq: 1,
+            turnId: "turn-2",
+            emittedAt: new Date().toISOString(),
+            payload: {},
+          } as unknown as PrpEvent);
+          run2AccountingAccepted = true;
           await options.onSession?.({ close: vi.fn(async () => undefined) });
           return {
             result: validated.result,
@@ -39667,7 +39686,6 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           };
         });
 
-        const nextRunnerId = randomUUID();
         const [existingContract] = await fixture.pgDb
           .select()
           .from(fixture.dbModule.completionContracts)
@@ -39704,6 +39722,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         expect(ownerSpy.mock.calls.at(-1)?.[0]?.resumeFrom).toBeUndefined();
         expect(run2PersistedSession).toBeNull();
         expect(run2RunnerInstanceId).toBe(nextRunnerId);
+        expect(run2AccountingAccepted).toBe(true);
         const stopIdx = recordedOps.findIndex(entry => entry.kind === "stop" && entry.taskId === "task-1");
         const completeIdx = recordedOps.findIndex((entry, idx) => idx > stopIdx && entry.kind === "complete" && entry.taskId === "task-1");
         const task2Idx = recordedOps.findIndex((entry, idx) => idx > completeIdx && entry.taskId === "task-2");
