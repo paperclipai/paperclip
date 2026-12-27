@@ -27,10 +27,15 @@ const tool = status => update({ sessionUpdate: 'tool_call_update', toolCallId: '
 let openPrompt = null, messages = [], waiting = false, commandDone = null;
 const end = stopReason => { write({ id: openPrompt, result: { stopReason, usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } } }); openPrompt = null; };
 const answer = () => { say('\\n\\nSaw ' + messages.join(', ')); usage(300); end('end_turn'); };
-const runCommand = () => { tool('in_progress'); commandDone = setTimeout(() => {
-  if (scenario === 'two-calls') { say('Noted ' + messages.length); usage(200); }
+let calling = false, answered = 1;
+const call = () => { calling = true; const seen = messages.length; setTimeout(() => {
+  say(seen > answered ? 'Noted ' + messages.slice(answered, seen).join('+') : 'Waiting'); usage(200);
+  answered = seen; calling = false;
+  if (messages.length > answered) call();
+}, 60); };
+const runCommand = () => { tool('in_progress'); if (scenario === 'calls') call(); commandDone = setTimeout(() => {
   tool('completed'); commandDone = null; setTimeout(answer, 20);
-}, 250); };
+}, scenario === 'calls' ? 600 : 250); };
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params = {}, result } = JSON.parse(line);
   if (method === undefined) { waiting = false; say('Answer ' + result.outcome.optionId); runCommand(); return; }
@@ -44,7 +49,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (waiting) return write({ id, error: { code: -32603, message: "Can't add this prompt to session s1: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again" } });
   const text = params.prompt[0].text;
   if (scenario === 'crash' && openPrompt !== null) process.exit(3);
-  if (openPrompt !== null) { write({ id: openPrompt, result: { stopReason: 'end_turn' } }); openPrompt = id; messages.push(text); return; }
+  if (openPrompt !== null) { write({ id: openPrompt, result: { stopReason: 'end_turn' } }); openPrompt = id; messages.push(text); if (scenario === 'calls' && commandDone && !calling) call(); return; }
   openPrompt = id; messages.push(text);
   if (scenario === 'short') { say('ONE'); usage(100); if (messages.length === 2) say('TWO'); return end('end_turn'); }
   usage(0); usage(100);
@@ -109,28 +114,29 @@ describe("Antigravity live steering", () => {
     for (const text of ["one", "two", "/three"]) await runtime.steerActiveTurn!(text, "r1");
     expect(log).not.toContain("tool completed");
     await expect(finished()).resolves.toEqual({ status: "completed", stopReason: "end_turn" });
-    expect(log).toEqual(["read", "tool in_progress", "tool completed", "read", "\n\nSaw first, one, two, \u2060/three", "read", "read"]);
+    expect(log).toEqual(["read", "tool in_progress", "tool completed", "\n\nSaw first, one, two, \u2060/three", "read", "read", "read"]);
     expect(((await runtime.getStatus()) as Json).terminalPromptUsage).toMatchObject({ requestId: turn.requestId, event: { breakdown: { totalTokens: 10 } } });
     await expect(runtime.steerActiveTurn!("late", "r1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
   });
 
-  it("reports a correction that arrives between model calls as read by the next one", async () => {
-    const runtime = await open("two-calls");
+  it("reports a correction as read by the model call that it starts, and the next one by the call after it", async () => {
+    const runtime = await open("calls");
     const { log, until, finished } = run(runtime, "r1", "first");
-    await until("tool in_progress");
+    await until("Waiting");
     await runtime.steerActiveTurn!("one", "r1");
+    await runtime.steerActiveTurn!("two", "r1");
     await finished();
-    expect(log).toEqual(["read", "tool in_progress", "read", "Noted 2", "tool completed", "\n\nSaw first, one"]);
+    expect(log).toEqual(["read", "tool in_progress", "Waiting", "read", "Noted one", "read", "Noted two", "tool completed", "\n\nSaw first, one, two"]);
   });
 
-  it("reports a correction that arrives during a model call as read by the call after it", async () => {
-    const runtime = await open("two-calls");
+  it("reports corrections that arrive right after a command starts as read by the call after the running one", async () => {
+    const runtime = await open("calls");
     const { log, until, finished } = run(runtime, "r1", "first");
     await until("tool in_progress");
     await runtime.steerActiveTurn!("one", "r1");
     await runtime.steerActiveTurn!("two", "r1");
     await finished();
-    expect(log).toEqual(["read", "tool in_progress", "read", "Noted 3", "tool completed", "read", "\n\nSaw first, one, two"]);
+    expect(log).toEqual(["read", "tool in_progress", "Waiting", "read", "read", "Noted one+two", "tool completed", "\n\nSaw first, one, two"]);
   });
 
   it("holds a correction while a permission request is open and sends it after the answer", async () => {

@@ -469,6 +469,7 @@ export async function openAntigravityAcpRuntime(
     const reads = new SteeredInputReads();
     const publishReads = () => { for (const event of reads.take()) events.push(event); };
     let betweenModelCalls = false;
+    const toolStatuses = new Map<unknown, unknown>();
     const prompts = new AntigravityLivePrompts({
       send: text => connection.request("session/prompt", {
         sessionId, prompt: [{ type: "text", text: neutralizeOrdinaryAntigravityPrompt(text) }],
@@ -505,7 +506,10 @@ export async function openAntigravityAcpRuntime(
         betweenModelCalls = false;
         if (event.stream === "output") transcript += event.text;
       }
-      if (update.sessionUpdate === "tool_call_update" && (update.status === "completed" || update.status === "failed")) betweenModelCalls = false;
+      if (event.type === "tool_call" && update.status !== undefined && toolStatuses.get(update.toolCallId) !== update.status) {
+        toolStatuses.set(update.toolCallId, update.status);
+        betweenModelCalls = false;
+      }
       publishReads();
       if (event.type === "tool_call" && update.name === "invoke_subagent") {
         events.push({ ...event, paperclipToolDetail: { toolName: "invoke_subagent" } } as typeof event);
