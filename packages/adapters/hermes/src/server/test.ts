@@ -11,6 +11,7 @@ import type {
   AdapterEnvironmentCheck,
 } from "@paperclipai/adapter-utils";
 
+import { ensurePathInEnv } from "@paperclipai/adapter-utils/server-utils";
 import { HOST_PROCESS_RESTRICTED_CODE, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -20,6 +21,7 @@ import { promisify } from "node:util";
 import { HERMES_CLI, DEFAULT_MODEL, ADAPTER_TYPE, VALID_PROVIDERS } from "../shared/constants.js";
 import { detectModel, resolveProvider, inferProviderFromModel } from "./detect-model.js";
 import { resolveHermesCommand } from "./execute.js";
+import { resolveManagedHermesHome } from "./managed-home.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,10 +35,11 @@ function asString(v: unknown): string | undefined {
 
 async function checkCliInstalled(
   command: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<AdapterEnvironmentCheck | null> {
   try {
     // Try to run the command to see if it exists
-    await execFileAsync(command, ["--version"], { timeout: 10_000 });
+    await execFileAsync(command, ["--version"], { timeout: 10_000, env });
     return null; // OK — it ran successfully
   } catch (err: unknown) {
     const e = err as NodeJS.ErrnoException;
@@ -56,10 +59,12 @@ async function checkCliInstalled(
 
 async function checkCliVersion(
   command: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<AdapterEnvironmentCheck | null> {
   try {
     const { stdout } = await execFileAsync(command, ["--version"], {
       timeout: 10_000,
+      env,
     });
     const version = stdout.trim();
     if (version) {
@@ -189,7 +194,7 @@ async function checkApiKeys(
   }
 
   const has = (key: string): boolean =>
-    !!(resolvedEnv[key] ?? process.env[key] ?? hermesEnvKeys[key]);
+    !!(resolvedEnv[key] ?? (managedHome ? undefined : process.env[key]) ?? hermesEnvKeys[key]);
 
   const hasAnthropic = has("ANTHROPIC_API_KEY");
   const hasOpenRouter = has("OPENROUTER_API_KEY");
@@ -360,9 +365,7 @@ export async function testEnvironment(
   const config = (ctx.config ?? {}) as Record<string, unknown>;
   const command = resolveHermesCommand(config);
   const checks: AdapterEnvironmentCheck[] = [];
-  const managedHome = config.managedGateway === true
-    ? asString((config.env as Record<string, unknown> | undefined)?.HERMES_HOME)
-    : undefined;
+  let managedHome: string | undefined;
 
   if (await hostProcessesRestricted()) {
     checks.push({ level: "error", code: HOST_PROCESS_RESTRICTED_CODE, message: "This instance runs agents only in the managed sandbox, which Hermes does not support." });
@@ -376,6 +379,19 @@ export async function testEnvironment(
       message: "Configure model access directly in the dedicated Hermes home.",
     });
     return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
+  }
+
+  if (config.managedGateway === true) {
+    try {
+      managedHome = await resolveManagedHermesHome(config, ctx.companyId);
+    } catch (error) {
+      checks.push({
+        level: "error",
+        code: "hermes_managed_gateway_home_invalid",
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return { adapterType: ADAPTER_TYPE, status: "fail", checks, testedAt: new Date().toISOString() };
+    }
   }
 
   // Managed connections must prove the selected destination with the isolated
@@ -406,8 +422,15 @@ export async function testEnvironment(
     return { adapterType: ADAPTER_TYPE, status: checks.some(check => check.level === "error") ? "fail" : "pass", checks, testedAt: new Date().toISOString() };
   }
 
+  const cliEnv = managedHome
+    ? ensurePathInEnv({
+      HERMES_HOME: managedHome,
+      PATH: asString((config.env as Record<string, unknown> | undefined)?.PATH),
+    })
+    : undefined;
+
   // 1. CLI installed?
-  const cliCheck = await checkCliInstalled(command);
+  const cliCheck = await checkCliInstalled(command, cliEnv);
   if (cliCheck) {
     checks.push(cliCheck);
     if (cliCheck.level === "error") {
@@ -421,7 +444,7 @@ export async function testEnvironment(
   }
 
   // 2. CLI version
-  const versionCheck = await checkCliVersion(command);
+  const versionCheck = await checkCliVersion(command, cliEnv);
   if (versionCheck) checks.push(versionCheck);
 
   // 3. Python available?

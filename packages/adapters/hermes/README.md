@@ -200,8 +200,10 @@ Paperclip IDs:
 {"companyId":"<company ID>","agentId":"<agent ID>"}
 ```
 
-Paperclip starts and stops a fresh foreground gateway for each run. The same
-home retains the agent's session history across runs. Start a new Paperclip
+Paperclip starts and stops a fresh foreground gateway for each run. The run
+environment uses adapter configuration and Paperclip run credentials. Set
+`env.PATH` or use an absolute `hermesCommand` when Hermes is outside the default
+executable search path. The dedicated home retains the agent's session history across runs. Start a new Paperclip
 session when moving an agent from a different Hermes home. Runs using different
 homes can overlap. A second run using a busy home fails before it launches a
 gateway or edits that home's skills.

@@ -55,6 +55,7 @@ import {
   resolveProvider,
 } from "./detect-model.js";
 import { reconcileHermesPaperclipSkills } from "./skills.js";
+import { resolveManagedHermesHome } from "./managed-home.js";
 
 // ---------------------------------------------------------------------------
 // Config helpers
@@ -358,26 +359,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     if (config.managedAiRouting) {
       throw new Error("Configure model access directly in the dedicated Hermes home.");
     }
-    if (process.platform === "win32") throw new Error("Managed Hermes gateways require a Unix host.");
-    const configuredHome = cfgEnvString((config.env as Record<string, unknown> | undefined)?.HERMES_HOME);
-    if (!configuredHome || !path.isAbsolute(configuredHome)) {
-      throw new Error("Managed Hermes gateways require an absolute HERMES_HOME in adapter config.");
-    }
-    if (cfgStringArray(config.extraArgs)?.some((arg) => /^-p|^--profile(?:=|$)/.test(arg))) {
-      throw new Error("Managed Hermes gateways use the default profile of their dedicated home.");
-    }
-    home = await fs.realpath(configuredHome);
-    const stat = await fs.stat(home);
-    if (
-      !stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0
-      || path.basename(path.dirname(home)) === "profiles"
-    ) {
-      throw new Error("The dedicated Hermes home must be a private standalone directory owned by Paperclip.");
-    }
-    const owner = JSON.parse(await fs.readFile(path.join(home, "paperclip-gateway-owner.json"), "utf8"));
-    if (owner?.companyId !== ctx.agent.companyId || owner?.agentId !== ctx.agent.id) {
-      throw new Error("The dedicated Hermes home is not provisioned for this Paperclip company and agent.");
-    }
+    home = await resolveManagedHermesHome(config, ctx.agent.companyId, ctx.agent.id);
     lock = path.join(home, ".paperclip-gateway.lock");
     await fs.mkdir(lock, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
@@ -662,6 +644,7 @@ async function executeHermes(
     env,
     timeoutSec,
     graceSec,
+    inheritHostEnv: !managedHome,
     onLog: wrappedOnLog,
     onSpawn: ctx.onSpawn,
   });

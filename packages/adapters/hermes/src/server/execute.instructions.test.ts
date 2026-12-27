@@ -1,10 +1,11 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext } from "@paperclipai/adapter-utils";
 
 import { execute } from "./execute.js";
+import { testEnvironment } from "./test.js";
 import { sessionCodec } from "./index.js";
 
 const SESSION_ID = "20261006_200000_abcdef";
@@ -50,6 +51,7 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await fs.rm(dir, { recursive: true, force: true });
   });
 
@@ -90,7 +92,23 @@ console.log("Fixture completed\\nsession_id: ${SESSION_ID}");
     return invocation.args[invocation.args.indexOf("-q") + 1];
   }
 
+  it("rejects a missing managed home during environment checks", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "fixture-host-key");
+    const fixture = context();
+    const result = await testEnvironment({
+      companyId: fixture.agent.companyId,
+      adapterType: "hermes_local",
+      config: { ...fixture.config, managedGateway: true, provider: "openrouter" },
+    });
+    expect(result.status).toBe("fail");
+    expect(result.checks).toContainEqual(expect.objectContaining({
+      level: "error",
+      code: "hermes_managed_gateway_home_invalid",
+    }));
+  });
+
   it("starts a dedicated gateway per run and preserves the session between launches", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "fixture-host-key");
     const home = path.join(dir, "runtime");
     await fs.mkdir(home, { mode: 0o700 });
     await fs.writeFile(path.join(home, "paperclip-gateway-owner.json"), JSON.stringify({
@@ -102,6 +120,7 @@ const path = require("node:path");
 const home = process.env.HERMES_HOME;
 const state = path.join(home, "gateway_state.json");
 const args = process.argv.slice(2);
+if (process.env.OPENAI_API_KEY) process.exit(1);
 if (args.includes("gateway")) {
   if (process.env.PAPERCLIP_AGENT_JWT_SECRET || process.env.BETTER_AUTH_SECRET) process.exit(1);
   fs.writeFileSync(state, JSON.stringify({
