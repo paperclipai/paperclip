@@ -186,6 +186,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
     window.localStorage.removeItem(DESKTOP_NOTIFICATION_STORAGE_KEY);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
   function enableHiddenNotifications() {
@@ -497,6 +498,7 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
   });
 
   it("opens one socket when an opted-in tab is hidden before the first connect", async () => {
+    vi.useFakeTimers();
     enableHiddenNotifications();
     const visibility = vi.spyOn(document, "visibilityState", "get");
     await reactAct(async () => {
@@ -506,8 +508,9 @@ describe("LiveUpdatesProvider socket run notification scope", () => {
       visibility.mockReturnValue("hidden");
       document.dispatchEvent(new Event("visibilitychange"));
     });
-    await vi.waitFor(() => expect(sockets).toHaveLength(1));
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await reactAct(async () => vi.advanceTimersByTimeAsync(1));
+    expect(sockets).toHaveLength(1);
+    await reactAct(async () => vi.advanceTimersByTimeAsync(1500));
     expect(sockets).toHaveLength(1);
     expect(sockets[0].onmessage).toBeTypeOf("function");
   });
