@@ -5,6 +5,7 @@ import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
+  agents,
   authUsers,
   chatShares,
   companies,
@@ -70,6 +71,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(principalPermissionGrants);
+    await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(authUsers);
     await db.delete(companies);
@@ -137,15 +139,23 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const received = await ctx.as(ctx.recipient).get(`${base}/received`);
     expect(received.status).toBe(200);
-    expect(received.body).toHaveLength(1);
-    expect(received.body[0]).toMatchObject({ id: created.body.id, issueId: issue.id, readAt: null, createdByUserId: ctx.sender });
-    expect(received.body[0].items[0].snapshot.body).toBe("Approved up to **$2,000**.");
-    expect((await ctx.as(ctx.sender).get(`${base}/received`)).body).toEqual([]);
+    expect(received.body.nextBefore).toBeNull();
+    expect(received.body.shares).toEqual([
+      expect.objectContaining({ id: created.body.id, issueId: issue.id, readAt: null, createdByUserId: ctx.sender, messageCount: 1, artifactCount: 0, note: "For Thursday." }),
+    ]);
+    expect(received.body.shares[0]).not.toHaveProperty("items");
+    const opened = await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`);
+    expect(opened.body.items[0].snapshot.body).toBe("Approved up to **$2,000**.");
+    expect((await ctx.as(ctx.sender).get(`${base}/received`)).body.shares).toEqual([]);
 
     const read = await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
     expect(read.status).toBe(200);
     expect((await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`)).body.readAt).toBe(read.body.readAt);
     expect((await ctx.as(ctx.sender).post(`${base}/${created.body.id}/read`)).status).toBe(404);
+    await ctx.as(ctx.recipient).post(`${base}/${created.body.id}/read`);
+    const reads = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.read"));
+    expect(reads).toHaveLength(1);
+    expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient] });
 
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);
@@ -159,11 +169,11 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const check = await ctx.as(ctx.sender).post(`${base}/check-recipients`).send({ issueId: issue.id, recipients });
     expect(check.status).toBe(200);
-    expect(check.body.blocked).toEqual(recipients);
+    expect(check.body.blocked).toEqual([{ ...recipients[0], reason: "no_access" }]);
 
     const created = await ctx.as(ctx.sender).post(base).send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients });
     expect(created.status).toBe(422);
-    expect(created.body.details).toMatchObject({ code: "chat_share_recipients_blocked", blocked: recipients });
+    expect(created.body.details).toMatchObject({ code: "chat_share_recipients_blocked", blocked: [{ ...recipients[0], reason: "no_access" }] });
     expect(await db.select().from(chatShares)).toHaveLength(0);
 
     const outsider = await ctx.as(ctx.recipient).post(`${base}/check-recipients`).send({ issueId: issue.id, recipients });
@@ -182,11 +192,55 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const created = await ctx.as(ctx.sender).post(base).send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients });
     expect(created.status).toBe(201);
-    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body).toHaveLength(1);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares).toHaveLength(1);
 
     await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issue.id));
-    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body).toEqual([]);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`)).body.shares).toEqual([]);
     expect((await ctx.as(ctx.recipient).get(`${base}/${created.body.id}`)).status).toBe(404);
+  });
+
+  it("pages through received shares so an older one stays reachable", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const base = `/api/companies/${ctx.companyId}/chat-shares`;
+    const ids: string[] = [];
+    for (let index = 0; index < 5; index += 1) {
+      const created = await ctx
+        .as(ctx.sender)
+        .post(base)
+        .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+      ids.unshift(created.body.id);
+      await db.update(chatShares).set({ createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)) }).where(eq(chatShares.id, created.body.id));
+    }
+    const seen: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.recipient).get(`${base}/received`).query({ limit: 2, ...(before ? { before } : {}) });
+      expect(page.status).toBe(200);
+      for (const share of page.body.shares) if (!seen.includes(share.id)) seen.push(share.id);
+      before = page.body.nextBefore;
+      pages += 1;
+    } while (before && pages < 10);
+    expect(seen).toEqual(ids);
+    expect((await ctx.as(ctx.recipient).get(`${base}/received`).query({ limit: 0 })).status).toBe(400);
+  });
+
+  it("holds an agent back from a task the whole company cannot read", async () => {
+    const ctx = await seed();
+    const [agent] = await db
+      .insert(agents)
+      .values({ companyId: ctx.companyId, name: "Print Buyer", role: "engineer", status: "idle", adapterType: "process", permissions: {} })
+      .returning();
+    const open = await ctx.task("open");
+    const closed = await ctx.task("private");
+    const base = `/api/companies/${ctx.companyId}/chat-shares/check-recipients`;
+    const recipients = [{ type: "agent", id: agent!.id }];
+
+    expect((await ctx.as(ctx.sender).post(base).send({ issueId: open.issue.id, recipients })).body.blocked).toEqual([]);
+    const blocked = (await ctx.as(ctx.sender).post(base).send({ issueId: closed.issue.id, recipients })).body.blocked;
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
   });
 
   it("answers 404 while the experimental setting is off", async () => {

@@ -12,6 +12,8 @@ export interface ChatShareSelection {
   picked: readonly TaskChatItem[];
   count: number;
   isSelected: (id: string) => boolean;
+  /** Whether this thread row can be picked. A set lookup, so every row can ask on every render. */
+  isShareable: (id: string) => boolean;
   /** Enters selection. With an id, that row starts as the only one picked. */
   begin: (id?: string) => void;
   toggle: (id: string, range?: boolean) => void;
@@ -31,6 +33,7 @@ export function useChatShareSelection(): ChatShareSelection | null {
 export function ChatShareSelectionProvider({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
   const rows = useMemo(() => groupImageResources(items).filter(isShareable), [items]);
   const ids = useMemo(() => rows.map((row) => row.id), [rows]);
+  const idSet = useMemo(() => new Set(ids), [ids]);
   const [stage, setStage] = useState<ChatShareStage>("rest");
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const anchor = useRef<string | null>(null);
@@ -77,6 +80,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
       picked,
       count: picked.length,
       isSelected: (id) => selected.has(id),
+      isShareable: (id) => idSet.has(id),
       begin,
       toggle,
       selectAll,
@@ -84,7 +88,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
       cancel,
       setStage,
     };
-  }, [stage, rows, selected, begin, toggle, selectAll, clear, cancel]);
+  }, [stage, rows, idSet, selected, begin, toggle, selectAll, clear, cancel]);
 
   return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
 }

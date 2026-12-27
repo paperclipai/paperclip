@@ -46,16 +46,20 @@ function Row({ item, files }: { item: TaskChatItem; files: readonly ExcerptFile[
       </li>
     );
   }
-  const title = "title" in item && typeof item.title === "string" ? item.title : "Item";
-  const detail = "subtitle" in item && typeof item.subtitle === "string" ? item.subtitle : "";
+  // A grouped image row shares every image in it, so each one is listed.
+  const parts = "imageItems" in item && item.imageItems?.length ? item.imageItems : [item];
   return (
-    <li className="flex items-center gap-2">
-      <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
-        <FileText className="size-4" />
-      </span>
-      <span className="min-w-0 truncate text-sm text-foreground">{title}</span>
-      <span className="shrink-0 text-xs text-muted-foreground">{detail}</span>
-    </li>
+    <>
+      {parts.map((part) => (
+        <li key={part.id} className="flex items-center gap-2">
+          <span className="flex size-5 shrink-0 items-center justify-center text-muted-foreground">
+            <FileText className="size-4" />
+          </span>
+          <span className="min-w-0 truncate text-sm text-foreground">{"title" in part && typeof part.title === "string" ? part.title : "Item"}</span>
+          <span className="shrink-0 text-xs text-muted-foreground">{"subtitle" in part && typeof part.subtitle === "string" ? part.subtitle : ""}</span>
+        </li>
+      ))}
+    </>
   );
 }
 

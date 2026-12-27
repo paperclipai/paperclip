@@ -1,7 +1,7 @@
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
-import { checkChatShareRecipientsSchema, createChatShareSchema } from "@paperclipai/shared";
-import { forbidden } from "../errors.js";
+import { checkChatShareRecipientsSchema, createChatShareSchema, listReceivedChatSharesQuerySchema } from "@paperclipai/shared";
+import { badRequest, forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { chatShareService, logActivity } from "../services/index.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
@@ -57,7 +57,9 @@ export function chatShareRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
-    res.json(await svc.listReceived(companyId, req.actor, userId));
+    const query = listReceivedChatSharesQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid query parameters", query.error.issues);
+    res.json(await svc.listReceived(companyId, req.actor, userId, query.data));
   });
 
   router.get("/companies/:companyId/chat-shares/:shareId", async (req, res) => {
@@ -71,7 +73,25 @@ export function chatShareRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
-    res.json(await svc.markRead(companyId, req.params.shareId as string, userId));
+    const shareId = req.params.shareId as string;
+    const { readAt, changed } = await svc.markRead(companyId, shareId, userId);
+    if (changed) {
+      const actor = getActorInfo(req);
+      // Names only the reader, so the live event reaches their other tabs and nobody else.
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "chat_share.read",
+        entityType: "chat_share",
+        entityId: shareId,
+        details: { recipientUserIds: [userId] },
+      });
+    }
+    res.json({ readAt });
   });
 
   return router;

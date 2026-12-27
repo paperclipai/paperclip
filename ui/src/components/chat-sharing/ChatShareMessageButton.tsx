@@ -4,7 +4,7 @@ import { useChatShareSelection } from "./selection";
 /** The share icon that leads a message's copy button. Renders nothing with Chat sharing off. */
 export function ChatShareMessageButton({ itemId }: { itemId: string }) {
   const selection = useChatShareSelection();
-  if (!selection || !selection.rows.some((row) => row.id === itemId)) return null;
+  if (!selection || !selection.isShareable(itemId)) return null;
   return (
     <button
       type="button"

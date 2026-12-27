@@ -157,7 +157,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShare } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShareSummary } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -235,7 +235,7 @@ const INBOX_HOT_PATH_STALE_MS = 30_000;
 // Stable fallback so memos over unloaded or disabled issue reads do not rerun on every render.
 const NO_ISSUES: Issue[] = [];
 const NO_JOIN_REQUESTS: JoinRequest[] = [];
-const NO_CHAT_SHARES: ReceivedChatShare[] = [];
+const NO_CHAT_SHARES: ReceivedChatShareSummary[] = [];
 /** Bounds an optional read that can hold task rows hidden; a timeout reveals rows and retries in the background. */
 const INBOX_OPTIONAL_READ_TIMEOUT_MS = 10_000;
 const INBOX_COLLECTION_KEY = "inbox";
@@ -1027,7 +1027,7 @@ function StreamlinedInbox({
 
   // Shares sent to this person. Nothing is requested while Chat sharing is off.
   // Rows fill in when the read answers; the first reveal does not wait for it.
-  const { data: receivedChatShares } = useQuery({
+  const { data: receivedChatShares, error: chatSharesError, refetch: refetchChatShares } = useQuery({
     queryKey: queryKeys.chatShares.received(selectedCompanyId ?? "__disabled__"),
     queryFn: () => chatSharesApi.listReceived(selectedCompanyId!),
     enabled: chatSharingEnabled && !!selectedCompanyId,
@@ -1039,7 +1039,7 @@ function StreamlinedInbox({
     mutationFn: (shareId: string) => chatSharesApi.markRead(selectedCompanyId!, shareId),
     onSuccess: ({ readAt }, shareId) => {
       if (!selectedCompanyId) return;
-      queryClient.setQueryData<ReceivedChatShare[]>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
+      queryClient.setQueryData<ReceivedChatShareSummary[]>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
         current?.map((share) => (share.id === shareId ? { ...share, readAt } : share)));
     },
     onSettled: () => {
@@ -2350,7 +2350,7 @@ function StreamlinedInbox({
     if (!isRead) return "visible";
     return "hidden";
   };
-  const chatShareUnreadState = (share: ReceivedChatShare): NonIssueUnreadState => {
+  const chatShareUnreadState = (share: ReceivedChatShareSummary): NonIssueUnreadState => {
     if (!canArchiveFromTab) return null;
     if (fadingNonIssueItems.has(`share:${share.id}`)) return "fading";
     return isChatShareUnread(share) ? "visible" : "hidden";
@@ -3133,6 +3133,12 @@ function StreamlinedInbox({
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
           <p>Unable to load the inbox: {describeError(listError).body}</p>
           <Button variant="outline" size="sm" onClick={() => { retryFailedSources(); if (externalObjectSummariesError) retryExternalObjectSummaries(); }}>Retry</Button>
+        </div>
+      )}
+      {chatSharingEnabled && chatSharesError && (
+        <div role="alert" data-testid="inbox-chat-shares-error" className="flex items-center gap-2 text-sm text-destructive">
+          <p>Unable to load shared messages: {describeError(chatSharesError).body}</p>
+          <Button variant="outline" size="sm" onClick={() => void refetchChatShares()}>Retry</Button>
         </div>
       )}
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}

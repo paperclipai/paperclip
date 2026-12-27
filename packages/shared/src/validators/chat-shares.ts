@@ -25,6 +25,12 @@ export const checkChatShareRecipientsSchema = z.object({
 });
 export type CheckChatShareRecipientsInput = z.infer<typeof checkChatShareRecipientsSchema>;
 
+export const listReceivedChatSharesQuerySchema = z.object({
+  before: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export type ListReceivedChatSharesQuery = z.infer<typeof listReceivedChatSharesQuerySchema>;
+
 export const createChatShareSchema = z.object({
   issueId: z.string().uuid(),
   items: z.array(chatShareItemRefSchema).min(1).max(CHAT_SHARE_MAX_ITEMS),

@@ -4,7 +4,7 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Issue, ReceivedChatShare } from "@paperclipai/shared";
+import type { Issue, ReceivedChatShareSummary } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { Inbox } from "./Inbox";
 
@@ -101,11 +101,7 @@ vi.mock("@/components/QueryView", () => ({
   }),
 }));
 
-function receivedShare(overrides: Partial<ReceivedChatShare> = {}): ReceivedChatShare {
-  const snapshot = {
-    authorType: "user" as const, authorUserId: "user-2", authorAgentId: null, body: "Approved up to $2,000.",
-    title: null, detail: null, createdAt: "2026-12-01T10:00:00.000Z", attachments: [],
-  };
+function receivedShare(overrides: Partial<ReceivedChatShareSummary> = {}): ReceivedChatShareSummary {
   return {
     id: "share-1",
     companyId: "company-1",
@@ -115,12 +111,8 @@ function receivedShare(overrides: Partial<ReceivedChatShare> = {}): ReceivedChat
     note: "Worth a look before Friday",
     createdByUserId: "user-2",
     createdAt: new Date().toISOString(),
-    items: [
-      { id: "i1", type: "comment", sourceId: "c1", position: 0, snapshot },
-      { id: "i2", type: "comment", sourceId: "c2", position: 1, snapshot },
-      { id: "i3", type: "document", sourceId: "d1", position: 2, snapshot: { ...snapshot, body: null, title: "Launch plan", detail: "Markdown" } },
-    ],
-    recipients: [{ type: "user", id: "user-1", readAt: null }],
+    messageCount: 2,
+    artifactCount: 1,
     readAt: null,
     ...overrides,
   };

@@ -18,7 +18,7 @@ function rowLabel(item: TaskChatItem): string {
 export function ChatShareRow({ item, children }: { item: TaskChatItem; children: ReactNode }) {
   const selection = useChatShareSelection();
   if (!selection || selection.stage === "rest") return <>{children}</>;
-  const shareable = selection.rows.some((row) => row.id === item.id);
+  const shareable = selection.isShareable(item.id);
   const checked = selection.isSelected(item.id);
   const interactive = shareable && selection.stage === "selecting";
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/db";
 import type {
   ChatShare,
+  ChatShareBlockedRecipient,
   ChatShareItem,
   ChatShareItemSnapshot,
   ChatShareItemType,
@@ -23,16 +24,19 @@ import type {
   ChatShareRecipientRef,
   CheckChatShareRecipientsInput,
   CreateChatShareInput,
+  ListReceivedChatSharesQuery,
   ReceivedChatShare,
+  ReceivedChatSharesPage,
 } from "@paperclipai/shared";
+import { CHAT_SHARE_RECEIVED_PAGE_SIZE } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../errors.js";
-import { authorizationService, type AuthorizationActor } from "./authorization.js";
+import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor, type IssuePrivacyRow } from "./authorization.js";
+import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
-const RECEIVED_LIMIT = 100;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-type SourceIssue = { id: string; companyId: string; identifier: string | null; title: string };
+type SourceIssue = IssuePrivacyRow & { identifier: string | null; title: string };
 type ShareRow = typeof chatShares.$inferSelect;
 
 const refKey = (ref: ChatShareRecipientRef) => `${ref.type}:${ref.id}`;
@@ -76,22 +80,39 @@ export function chatShareService(db: Db) {
     if (experimental.enableChatSharing !== true) throw notFound("Chat sharing is not enabled");
   }
 
-  async function canRead(actor: AuthorizationActor, issue: SourceIssue): Promise<boolean> {
-    const decision = await access.decide({
+  /** One batched read decision per task for one actor. */
+  async function readableIssueIds(actor: AuthorizationActor, companyId: string, issueIds: string[]): Promise<Set<string>> {
+    if (!issueIds.length) return new Set();
+    const decisions = await access.decideReads(
       actor,
-      action: "issue:read",
-      resource: { type: "issue", companyId: issue.companyId, issueId: issue.id },
-    });
-    return decision.allowed;
+      issueIds.map((issueId) => ({ type: "issue" as const, companyId, issueId })),
+    );
+    return new Set(issueIds.filter((_, index) => decisions[index]?.allowed));
+  }
+
+  async function redactionOptions() {
+    return { enabled: (await settings.getGeneral()).censorUsernameInLogs };
   }
 
   /** The source task, or the same 404 whether it is missing, in another company or not readable. */
   async function readableIssue(companyId: string, issueId: string, actor: AuthorizationActor): Promise<SourceIssue> {
     const [issue] = await db
-      .select({ id: issues.id, companyId: issues.companyId, identifier: issues.identifier, title: issues.title })
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+        title: issues.title,
+        visibility: issues.visibility,
+        privacyRootIssueId: issues.privacyRootIssueId,
+        responsibleUserId: issues.responsibleUserId,
+        createdByUserId: issues.createdByUserId,
+        assigneeUserId: issues.assigneeUserId,
+        assigneeAgentId: issues.assigneeAgentId,
+        projectId: issues.projectId,
+      })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
-    if (!issue || !(await canRead(actor, issue))) throw notFound("Issue not found");
+    if (!issue || !(await readableIssueIds(actor, companyId, [issue.id])).has(issue.id)) throw notFound("Issue not found");
     return issue;
   }
 
@@ -101,7 +122,7 @@ export function chatShareService(db: Db) {
    * task. Instance-admin reach does not count, so an admin is treated as the
    * ordinary member they are in this company.
    */
-  async function blockedRecipients(issue: SourceIssue, recipients: ChatShareRecipientRef[]): Promise<ChatShareRecipientRef[]> {
+  async function blockedRecipients(issue: SourceIssue, recipients: ChatShareRecipientRef[]): Promise<ChatShareBlockedRecipient[]> {
     const userIds = recipients.filter((ref) => ref.type === "user").map((ref) => ref.id);
     const agentIds = recipients.filter((ref) => ref.type === "agent" && UUID_RE.test(ref.id)).map((ref) => ref.id);
     const [memberRows, agentRows] = await Promise.all([
@@ -127,27 +148,33 @@ export function chatShareService(db: Db) {
     ]);
     const members = new Map(memberRows.map((row) => [row.id, row.role]));
     const companyAgents = new Set(agentRows.map((row) => row.id));
-    const verdicts = await Promise.all(
-      recipients.map(async (ref) => {
-        if (ref.type === "user") {
-          if (!members.has(ref.id)) return false;
-          return canRead(
-            {
+    const known = recipients.filter((ref) => (ref.type === "user" ? members.has(ref.id) : companyAgents.has(ref.id)));
+    const actors = known.map(
+      (ref): AuthorizationActor =>
+        ref.type === "user"
+          ? {
               type: "board",
               userId: ref.id,
               source: "session",
               ignoreInstanceAdmin: true,
               companyIds: [issue.companyId],
               memberships: [{ companyId: issue.companyId, membershipRole: members.get(ref.id), status: "active" }],
-            },
-            issue,
-          );
-        }
-        if (!companyAgents.has(ref.id)) return false;
-        return canRead({ type: "agent", agentId: ref.id, companyId: issue.companyId, source: "agent_key" }, issue);
-      }),
+            }
+          : { type: "agent", agentId: ref.id, companyId: issue.companyId, source: "agent_key" },
     );
-    return recipients.filter((_, index) => !verdicts[index]);
+    const resource = { type: "issue" as const, companyId: issue.companyId, issueId: issue.id };
+    const [decisions, companyVisible] = await Promise.all([
+      actors.length ? access.decideReadsForActors(actors, [resource]) : [],
+      // An agent chat is visible to the company, so only a task that anyone in
+      // the company may read can be quoted into one.
+      agentIds.length ? canActorReadIssuePrivacy(db, { type: "none" }, issue) : true,
+    ]);
+    const allowed = new Set(known.filter((_, index) => decisions[index]?.[0]?.allowed).map(refKey));
+    return recipients.flatMap((ref): ChatShareBlockedRecipient[] => {
+      if (!allowed.has(refKey(ref))) return [{ ...ref, reason: "no_access" }];
+      if (ref.type === "agent" && !companyVisible) return [{ ...ref, reason: "restricted_source" }];
+      return [];
+    });
   }
 
   async function snapshotItems(
@@ -217,6 +244,7 @@ export function chatShareService(db: Db) {
         : [],
     ]);
 
+    const redaction = await redactionOptions();
     const snapshots = new Map<string, ChatShareItemSnapshot>();
     for (const row of commentRows) {
       snapshots.set(`comment:${row.id}`, {
@@ -224,7 +252,7 @@ export function chatShareService(db: Db) {
         authorType: row.authorAgentId ? "agent" : row.authorUserId ? "user" : null,
         authorUserId: row.authorAgentId ? null : row.authorUserId,
         authorAgentId: row.authorAgentId,
-        body: row.body,
+        body: redactCurrentUserText(row.body, redaction),
         createdAt: row.createdAt.toISOString(),
         attachments: commentFileRows
           .filter((file) => file.commentId === row.id)
@@ -283,6 +311,9 @@ export function chatShareService(db: Db) {
       db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
     ]);
     const issueById = new Map(issueRows.map((row) => [row.id, row]));
+    // Applied again on the way out, so a share stored before the setting was
+    // turned on is masked like the chat it came from.
+    const redaction = await redactionOptions();
     return rows.map((row) => ({
       id: row.id,
       companyId: row.companyId,
@@ -300,7 +331,7 @@ export function chatShareService(db: Db) {
             type: item.itemType,
             sourceId: item.sourceId,
             position: item.position,
-            snapshot: item.snapshot,
+            snapshot: item.snapshot.body ? { ...item.snapshot, body: redactCurrentUserText(item.snapshot.body, redaction) } : item.snapshot,
           }),
         ),
       recipients: recipientRows
@@ -315,11 +346,8 @@ export function chatShareService(db: Db) {
 
   /** Shares whose source task the actor can still open; losing task access hides the share. */
   async function keepReadable<T extends { companyId: string; issueId: string }>(rows: T[], actor: AuthorizationActor): Promise<T[]> {
-    const issueIds = [...new Set(rows.map((row) => row.issueId))];
-    const verdicts = await Promise.all(
-      issueIds.map((issueId) => canRead(actor, { id: issueId, companyId: rows[0]!.companyId, identifier: null, title: "" })),
-    );
-    const readable = new Set(issueIds.filter((_, index) => verdicts[index]));
+    if (!rows.length) return rows;
+    const readable = await readableIssueIds(actor, rows[0]!.companyId, [...new Set(rows.map((row) => row.issueId))]);
     return rows.filter((row) => readable.has(row.issueId));
   }
 
@@ -372,8 +400,19 @@ export function chatShareService(db: Db) {
       return (await hydrate([share]))[0]!;
     },
 
-    async listReceived(companyId: string, actor: AuthorizationActor, userId: string): Promise<ReceivedChatShare[]> {
+    /**
+     * One page of the caller's received shares, newest first, without the
+     * shared content. `before` is the `createdAt` of the last row of the
+     * previous page; a full page means there may be more.
+     */
+    async listReceived(
+      companyId: string,
+      actor: AuthorizationActor,
+      userId: string,
+      query: ListReceivedChatSharesQuery = {},
+    ): Promise<ReceivedChatSharesPage> {
       await assertEnabled();
+      const limit = query.limit ?? CHAT_SHARE_RECEIVED_PAGE_SIZE;
       const rows = await db
         .select({ share: chatShares, readAt: chatShareRecipients.readAt })
         .from(chatShareRecipients)
@@ -383,16 +422,49 @@ export function chatShareService(db: Db) {
             eq(chatShareRecipients.companyId, companyId),
             eq(chatShareRecipients.subjectType, "user"),
             eq(chatShareRecipients.subjectId, userId),
+            query.before ? lte(sql`date_trunc('milliseconds', ${chatShares.createdAt})`, new Date(query.before).toISOString()) : undefined,
           ),
         )
-        .orderBy(desc(chatShareRecipients.createdAt))
-        .limit(RECEIVED_LIMIT);
-      const visible = await keepReadable(
-        rows.map((row) => ({ ...row.share, readAt: row.readAt })),
-        actor,
-      );
-      const shares = await hydrate(visible);
-      return shares.map((share, index) => ({ ...share, readAt: visible[index]!.readAt?.toISOString() ?? null }));
+        .orderBy(desc(chatShares.createdAt))
+        .limit(limit);
+      if (!rows.length) return { shares: [], nextBefore: null };
+      const shareIds = rows.map((row) => row.share.id);
+      const issueIds = [...new Set(rows.map((row) => row.share.issueId))];
+      const [readable, countRows, issueRows] = await Promise.all([
+        readableIssueIds(actor, companyId, issueIds),
+        db
+          .select({
+            shareId: chatShareItems.shareId,
+            messages: sql<number>`count(*) filter (where ${chatShareItems.itemType} = 'comment')::int`,
+            artifacts: sql<number>`count(*) filter (where ${chatShareItems.itemType} <> 'comment')::int`,
+          })
+          .from(chatShareItems)
+          .where(inArray(chatShareItems.shareId, shareIds))
+          .groupBy(chatShareItems.shareId),
+        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
+      ]);
+      const counts = new Map(countRows.map((row) => [row.shareId, row]));
+      const issueById = new Map(issueRows.map((row) => [row.id, row]));
+      return {
+        // The cursor repeats the last row's millisecond, so rows that share it
+        // are never skipped; the client drops the ids it already has.
+        nextBefore: rows.length === limit ? rows.at(-1)!.share.createdAt.toISOString() : null,
+        shares: rows
+          .filter(({ share }) => readable.has(share.issueId))
+          .map(({ share, readAt }) => ({
+            id: share.id,
+            companyId: share.companyId,
+            issueId: share.issueId,
+            issueIdentifier: issueById.get(share.issueId)?.identifier ?? null,
+            issueTitle: issueById.get(share.issueId)?.title ?? "",
+            note: share.note,
+            createdByUserId: share.createdByUserId,
+            createdAt: share.createdAt.toISOString(),
+            readAt: readAt?.toISOString() ?? null,
+            messageCount: counts.get(share.id)?.messages ?? 0,
+            artifactCount: counts.get(share.id)?.artifacts ?? 0,
+          })),
+      };
     },
 
     /** A share for its sender or one of its recipients; the same 404 for everyone else. */
@@ -409,22 +481,24 @@ export function chatShareService(db: Db) {
       return { ...share, readAt: mine?.readAt ?? null };
     },
 
-    async markRead(companyId: string, shareId: string, userId: string): Promise<{ readAt: string }> {
+    /** Marks the caller's copy read. `changed` is false when it already was. */
+    async markRead(companyId: string, shareId: string, userId: string): Promise<{ readAt: string; changed: boolean }> {
       await assertEnabled();
-      const [row] = await db
+      const mine = and(
+        eq(chatShareRecipients.companyId, companyId),
+        eq(chatShareRecipients.shareId, shareId),
+        eq(chatShareRecipients.subjectType, "user"),
+        eq(chatShareRecipients.subjectId, userId),
+      );
+      const [updated] = await db
         .update(chatShareRecipients)
-        .set({ readAt: sql`coalesce(${chatShareRecipients.readAt}, now())` })
-        .where(
-          and(
-            eq(chatShareRecipients.companyId, companyId),
-            eq(chatShareRecipients.shareId, shareId),
-            eq(chatShareRecipients.subjectType, "user"),
-            eq(chatShareRecipients.subjectId, userId),
-          ),
-        )
+        .set({ readAt: sql`now()` })
+        .where(and(mine, isNull(chatShareRecipients.readAt)))
         .returning({ readAt: chatShareRecipients.readAt });
-      if (!row?.readAt) throw notFound("Share not found");
-      return { readAt: row.readAt.toISOString() };
+      if (updated?.readAt) return { readAt: updated.readAt.toISOString(), changed: true };
+      const [existing] = await db.select({ readAt: chatShareRecipients.readAt }).from(chatShareRecipients).where(mine);
+      if (!existing?.readAt) throw notFound("Share not found");
+      return { readAt: existing.readAt.toISOString(), changed: false };
     },
   };
 }

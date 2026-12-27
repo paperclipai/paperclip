@@ -1,11 +1,10 @@
 import type {
   Approval,
-  ChatShareItem,
   HeartbeatRun,
   InboxDismissal,
   Issue,
   JoinRequest,
-  ReceivedChatShare,
+  ReceivedChatShareSummary,
 } from "@paperclipai/shared";
 import {
   applyIssueFilters,
@@ -102,7 +101,7 @@ export type InboxWorkItem =
   | {
       kind: "chat_share";
       timestamp: number;
-      share: ReceivedChatShare;
+      share: ReceivedChatShareSummary;
     };
 
 export interface InboxWorkItemGroup {
@@ -776,7 +775,7 @@ export function getInboxWorkItems({
   approvals: Approval[];
   failedRuns?: HeartbeatRun[];
   joinRequests?: JoinRequest[];
-  chatShares?: ReceivedChatShare[];
+  chatShares?: ReceivedChatShareSummary[];
 }): InboxWorkItem[] {
   return [
     ...issues.map((issue) => ({
@@ -1151,7 +1150,7 @@ export function getInboxWorkItemKey(item: InboxWorkItem): string {
 }
 
 /** A share is unread until its recipient opens it; the server holds that state. */
-export function isChatShareUnread(share: Pick<ReceivedChatShare, "readAt">): boolean {
+export function isChatShareUnread(share: Pick<ReceivedChatShareSummary, "readAt">): boolean {
   return share.readAt === null;
 }
 
@@ -1160,9 +1159,8 @@ export function isChatShareUnread(share: Pick<ReceivedChatShare, "readAt">): boo
  * 1 artifact". Comments are messages; documents, work products and files are
  * artifacts.
  */
-export function describeChatShareItems(items: ReadonlyArray<Pick<ChatShareItem, "type">>): string {
-  const messages = items.filter((item) => item.type === "comment").length;
-  const artifacts = items.length - messages;
+export function describeChatShareItems(counts: { messageCount: number; artifactCount: number }): string {
+  const { messageCount: messages, artifactCount: artifacts } = counts;
   const parts = [
     messages > 0 ? `${messages} ${messages === 1 ? "message" : "messages"}` : null,
     artifacts > 0 ? `${artifacts} ${artifacts === 1 ? "artifact" : "artifacts"}` : null,
@@ -1170,14 +1168,13 @@ export function describeChatShareItems(items: ReadonlyArray<Pick<ChatShareItem, 
   return parts.length > 0 ? parts.join(" and ") : "0 messages";
 }
 
-/** Whether a share matches an Inbox search: its note, its source task, or what was shared. */
-export function matchesChatShareSearch(share: ReceivedChatShare, normalizedQuery: string): boolean {
+/** Whether a share matches an Inbox search: its note or its source task. The list holds no shared content. */
+export function matchesChatShareSearch(share: ReceivedChatShareSummary, normalizedQuery: string): boolean {
   if (!normalizedQuery) return true;
   const haystack = [
     share.note,
     share.issueIdentifier,
     share.issueTitle,
-    ...share.items.flatMap((item) => [item.snapshot.body, item.snapshot.title, item.snapshot.detail]),
   ];
   return haystack.some((value) => value?.toLowerCase().includes(normalizedQuery));
 }
@@ -1187,10 +1184,10 @@ export function matchesChatShareSearch(share: ReceivedChatShare, normalizedQuery
  * not opened yet, and Blocked never lists shares.
  */
 export function getChatSharesForTab(
-  shares: ReadonlyArray<ReceivedChatShare>,
+  shares: ReadonlyArray<ReceivedChatShareSummary>,
   tab: InboxTab,
   dismissedAtByKey: ReadonlyMap<string, number>,
-): ReceivedChatShare[] {
+): ReceivedChatShareSummary[] {
   if (tab === "blocked") return [];
   if (tab === "unread") return shares.filter(isChatShareUnread);
   if (tab === "mine") {

@@ -63,12 +63,50 @@ export interface ChatShare {
   recipients: ChatShareRecipient[];
 }
 
-/** A share as its recipient sees it in the Inbox. */
+/** A share as its recipient sees it when opened. */
 export interface ReceivedChatShare extends ChatShare {
   readAt: string | null;
 }
 
-/** Recipients who cannot open the source task and so cannot be sent the share. */
+/** One row of the recipient's Inbox list: enough to draw the row, never the shared content. */
+export interface ReceivedChatShareSummary {
+  id: string;
+  companyId: string;
+  issueId: string;
+  issueIdentifier: string | null;
+  issueTitle: string;
+  note: string | null;
+  createdByUserId: string;
+  createdAt: string;
+  readAt: string | null;
+  messageCount: number;
+  artifactCount: number;
+}
+
+/**
+ * One page of received shares, newest first. `nextBefore` is the cursor for
+ * the next page, or null when this was the last one. A share whose task the
+ * reader can no longer open is left out, so a page can hold fewer rows than
+ * were read.
+ */
+export interface ReceivedChatSharesPage {
+  shares: ReceivedChatShareSummary[];
+  nextBefore: string | null;
+}
+
+export const CHAT_SHARE_RECEIVED_PAGE_SIZE = 100;
+
+/**
+ * Why a recipient cannot be sent a share. `no_access`: they cannot open the
+ * source task. `restricted_source`: the task is not visible to the whole
+ * company, so its messages cannot go into an agent chat, which is.
+ */
+export type ChatShareBlockReason = "no_access" | "restricted_source";
+
+export interface ChatShareBlockedRecipient extends ChatShareRecipientRef {
+  reason: ChatShareBlockReason;
+}
+
 export interface ChatShareRecipientCheck {
-  blocked: ChatShareRecipientRef[];
+  blocked: ChatShareBlockedRecipient[];
 }

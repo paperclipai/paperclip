@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { CHAT_SHARE_MAX_ITEMS, CHAT_SHARE_MAX_NOTE_LENGTH, CHAT_SHARE_MAX_RECIPIENTS, type ChatShareBlockReason } from "@paperclipai/shared";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
 import { agentChatsApi } from "@/api/agentChats";
@@ -11,7 +12,7 @@ import { useToast } from "@/context/ToastContext";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { isAgentTaskTarget } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
-import { queryKeys } from "@/lib/queryKeys";
+import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "../task-chat/composer-surface";
 import { ChatShareExcerpt, type ExcerptFile } from "./ChatShareExcerpt";
@@ -94,7 +95,7 @@ export function ChatShareComposer({
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
-  const issue = useQuery({ queryKey: queryKeys.issues.detail(issueId), queryFn: () => issuesApi.get(issueId), staleTime: 60_000 });
+  const issue = useQuery(issueDetailQueryOptions(issueId));
   const agents = useQuery(companyAgentsQuery(companyId));
   const people = useMemo<Person[]>(
     () =>
@@ -117,32 +118,50 @@ export function ChatShareComposer({
 
   const recipientIds = recipients.map((person) => person.id);
   const access = useQuery({
-    queryKey: [...queryKeys.chatShares.received(companyId), "check", issueId, [...recipientIds].sort()],
+    queryKey: ["chat-shares", companyId, "recipient-check", issueId, recipients.map((person) => `${person.kind}:${person.id}`).sort()],
     queryFn: () =>
       chatSharesApi.checkRecipients(companyId, { issueId, recipients: recipients.map((person) => ({ type: person.kind, id: person.id })) }),
     enabled: recipientIds.length > 0,
     staleTime: 30_000,
   });
-  const privateTask = issue.data?.visibility === "private";
-  const blockedIds = new Set([
-    ...(access.data?.blocked ?? []).map((ref) => ref.id),
-    ...(privateTask ? recipients.filter((person) => person.kind === "agent").map((person) => person.id) : []),
-  ]);
-  const held = recipients.filter((person) => blockedIds.has(person.id));
-  const reachable = recipients.filter((person) => !blockedIds.has(person.id));
-  const checking = recipientIds.length > 0 && access.isPending;
+  // Only a check that answered counts. While it is loading or has failed,
+  // nobody is treated as reachable, so a failed check never permits a send.
+  const checked = recipientIds.length > 0 && access.isSuccess && !access.isFetching;
+  const blockReasons = new Map<string, ChatShareBlockReason>((access.data?.blocked ?? []).map((ref) => [ref.id, ref.reason]));
+  const blockedIds = new Set(blockReasons.keys());
+  const held = checked ? recipients.filter((person) => blockedIds.has(person.id)) : [];
+  const reachable = checked ? recipients.filter((person) => !blockedIds.has(person.id)) : [];
+  const refs = useMemo(() => selection.picked.flatMap(shareRefsForItem), [selection.picked]);
+  const tooManyItems = refs.length > CHAT_SHARE_MAX_ITEMS;
+  const recipientsFull = recipients.length >= CHAT_SHARE_MAX_RECIPIENTS;
+
+  // What this composer has already delivered, so a retry after a partial
+  // failure sends only what is still owed. Each agent keeps one request id,
+  // which the chat route uses to drop a repeat of the same message.
+  const delivered = useRef({ people: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
 
   const send = useMutation({
     mutationFn: async () => {
-      const toPeople = reachable.filter((person) => person.kind === "user");
-      const toAgents = reachable.filter((person) => person.kind === "agent");
+      // Checked again at the moment of sending: the answer on screen may be old.
+      const fresh = await chatSharesApi.checkRecipients(companyId, {
+        issueId,
+        recipients: reachable.map((person) => ({ type: person.kind, id: person.id })),
+      });
+      if (fresh.blocked.length) {
+        await access.refetch();
+        throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
+      }
+      const done = delivered.current;
+      const toPeople = reachable.filter((person) => person.kind === "user" && !done.people.has(person.id));
+      const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
       if (toPeople.length) {
         await chatSharesApi.create(companyId, {
           issueId,
-          items: selection.picked.flatMap(shareRefsForItem),
+          items: refs,
           recipients: toPeople.map((person) => ({ type: "user" as const, id: person.id })),
           note: note.trim() || null,
         });
+        for (const person of toPeople) done.people.add(person.id);
       }
       if (!toAgents.length) return;
       const quoted = selectionText()
@@ -151,8 +170,11 @@ export function ChatShareComposer({
         .join("\n");
       const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
       for (const agent of toAgents) {
+        const requestId = done.requestIds.get(agent.id) ?? crypto.randomUUID();
+        done.requestIds.set(agent.id, requestId);
         const chat = await agentChatsApi.ensure(companyId, agent.id);
-        await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, crypto.randomUUID());
+        await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, requestId);
+        done.agents.add(agent.id);
       }
     },
     onSuccess: () => {
@@ -168,7 +190,9 @@ export function ChatShareComposer({
   const summary = describeSelection(selection.picked);
   const taskLabel = issue.data ? [issue.data.identifier, issue.data.title].filter(Boolean).join(" · ") : "";
   const taskName = issue.data?.identifier ?? "this task";
-  const canSend = reachable.length > 0 && !checking && !send.isPending;
+  const canSend = reachable.length > 0 && !tooManyItems && !send.isPending;
+  const heldForAccess = held.filter((person) => blockReasons.get(person.id) !== "restricted_source");
+  const heldForPrivacy = held.filter((person) => blockReasons.get(person.id) === "restricted_source");
 
   return (
     <form
@@ -214,7 +238,8 @@ export function ChatShareComposer({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Add a person or agent"
-          placeholder={recipients.length ? "Add another" : "A person or an agent"}
+          placeholder={recipientsFull ? `Up to ${CHAT_SHARE_MAX_RECIPIENTS} recipients` : recipients.length ? "Add another" : "A person or an agent"}
+          disabled={recipientsFull}
           autoFocus
           className="h-7 min-w-24 flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"
         />
@@ -243,11 +268,27 @@ export function ChatShareComposer({
         <p role="status" data-testid="chat-share-warning" className="flex items-start gap-2 rounded-lg bg-warning-surface px-3 py-2 text-label text-warning">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
           <span>
-            {listNames(held.map((person) => person.name))} can't open {taskName}, so they won't get this.{" "}
-            {privateTask && held.every((person) => person.kind === "agent")
-              ? "Messages from a private task can't be posted to an agent chat."
-              : "Give them access to the task first, or remove them."}
+            {heldForAccess.length > 0
+              ? `${listNames(heldForAccess.map((person) => person.name))} can't open ${taskName}, so they won't get this. Give them access to the task first, or remove them.`
+              : null}
+            {heldForAccess.length > 0 && heldForPrivacy.length > 0 ? " " : null}
+            {heldForPrivacy.length > 0
+              ? `${listNames(heldForPrivacy.map((person) => person.name))} won't get this: ${taskName} isn't visible to the whole company, and an agent chat is.`
+              : null}
           </span>
+        </p>
+      ) : null}
+      {access.isError ? (
+        <p role="alert" data-testid="chat-share-check-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
+          Couldn't check who can open {taskName}.
+          <Button type="button" variant="outline" size="sm" onClick={() => void access.refetch()}>
+            Retry
+          </Button>
+        </p>
+      ) : null}
+      {tooManyItems ? (
+        <p role="alert" className="px-1 text-sm text-destructive">
+          A share holds up to {CHAT_SHARE_MAX_ITEMS} items and this selection has {refs.length}. Go back and pick fewer.
         </p>
       ) : null}
       <button
@@ -272,6 +313,7 @@ export function ChatShareComposer({
         onChange={(event) => setNote(event.target.value)}
         aria-label="Note"
         placeholder="Add a note"
+        maxLength={CHAT_SHARE_MAX_NOTE_LENGTH}
         rows={mobile ? 2 : 1}
         className="field-sizing-content min-h-9 w-full resize-none bg-transparent px-1 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground"
       />

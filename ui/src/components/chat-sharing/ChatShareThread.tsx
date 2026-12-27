@@ -138,13 +138,17 @@ export function ChatShareDockHost({
   ...dock
 }: Omit<Parameters<typeof ChatShareDock>[0], "mobile" | "streamlined"> & { mobile: boolean; streamlined: boolean; children: ReactNode }) {
   const selection = useChatShareSelection();
-  if (!selection || selection.stage === "rest") return <>{children}</>;
+  const active = selection != null && selection.stage !== "rest";
+  // The composer keeps one place in the tree in both states. Moving it would
+  // remount it and drop an upload or draft in progress.
   return (
     <>
-      <div className="hidden">{children}</div>
-      <TaskChatComposerDock mobile={mobile} streamlined={streamlined}>
-        <ChatShareDock mobile={mobile} streamlined={streamlined} {...dock} />
-      </TaskChatComposerDock>
+      <div className={active ? "hidden" : "contents"}>{children}</div>
+      {active ? (
+        <TaskChatComposerDock mobile={mobile} streamlined={streamlined}>
+          <ChatShareDock mobile={mobile} streamlined={streamlined} {...dock} />
+        </TaskChatComposerDock>
+      ) : null}
     </>
   );
 }

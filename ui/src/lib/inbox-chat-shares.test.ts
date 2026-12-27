@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest";
-import type { ChatShareItem, ReceivedChatShare } from "@paperclipai/shared";
+import type { ReceivedChatShareSummary } from "@paperclipai/shared";
 import {
   describeChatShareItems,
   getChatSharesForTab,
@@ -14,20 +14,7 @@ import {
 import { filterInboxWorkItems } from "./inbox-work-item-filters";
 import { defaultIssueFilterState } from "./issue-filters";
 
-function item(type: ChatShareItem["type"], position: number, snapshot: Partial<ChatShareItem["snapshot"]> = {}): ChatShareItem {
-  return {
-    id: `item-${position}`,
-    type,
-    sourceId: `source-${position}`,
-    position,
-    snapshot: {
-      authorType: "user", authorUserId: "user-1", authorAgentId: null, body: null, title: null, detail: null,
-      createdAt: "2026-12-01T10:00:00.000Z", attachments: [], ...snapshot,
-    },
-  };
-}
-
-function share(id: string, overrides: Partial<ReceivedChatShare> = {}): ReceivedChatShare {
+function share(id: string, overrides: Partial<ReceivedChatShareSummary> = {}): ReceivedChatShareSummary {
   return {
     id,
     companyId: "company-1",
@@ -37,8 +24,8 @@ function share(id: string, overrides: Partial<ReceivedChatShare> = {}): Received
     note: null,
     createdByUserId: "user-1",
     createdAt: "2026-12-01T12:00:00.000Z",
-    items: [item("comment", 0, { body: "Approved up to **$2,000**." })],
-    recipients: [{ type: "user", id: "me", readAt: null }],
+    messageCount: 1,
+    artifactCount: 0,
     readAt: null,
     ...overrides,
   };
@@ -86,19 +73,15 @@ describe("chat shares in the inbox", () => {
     expect(filterInboxWorkItems(rows, { ...defaultIssueFilterState, statuses: ["todo"] }, new Map(), false, now)).toEqual([]);
   });
 
-  it("counts comments as messages and everything else as artifacts", () => {
-    expect(describeChatShareItems([item("comment", 0)])).toBe("1 message");
-    expect(describeChatShareItems([item("comment", 0), item("comment", 1), item("comment", 2), item("document", 3)]))
-      .toBe("3 messages and 1 artifact");
-    expect(describeChatShareItems([item("work_product", 0), item("attachment", 1)])).toBe("2 artifacts");
+  it("describes a share by its message and artifact counts", () => {
+    expect(describeChatShareItems({ messageCount: 1, artifactCount: 0 })).toBe("1 message");
+    expect(describeChatShareItems({ messageCount: 3, artifactCount: 1 })).toBe("3 messages and 1 artifact");
+    expect(describeChatShareItems({ messageCount: 0, artifactCount: 2 })).toBe("2 artifacts");
   });
 
-  it("searches the note, the source task and what was shared", () => {
-    const received = share("share-1", {
-      note: "Worth a look before Friday",
-      items: [item("comment", 0, { body: "Approved up to **$2,000**." }), item("document", 1, { title: "Launch plan", detail: "Markdown" })],
-    });
-    for (const query of ["friday", "pap-42", "quarterly", "$2,000", "launch plan", "markdown"]) {
+  it("searches the note and the source task", () => {
+    const received = share("share-1", { note: "Worth a look before Friday" });
+    for (const query of ["friday", "pap-42", "quarterly"]) {
       expect(matchesChatShareSearch(received, query), query).toBe(true);
     }
     expect(matchesChatShareSearch(received, "unrelated")).toBe(false);

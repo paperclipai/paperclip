@@ -118,18 +118,42 @@ describe("chat share composer", () => {
   });
 
   it("warns and holds back a person the server says cannot open the task", async () => {
-    api.checkRecipients.mockResolvedValue({ blocked: [{ type: "user", id: "maya" }] });
+    api.checkRecipients.mockResolvedValue({ blocked: [{ type: "user", id: "maya", reason: "no_access" }] });
     await mount("open");
     await add("may", "Maya Okafor");
     expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("Maya Okafor can't open ACM-3");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
   });
 
-  it("never posts private task messages to an agent chat", async () => {
-    await mount("private");
+  it("holds an agent back when the server says the task is not company-visible", async () => {
+    api.checkRecipients.mockResolvedValue({ blocked: [{ type: "agent", id: "buyer", reason: "restricted_source" }] });
+    await mount("open");
     await add("print", "Print Buyer");
-    expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("can't be posted to an agent chat");
+    expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("isn't visible to the whole company");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
     expect(api.ensure).not.toHaveBeenCalled();
+  });
+
+  it("treats a failed access check as no permission to send", async () => {
+    api.checkRecipients.mockRejectedValue(new Error("offline"));
+    await mount("open");
+    await add("print", "Print Buyer");
+    expect(container.querySelector("[data-testid=chat-share-check-error]")).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
+  });
+
+  it("sends only what is still owed when a retry follows a partial failure", async () => {
+    api.addComment.mockRejectedValueOnce(new Error("agent paused"));
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("agent paused");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.addComment).toHaveBeenCalledTimes(2);
+    expect(api.addComment.mock.calls[1]![5]).toBe(api.addComment.mock.calls[0]![5]);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
   });
 });

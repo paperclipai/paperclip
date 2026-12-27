@@ -191,7 +191,7 @@ export function ChatShareDetail() {
       </div>
 
       <div className="border border-border rounded-lg p-4 space-y-3">
-        <h3 className="text-sm font-medium">{describeChatShareItems(share.items)}</h3>
+        <h3 className="text-sm font-medium">{describeChatShareItems({ messageCount: share.items.filter((item) => item.type === "comment").length, artifactCount: share.items.filter((item) => item.type !== "comment").length })}</h3>
         <div className="space-y-2">
           {share.items.map((item) =>
             item.type === "comment" ? (

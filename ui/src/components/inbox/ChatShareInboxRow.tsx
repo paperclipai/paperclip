@@ -1,4 +1,4 @@
-import type { ReceivedChatShare } from "@paperclipai/shared";
+import type { ReceivedChatShareSummary } from "@paperclipai/shared";
 import { MessageSquareShare } from "lucide-react";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { describeChatShareItems } from "@/lib/inbox";
@@ -26,7 +26,7 @@ export function ChatShareInboxRow({
   selected = false,
   className,
 }: {
-  share: ReceivedChatShare;
+  share: ReceivedChatShareSummary;
   senderName: string;
   unreadState?: ChatShareInboxUnreadState;
   onMarkRead?: () => void;
@@ -79,7 +79,7 @@ export function ChatShareInboxRow({
           </span>
           <span className="min-w-0 flex-1">
             <span className="line-clamp-2 text-sm font-medium sm:truncate sm:line-clamp-none">
-              {senderName} shared {describeChatShareItems(share.items)}
+              {senderName} shared {describeChatShareItems(share)}
             </span>
             <span className="mt-1 flex min-w-0 items-center gap-x-2 text-xs text-muted-foreground">
               <span className={cn("min-w-0 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>
