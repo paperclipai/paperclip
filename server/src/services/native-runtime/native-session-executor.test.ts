@@ -11736,6 +11736,62 @@ describe("native startup stage after a restart", () => {
     expect(before).not.toBeNull();
     expect(after).toEqual({ stage: null, sessionResumed: false });
   });
+
+  it.each([
+    ["committed activeTurnId", "committed", { activeTurnId: "turn-in-flight", terminalTurnId: null }],
+    ["committed activeProviderTurnId", "committed", { activeProviderTurnId: "provider-turn-in-flight" }],
+    ["replayed activeTurnId", "duplicate", { activeTurnId: "turn-in-flight", terminalTurnId: null }],
+  ] as const)("ends startup when a resumed reattached run reconciles an active turn (%s)", async (_label, delivery, reconciledPayload) => {
+    const runId = execution.binding.runId;
+    const event = (eventType: string, payload: Record<string, unknown>) => ({
+      eventType, payload, itemId: "message", emittedAt: new Date().toISOString(),
+    }) as PrpEvent;
+    beginRunStartupStages({ id: runId, companyId: execution.binding.companyId, agentId: execution.binding.agentId, issueId: null });
+    let afterResumed: unknown, afterReconciled: unknown;
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      await accountingEvents.committed!(event("session.resumed", { providerSessionId: "provider-1" }));
+      afterResumed = getRunStartupStage(runId);
+      if (delivery === "committed") {
+        await accountingEvents.committed!(event("session.reconciled", reconciledPayload));
+      } else {
+        await accountingEvents.duplicate!(event("session.reconciled", reconciledPayload));
+      }
+      afterReconciled = getRunStartupStage(runId);
+      return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
+        turnId: "turn", normalizedSessionId: "session", providerSessionId: null,
+        driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1 };
+    });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner", onEvent: async () => {} });
+    } finally { finishRunStartupStages(runId); }
+    expect(afterResumed).toEqual({ stage: "starting_agent", sessionResumed: true });
+    expect(afterReconciled).toEqual({ stage: null, sessionResumed: true });
+  });
+
+  it.each([
+    ["idle session", { activeTurnId: null, terminalTurnId: null }],
+    ["settled terminal turn", { activeTurnId: "turn-1", terminalTurnId: "turn-1" }],
+    ["null provider turn", { activeProviderTurnId: null, previousProviderTurnId: "turn-1" }],
+  ] as const)("keeps startup stage when session.reconciled has no active turn (%s)", async (_label, reconciledPayload) => {
+    const runId = execution.binding.runId;
+    const event = (eventType: string, payload: Record<string, unknown>) => ({
+      eventType, payload, itemId: "message", emittedAt: new Date().toISOString(),
+    }) as PrpEvent;
+    beginRunStartupStages({ id: runId, companyId: execution.binding.companyId, agentId: execution.binding.agentId, issueId: null });
+    let afterReconciled: unknown;
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      await accountingEvents.committed!(event("session.resumed", { providerSessionId: "provider-1" }));
+      await accountingEvents.committed!(event("session.reconciled", reconciledPayload));
+      afterReconciled = getRunStartupStage(runId);
+      return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
+        turnId: "turn", normalizedSessionId: "session", providerSessionId: null,
+        driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1 };
+    });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner", onEvent: async () => {} });
+    } finally { finishRunStartupStages(runId); }
+    expect(afterReconciled).toEqual({ stage: "starting_agent", sessionResumed: true });
+  });
 });
 
 describe("native resumed preparation timing", () => {
