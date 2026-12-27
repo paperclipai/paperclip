@@ -50,6 +50,15 @@ describe("buildIssuePropertiesPanelKey", () => {
     expect(second).not.toBe(first);
   });
 
+  it("changes when only workMode changes", () => {
+    const standard = buildIssuePropertiesPanelKey(createIssue({ workMode: "standard" }), []);
+    const ask = buildIssuePropertiesPanelKey(createIssue({ workMode: "ask" }), []);
+    const planning = buildIssuePropertiesPanelKey(createIssue({ workMode: "planning" }), []);
+
+    expect(ask).not.toBe(standard);
+    expect(planning).not.toBe(ask);
+  });
+
   it("changes when watchdog configuration changes", () => {
     const first = buildIssuePropertiesPanelKey(createIssue({ watchdog: null }), []);
     const second = buildIssuePropertiesPanelKey(

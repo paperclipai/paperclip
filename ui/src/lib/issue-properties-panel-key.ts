@@ -24,7 +24,9 @@ type IssuePropertiesPanelKeyIssue = Pick<
   | "blockedBy"
   | "ancestors"
   | "watchdog"
->;
+> & {
+  workMode?: Issue["workMode"];
+};
 
 type IssuePropertiesPanelKeyChild = Pick<Issue, "id" | "updatedAt" | "identifier" | "title">;
 
@@ -38,6 +40,7 @@ export function buildIssuePropertiesPanelKey(
     id: issue.id,
     status: issue.status,
     displayStatus: issue.displayStatus,
+    workMode: issue.workMode ?? "standard",
     priority: issue.priority,
     assigneeAgentId: issue.assigneeAgentId,
     assigneeUserId: issue.assigneeUserId,

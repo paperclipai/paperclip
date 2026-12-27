@@ -300,7 +300,7 @@ import { hasVisibleRunAnswer } from "@/lib/run-answer-visibility";
 import type { TaskChatIssueBrief } from "../components/task-chat/TaskChatDescriptionBubble";
 import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterfaceEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
-import { workModeMetaFor, workModeMetaList } from "../lib/work-mode-meta";
+import { isIssueWorkMode, workModeMetaFor, workModeMetaList } from "../lib/work-mode-meta";
 import { buildIssueMediaGalleryItems } from "../lib/issue-attachments";
 import { getPromotedOutputAttachmentIds } from "../lib/issue-output";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
@@ -5672,9 +5672,21 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         focusExecutionStageDecision();
         return;
       }
+      const keys = Object.keys(data);
+      if (
+        keys.length === 1 &&
+        keys[0] === "workMode" &&
+        isIssueWorkMode(data.workMode) &&
+        conversation &&
+        (!conversation.issue || pendingDraftWorkMode.current !== null)
+      ) {
+        pendingDraftWorkMode.current = data.workMode;
+        setDraftWorkMode(data.workMode);
+        return;
+      }
       updateIssue.mutate(data);
     },
-    [pendingExecutionStage, focusExecutionStageDecision, updateIssue.mutate],
+    [conversation, pendingExecutionStage, focusExecutionStageDecision, updateIssue.mutate],
   );
 
   const updateChildIssue = useUpdateIssueMutation({

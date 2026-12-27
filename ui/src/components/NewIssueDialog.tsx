@@ -1393,6 +1393,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   function handleKeyDown(e: React.KeyboardEvent) {
     if (isWorkModePeriodShortcut(e)) {
       e.preventDefault();
+      if (visiblePending) return;
       setWorkMode((current) => nextWorkMode(current));
       return;
     }
@@ -1952,13 +1953,16 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                       const currentWorkModeMeta = workModeMetaFor(workMode);
                       const CurrentWorkModeIcon = currentWorkModeMeta.icon;
                       return (
-                        <Popover open={workModeOpen} onOpenChange={setWorkModeOpen}>
+                        <Popover
+                          open={workModeOpen && !visiblePending}
+                          onOpenChange={(open) => setWorkModeOpen(visiblePending ? false : open)}
+                        >
                           <PopoverTrigger asChild>
                             <button
                               type="button"
                               data-testid="new-issue-work-mode"
                               data-slot="new-issue-compact-control"
-                              disabled={submittingRecoveredCreate}
+                              disabled={Boolean(visiblePending)}
                               aria-label={`Work mode: ${currentWorkModeMeta.label}`}
                               className={cn(
                                 "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border-0 bg-transparent px-2 text-xs font-medium shadow-none transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:outline-none focus-visible:ring-0 disabled:opacity-50",

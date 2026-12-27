@@ -5,12 +5,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import { BreadcrumbBar } from "../components/BreadcrumbBar";
 import { BreadcrumbProvider } from "../context/BreadcrumbContext";
-import { PanelProvider } from "../context/PanelContext";
+import { PanelProvider, usePanel } from "../context/PanelContext";
 import { ThemeProvider } from "../context/ThemeContext";
 import { ToastProvider } from "../context/ToastContext";
 import { DialogProvider } from "../context/DialogContext";
-import { IssueDetail } from "./IssueDetail";
+import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -94,6 +95,8 @@ const BASE_ISSUE: Issue = {
 
 const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
+  isMobile: false,
+  patchedPaths: [] as string[],
   patchedBodies: [] as Array<Record<string, unknown>>,
 }));
 
@@ -132,7 +135,7 @@ vi.mock("../components/MarkdownEditor", () => {
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: false,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
     setSidebarOpen: stableMocks.setSidebarOpen,
     toggleSidebar: stableMocks.toggleSidebar,
@@ -181,7 +184,35 @@ vi.mock("@/plugins/launchers", () => ({
 }));
 
 vi.mock("../components/task-side-panel", () => ({
-  TaskSidePanel: () => null,
+  TaskSidePanel: ({
+    issue,
+    onUpdate,
+    mobile,
+  }: {
+    issue: Issue;
+    onUpdate: (data: Record<string, unknown>) => void;
+    mobile?: boolean;
+  }) => (
+    <div
+      data-testid={mobile ? "mock-mobile-side-panel" : "mock-desktop-side-panel"}
+      data-work-mode={issue.workMode ?? "standard"}
+    >
+      <button
+        type="button"
+        data-testid={mobile ? "mock-mobile-panel-set-planning" : "mock-desktop-panel-set-standard"}
+        onClick={() => onUpdate({ workMode: mobile ? "planning" : "standard" })}
+      >
+        Set mode
+      </button>
+      <button
+        type="button"
+        data-testid={mobile ? "mock-mobile-panel-set-ask" : "mock-desktop-panel-set-ask"}
+        onClick={() => onUpdate({ workMode: "ask" })}
+      >
+        Set ask
+      </button>
+    </div>
+  ),
 }));
 
 vi.mock("@/lib/router", async () => {
@@ -224,6 +255,7 @@ function installMockFetch() {
     }
     if (method === "PATCH" && /^\/api\/issues\/[^/]+$/.test(pathname)) {
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      testState.patchedPaths.push(pathname);
       testState.patchedBodies.push(body);
       testState.issue = {
         ...testState.issue!,
@@ -256,6 +288,8 @@ describe("IssueDetail workMode visibility and switching", () => {
     window.localStorage.clear();
     window.sessionStorage.clear();
     testState.issue = { ...BASE_ISSUE, workMode: "ask" };
+    testState.isMobile = false;
+    testState.patchedPaths = [];
     testState.patchedBodies = [];
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
@@ -291,7 +325,16 @@ describe("IssueDetail workMode visibility and switching", () => {
     }
   }
 
-  function renderPage() {
+  function PanelOutlet() {
+    const { panelContent } = usePanel();
+    return <>{panelContent}</>;
+  }
+
+  function renderPage(node: ReactNode = (
+    <Routes>
+      <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+    </Routes>
+  )) {
     return (
       <QueryClientProvider client={client}>
         <ThemeProvider>
@@ -300,9 +343,8 @@ describe("IssueDetail workMode visibility and switching", () => {
               <PanelProvider>
                 <BreadcrumbProvider>
                   <MemoryRouter initialEntries={["/TST/issues/TST-101"]}>
-                    <Routes>
-                      <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
-                    </Routes>
+                    {node}
+                    <PanelOutlet />
                   </MemoryRouter>
                 </BreadcrumbProvider>
               </PanelProvider>
@@ -374,5 +416,82 @@ describe("IssueDetail workMode visibility and switching", () => {
     });
     await flush();
     expect(testState.patchedBodies.at(-1)).toEqual({ workMode: "standard" });
+  });
+
+  it("updates desktop TaskSidePanel panelIssue on workMode-only changes so Properties reflects the new mode and can switch back", async () => {
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const desktopPanel = () => container.querySelector<HTMLElement>('[data-testid="mock-desktop-side-panel"]');
+    expect(desktopPanel()?.getAttribute("data-work-mode")).toBe("ask");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="mock-desktop-panel-set-standard"]')!.click();
+    });
+    await flush();
+    expect(testState.patchedBodies.at(-1)).toEqual({ workMode: "standard" });
+    expect(desktopPanel()?.getAttribute("data-work-mode")).toBe("standard");
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="mock-desktop-panel-set-ask"]')!.click();
+    });
+    await flush();
+    expect(testState.patchedBodies.at(-1)).toEqual({ workMode: "ask" });
+    expect(desktopPanel()?.getAttribute("data-work-mode")).toBe("ask");
+  });
+
+  it("routes mobile Properties workMode updates to draft state on an unsaved Agent Chat without PATCHing /issues/undefined", async () => {
+    testState.isMobile = true;
+    const ensureIssue = vi.fn(async () => BASE_ISSUE);
+
+    await act(async () => {
+      root.render(
+        renderPage(
+          <>
+            <BreadcrumbBar showPropertiesToggle />
+            <TaskDetailSurface
+              conversation={{
+                agent: AGENT,
+                issue: null,
+                ensureIssue,
+              }}
+            />
+          </>,
+        ),
+      );
+    });
+    await flush();
+
+    const mobilePropsButton = container.querySelector<HTMLButtonElement>('button[aria-label="Show properties"]');
+    expect(mobilePropsButton).not.toBeNull();
+    await act(async () => {
+      mobilePropsButton!.click();
+    });
+    await flush();
+
+    const setPlanningBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="mock-mobile-panel-set-planning"]');
+    expect(setPlanningBtn).not.toBeNull();
+
+    await act(async () => {
+      setPlanningBtn!.click();
+    });
+    await flush();
+
+    expect(testState.patchedPaths).toEqual([]);
+    expect(testState.patchedBodies).toEqual([]);
+    expect(ensureIssue).not.toHaveBeenCalled();
+    expect(document.body.querySelector<HTMLElement>('[data-testid="mock-mobile-side-panel"]')?.getAttribute("data-work-mode")).toBe("planning");
+
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('[data-testid="mock-mobile-panel-set-ask"]')!.click();
+    });
+    await flush();
+
+    expect(testState.patchedPaths).toEqual([]);
+    expect(testState.patchedBodies).toEqual([]);
+    expect(ensureIssue).not.toHaveBeenCalled();
+    expect(document.body.querySelector<HTMLElement>('[data-testid="mock-mobile-side-panel"]')?.getAttribute("data-work-mode")).toBe("ask");
   });
 });
