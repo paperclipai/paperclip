@@ -387,7 +387,14 @@ async function resolveUsableBwrapArgs(): Promise<string[] | null> {
   return cachedBwrapProbe;
 }
 
-/** Build the hardened Node child spawn command, args, and empty environment. */
+// libuv supplies missing entries from the parent on Windows, even with env: {}.
+// Pass empty values for its required_vars (src/win/process.c) at process creation.
+const WINDOWS_CHILD_ENV = {
+  HOMEDRIVE: "", HOMEPATH: "", LOGONSERVER: "", PATH: "", SYSTEMDRIVE: "", SYSTEMROOT: "",
+  TEMP: "", USERDOMAIN: "", USERNAME: "", USERPROFILE: "", WINDIR: "",
+};
+
+/** Build the worker command without inheriting parent environment values. */
 export async function buildScriptChildLaunchSpec(): Promise<{
   command: string;
   args: string[];
@@ -414,7 +421,7 @@ export async function buildScriptChildLaunchSpec(): Promise<{
     command: process.execPath,
     args: nodeArgs,
     cwd: os.tmpdir(),
-    env: {},
+    env: process.platform === "win32" ? { ...WINDOWS_CHILD_ENV } : {},
   };
 }
 
@@ -500,7 +507,7 @@ async function readProcVmRssBytes(pid: number): Promise<number> {
 }
 
 /**
- * Execute a script in an isolated Node process locked with `env: {}`,
+ * Execute a script in an isolated Node process without parent environment values,
  * `--permission` (no `--allow-*`), `--disallow-code-generation-from-strings`,
  * optional Linux `bwrap`, a fresh locked `node:vm` realm per script, and
  * per-invocation token-authenticated stdio RPC. When `scopeKey` is supplied,

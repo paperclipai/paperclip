@@ -1,10 +1,12 @@
 import { readFile } from "node:fs/promises";
 import { executeRunnerApi, runnerApiCallSchema, RUNNER_API_INLINE_BYTES } from "./runner-api-client.js";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HttpError } from "../../errors.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+import { buildChildBootstrapSource } from "./run-paperclip-script-child.js";
 import {
   RUN_PAPERCLIP_SCRIPT_DEFINITION,
   SCRIPT_CHILD_HEAP_MIB,
@@ -41,6 +43,25 @@ function baseTools() {
 }
 
 describe("run_paperclip_script sandbox runtime", () => {
+  it("fits the Windows command line and starts a worker with the same launch restrictions", async () => {
+    const spec = await buildScriptChildLaunchSpec();
+    const args = [...spec.args];
+    const inline = args.indexOf("-e");
+    expect(inline).toBeGreaterThanOrEqual(0);
+    args[inline + 1] = buildChildBootstrapSource("win32");
+    // Include the executable, switches, quoting, separators and final NUL.
+    const length = [spec.command, ...args].reduce((size, arg) => size + JSON.stringify(arg).length + 1, 0);
+    expect(length).toBeLessThan(32_767);
+    const token = randomUUID();
+    const child = spawnSync(spec.command, args, {
+      cwd: spec.cwd, env: spec.env, encoding: "utf8", timeout: 10_000,
+      input: JSON.stringify({ type: "init", token, code: "return 42;" }) + "\n",
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toMatchObject({ type: "return", token, result: 42 });
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("keeps list pagination from the source across asset windows", async () => {
     const pagination = { hasMore: true, nextOffset: 1 };
     const dispatchToolCall = vi.fn()
@@ -422,7 +443,7 @@ describe("run_paperclip_script sandbox runtime", () => {
       }
 
       // Directly exercise Wall 1 + Wall 2 launch flags outside node:vm to prove
-      // `--permission`, `--disallow-code-generation-from-strings`, `env: {}`,
+      // `--permission`, `--disallow-code-generation-from-strings`, a clean environment,
       // and optional Linux `bwrap` confine even a raw child script.
       let liveServerHits = 0;
       const liveServer = createServer((_req, res) => {
@@ -448,6 +469,7 @@ describe("run_paperclip_script sandbox runtime", () => {
             const cp = await import("node:child_process");
             const result = {
               envKeys: Object.keys(proc.env),
+              nonEmptyEnvKeys: Object.keys(proc.env).filter(key => proc.env[key] !== ""),
               pwd: proc.env.PWD ?? null,
               sentinel: proc.env.PAPERCLIP_TEST_SENTINEL_SECRET ?? null,
             };
@@ -535,6 +557,7 @@ describe("run_paperclip_script sandbox runtime", () => {
 
         const parsed = JSON.parse(rawOutput.trim()) as {
           envKeys: string[];
+          nonEmptyEnvKeys: string[];
           pwd: string | null;
           sentinel: string | null;
           fsAllowed?: boolean;
@@ -550,7 +573,12 @@ describe("run_paperclip_script sandbox runtime", () => {
         // PWD for its `--chdir /tmp` sandbox tmpfs (even with --clearenv/--unsetenv); zero user/host secrets survive.
         const usesBwrap = spec.command === "/usr/bin/bwrap";
         const sandboxEnvKeys = new Set(["__CF_USER_TEXT_ENCODING", ...(usesBwrap ? ["PWD"] : [])]);
-        expect(parsed.envKeys.filter((key) => !sandboxEnvKeys.has(key))).toEqual([]);
+        if (process.platform === "win32") {
+          expect(parsed.envKeys.sort()).toEqual(Object.keys(spec.env).sort());
+          expect(parsed.nonEmptyEnvKeys).toEqual([]);
+        } else {
+          expect(parsed.envKeys.filter((key) => !sandboxEnvKeys.has(key))).toEqual([]);
+        }
         expect(parsed.pwd).toBe(usesBwrap ? "/tmp" : null);
         expect(parsed.sentinel).toBeNull();
         expect(parsed.fsAllowed).toBeUndefined();

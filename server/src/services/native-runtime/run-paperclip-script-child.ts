@@ -1,3 +1,5 @@
+import { deflateRawSync } from "node:zlib";
+
 export const SCRIPT_MAX_LOG_BYTES = 16 * 1024;
 export const SCRIPT_CHILD_HEAP_MIB = 64;
 const SCRIPT_MAX_STDIN_LINE_BYTES = 16 * 1024 * 1024;
@@ -953,10 +955,17 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
 };
 `;
 
-/** Ephemeral child-process bootstrap script executed under Node `--permission`. */
-export const CHILD_BOOTSTRAP_SOURCE = `(() => {
+/** Build the fixed worker program for Node's -e argument. */
+export function buildChildBootstrapSource(platform: NodeJS.Platform): string {
+  // CreateProcessW limits the entire command line to 32,767 UTF-16 code units.
+  // Pack only the constant VM setup on Windows. User input still travels over stdin.
+  const setup = platform === "win32"
+    ? `require("node:zlib").inflateRawSync(Buffer.from("${deflateRawSync(VM_SETUP_SOURCE).toString("base64")}", "base64")).toString("utf8")`
+    : JSON.stringify(VM_SETUP_SOURCE);
+  return `(() => {
   "use strict";
   const vm = require("node:vm");
+  const setupSource = ${setup};
   const stdin = process.stdin;
   const stdoutWrite = process.stdout.write.bind(process.stdout);
   const exit = process.exit.bind(process);
@@ -1171,7 +1180,7 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
     let vmApi = null;
     try {
       const context = vm.createContext({}, { codeGeneration: { strings: false, wasm: false } });
-      const setupFactory = vm.compileFunction(${JSON.stringify(VM_SETUP_SOURCE)}, [], {
+      const setupFactory = vm.compileFunction(setupSource, [], {
         parsingContext: context,
       });
       const setup = setupFactory();
@@ -1320,3 +1329,6 @@ export const CHILD_BOOTSTRAP_SOURCE = `(() => {
     }
   });
 })();`;
+}
+
+export const CHILD_BOOTSTRAP_SOURCE = buildChildBootstrapSource(process.platform);
