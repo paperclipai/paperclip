@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   addComment: vi.fn(),
   issue: vi.fn(),
   pushToast: vi.fn(),
+  agents: vi.fn(),
 }));
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { checkRecipients: api.checkRecipients, create: api.create } }));
 vi.mock("@/api/agentChats", () => ({ agentChatsApi: { ensure: api.ensure } }));
@@ -23,7 +24,7 @@ vi.mock("@/api/issues", () => ({ issuesApi: { get: api.issue, addComment: api.ad
 vi.mock("@/api/access", () => ({
   accessApi: { listUserDirectory: async () => ({ users: [{ principalId: "maya", status: "active", membershipRole: "operator", user: { id: "maya", name: "Maya Okafor", email: null, image: null } }] }) },
 }));
-vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [{ id: "buyer", name: "Print Buyer", status: "idle" }] } }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: (...args: unknown[]) => api.agents(...args) } }));
 vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: api.pushToast }) }));
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
 vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
@@ -80,6 +81,7 @@ describe("chat share composer", () => {
     api.create.mockResolvedValue({ id: "s1" });
     api.ensure.mockResolvedValue({ id: "chat-1" });
     api.addComment.mockResolvedValue({ id: "c-new" });
+    api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
   });
   afterEach(() => {
     act(() => root.unmount());
@@ -132,6 +134,19 @@ describe("chat share composer", () => {
     expect(container.querySelector("[data-testid=chat-share-warning]")?.textContent).toContain("isn't visible to the whole company");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
     expect(api.ensure).not.toHaveBeenCalled();
+  });
+
+  it("says when agents could not be loaded and keeps people usable", async () => {
+    api.agents.mockRejectedValue(new Error("offline"));
+    await mount("open");
+    await settle();
+    expect(container.querySelector("[data-testid=chat-share-agents-error]")?.textContent).toContain("Couldn't load agents");
+    expect(container.querySelector("[data-testid=chat-share-people-error]")).toBeNull();
+    await add("may", "Maya Okafor");
+    expect(container.querySelector("[data-blocked]")).toBeNull();
+    api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
+    await click(container.querySelector("[data-testid=chat-share-agents-error] button"));
+    expect(container.querySelector("[data-testid=chat-share-agents-error]")).toBeNull();
   });
 
   it("treats a failed access check as no permission to send", async () => {

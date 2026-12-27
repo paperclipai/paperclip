@@ -266,6 +266,22 @@ export function ChatShareComposer({
           ))}
         </ul>
       ) : null}
+      {directory.error && !directory.data ? (
+        <p role="alert" data-testid="chat-share-people-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
+          Couldn't load people.
+          <Button type="button" variant="outline" size="sm" onClick={() => void directory.refetch()}>
+            Retry
+          </Button>
+        </p>
+      ) : null}
+      {agents.error && !agents.data ? (
+        <p role="alert" data-testid="chat-share-agents-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
+          Couldn't load agents.
+          <Button type="button" variant="outline" size="sm" onClick={() => void agents.refetch()}>
+            Retry
+          </Button>
+        </p>
+      ) : null}
       {held.length > 0 ? (
         <p role="status" data-testid="chat-share-warning" className="flex items-start gap-2 rounded-lg bg-warning-surface px-3 py-2 text-label text-warning">
           <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
