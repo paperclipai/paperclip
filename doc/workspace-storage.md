@@ -390,9 +390,10 @@ workspace, or to change the agent's environment. Run-failure reporting skips
 this pre-dispatch outcome.
 
 A plugin task workspace (for example, on an agent computer) records the agent
-and environment that own it. Another agent in the same environment, or the same
-agent on its implicit projectless task directory, gets a new workspace. Any
-other run in a different environment cannot use the saved files. A board user
+and environment that own it. Another agent in the same environment gets a new
+workspace. A projectless task directory also moves to a new workspace when any
+agent runs it in another environment of the same plugin. Any other run in a
+different environment, such as a task in a project, cannot use the saved files. A board user
 can still assign the task to such an agent. An ordinary run on the task's saved
 workspace then stops before any workspace or environment work and ends
 `configuration_incomplete` (reason `retained_workspace_environment_incompatible`).
