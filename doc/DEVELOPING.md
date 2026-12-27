@@ -772,4 +772,5 @@ tests are the source of truth.
 | Environment switches and Cloud startup configuration | [instance-configuration.md](instance-configuration.md) |
 | Small integration API contracts | [integration-api-notes.md](integration-api-notes.md) |
 | Private tasks and projects | [ISSUE-PRIVACY.md](ISSUE-PRIVACY.md) |
+| Sharing chat messages (experimental) | [CHAT-SHARING.md](CHAT-SHARING.md) |
 | Agent deliverables | [AGENT-ARTIFACTS.md](AGENT-ARTIFACTS.md) |

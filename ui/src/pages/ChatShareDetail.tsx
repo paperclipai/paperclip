@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ChatShareItem, ReceivedChatShare } from "@paperclipai/shared";
 import { MessageSquareShare, Paperclip } from "lucide-react";
+import { authApi } from "@/api/auth";
 import { chatSharesApi } from "@/api/chatShares";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
 import { AgentIdentity } from "@/components/AgentIdentity";
@@ -101,6 +102,9 @@ export function ChatShareDetail() {
     refetchOnWindowFocus: false,
   });
   const { data: share } = shareQuery;
+  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const currentUserId = session?.user.id ?? session?.session.userId ?? null;
+  const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);
 
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
@@ -115,14 +119,20 @@ export function ChatShareDetail() {
   usePageContentReady(!shareId || (settingsSettled && !waitingForShare));
 
   useEffect(() => {
-    setBreadcrumbs([{ label: "Inbox", href: "/inbox" }, { label: "Shared messages" }]);
-  }, [setBreadcrumbs]);
+    setBreadcrumbs(
+      sentByMe
+        ? [{ label: "Inbox", href: "/inbox" }, { label: "Sent shares", href: "/shares" }, { label: "Shared messages" }]
+        : [{ label: "Inbox", href: "/inbox" }, { label: "Shared messages" }],
+    );
+  }, [setBreadcrumbs, sentByMe]);
 
   // Opening a share reads it. The server holds the read state, so the Inbox
   // row and the sidebar count follow from a refetch.
   const markedReadRef = useRef<string | null>(null);
   useEffect(() => {
     if (!share || !selectedCompanyId || share.readAt !== null) return;
+    // The sender can open a share without being one of its recipients; there is nothing of theirs to mark.
+    if (!currentUserId || !share.recipients.some((recipient) => recipient.type === "user" && recipient.id === currentUserId)) return;
     if (markedReadRef.current === share.id) return;
     markedReadRef.current = share.id;
     const companyId = selectedCompanyId;
@@ -138,7 +148,7 @@ export function ChatShareDetail() {
         markedReadRef.current = null;
       },
     );
-  }, [share, selectedCompanyId, queryClient]);
+  }, [share, selectedCompanyId, currentUserId, queryClient]);
 
   const notFound = <p className="text-sm text-muted-foreground">Shared messages not found.</p>;
   if (!shareId) return notFound;
@@ -175,6 +185,18 @@ export function ChatShareDetail() {
         </div>
         {note ? (
           <p className={cn("text-sm whitespace-pre-wrap break-words", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p>
+        ) : null}
+        {sentByMe ? (
+          <ul data-testid="chat-share-recipients" className="flex list-none flex-col gap-1 p-0 pt-2 border-t border-border/60">
+            {share.recipients.map((recipient) => (
+              <li key={`${recipient.type}:${recipient.id}`} className="flex items-center justify-between gap-2 text-xs">
+                <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
+                <span className="text-muted-foreground">
+                  {recipient.readAt ? `Read ${new Date(recipient.readAt).toLocaleString()}` : "Not opened yet"}
+                </span>
+              </li>
+            ))}
+          </ul>
         ) : null}
         <div className="pt-2 border-t border-border/60">
           <p className="text-xs text-muted-foreground mb-1.5">From task</p>

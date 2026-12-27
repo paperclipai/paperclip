@@ -17,12 +17,14 @@ const api = vi.hoisted(() => ({
   experimentalSettings: vi.fn(),
   directory: vi.fn(),
   agents: vi.fn(),
+  session: vi.fn(),
 }));
 
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { get: api.getShare, markRead: api.markRead } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
+vi.mock("@/api/auth", () => ({ authApi: { getSession: (...args: unknown[]) => api.session(...args) } }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
@@ -76,6 +78,7 @@ describe("ChatShareDetail", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.session.mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
     api.directory.mockResolvedValue({
       users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
     });
@@ -127,6 +130,15 @@ describe("ChatShareDetail", () => {
     expect(client.getQueryData<ReceivedChatShare>(queryKeys.chatShares.detail("company-1", "share-1"))?.readAt)
       .toBe("2026-12-02T00:00:00.000Z");
     expect(api.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the sender who has opened the share and marks nothing read for them", async () => {
+    api.session.mockResolvedValue({ user: { id: "user-2" }, session: { userId: "user-2" } });
+    api.getShare.mockResolvedValue(share({ recipients: [{ type: "user", id: "user-1", readAt: null }] }));
+    await render();
+    await vi.waitFor(() => expect(container.querySelector("[data-testid=chat-share-recipients]")).not.toBeNull());
+    expect(container.querySelector("[data-testid=chat-share-recipients]")?.textContent).toContain("Not opened yet");
+    expect(api.markRead).not.toHaveBeenCalled();
   });
 
   it("does not mark an already read share", async () => {

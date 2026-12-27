@@ -1,4 +1,5 @@
 import { uiStyle } from "@/lib/ui-refresh";
+import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 import { QuestionResponseSummary } from "./QuestionAnswerValue";
 import { questionSetForInteraction, questionResponseForInteraction } from "@/lib/question-card";
 import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
@@ -532,9 +533,20 @@ function TaskChatBubbleContent({
         )
       ) : timestamp || footerNotes.length > 0 ? (
         // Timestamps are always visible (round 9) — no longer hover-revealed.
-        <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-          {footerLine}
-        </span>
+        item.author === "human" ? (
+          // A teammate's message has no copy cluster, so the share icon (Chat
+          // sharing) leads its timestamp on its own.
+          <div className="flex items-center gap-1">
+            <ChatShareMessageButton itemId={item.id} />
+            <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+              {footerLine}
+            </span>
+          </div>
+        ) : (
+          <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+            {footerLine}
+          </span>
+        )
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
         // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its

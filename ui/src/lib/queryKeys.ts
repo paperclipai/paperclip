@@ -772,6 +772,7 @@ export const queryKeys = {
     ["inbox-dismissals", companyId] as const,
   chatShares: {
     received: (companyId: string) => ["chat-shares", companyId, "received"] as const,
+    sent: (companyId: string) => ["chat-shares", companyId, "sent"] as const,
     detail: (companyId: string, shareId: string) => ["chat-shares", companyId, "detail", shareId] as const,
   },
   activity: (companyId: string) => ["activity", companyId] as const,

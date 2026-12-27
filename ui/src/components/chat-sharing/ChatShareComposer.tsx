@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { CHAT_SHARE_MAX_ITEMS, CHAT_SHARE_MAX_NOTE_LENGTH, CHAT_SHARE_MAX_RECIPIENTS, type ChatShareBlockReason } from "@paperclipai/shared";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
 import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
@@ -14,6 +14,7 @@ import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { isAgentTaskTarget } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
+import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "../task-chat/composer-surface";
 import { ChatShareExcerpt, type ExcerptFile } from "./ChatShareExcerpt";
@@ -90,6 +91,7 @@ export function ChatShareComposer({
 }) {
   const selection = useChatShareSelection()!;
   const { pushToast } = useToast();
+  const queryClient = useQueryClient();
   const [recipients, setRecipients] = useState<Person[]>([]);
   const [query, setQuery] = useState("");
   const [note, setNote] = useState("");
@@ -180,7 +182,12 @@ export function ChatShareComposer({
       }
     },
     onSuccess: () => {
-      pushToast({ title: `Sent to ${listNames(reachable.map((person) => person.name))}`, tone: "success" });
+      pushToast({
+        title: `Sent to ${listNames(reachable.map((person) => person.name))}`,
+        tone: "success",
+        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: "/shares" } } : {}),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
       selection.cancel();
     },
   });
