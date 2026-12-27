@@ -373,7 +373,7 @@ export function TaskChatRunnerTurn({
 
   const appendToFastReply = Boolean(fastReplyText && final);
   const timeline = <TaskChatRunnerTimeline key={turnId} turnId={turnId} rows={timelineRows} history={workHistory}
-    completed={Boolean(final) && !terminalStatusFailed(status)}
+    completed={Boolean(final) && !terminalStatusFailed(status)} keepText={continuedAfterSteering}
     renderChild={row => row.kind === "activity_phase" ? (
       <TaskChatRunnerActivityGroup item={row} />
     ) : row.kind === "plan_document" ? (
