@@ -47,6 +47,45 @@ function setup() {
 }
 
 describe("durable automatic retry dispatch scopes", () => {
+  it("caches a company deadline notified while another company's due read is pending", async () => {
+    const f = setup();
+    await f.pass(); f.clear();
+    let release!: (rows: WakeRow[]) => void;
+    f.owner.automaticRetryWakes.due.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    f.notify("a");
+    const running = f.pass();
+    f.deadlines.set("b", 5_000); f.notify("b");
+    release([]);
+    expect(await running).toBe(5_000);
+    expect(f.owner.resumeQueuedRunsAfterDrain.mock.calls).toEqual([[{ companyId: "a" }], [{ companyId: "b" }]]);
+    f.clear();
+    expect(await f.pass()).toBe(5_000);
+    vi.setSystemTime(5_000); f.setGlobalDeadline(null);
+    f.rows.push({ companyId: "b", agentId: "agent-b", wakeAt: 5_000, wakeVersion: "b-wake" });
+    await f.pass();
+    expect(f.owner.automaticRetryWakes.acknowledge).toHaveBeenLastCalledWith(f.rows);
+  });
+
+  it("retries a consumed company's deadline after a next read failure", async () => {
+    const f = setup();
+    await f.pass(); f.clear();
+    f.deadlines.set("tenant", 5_000); f.notify("tenant");
+    f.owner.automaticRetryWakes.next.mockRejectedValueOnce(new Error("deadline read failed"));
+    await expect(f.pass()).rejects.toThrow("deadline read failed");
+    f.clear();
+    expect(await f.pass()).toBe(5_000);
+    expect(f.owner.automaticRetryWakes.next.mock.calls).toEqual([[{ companyId: "tenant" }]]);
+  });
+
+  it("retries global deadline discovery after a startup next read failure", async () => {
+    const f = setup();
+    f.owner.automaticRetryWakes.next.mockRejectedValueOnce(new Error("deadline read failed"));
+    await expect(f.pass()).rejects.toThrow("deadline read failed");
+    f.clear();
+    expect(await f.pass()).toBe(10_000);
+    expect(f.owner.automaticRetryWakes.next.mock.calls).toEqual([[]]);
+  });
+
   it("keeps a tenant notification within that company and reuses the cached global deadline", async () => {
     const f = setup();
     await f.pass(); f.clear();

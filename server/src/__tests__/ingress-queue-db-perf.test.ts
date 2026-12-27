@@ -738,9 +738,6 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
         expect(query).toBeDefined();
         const plan = flattenRawPlan(await explainGenericPlanTree(db, query!));
         const scans = plan.filter(node => node["Index Name"]);
-        // PostgreSQL can use either composite index for a bounded company
-        // lookup, including an index skip scan. Require an index condition on
-        // company_id rather than pinning the optimizer to one valid plan.
         expect(scans.length, JSON.stringify(plan)).toBeGreaterThan(0);
         if (index === "scoped_outage_brakes_company_wake_idx") {
           expect(scans.every(node => /company_id/.test(String(node["Index Cond"]))), JSON.stringify(plan)).toBe(true);

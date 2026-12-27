@@ -57,7 +57,7 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
   let dispatched: "all" | Set<string> = new Set();
   let durableAt: number | null = null;
   let refreshDurableGlobally = true;
-  let durableCompanies: string[] = [];
+  const durableCompanies = new Set<string>();
   let unsubscribeRefresh: (() => void) | undefined;
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
@@ -69,19 +69,22 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
-      // Tenant notifications must not read or dispatch other tenants. The cached
-      // global deadline permits a global read only at startup, an explicit global
-      // wake, or when that deadline expires (including deadlines recovered on restart).
-      refreshDurableGlobally = scopes.has("*") || (durableAt !== null && durableAt <= Date.now());
-      durableCompanies = [...new Set([...scopes].filter(hint => hint !== "*")
-        .map(hint => (JSON.parse(hint) as RunDispatchScope).companyId))];
+      refreshDurableGlobally ||= scopes.has("*") || (durableAt !== null && durableAt <= Date.now());
+      for (const hint of scopes) {
+        if (hint !== "*") durableCompanies.add((JSON.parse(hint) as RunDispatchScope).companyId);
+      }
       const durableWakes = !owner.automaticRetryWakes ? [] : refreshDurableGlobally
         ? await owner.automaticRetryWakes.due()
-        : (await Promise.all(durableCompanies.map(companyId => owner.automaticRetryWakes!.due({ companyId })))).flat();
+        : (await Promise.all([...durableCompanies].map(companyId => owner.automaticRetryWakes!.due({ companyId })))).flat();
       for (const row of durableWakes) scopes.add(JSON.stringify({ companyId: row.companyId }));
       const requested = scopes.has("*") ? ["*"] : [...scopes];
-      if (requested[0] === "*") scopes.clear();
-      else for (const hint of requested) scopes.delete(hint);
+      if (requested[0] === "*") {
+        refreshDurableGlobally = true;
+        scopes.clear();
+      } else for (const hint of requested) {
+        durableCompanies.add((JSON.parse(hint) as RunDispatchScope).companyId);
+        scopes.delete(hint);
+      }
       for (let index = 0; index < requested.length; index++) {
         if (signal.aborted || !canRun()) {
           for (const hint of requested.slice(index)) scopes.add(hint);
@@ -101,16 +104,17 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
     },
     next: async () => {
       if (owner.automaticRetryWakes) {
-        if (refreshDurableGlobally) durableAt = await owner.automaticRetryWakes.next();
-        else {
-          const deadlines = await Promise.all(durableCompanies.map(companyId => owner.automaticRetryWakes!.next({ companyId })));
-          // Keep an earlier cached global deadline even if this tenant cleared it.
-          // One indexed global reconciliation at expiry discovers the next tenant;
-          // ordinary tenant passes never need a global min() query.
+        const companies = [...durableCompanies];
+        if (refreshDurableGlobally) {
+          durableAt = await owner.automaticRetryWakes.next();
+          refreshDurableGlobally = false;
+        } else {
+          const deadlines = await Promise.all(companies.map(companyId => owner.automaticRetryWakes!.next({ companyId })));
           for (const deadline of deadlines) {
             if (deadline !== null) durableAt = durableAt === null ? deadline : Math.min(durableAt, deadline);
           }
         }
+        for (const companyId of companies) durableCompanies.delete(companyId);
       }
       if (!owner.listUndispatchedQueuedRuns) return durableAt;
       const list = owner.listUndispatchedQueuedRuns;

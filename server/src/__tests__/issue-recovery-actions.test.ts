@@ -2785,7 +2785,6 @@ describeEmbeddedPostgres("issue recovery actions", () => {
       .update(heartbeatRuns)
       .set({ status, finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, successorId!));
-    // A failed successor leaves the outage open when delivery is retried.
     if (status === "failed") await db.execute(sql`select open_scoped_outage(${companyId}, ${coderId})`);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const wakes = await db
