@@ -875,7 +875,7 @@
     "packages/shared/src/workspace-restore.ts": "26e32555e2016ea761a88f03286caf69dfd195e1",
     "packages/shared/src/worktree-port-registry.test.ts": "ad52c4b3e552378929b56448b216144b00c44c9f",
     "packages/shared/src/worktree-port-registry.ts": "4c3a0a2b40d0598fe057ab9f9f0cc9ce2974a5b0",
-    "packages/shared/src/worktree-seed-source.test.ts": "badec9ce430c7073170f10f84937de840cc56a81",
+    "packages/shared/src/worktree-seed-source.test.ts": "476862fc61a60aa6799a3d9f542086b6d5ccf91c",
     "packages/shared/src/worktree-seed-source.ts": "a4fb2cfc24012c69d43c05fb4fd8b93180dddb94",
     "packages/shared/tsconfig.json": "5a24989cd30dcf3749ca7e60d4e83d6ddbb14714",
     "pnpm-lock.yaml": "1d0d8fa2f67653ca4843af322232f9991472d7ba",
