@@ -12355,6 +12355,7 @@ function classifyNativeSessionFailure(
   | "native_adopted_runner_authentication_timeout"
   | "runner_remote_provider_artifact_incompatible"
   | "runner_remote_artifact_platform_mismatch"
+  | "runner_remote_platform_probe_failed"
   | "runner_remote_codex_artifact_unavailable"
   | "runner_remote_artifact_verification_failed"
   | "runner_remote_provider_launch_unprepared"
@@ -12518,6 +12519,10 @@ function classifyNativeSessionFailure(
   }
   if (/runner_remote_artifact_platform_mismatch/i.test(message)) {
     return "runner_remote_artifact_platform_mismatch";
+  }
+  // A launcher or supervision failure may quote the probe in its diagnostics.
+  if (message.startsWith("runner_remote_platform_probe_failed:") && !/\brunner_process_termination_unconfirmed\b/i.test(message)) {
+    return "runner_remote_platform_probe_failed";
   }
   if (/runner_remote_codex_artifact_unavailable/i.test(message)) {
     return "runner_remote_codex_artifact_unavailable";
@@ -12845,6 +12850,7 @@ export async function nativeProviderRecoveryEvidence(input: {
     };
   }
   if (!checkpointExists && !providerEventsExist && (definitelyPreSession
+    || input.sourceFailureCode === "runner_remote_platform_probe_failed" && input.bootstrap
     || unclaimedBootstrap && input.bootstrap?.transientIngressFailure)) {
     return {
       recoveryMode: "bootstrap_retry",

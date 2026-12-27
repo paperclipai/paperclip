@@ -35,6 +35,7 @@ import { trace } from "@opentelemetry/api";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { configuredEnvironment, configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { resolveRemotePaperclipRunnerBinary } from "./native-codex-runner.js";
 import { beginRunStartupStages, finishRunStartupStages, getRunStartupStage } from "../run-startup-stage.js";
 import { TOOL_CALL_LOOP_REFUSAL_LIMIT, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { enableReattachPhase, isReattachPhaseActive, joinReattachPhase, onReattachPhaseEnd, resetReattachPhaseForTests, type ReattachPhaseSummary } from "../heartbeat/run-admission.js";
@@ -20354,6 +20355,17 @@ describe("native session bounded recovery", () => {
     });
   });
 
+  it("keeps the retry limit and the outer failure when a launcher quotes a platform probe", () => {
+    const probe = "runner_remote_platform_probe_failed: could not probe the sandbox platform";
+    const code = nativeSessionFailureSourceCode(new Error(probe));
+    expect(nativeSessionFailureDisposition(3, new Date(), code, { freshBootstrap: true }))
+      .toMatchObject({ phase: "terminal_failure", failureCode: "native_session_retry_exhausted", nextAttemptAt: null });
+    expect(nativeSessionFailureSourceCode(new Error(`runnerd process failed: ${probe}`)))
+      .toBe("native_runner_process_exited");
+    expect(nativeSessionFailureSourceCode(new Error(`runner_process_termination_unconfirmed: ${probe}`)))
+      .toBe("native_session_interrupted");
+  });
+
   it("holds exhausted verification without renewing the unchanged reattachment attempt", () => {
     const cause = nativeSessionFailureSourceCode(new Error(
       "runner_remote_provider_verification_unavailable: pack unavailable after 2 verification attempts (exitCode=null; timedOut=true)",
@@ -22519,6 +22531,52 @@ describe("runnerd provider runtime wiring", () => {
       expect.objectContaining({ hostAuthPath: join(managedHome, "auth.json") }),
     );
     await expect(access(authPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each([
+    { name: "timeout", exitCode: null, checkpoint: false, event: false },
+    { name: "nonzero exit", exitCode: 1, checkpoint: false, event: false },
+    { name: "saved turn", exitCode: 1, checkpoint: true, event: false },
+    { name: "provider event", exitCode: 1, checkpoint: false, event: true },
+  ])("handles a failed remote platform probe before runner launch ($name)", async ({ exitCode, checkpoint, event }) => {
+    const current = scopedNativeExecution("remote-platform-probe");
+    const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
+    const profile = checkpoint ? { sessionCheckpoint: { activeTurnId: "turn-1" } } : {};
+    const events = event ? [{ eventType: "turn.started", sourceSeq: 1, turnId: "turn-1" } as PrpEvent] : [];
+    const runner = {
+      async execute({ cwd }: { cwd?: string }) {
+        if (cwd !== "/workspace") throw new Error("outside the remote workspace");
+        return { exitCode, timedOut: exitCode === null, stdout: "", stderr: "", signal: null, pid: null, startedAt: null };
+      },
+    };
+    const actual = await vi.importActual<typeof import("./native-codex-runner.js")>("./native-codex-runner.js");
+    vi.mocked(resolveRemotePaperclipRunnerBinary).mockImplementationOnce(actual.resolveRemotePaperclipRunnerBinary);
+    const service = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({
+      update: vi.fn(async () => ({ status: "blocked", statusVersion: 1 })),
+    } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+    try {
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(current, {}, {}, updates, profile, "running", events), execution: current,
+        runnerInstanceId: "runner", useRunnerd: true,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", runner },
+      })).rejects.toThrow("runner_remote_platform_probe_failed");
+    } finally {
+      service.mockRestore();
+    }
+    const finalization = updates.filter(
+      (update) => update.table === nativeRunFinalizations && update.values.phase !== undefined,
+    ).at(-1)?.values;
+    const retry = !checkpoint && !event;
+    expect(finalization).toMatchObject({
+      phase: retry ? "retryable_failure" : "terminal_failure",
+      nextAttemptAt: retry ? expect.any(Date) : null,
+      failureDetail: {
+        originalFailureCode: "runner_remote_platform_probe_failed",
+        recoveryMode: retry ? "bootstrap_retry" : "ambiguous_state",
+        providerEventsExist: event,
+        checkpointExists: checkpoint,
+      },
+    });
   });
 
   it("binds attachment staging to the remote lease before provider startup", async () => {
