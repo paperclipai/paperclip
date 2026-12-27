@@ -7,6 +7,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useDialogState } from "../context/DialogContext";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { usePageContentReady } from "../hooks/usePageContentReady";
+import { useIsMobileComposer } from "../hooks/useComposerSubmitKey";
 import { issuesApi } from "../api/issues";
 import { goalsApi } from "../api/goals";
 import { queryKeys } from "../lib/queryKeys";
@@ -81,6 +82,7 @@ export function BoardChat() {
   const { selectedCompanyId, selectedCompany, loading: companiesLoading } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const submitKey = useIsMobileComposer() ? "mod-enter" : "enter";
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Conference Room" }]);
@@ -924,9 +926,9 @@ export function BoardChat() {
           {/* Input — shared ChatComposer (PAP-95a), adopted bare: textarea + send.
                No mode chip (the room has no task lifecycle). Multiline like task
                comments (PAP-116): text soft-wraps and the box auto-grows instead of
-               clipping / showing a horizontal scrollbar. Sends on plain Enter today
-               (Shift+Enter for a newline); flipping to ⌘/Ctrl+Enter is pending board
-               confirmation.
+               clipping / showing a horizontal scrollbar. Desktop sends on plain
+               Enter (Shift+Enter for a newline). On touch devices and narrow
+               viewports, Enter adds a newline.
 
                PAP-131 (PAP-128 A): the dock floats over the message stream so text
                scrolls behind the translucent glass box. The old hard black gradient
@@ -940,7 +942,7 @@ export function BoardChat() {
               onChange={setInput}
               onSubmit={handleSend}
               placeholder="Ask anything about your organization..."
-              submitKey="enter"
+              submitKey={submitKey}
               surface="translucent"
               submitting={sending}
               disabled={sending}

@@ -162,7 +162,11 @@ vi.mock("../components/ApprovalPayload", () => ({
   ApprovalPayloadRenderer: () => null,
 }));
 vi.mock("../components/ActivityFeed", () => ({ ActivityFeed: () => <div data-testid="activity-feed" /> }));
-vi.mock("../components/ChatComposer", () => ({ ChatComposer: () => <div data-testid="chat-composer" /> }));
+vi.mock("../components/ChatComposer", () => ({
+  ChatComposer: ({ submitKey }: { submitKey: "enter" | "mod-enter" }) => (
+    <div data-testid="chat-composer" data-submit-key={submitKey} />
+  ),
+}));
 vi.mock("../components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
 vi.mock("@/components/responsibilities/DashboardChatComposer", () => ({ DashboardChatComposer: () => null }));
 vi.mock("@/components/responsibilities/DashboardOutlineV2", () => ({
@@ -415,6 +419,25 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     await renderPage(<Companies />);
     expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
+  });
+
+  it.each([
+    { narrow: true, coarse: true, submitKey: "mod-enter" },
+    { narrow: true, coarse: false, submitKey: "mod-enter" },
+    { narrow: false, coarse: true, submitKey: "mod-enter" },
+    { narrow: false, coarse: false, submitKey: "enter" },
+  ])("uses $submitKey for Conference Room (narrow=$narrow, coarse=$coarse)", async ({ narrow, coarse, submitKey }) => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query === "(max-width: 767px)" ? narrow : query === "(pointer: coarse)" ? coarse : false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })));
+    try {
+      await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
+      expect(container.querySelector('[data-testid="chat-composer"]')?.getAttribute("data-submit-key")).toBe(submitKey);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("gates BoardChat on agents, issues, and comments, caches goals 60s, and renders error UI on failure", async () => {
