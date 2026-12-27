@@ -109,18 +109,28 @@ describe("Antigravity live steering", () => {
     for (const text of ["one", "two", "/three"]) await runtime.steerActiveTurn!(text, "r1");
     expect(log).not.toContain("tool completed");
     await expect(finished()).resolves.toEqual({ status: "completed", stopReason: "end_turn" });
-    expect(log).toEqual(["read", "tool in_progress", "tool completed", "\n\nSaw first, one, two, \u2060/three", "read", "read", "read"]);
+    expect(log).toEqual(["read", "tool in_progress", "tool completed", "read", "\n\nSaw first, one, two, \u2060/three", "read", "read"]);
     expect(((await runtime.getStatus()) as Json).terminalPromptUsage).toMatchObject({ requestId: turn.requestId, event: { breakdown: { totalTokens: 10 } } });
     await expect(runtime.steerActiveTurn!("late", "r1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
   });
 
-  it("reports a correction as read only once a later model call shows output", async () => {
+  it("reports a correction that arrives between model calls as read by the next one", async () => {
     const runtime = await open("two-calls");
     const { log, until, finished } = run(runtime, "r1", "first");
     await until("tool in_progress");
     await runtime.steerActiveTurn!("one", "r1");
     await finished();
-    expect(log).toEqual(["read", "tool in_progress", "Noted 2", "tool completed", "read", "\n\nSaw first, one"]);
+    expect(log).toEqual(["read", "tool in_progress", "read", "Noted 2", "tool completed", "\n\nSaw first, one"]);
+  });
+
+  it("reports a correction that arrives during a model call as read by the call after it", async () => {
+    const runtime = await open("two-calls");
+    const { log, until, finished } = run(runtime, "r1", "first");
+    await until("tool in_progress");
+    await runtime.steerActiveTurn!("one", "r1");
+    await runtime.steerActiveTurn!("two", "r1");
+    await finished();
+    expect(log).toEqual(["read", "tool in_progress", "read", "Noted 3", "tool completed", "read", "\n\nSaw first, one, two"]);
   });
 
   it("holds a correction while a permission request is open and sends it after the answer", async () => {
