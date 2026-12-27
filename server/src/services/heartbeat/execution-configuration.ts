@@ -5,7 +5,7 @@ import { agentObservabilityService, unavailableAgentObservability, type Resolved
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
@@ -244,6 +244,35 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const prewarmSignal = input.task.prewarmSyntheticIssue?.signal;
   if (prewarmSignal?.aborted) {
     return { prepared: false as const };
+  }
+  // Heartbeat setup updates in-memory context.projectId to the live issue's
+  // project before configuration runs, and because `context` aliases
+  // `run.contextSnapshot` in memory, Postgres still holds the enqueue-time
+  // projectId until workspace preparation completes. Sync Postgres conditionally
+  // here so gateway/policy reads during setup see the setup project while
+  // avoiding a write when contextSnapshot already matches.
+  if (!isSyntheticPrewarm && issueId) {
+    const resolvedProjectId =
+      taskProjectContext?.id ??
+      (typeof context.projectId === "string" && context.projectId.trim().length > 0
+        ? context.projectId.trim()
+        : null);
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: resolvedProjectId
+          ? sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ projectId: resolvedProjectId })}::jsonb`
+          : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'projectId'`,
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.companyId, agent.companyId),
+          resolvedProjectId
+            ? sql`nullif(btrim(${heartbeatRuns.contextSnapshot}->>'projectId'), '') is distinct from ${resolvedProjectId}`
+            : sql`jsonb_exists(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), 'projectId')`,
+        ),
+      );
   }
   const warmCacheKey: WarmTurnPrepareCacheKey | null = issueId
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
