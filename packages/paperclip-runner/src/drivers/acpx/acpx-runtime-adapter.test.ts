@@ -867,14 +867,15 @@ describe("Codex ACPX runtime adapter", () => {
     initializeOverWire(created, { agentCapabilities: { _meta: { paperclipClaude: { version: 1, steering: true } } } });
     expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: false });
     await port.steerActiveTurn!("Update", "turn-1");
+    const reminder = { type: "text", text: expect.stringContaining("Before your next tool call, write one short message to the user") };
     expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual([{
       handle: HANDLE, method: "_session/steering", sessionMode: "persistent",
-      params: { sessionId: "backend-1", prompt: [{ type: "text", text: "Update" }],
+      params: { sessionId: "backend-1", prompt: [{ type: "text", text: "Update" }, reminder],
         _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } },
     }]);
     await port.steerActiveTurn!("/clear", "turn-1");
     expect(runtime.requestExtension).toHaveBeenLastCalledWith(expect.objectContaining({
-      params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }] }) }));
+      params: expect.objectContaining({ prompt: [{ type: "text", text: "Message:\n/clear" }, reminder] }) }));
     await expect(port.queueFollowUp!("Later", "turn-1")).rejects.toThrow("supported active turn");
     runtime.requestExtension.mockResolvedValueOnce({ outcome: "promptRequired" });
     await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });

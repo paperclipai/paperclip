@@ -48,7 +48,7 @@ async function scriptedClaudeApi(tool: "Bash" | "Agent", reports = false): Promi
     const call = ++calls;
     const inSubagent = JSON.stringify(body.messages.find(message => message.role === "user")).includes(SUBAGENT_PROMPT);
     const last = JSON.stringify(body.messages.at(-1)?.content);
-    const topic = ["first correction", "second correction", "task-notification"].find(value => last.includes(value)) ?? "other";
+    const topic = ["first correction", "second correction", "task-notification"].find(value => last.includes(value) && (value === "task-notification" || last.includes("fixture reminder"))) ?? "other";
     const startsWork = !body.messages.some(message => JSON.stringify(message.content).includes('"tool_use"'));
     const useAgent = tool === "Agent" && !inSubagent;
     const reportsNow = reports && topic === "first correction";
@@ -120,7 +120,7 @@ async function claudeSession(apiUrl: string, reportUrl?: string) {
   return {
     log, until,
     prompt: (text: string) => request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }),
-    steer: (text: string) => request("_session/steering", { sessionId, prompt: [{ type: "text", text }],
+    steer: (text: string) => request("_session/steering", { sessionId, prompt: [{ type: "text", text }, { type: "text", text: "fixture reminder" }],
       _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } } }),
   };
 }
