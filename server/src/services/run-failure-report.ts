@@ -18,6 +18,7 @@ import {
 } from "./run-failure-diagnostics.js";
 import { logger } from "../middleware/logger.js";
 import { isUnexpectedRunCancellation } from "./run-cancellation.js";
+import { postgresErrorCode } from "./transient-lock-contention.js";
 import { readConnectionFailure, type ConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { isOwnedAiConnectionSelectionRejection } from "./ai-connection-configuration-failure.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
@@ -387,10 +388,14 @@ async function checkScheduledNativeRetry(db: Db, run: HeartbeatRun, options: Run
   }
 }
 
-/** A closed label for a failed read: the SQLSTATE or the error class, never its message. */
+/**
+ * A closed label for a failed read: the SQLSTATE or the error class, never its
+ * message. Drizzle wraps driver errors, so the SQLSTATE is read through the
+ * `cause` chain.
+ */
 function scheduledRetryLookupErrorCode(err: unknown): string {
-  const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
-  if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+  const code = postgresErrorCode(err);
+  if (code) return code;
   const name = err instanceof Error ? err.name : "";
   return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "unknown";
 }

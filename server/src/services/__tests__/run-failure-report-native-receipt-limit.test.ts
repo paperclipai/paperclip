@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { DrizzleQueryError } from "drizzle-orm/errors";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, applyPendingMigrations, closeRegisteredClients, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import {
@@ -149,13 +150,15 @@ describeEmbeddedPostgres("reportRunFailure native tool-receipt-limit continuatio
   it("names a failed continuation lookup in the report it could not suppress", async () => {
     const run = await insertStoppedRun();
     await insertContinuation(run);
-    // Only the continuation lookup selects `{ id }` alone; it fails with a statement timeout.
+    // Only the continuation lookup selects `{ id }` alone; it fails with a
+    // statement timeout, wrapped by Drizzle as the driver error's cause.
     const failingLookupDb = new Proxy(db, {
       get(target, property, receiver) {
         if (property !== "select") return Reflect.get(target, property, receiver);
         return (fields?: Record<string, unknown>) => {
           if (fields && Object.keys(fields).length === 1 && fields.id === heartbeatRuns.id) {
-            throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+            const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+            throw new DrizzleQueryError("select \"id\" from \"heartbeat_runs\"", [], timeout);
           }
           return target.select(fields as never);
         };
