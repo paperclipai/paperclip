@@ -3308,6 +3308,8 @@ export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
+export * from "./types/chat-shares.js";
+export * from "./validators/chat-shares.js";
 export {
   ENVIRONMENT_ACCESS_SUBJECT_TYPES,
   type EnvironmentAccessMember,
