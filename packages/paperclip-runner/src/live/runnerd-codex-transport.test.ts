@@ -43,7 +43,6 @@ import {
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
   parseAcpxTurnControlCapabilities,
-  updatedAcpxTurnControls,
   authorizedToolSetForProvider,
   createCapabilityRunnerdCodexTransport,
   createCapabilityRunnerdProviderEnvironment,
@@ -6545,14 +6544,6 @@ it("admits only exact live turn controls of agents that declare them", () => {
   for (const agent of ["cursor", "copilot", "codex", undefined]) {
     expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, agent)).toThrow("cannot advertise");
   }
-});
-
-it.each(["antigravity", "claude", "grok", "pi"] as const)("accepts a capability update that lets %s steer", agent => {
-  const before = { steering: false, queuedFollowUp: false };
-  const update = { turnControls: { steering: true, queuedFollowUp: false } };
-  expect(updatedAcpxTurnControls(before, update, agent)).toEqual({ steering: true, queuedFollowUp: false });
-  expect(updatedAcpxTurnControls(before, { sessionGoals: {} }, agent)).toBe(before);
-  expect(() => updatedAcpxTurnControls(before, update, undefined)).toThrow("cannot advertise");
 });
 
 it.each([

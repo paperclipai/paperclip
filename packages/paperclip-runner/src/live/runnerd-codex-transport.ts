@@ -4622,19 +4622,6 @@ export function parseAcpxTurnControlCapabilities(
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
 }
 
-/**
- * The turn controls after a capability update. The agent is the one the
- * session was admitted with, because the update itself does not name it.
- */
-export function updatedAcpxTurnControls(
-  current: NativeTurnControlCapabilities,
-  update: Record<string, unknown>,
-  admittedAgent: QualifiedAcpxAgent | undefined,
-): NativeTurnControlCapabilities {
-  if (update.turnControls === undefined) return current;
-  return parseAcpxTurnControlCapabilities(update.turnControls, admittedAgent ?? "codex");
-}
-
 class DurablePrpCodexTransport implements CodexAppServerTransport {
   readonly #root: string;
   readonly #ownsRoot: boolean;
@@ -9744,7 +9731,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event.eventType === "turn.started") this.#settleRestoredStoppedTurn(core, event);
       else if (this.#providerStartedTurns()) this.#deliverProviderTurnStart(events, event.sourceSeq);
       if (event.eventType === "session.capabilities.updated" && this.options.provider === "acpx") {
-        this.#turnControls = updatedAcpxTurnControls(this.#turnControls, record(eventPayload), this.options.acpxAgent);
+        const capabilities = record(record(event.envelope.payload).payload);
+        if (capabilities.turnControls !== undefined) {
+          this.#turnControls = parseAcpxTurnControlCapabilities(capabilities.turnControls, this.options.acpxAgent ?? "codex");
+        }
       }
       if (event.eventType === "harness.diagnostic") {
         const diagnostic = record(record(event.envelope.payload).payload);

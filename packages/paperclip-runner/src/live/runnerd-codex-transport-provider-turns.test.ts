@@ -105,6 +105,13 @@ it("gives the driver a provider turn's start before its next event when the star
   expect(notifications[0]!.params).toEqual(rehydrateRunnerdTurnNotification(providerTurnStart("provider-1"), notifications[1]!.params.threadId, "provider-1", "turn/started"));
 }, 20_000);
 
+it.each(["antigravity", "claude", "grok", "pi"] as const)("keeps a %s session running after it reports that it can steer", async acpxAgent => {
+  const { notifications } = await deliverProviderTurnEventsAfterRestart({ options: { provider: "acpx", acpxAgent },
+    acknowledged: [],
+    redelivered: [["session.capabilities.updated", { turnControls: { steering: true, queuedFollowUp: false } }], ["item.completed", providerTurnItem("provider-1")]] });
+  expect(notifications.map(notification => notification.method)).toEqual(["item/completed"]);
+}, 20_000);
+
 it("gives the driver a provider turn's start before its next event when the window removed events after the start", async () => {
   const { notifications } = await deliverProviderTurnEventsAfterRestart({ options: optedInClaude,
     acknowledged: [["turn.started", providerTurnStart("provider-1")], ["item.completed", providerTurnItem("provider-1")], ["item.completed", providerTurnItem("provider-1")]],
