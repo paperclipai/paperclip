@@ -1,8 +1,9 @@
+import { localProcessFamily, runningLocalProcessFamily } from "./native-workspace-owner-stop-proof.js";
 import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import type { NativeSession } from "../../vendor/paperclip-runner/index.js";
 import { readNativeSupervisorBusyError } from "./native-supervisor-busy-diagnostics.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
-import { currentControllerProcess } from "../controller-process-identity.js";
+import { currentControllerProcess, observedProcessStartedAt } from "../controller-process-identity.js";
 import { activeNativeExecutionRunIds } from "./native-active-runs.js";
 import { onRetainedNativeSessionCleanupRelease } from "../retained-native-session-cleanup-notifications.js";
 import { readIdleLocalWork, markIdleStartupComplete, markIdleIngressTracked } from "../idle-local-work.js";
@@ -495,6 +496,7 @@ import {
   nativeSessionWorkspaceScope,
   reserveWarmNativeInstructionDirectory,
   closeIdleWarmNativeSessionsForRestart,
+  LOCAL_WARM_IDLE_SESSION_LIMIT,
   WARM_IDLE_CLOSE_MAX_RETRIES,
   WARM_IDLE_CLOSE_RETRY_MS,
   warmRetainedRunnerStopWait,
@@ -13153,6 +13155,17 @@ describe("native session same-turn steering", () => {
       prepare: () => steer.mockRejectedValue(new Error("request rejected")),
       code: "steering_rejected",
     },
+    {
+      label: "Codex turn that already ended",
+      prepare: () => steer.mockRejectedValue(new Error("Codex turn/steer failed: no active turn to steer")),
+      code: "steering_stale_turn",
+    },
+    {
+      label: "Claude turn that already ended",
+      prepare: () => steer.mockRejectedValue(new Error(
+        "ACPX sidecar command turn.steer was rejected (retryable=false, classification=active_turn_settled)")),
+      code: "steering_stale_turn",
+    },
   ])("keeps $label retryable with a stable code", async ({ prepare, code }) => {
     prepare();
     const { running } = await startActiveSession();
@@ -16445,6 +16458,96 @@ describe("native warm session supervision", () => {
       finishClose(); await closing;
       expect(readNativeSessionIdleWork()).toBe("none");
     } finally { finishClose(); await closeIdleWarmNativeSessionsForRestart(); }
+  });
+
+  it.each([false, true])("keeps only the most recently used local warm sessions in memory: separate Runner=%s", async (useRunnerd) => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-warm-limit-"));
+    const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = stateBase;
+    const closed: number[] = [];
+    try {
+      for (let index = 0; index <= LOCAL_WARM_IDLE_SESSION_LIMIT; index += 1) {
+        const warmExecution = { ...execution, binding: { ...execution.binding,
+          runId: `run-warm-limit-${index}`, issueId: `issue-warm-limit-${index}`, executionWorkspaceId: `workspace-warm-limit-${index}` },
+          session: { ...execution.session, normalizedSessionId: `session-warm-limit-${index}`,
+            lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } } as NativeExecutionInputV1;
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          await options.onSession?.({ close: async () => { closed.push(index); } });
+          return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" },
+            turnId: `turn-warm-limit-${index}`, normalizedSessionId: warmExecution.session.normalizedSessionId,
+            providerSessionId: `provider-warm-limit-${index}`, driverKind: "test", driverVersion: "1",
+            nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+        });
+        expect(closed).toEqual([]);
+        await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner", useRunnerd });
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      await vi.waitFor(() => expect(closed).toEqual([0]));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(closed).toEqual([0]);
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      await rm(stateBase, { recursive: true, force: true });
+    }
+  });
+
+  it("does not close a warm session over the limit while its next turn is being prepared", async () => {
+    await closeIdleWarmNativeSessionsForRestart();
+    const stateBase = await mkdtemp(join(tmpdir(), "paperclip-warm-limit-"));
+    const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = stateBase;
+    const closed: number[] = [];
+    let finishPreparing!: () => void;
+    const preparing = new Promise<void>(resolve => { finishPreparing = resolve; });
+    const input = (index: number, runId = `run-warm-reserved-${index}`) => ({ ...execution, binding: { ...execution.binding,
+      runId, issueId: `issue-warm-reserved-${index}`, executionWorkspaceId: `workspace-warm-reserved-${index}` },
+      session: { ...execution.session, normalizedSessionId: `session-warm-reserved-${index}`,
+        lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } }) as NativeExecutionInputV1;
+    const run = async (index: number) => {
+      const warmExecution = input(index);
+      state.execute.mockReset().mockImplementationOnce(async options => {
+        await options.onSession?.({ close: async () => { closed.push(index); } });
+        return { result: { summary: "Completed" }, terminal: { runTerminalState: "succeeded" },
+          turnId: `turn-warm-reserved-${index}`, normalizedSessionId: warmExecution.session.normalizedSessionId,
+          providerSessionId: `provider-warm-reserved-${index}`, driverKind: "test", driverVersion: "1",
+          nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+      });
+      await executePaperclipNativeSession({ db: leaseDb(warmExecution), execution: warmExecution, runnerInstanceId: "runner", useRunnerd: index === 0 });
+      await new Promise(resolve => setTimeout(resolve, 5));
+    };
+    let continuation: Promise<unknown> | undefined;
+    try {
+      for (let index = 0; index < LOCAL_WARM_IDLE_SESSION_LIMIT; index += 1) await run(index);
+      const stopped = new Error("test stopped the follow-up");
+      state.stageNativeRunnerWakeAttachments.mockClear();
+      state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => { await preparing; throw stopped; });
+      const next = input(0, "run-warm-reserved-next");
+      continuation = executePaperclipNativeSession({ db: leaseDb(next), execution: next, runnerInstanceId: "runner", useRunnerd: true })
+        .catch(error => error);
+      await vi.waitFor(() => expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledOnce());
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      await run(LOCAL_WARM_IDLE_SESSION_LIMIT);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const immediate = timers.mock.calls.filter(([, delay]) => delay === 0).length;
+      timers.mockRestore();
+      expect(immediate).toBe(0);
+      expect(closed).toEqual([]);
+      finishPreparing();
+      expect(await continuation).toBe(stopped);
+      await vi.waitFor(() => expect(closed).toEqual([0]));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(closed).toEqual([0]);
+    } finally {
+      finishPreparing();
+      await continuation;
+      await closeIdleWarmNativeSessionsForRestart();
+      if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+      await rm(stateBase, { recursive: true, force: true });
+    }
   });
 
   it.each(["controller restart", "idle timeout", "failed turn"])("retains a warm owner without an instruction working copy after rejected retirement: %s", async retirement => {
@@ -28016,6 +28119,146 @@ describe("runnerd provider runtime wiring", () => {
         }
       } finally {
         Object.assign(priorLeaseReleaseWait, originalLeaseWait);
+      }
+    },
+  );
+
+  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+    "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
+    async mode => {
+      const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
+      const lateDiagnostic = mode === "runner-abandoned-with-late-diagnostic";
+      const unsentOutput = mode === "runner-abandoned-with-unsent-output";
+      const withThread = mode === "runner-abandoned-with-thread" || stuckProvider || lateDiagnostic || unsentOutput;
+      const providerState = join(isolatedStateDirectory, `provider-state-${randomUUID()}`);
+      const provider = `const fs = require("node:fs"); fs.writeFileSync(process.argv[1], String(process.pid));
+        process.stdin.resume().on("end", () => {
+          if (${stuckProvider}) {
+            const late = require("node:child_process").spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+            fs.appendFileSync(process.argv[1], " " + late.pid);
+          }
+          setTimeout(() => { fs.writeFileSync(process.argv[1], "exited"); process.exit(0); }, ${stuckProvider ? 60_000 : 1_500});
+        }); process.stdout.write("ready");`;
+      const abandonedRunner = `const child = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(provider)}, process.argv[1]],
+        { detached: true, stdio: ["pipe", "pipe", "ignore"] }); child.stdout.once("data", () => process.stdout.write("ready"));
+        if (${lateDiagnostic}) process.once("SIGTERM", () => {
+          const { path, state } = JSON.parse(require("node:fs").readFileSync(process.argv[1] + ".late", "utf8"));
+          require("node:fs").writeFileSync(path, JSON.stringify(state));
+          process.kill(process.pid, "SIGTERM");
+        });`;
+      const abandoned = mode === "runner-abandoned" || withThread || mode === "runner-of-other-start"
+        ? withThread
+          ? spawn(process.execPath, ["-e", abandonedRunner, providerState], { detached: true, stdio: ["ignore", "pipe", "ignore"] })
+          : spawn("sleep", ["120"], { detached: true, stdio: "ignore" })
+        : null;
+      if (withThread) await once(abandoned!.stdout!, "data");
+      const providers = withThread ? (await localProcessFamily(abandoned!.pid!)).filter(({ pid }) => pid !== abandoned!.pid) : [];
+      expect(providers).toHaveLength(withThread ? 1 : 0);
+      onTestFinished(() => { if (abandoned) { try { process.kill(-abandoned.pid!, "SIGKILL"); } catch { return; } } });
+      const first = {
+        ...scopedNativeExecution(`warm-local-${mode}`),
+        schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
+        provider: { kind: "codex", model: null, approvalPolicy: "never" },
+        session: {
+          ...execution.session, driverKind: "codex_app_server",
+          normalizedSessionId: `warm-local-${mode}`, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
+        },
+      } as NativeExecutionInput;
+      parseNativeExecutionInput(first);
+      const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-followup` } };
+      const identity = {
+        runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+        runnerInstanceId: "local-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item",
+      };
+      const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+      await mkdir(join(scoped, "control-plane"), { recursive: true });
+      await mkdir(join(scoped, "runner"), { recursive: true });
+      await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+        ...durableControlPlaneState(identity),
+        commands: [{ type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+      }));
+      const runnerState = {
+        ...durableRunnerState(identity, "ready"), ...(withThread ? { outbox: unsentOutput ? [{ eventType: "message.delta" }] : [], pendingTerminalDelivery: null } : {}),
+      };
+      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(runnerState));
+      if (lateDiagnostic) await writeFile(`${providerState}.late`, JSON.stringify({
+        path: join(scoped, "runner/runner-state.json"), state: { ...runnerState, reconnectCount: 1, outbox: [{ eventType: "harness.diagnostic" }] },
+      }));
+      if (withThread) await writeFile(join(scoped, "runner/codex-provider-state.json"), JSON.stringify({
+        schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open",
+        config: { provider: "codex", driver: "codex_app_server" }, threadId: "warm-thread",
+        activeProviderTurnId: null, ambiguousTurnStartPending: false, completedTurnAuthoritative: true, goal: null,
+      }));
+      const profile = { nativeExecutionInput: first, ...(withThread ? { sessionCheckpoint: {
+        identity: { ...first.binding, sessionId: identity.normalizedSessionId }, driverKind: "codex_app_server",
+        providerSessionId: "warm-thread", activeTurnId: null, pendingRuntimeRequests: [],
+      } } : {}) };
+      const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+      const controller = await currentNativeControllerIdentity();
+      const processPid = abandoned?.pid ?? (mode === "runner-alive" ? process.pid : 2_000_000_031);
+      const abandonedStart = abandoned ? new Date((await observedProcessStartedAt(abandoned.pid!))!) : null;
+      if (mode === "runner-of-other-start") abandonedStart!.setMilliseconds(abandonedStart!.getMilliseconds() + 300);
+      const committedPrior = {
+        run: {
+          id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+          nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+          resultJson: null, runnerProfileJson: profile,
+          processPid, processGroupId: processPid, processStartedAt: abandonedStart ?? controller.processStartedAt,
+          processHostHash: controller.hostHash,
+        },
+        owner: {
+          runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+          phase: "committed", resultId: "result-1", failureCode: null, leaseOwner: null, recoveryState: null,
+          ...(abandoned
+            ? { controllerPid: 2_000_000_032, controllerProcessStartedAt: new Date(0), controllerBootId: randomUUID(), controllerHostHash: controller.hostHash }
+            : { controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerBootId: controller.bootId }),
+        },
+      };
+      const db = leaseDb(next);
+      const ordinarySelect = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) => {
+        if (withThread && fields?.contextSnapshot === heartbeatRuns.contextSnapshot && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return { from: () => ({ where: () => ({ limit: async () => [{ ...committedPrior.run,
+            contextSnapshot: { paperclipEnvironment: { driver: "local" } } }] }) }) };
+        }
+        if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+          return priorNativeRunDb(first, "succeeded").select(fields as never);
+        }
+        if (fields && "run" in fields && "owner" in fields) {
+          return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+        }
+        if (fields?.payload === heartbeatRunEvents.payload && Object.keys(fields).length === 1) {
+          return { from: () => ({ where: () => ({ orderBy: () => ({ limit: async () => [] }) }) }) };
+        }
+        return ordinarySelect(fields as never);
+      }) as Db["select"];
+      state.createBackend.mockClear();
+      const launch = createRunnerdBackend({ db, execution: next, runnerInstanceId: "runner" });
+      if (withThread && !unsentOutput) {
+        await expect(launch).resolves.toBeDefined();
+        expect(abandoned!.signalCode).toBe("SIGTERM");
+        expect(await runningLocalProcessFamily(providers)).toEqual([]);
+        const left = (await readFile(providerState, "utf8")).split(" ");
+        if (stuckProvider) {
+          expect(left).toHaveLength(2);
+          for (const pid of left) expect(await localProcessFamily(Number(pid))).toEqual([]);
+        } else expect(left).toEqual(["exited"]);
+        expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
+        expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
+        expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
+      } else if (mode === "runner-stopped" || mode === "runner-abandoned" || unsentOutput) {
+        await expect(launch).resolves.toBeDefined();
+        if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
+        expect(state.createBackend).toHaveBeenCalledOnce();
+        const [archive] = await readdir(join(scoped, "continuity-breaks"));
+        expect(JSON.parse(await readFile(join(scoped, "continuity-breaks", archive!, "runner/runner-state.json"), "utf8")))
+          .toMatchObject({ runId: identity.runId, lifecycle: "ready" });
+      } else {
+        await expect(launch).rejects.toThrow(`prior_owner_terminal_state_indeterminate; retirement_refused=${
+          abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
+        if (abandoned) expect(abandoned.signalCode).toBeNull();
+        expect(state.createBackend).not.toHaveBeenCalled();
       }
     },
   );

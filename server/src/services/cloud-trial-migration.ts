@@ -11,8 +11,6 @@ import {
   isAgentUsingCloudTrialInference,
   migrationTargetOverridesFromOptions,
   resolveCloudTrialModel,
-  type AiProvider,
-  type CloudTrialMigrationTarget,
   type CloudTrialMigrationTargetOverrides,
   type MigrateCloudTrialAgentsInput,
   type MigrateCloudTrialAgentsResult,
@@ -48,7 +46,6 @@ export interface CloudTrialMigrationPluginPolicy {
 }
 
 export function resolveEffectiveMigrationTargets(
-  state: CloudTrialState,
   pluginPolicy?: CloudTrialMigrationPluginPolicy,
 ): CloudTrialMigrationTargetOverrides {
   const pluginOverrides = migrationTargetOverridesFromOptions(
@@ -62,18 +59,7 @@ export function resolveEffectiveMigrationTargets(
       };
     }
   }
-  const envOverrides = state.configuredMigrationTargets();
-  const merged: CloudTrialMigrationTargetOverrides = { ...pluginOverrides };
-  for (const [provider, override] of Object.entries(envOverrides) as Array<
-    [AiProvider, Partial<CloudTrialMigrationTarget> | undefined]
-  >) {
-    if (!override) continue;
-    merged[provider] = {
-      ...merged[provider],
-      ...override,
-    };
-  }
-  return merged;
+  return pluginOverrides;
 }
 
 /**
@@ -161,7 +147,7 @@ export async function migrateCloudTrialAgents(
     input.provider,
     input.method,
     input.model,
-    resolveEffectiveMigrationTargets(state, pluginPolicy),
+    resolveEffectiveMigrationTargets(pluginPolicy),
   );
   if (!targetSpec) {
     throw badRequest(

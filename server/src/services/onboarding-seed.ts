@@ -174,9 +174,7 @@ export function onboardingSeedService(db: Db) {
               .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.connectionPurpose, "ai")))
               .limit(1)
           : [];
-        const trialModel = resolveCloudTrialModel(
-          effectiveOnboarding.trialModel ?? process.env.PAPERCLIP_CLOUD_TRIAL_MODEL,
-        );
+        const trialModel = resolveCloudTrialModel(effectiveOnboarding.trialModel);
         const useCloudTrial =
           effectiveOnboarding.trialInferenceEnabled &&
           existingAiConnections.length === 0 &&

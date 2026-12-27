@@ -15,7 +15,8 @@ use crate::acpx_sidecar_transport::{
 use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
-    GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_STEERING_AGENTS,
 };
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::{
@@ -370,7 +371,9 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if agent != "pi" && (controls.steering || controls.queued_follow_up) {
+    if (controls.steering && !GENERATED_ACPX_STEERING_AGENTS.contains(&agent))
+        || (controls.queued_follow_up && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent))
+    {
         return Err(LocalRunnerError::invalid(
             "ACPX profile cannot advertise these turn controls",
         ));
@@ -2461,7 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_controls_require_exact_live_pi_capability_fields() {
+    fn turn_controls_require_an_admitted_agent_and_exact_live_capability_fields() {
         use super::*;
         assert_eq!(
             verified_turn_controls(None, "pi").unwrap(),
@@ -2480,7 +2483,20 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        for agent in ["codex", "claude", "cursor", "copilot"] {
+        assert!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "claude"
+            )
+            .unwrap()
+            .steering
+        );
+        assert!(verified_turn_controls(
+            Some(&json!({"steering":true,"queuedFollowUp":true})),
+            "claude"
+        )
+        .is_err());
+        for agent in ["codex", "cursor", "copilot"] {
             assert!(verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
                 agent

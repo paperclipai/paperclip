@@ -23,6 +23,7 @@ import {
   settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeredTimelineMs,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -345,6 +346,40 @@ describe("splitTranscriptAtAnchors", () => {
         ),
       ),
     ).toEqual([["before"], ["first boundary", "between"], ["second boundary"]]);
+  });
+});
+
+describe("steeredTimelineMs", () => {
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const split = (entries: TranscriptEntry[], running: boolean) => splitTranscriptAtAnchors(entries, Date.parse(at(0)),
+    [Date.parse(at(4))], steeredTimelineMs(entries, running)).map(segment => segment.entries.map(entry => entry.kind));
+  const call = { kind: "tool_call", ts: at(2), name: "Bash", input: { command: "sleep 25" }, toolUseId: "tool-1" } as TranscriptEntry;
+  const result = (second: number) => ({ kind: "tool_result", ts: at(second), toolUseId: "tool-1", content: "done", isError: false }) as TranscriptEntry;
+  const partial = { ...result(3), delta: true } as TranscriptEntry;
+
+  it("keeps a running tool in the live work after a steered message", () => {
+    expect(split([call, partial], true)).toEqual([[], ["tool_call", "tool_result"]]);
+    expect(split([call, partial, result(6)], true)).toEqual([[], ["tool_call", "tool_result", "tool_result"]]);
+    expect(split([call, result(6)], false)).toEqual([[], ["tool_call", "tool_result"]]);
+  });
+
+  it("moves an edit's patch with its tool", () => {
+    const patch = { kind: "diff", ts: at(2), changeType: "add", text: "+line", toolUseId: "tool-1" } as TranscriptEntry;
+    expect(split([call, patch], true)).toEqual([[], ["tool_call", "diff"]]);
+    expect(split([call, patch, result(6)], false)).toEqual([[], ["tool_call", "diff", "tool_result"]]);
+    expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
+  });
+
+  it("keeps a message whole where the agent began to write it", () => {
+    const text = (second: number, itemId: string) => ({ kind: "assistant", ts: at(second), text: `${itemId}${second}`, delta: true, channel: "unknown", itemId }) as TranscriptEntry;
+    expect(split([text(2, "story"), text(6, "story"), text(7, "reply")], true)).toEqual([["assistant", "assistant"], ["assistant"]]);
+    const saved = { kind: "assistant", ts: at(6), startedTs: at(2), text: "story", channel: "progress", itemId: "story" } as TranscriptEntry;
+    expect(split([saved, text(7, "reply")], false)).toEqual([["assistant"], ["assistant"]]);
+  });
+
+  it("leaves a finished or cut off tool where it ran", () => {
+    expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
+    expect(split([call], false)).toEqual([["tool_call"], []]);
   });
 });
 

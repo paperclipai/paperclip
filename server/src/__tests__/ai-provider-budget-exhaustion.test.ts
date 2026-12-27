@@ -3,6 +3,7 @@ import {
   AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   aiProviderCatalogResultSchema,
   aiProviderPluginManagedHarnessSchema,
+  readProviderFailure,
 } from "@paperclipai/shared";
 import {
   AiProviderBudgetExhaustedError,
@@ -21,6 +22,7 @@ import {
   resetAiProviderPluginCachesForTest,
 } from "../services/ai-provider-plugin.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { projectTaskInterruption } from "../services/task-interruption-presentation.js";
 
 function createQueryChain<T>(rows: T[]) {
   const chain: Record<string, unknown> = {};
@@ -71,6 +73,12 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(shouldCheckAiProviderBudgetExhaustion("adapter_failed")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("provider_quota")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("acpx_turn_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("acpx_auth_required")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("codex_auth_required")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("native_provider_terminal_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_session_open_rejected")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("native_session_interrupted")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_invalid_credentials")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("provider_rate_limited")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("cancelled")).toBe(false);
     expect(shouldCheckAiProviderBudgetExhaustion("configuration_incomplete")).toBe(false);
@@ -141,6 +149,7 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
       expect((caught as AiProviderBudgetExhaustedError).pluginKey).toBe(
         "example.plugin-managed-ai",
       );
+      expect((caught as AiProviderBudgetExhaustedError).connectionId).toBe("conn-1");
       expect(events).toContainEqual({
         type: "ai_provider.budget_exhausted",
         payload: {
@@ -489,5 +498,188 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
       status: 422,
       details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
     });
+  });
+
+  it("projects ai_provider_budget_exhausted without Sign-in required and suppresses stale reconnect once the agent switches connections", () => {
+    const issue = {
+      id: "issue-1",
+      companyId: "company-1",
+      status: "blocked",
+      assigneeAgentId: "agent-1",
+      projectId: null,
+    };
+
+    // Exhausted plugin AI provider must not present as "Sign-in required" even
+    // if a valid mid-run authentication providerFailure was attached.
+    const rawMidRunAuthFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "openai",
+      category: "authentication",
+      retryability: "requires_action",
+      phase: "turn",
+      message: "402 key limit exceeded",
+    };
+    expect(readProviderFailure(rawMidRunAuthFailure)).not.toBeNull();
+    const exhaustedPresentation = projectTaskInterruption(issue, {
+      run: {
+        id: "run-budget-1",
+        agentId: "agent-1",
+        status: "failed",
+        scheduledRetryAt: null,
+        errorCode: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+        livenessState: "failed",
+        resultJson: {
+          aiProviderBudgetExhausted: {
+            pluginKey: "example.starter-ai",
+            connectionId: "conn-starter",
+          },
+          providerFailure: rawMidRunAuthFailure,
+        },
+      },
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-starter" },
+      paused: false,
+      approval: false,
+    });
+    expect(exhaustedPresentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+      retryWait: {
+        reason: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+      },
+    });
+    expect(exhaustedPresentation?.providerFailure).toBeUndefined();
+
+    // Unchanged connection pool runs (where aiConnectionId resolves to the pool ID
+    // from contextSnapshot.aiRouterSelection.poolId) must preserve reconnect prompts
+    // and providerFailure details until the agent switches away from that pool.
+    const pooledAuthRun = {
+      id: "run-pool-auth",
+      agentId: "agent-1",
+      status: "failed",
+      scheduledRetryAt: null,
+      errorCode: "acpx_auth_required",
+      livenessState: "failed",
+      aiConnectionId: "pool-1",
+      resultJson: {
+        providerFailure: rawMidRunAuthFailure,
+      },
+    };
+    const unchangedPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "pool-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(unchangedPoolPresentation).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      canRetry: true,
+    });
+    expect(unchangedPoolPresentation?.providerFailure).toMatchObject({
+      provider: "openai",
+      category: "authentication",
+    });
+
+    const switchedFromPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(switchedFromPoolPresentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(switchedFromPoolPresentation?.providerFailure).toBeUndefined();
+
+    // Once the agent switches to a new AI connection, both a legacy
+    // configuration_incomplete ("Sign-in required") failure and an exhausted
+    // starter failure clear their stale provider/reconnect prompts.
+    const legacyAuthRun = {
+      id: "run-legacy-auth",
+      agentId: "agent-1",
+      status: "failed",
+      scheduledRetryAt: null,
+      errorCode: "configuration_incomplete",
+      livenessState: "failed",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "ai_connection_unavailable",
+          fingerprint: `ai:agent-1:user-1:${JSON.stringify({ connectionId: "conn-starter", provider: "openai" })}`,
+        },
+      },
+    };
+    expect(
+      projectTaskInterruption(issue, {
+        run: legacyAuthRun,
+        agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-starter" },
+        paused: false,
+        approval: false,
+      }),
+    ).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      canRetry: true,
+    });
+    expect(
+      projectTaskInterruption(issue, {
+        run: { ...legacyAuthRun, livenessState: "blocked" },
+        agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+        paused: false,
+        approval: false,
+      }),
+    ).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+
+    const supersededLegacy = projectTaskInterruption(issue, {
+      run: legacyAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(supersededLegacy).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(supersededLegacy?.retryWait).toBeUndefined();
+
+    const supersededExhausted = projectTaskInterruption(issue, {
+      run: {
+        id: "run-budget-1",
+        agentId: "agent-1",
+        status: "failed",
+        scheduledRetryAt: null,
+        errorCode: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+        livenessState: "failed",
+        resultJson: {
+          aiProviderBudgetExhausted: {
+            pluginKey: "example.starter-ai",
+            connectionId: "conn-starter",
+          },
+        },
+      },
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(supersededExhausted).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(supersededExhausted?.retryWait).toBeUndefined();
   });
 });

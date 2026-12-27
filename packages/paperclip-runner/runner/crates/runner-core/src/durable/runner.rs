@@ -48,6 +48,10 @@ enum CommandLifecycle {
 
 const TERMINAL_RESULT_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const HOST_PARK_PREPARATION_BUDGET: Duration = Duration::from_secs(20);
+const IDLE_PREPARATION_BUDGET: Duration = Duration::from_secs(12);
+const IDLE_PREPARATION_QUIET: Duration = Duration::from_millis(400);
+const IDLE_PREPARATION_RETRY: Duration = Duration::from_secs(1);
+const IDLE_PREPARATION_ATTEMPTS: u8 = 5;
 const CUMULATIVE_ACK_PERSIST_INTERVAL: usize = 16;
 
 fn reconnect_delay(base: Duration, max_delay: Duration, attempt: &mut u32) -> Duration {
@@ -321,6 +325,10 @@ pub trait CommandExecutor {
 
     fn prepare_for_park(&mut self, _deadline: Instant) -> Result<bool, DurableRunnerError> {
         Ok(false)
+    }
+
+    fn prepare_idle_provider(&mut self, _deadline: Instant) -> Result<bool, DurableRunnerError> {
+        Ok(true)
     }
 
     fn prepare_next_turn(&mut self) -> Result<(), DurableRunnerError> {
@@ -1132,6 +1140,12 @@ fn run_durable_runner_session<E: CommandExecutor>(
             continue;
         }
         let mut control_frame_consumed = false;
+        let mut authority_rotated = false;
+        #[cfg(unix)]
+        let hosted = host_control.is_some();
+        #[cfg(not(unix))]
+        let hosted = false;
+        let mut idle_preparation = IdlePreparation::default();
         let mut quiet_through_source_seq = replayed_through_source_seq;
         loop {
             if !config.max_runtime.is_zero() && started.elapsed() >= config.max_runtime {
@@ -1250,6 +1264,9 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
+                if !config.turn_scoped && !hosted {
+                    idle_preparation.poll(&mut state, &store, &mut executor)?;
+                }
             }
             let message = match control_message {
                 Ok(Some(message)) => message,
@@ -1384,6 +1401,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
                             control.finish_attachment();
                         }
                         disconnected_since = Some(Instant::now());
+                        authority_rotated = true;
                         break;
                     }
                     if let Err(error) = send_outbox(
@@ -1481,10 +1499,13 @@ fn run_durable_runner_session<E: CommandExecutor>(
                 .as_ref()
                 .map(|credential| credential.expires_at_unix_ms),
         );
+        let retry_delay = if authority_rotated {
+            Duration::ZERO
+        } else {
+            endpoint.retry_delay(config.reconnect_delay)
+        };
         next_connection_attempt = Instant::now()
-            + endpoint
-                .retry_delay(config.reconnect_delay)
-                .min(reconnect_deadline.saturating_duration_since(Instant::now()));
+            + retry_delay.min(reconnect_deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -1646,7 +1667,6 @@ fn host_park_cut_matches(
         && host_park_checkpoint_is_settled(state)
 }
 
-#[cfg(unix)]
 fn host_park_checkpoint_is_settled(state: &DurableState) -> bool {
     state.outbox.is_empty()
         && state.acked_source_seq == state.highest_source_seq()
@@ -2292,6 +2312,56 @@ fn poll_executor_events_after_controller_ack<E: CommandExecutor>(
         }
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct IdlePreparation {
+    cut: Option<(u64, u64)>,
+    due: Option<Instant>,
+    attempts: u8,
+}
+
+impl IdlePreparation {
+    fn poll<E: CommandExecutor>(
+        &mut self,
+        state: &mut DurableState,
+        store: &DurableStateStore,
+        executor: &mut E,
+    ) -> Result<(), DurableRunnerError> {
+        if !host_park_checkpoint_is_settled(state) {
+            *self = Self::default();
+            return Ok(());
+        }
+        let cut = (
+            state.last_controller_command_seq,
+            state.highest_source_seq(),
+        );
+        if self.cut != Some(cut) {
+            *self = Self {
+                cut: Some(cut),
+                due: Some(Instant::now() + IDLE_PREPARATION_QUIET),
+                attempts: 0,
+            };
+            return Ok(());
+        }
+        if self.due.is_none_or(|due| Instant::now() < due) {
+            return Ok(());
+        }
+        self.attempts += 1;
+        self.due = None;
+        match executor.prepare_idle_provider(Instant::now() + IDLE_PREPARATION_BUDGET) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.due = (self.attempts < IDLE_PREPARATION_ATTEMPTS)
+                    .then(|| Instant::now() + IDLE_PREPARATION_RETRY);
+            }
+            Err(error) => {
+                state.record_diagnostic(format!("idle provider preparation failed: {error}"));
+                store.save(state)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn poll_executor_events_when_control_idle<E: CommandExecutor>(
@@ -3384,6 +3454,63 @@ mod tests {
         ));
         assert_eq!(executor.shutdowns, 1);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn an_idle_provider_is_prepared_once_per_quiet_settled_cut() {
+        struct IdleExecutor(Vec<Result<bool, DurableRunnerError>>, usize);
+        impl CommandExecutor for IdleExecutor {
+            fn execute(&mut self, _: &Command) -> Result<CommandExecution, DurableRunnerError> {
+                panic!("idle preparation cannot execute PRP commands");
+            }
+            fn prepare_idle_provider(&mut self, _: Instant) -> Result<bool, DurableRunnerError> {
+                self.1 += 1;
+                self.0.remove(0)
+            }
+        }
+        let directory =
+            std::env::temp_dir().join(format!("paperclip-idle-prepare-{}", uuid::Uuid::new_v4()));
+        let config = config(directory.clone());
+        let store = DurableStateStore::new(&config.state_dir).unwrap();
+        let mut state = DurableState::new(&config);
+        let mut executor = IdleExecutor(
+            vec![
+                Ok(false),
+                Ok(true),
+                Err(DurableRunnerError::invalid("replacement provider failed")),
+            ],
+            0,
+        );
+        let mut idle = IdlePreparation::default();
+        idle.poll(&mut state, &store, &mut executor).unwrap();
+        idle.poll(&mut state, &store, &mut executor).unwrap();
+        assert_eq!(executor.1, 0, "a settled cut must stay quiet first");
+        let mut elapse = |idle: &mut IdlePreparation, state: &mut DurableState| {
+            if idle.due.is_some() {
+                idle.due = Some(Instant::now());
+            }
+            idle.poll(state, &store, &mut executor).unwrap();
+            executor.1
+        };
+        assert_eq!(elapse(&mut idle, &mut state), 1);
+        assert_eq!(elapse(&mut idle, &mut state), 2, "not ready is retried");
+        assert_eq!(elapse(&mut idle, &mut state), 2, "prepared is not repeated");
+        state.last_controller_command_seq += 1;
+        assert_eq!(
+            elapse(&mut idle, &mut state),
+            2,
+            "new work restarts the wait"
+        );
+        assert_eq!(elapse(&mut idle, &mut state), 3);
+        assert_eq!(
+            elapse(&mut idle, &mut state),
+            3,
+            "a failure is not repeated"
+        );
+        assert!(serde_json::to_string(&state)
+            .unwrap()
+            .contains("idle provider preparation failed"));
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
