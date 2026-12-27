@@ -1,0 +1,3 @@
+# The runner compares these generated modules against LF output byte for byte.
+src/antigravity-models.generated.ts text eol=lf
+src/provider-failure.generated.ts text eol=lf
