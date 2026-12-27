@@ -193,6 +193,7 @@ import {
   isQueuedInterruptHandoff,
   mergePendingIssueQueuedComments,
   normalizeIssueQueuedCommentQueue,
+  pendingSendEntryIds,
   startingQueuedCommentIds,
 } from "../lib/issue-queued-comment-queue";
 import {
@@ -1448,6 +1449,7 @@ type IssueDetailChatTabProps = {
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
   sentWhileIdleCommentIds: ReadonlySet<string>;
+  sendingComments: readonly OptimisticIssueComment[];
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1629,6 +1631,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
   sentWhileIdleCommentIds,
+  sendingComments,
   interactions,
   documents,
   createdTasks,
@@ -2525,10 +2528,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     startedRuns,
     interruptibleIssueRun,
   ]);
-  const startingCommentIds = useMemo(() =>
-    startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns,
-      interruptibleIssueRun?.status === "running" ? undefined : sentWhileIdleCommentIds),
-    [authoritativeQueuedCommentQueue, interruptibleIssueRun, resolvedLinkedRuns, sentWhileIdleCommentIds]);
+  const pendingSendIds = useMemo(
+    () => pendingSendEntryIds(authoritativeQueuedCommentQueue, sendingComments),
+    [authoritativeQueuedCommentQueue, sendingComments]);
+  const startingCommentIds = useMemo(() => {
+    const sent = new Set([...sentWhileIdleCommentIds, ...pendingSendIds]);
+    const answersSent = [interruptibleIssueRun?.contextCommentId, interruptibleIssueRun?.contextWakeCommentId]
+      .some((id) => id != null && sent.has(id));
+    return startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns,
+      interruptibleIssueRun?.status === "running" && !answersSent ? undefined : sent);
+  }, [authoritativeQueuedCommentQueue, interruptibleIssueRun, pendingSendIds, resolvedLinkedRuns, sentWhileIdleCommentIds]);
   const effectiveQueuedCommentQueue = useMemo(() => {
     if (!queuedCommentQueueEnabled) return null;
     const deliveredCommentRunIds = new Map<string, string>();
@@ -2612,7 +2621,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const commentsForThread = useMemo(
     () =>
       [...commentsWithRunMeta, ...(authoritativeQueuedCommentQueue?.entries ?? [])
-        .filter(entry => startingCommentIds.has(entry.comment.id) &&
+        .filter(entry => startingCommentIds.has(entry.comment.id) && !pendingSendIds.has(entry.comment.id) &&
           !commentsWithRunMeta.some(comment => comment.id === entry.comment.id))
         .map((entry): IssueDetailComment => entry.comment)].flatMap((comment) => {
         if (discardedQueuedCommentIds.has(comment.id) || comment.undoneAt) return [];
@@ -2639,6 +2648,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       discardedQueuedCommentIds,
       localInterruptPlacements,
       authoritativeQueuedCommentQueue,
+      pendingSendIds,
       startingCommentIds,
     ],
   );
@@ -10090,6 +10100,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
                   sentWhileIdleCommentIds={sentWhileIdleCommentIds}
+                  sendingComments={optimisticComments}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}
