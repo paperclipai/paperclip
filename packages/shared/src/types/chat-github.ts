@@ -115,6 +115,7 @@ export interface GitHubReviewFinding {
 
 export interface GitHubReviewAssessment {
   reviewedCommit: string;
+  extensions?: Record<string, unknown>;
   score: 0 | 1 | 2 | 3 | 4 | 5;
   complete: boolean;
   summary: string;

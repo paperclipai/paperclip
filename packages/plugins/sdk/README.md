@@ -502,6 +502,7 @@ Declare in `manifest.capabilities`. Grouped by scope:
 | | `external.objects.read` |
 | | `external.objects.write` |
 | | `external.objects.refresh` |
+| | `github.reviews.extend` |
 | **Instance** | `instance.settings.register` |
 | | `plugin.state.read` |
 | | `plugin.state.write` |
@@ -569,6 +570,43 @@ sandbox boundary for untrusted marketplace code. Plugin UI is same-origin
 JavaScript and must not be mounted inline in markdown; inline external-object
 rendering uses host-owned metadata only. Treat untrusted providers as future work
 that requires worker sandboxing plus isolated plugin UI.
+
+### GitHub Review Extensions
+
+Declare `github.reviews.extend` and implement `onExtendGitHubReview(input)` to
+add structured data and one link to the reviews that a GitHub review bot
+publishes. Core calls it only for companies with a saved configuration for the
+plugin, in three phases:
+
+| Phase | Return | Deadline |
+|---|---|---|
+| `instructions` | `instructions`: what the agent must send, with the exact JSON shape | 2 s |
+| `prepare` | `value` to store, or `rejected` to make the agent resubmit | 5 s |
+| `publish` | `link` for the review summary | 10 s |
+
+Return only the fields of the requested phase. An empty object opts out. An error
+or a timeout drops the extension and never blocks the review.
+
+**`prepare`**
+- `input` is what the agent sent in `submit_review` as
+  `extensions["<plugin id>"]`. It is untrusted, and `undefined` when the agent
+  sent nothing.
+- `files` lists the reviewed files that the repository policy allows, with their
+  patches. When the diff is too large to send, `patchesOmitted` is `true` and no
+  file has a patch.
+- Core stores `value`, not `input`. It drops a value that is larger than
+  1,000,000 JSON characters or that PostgreSQL cannot store as `jsonb`.
+- `rejected` tells the agent why it must correct and resubmit the review. Core
+  adds the text of `instructions` to it.
+
+**`publish`**
+- `value` is what your `prepare` returned. `findings` holds the location and
+  severity of each finding allowed as an inline comment, without its text.
+- Calls can repeat for one head. A retry sends the same `value`. A corrected
+  review of the same head sends a new one, so the latest `value` must win. After
+  Core saves a link, retries keep it, even when the plugin is gone.
+- Core shows the link, never the stored value. A link needs an HTTPS URL without
+  a query or fragment, and a plain label of up to 60 characters.
 
 ### Restricted Database Namespace
 

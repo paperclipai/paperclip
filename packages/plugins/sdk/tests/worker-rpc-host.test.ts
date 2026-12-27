@@ -1432,6 +1432,29 @@ describe("plugin availability notification RPC", () => {
   });
 });
 
+describe("GitHub review extension RPC", () => {
+  it.each([true, false])("advertises and calls the hook only when implemented (implemented: %s)", async implemented => {
+    const input = new PassThrough(), output = new PassThrough();
+    const reader = createInterface({ input: output });
+    const plugin = definePlugin({
+      async setup() {},
+      ...(implemented && { async onExtendGitHubReview(params) { return { instructions: `${params.phase} for ${params.repository.fullName}` }; } }),
+    });
+    const worker = startWorkerRpcHost({ plugin, stdin: input, stdout: output });
+    let sequence = 0;
+    const pending = new Map<string, (value: JsonRpcResponse) => void>();
+    reader.on("line", line => { const response = parseMessage(line); if (isJsonRpcResponse(response)) pending.get(String(response.id))?.(response); });
+    const call = (method: string, params: unknown) => new Promise<JsonRpcResponse>(resolve => { const id = String(++sequence); pending.set(id, resolve); input.write(serializeMessage(createRequest(method, params, id))); });
+    try {
+      const initialized = await call("initialize", { manifest: { id: "fixture.review", apiVersion: 1, version: "1.0.0", displayName: "Review", description: "Fixture", author: "Tests", categories: ["automation"], capabilities: ["github.reviews.extend"], entrypoints: {} }, config: {}, databaseNamespace: null });
+      expect((initialized as { result: { supportedMethods: string[] } }).result.supportedMethods.includes("extendGitHubReview")).toBe(implemented);
+      const response = await call("extendGitHubReview", { phase: "instructions", companyId: "company", endpointId: "bot", repository: { id: "1", fullName: "acme/app" }, pullNumber: 1, headSha: "a".repeat(40) });
+      if (implemented) expect(response).toMatchObject({ result: { instructions: "instructions for acme/app" } });
+      else expect(response).toHaveProperty("error");
+    } finally { worker.stop(); reader.close(); input.destroy(); output.destroy(); }
+  });
+});
+
 describe("plugin connector RPC", () => {
   const connectorManifest = (tools: unknown) => ({ id: "fixture.connector", apiVersion: 1, version: "1.0.0", displayName: "Connector", description: "Fixture",
     author: "Tests", categories: ["connector"], capabilities: ["connectors.provide"], entrypoints: {},

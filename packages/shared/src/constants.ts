@@ -1666,6 +1666,7 @@ export const PLUGIN_CAPABILITIES = [
   "external.objects.read",
   "external.objects.write",
   "external.objects.refresh",
+  "github.reviews.extend",
   // Plugin State
   "plugin.state.read",
   "plugin.state.write",

@@ -1022,6 +1022,7 @@ The host enforces capabilities in the SDK layer and refuses calls outside the gr
 - `http.outbound`
 - `secrets.read-ref`
 - `environment.drivers.register`
+- `github.reviews.extend`
 
 ### Agent Tools
 

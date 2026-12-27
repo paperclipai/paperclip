@@ -420,6 +420,7 @@ export { PLUGIN_CONNECTOR_TOOL_DEFAULT_TIMEOUT_MS, PLUGIN_CONNECTOR_TOOL_TIMEOUT
 export * from "./types/chat-channels.js";
 export * from "./types/chat-github.js";
 export * from "./validators/chat-github.js";
+export * from "./github-review-extension.js";
 export * from "./validators/chat-channels.js";
 export {
   humanizeConnectionDisplayName,

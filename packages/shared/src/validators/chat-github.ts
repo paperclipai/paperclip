@@ -1,5 +1,10 @@
 import { z } from "zod";
 import { GITHUB_REVIEW_EVENTS } from "../types/chat-github.js";
+import {
+  MAX_GITHUB_REVIEW_EXTENSIONS,
+  MAX_GITHUB_REVIEW_EXTENSION_CHARS,
+  githubReviewExtensionsSchema,
+} from "../github-review-extension.js";
 
 export const githubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/);
 export const githubCommitSchema = z
@@ -110,6 +115,9 @@ export const updateGitHubChatConfigurationSchema = z
 export const githubReviewAssessmentSchema = z
   .object({
     reviewedCommit: githubCommitSchema,
+    extensions: githubReviewExtensionsSchema.optional().describe(
+      `Send this only when begin_review returns extensionInstructions: one entry per returned key, in the JSON shape its instructions describe. At most ${MAX_GITHUB_REVIEW_EXTENSIONS} entries of ${MAX_GITHUB_REVIEW_EXTENSION_CHARS} JSON characters each.`,
+    ),
     score: z.union([
       z.literal(0),
       z.literal(1),

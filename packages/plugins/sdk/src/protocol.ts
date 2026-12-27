@@ -108,6 +108,7 @@ export type {
   InspectionFormatResponseParams,
   InspectionFormatResponseResult,
 } from "./inspection-authority.js";
+import type { GitHubReviewExtensionRequest, GitHubReviewExtensionResult } from "@paperclipai/shared";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -1788,6 +1789,7 @@ export interface HostToWorkerMethods {
     result: PluginAvailabilityNotifyResult,
   ];
   emitTelemetryEvent: [params: TelemetryPluginEvent, result: null];
+  extendGitHubReview: [params: GitHubReviewExtensionRequest, result: GitHubReviewExtensionResult];
   resolveExternalObject: [
     params: ResolveExternalObjectParams,
     result: PluginExternalObjectResolveResult,
@@ -2023,6 +2025,7 @@ const optionalWorkerMethods = [
   "resolveFastResponseRuntime",
   "notifyPluginAvailability",
   "emitTelemetryEvent",
+  "extendGitHubReview",
   "resolveExternalObject",
   "refreshExternalObjects",
   "environmentValidateConfig",

@@ -90,6 +90,7 @@ import { createChatInteractionCallbacks } from "./chat-channels/interactions/cal
 import { createChatInteractionContinuations } from "./chat-channels/interactions/continuations.js";
 import { createGitHubInstallationLifecycle } from "./chat-channels/github/installation-lifecycle.js";
 import { githubChatReviewService } from "./chat-github-reviews.js";
+import type { GitHubReviewExtensionWorkers } from "./chat-channels/github/review-extensions.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
 import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
@@ -363,6 +364,7 @@ type ConversationRow = typeof chatConversations.$inferSelect;
 type DeliveryRow = typeof chatDeliveries.$inferSelect;
 
 export interface ChatChannelServiceOptions {
+  pluginWorkerManager?: GitHubReviewExtensionWorkers;
   /**
    * Provider webhooks await only the durable ingress write, then finish task
    * processing outside the provider response budget. Tests may leave this off
@@ -3921,7 +3923,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return publicationQueue.processPendingPublications(...args);
   }
 
-  const githubReviews = githubChatReviewService(db, fetchImpl);
+  const githubReviews = githubChatReviewService(db, fetchImpl, undefined, options.pluginWorkerManager);
   async function processPublicationMaintenance() {
     await githubReviewCheckService(db, fetchImpl).repairSupersededReviews();
   }

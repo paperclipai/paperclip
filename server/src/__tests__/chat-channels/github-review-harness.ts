@@ -248,7 +248,7 @@ export function createGitHubReviewHarness(h: ChatChannelHarness, gh: GitHubHarne
             ),
           )
       )[0];
-    return { ...f, service, head, assessment, provider, action, inline, checks, writes };
+    return { ...f, channelService: f.service, service, head, assessment, provider, action, inline, checks, writes };
   }
 
   async function reviewCheckWorkerFixture(status: "running" | "failed" = "failed") {
