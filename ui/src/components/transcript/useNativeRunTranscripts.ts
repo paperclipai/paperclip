@@ -71,6 +71,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const [retryGeneration, setRetryGeneration] = useState(0);
   const retry = useCallback(() => setRetryGeneration((value) => value + 1), []);
   const projectionCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; transcript: TranscriptEntry[] }>());
+  const receiptCacheRef = useRef(new Map<string, { events: HeartbeatRunEvent[]; receipts: Map<string, SteeringReceipt> }>());
   const cursorByRunRef = useRef(new Map<string, number>());
   const conversationOnlyByRunRef = useRef(new Map<string, boolean>());
 
@@ -412,7 +413,16 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     const receipts = new Map<string, Map<string, SteeringReceipt>>();
     for (const run of nativeRuns) {
       const events = isLive(run.status) ? eventsByRun.get(run.id) : undefined;
-      if (events) receipts.set(run.id, steeringReceiptsFromEvents(events));
+      if (!events) continue;
+      let cached = receiptCacheRef.current.get(run.id);
+      if (cached?.events !== events) {
+        cached = { events, receipts: steeringReceiptsFromEvents(events) };
+        receiptCacheRef.current.set(run.id, cached);
+      }
+      receipts.set(run.id, cached.receipts);
+    }
+    for (const id of receiptCacheRef.current.keys()) {
+      if (!receipts.has(id)) receiptCacheRef.current.delete(id);
     }
     return receipts;
   }, [eventsByRun, nativeRuns]);
