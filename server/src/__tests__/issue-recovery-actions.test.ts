@@ -2769,8 +2769,8 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
   });
 
-  it("reconciles a lost wake acknowledgement after the exact successor has already finished", async () => {
-    const { action, heartbeat, companyId, previousRunId } =
+  it.each(["succeeded", "failed"] as const)("reconciles a lost wake acknowledgement after the exact successor %s", async (status) => {
+    const { action, heartbeat, companyId, previousRunId, coderId } =
       await seedReconciledDelivery();
     let successorId: string | undefined;
     await deliverReconciledExecutions(db, async (...args) => {
@@ -2783,8 +2783,10 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(successorId).toBeDefined();
     await db
       .update(heartbeatRuns)
-      .set({ status: "succeeded", finishedAt: new Date() })
+      .set({ status, finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, successorId!));
+    // A failed successor leaves the outage open when delivery is retried.
+    if (status === "failed") await db.execute(sql`select open_scoped_outage(${companyId}, ${coderId})`);
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     const wakes = await db
       .select()
@@ -2806,9 +2808,14 @@ describeEmbeddedPostgres("issue recovery actions", () => {
         ),
       );
     expect(successor).toMatchObject({
-      status: "succeeded",
+      status,
       retryOfRunId: previousRunId,
     });
+    if (status === "failed") {
+      const [probe] = await db.execute<{ bound_run_id: string | null }>(sql`select bound_run_id from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${coderId}`);
+      expect(probe?.bound_run_id).toBe(successorId);
+    }
     const [receipt] = await db
       .select()
       .from(issueRecoveryActions)

@@ -5299,6 +5299,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 existingRun.contextSnapshot?.previousRunId !== sourceRunId
               )
                 return { kind: "deferred" as const };
+              await opts.automaticRetryAdmission?.bindRun(existingRun.id, tx as unknown as Db);
               return { kind: "replayed" as const, run: existingRun };
             }
             if (action.evidence.continuationDelivery !== "pending")
