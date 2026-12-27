@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { GROK_BOT_AGENT_TOOL_GUIDANCE } from "@paperclipai/shared";
-import { buildGrokRoutinePrompt } from "./grok-bot-setup-prompt";
+import { buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "./grok-bot-setup-prompt";
 
 it("updates the saved routine to use the current offer and completion contract", () => {
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
@@ -35,4 +35,17 @@ it("routes idle requests directly and reserves Runner intake for delegated execu
   expect(prompt).toContain("paperclip_grok_update_task");
   expect(prompt).not.toContain("When I ask you to track new work in Paperclip while idle");
   expect(prompt).toContain("paperclip_grok_request_turn");
+});
+
+it("checks the saved tools before requesting a single refresh and keeps discovery read-only", () => {
+  const prompt = GROK_BOT_REFRESH_TOOLS_PROMPT;
+
+  expect(prompt).toMatch(/paperclip_grok_get_task.*paperclip_grok_create_task.*status.*backlog.*todo.*If any tool or status option is missing or cannot be confirmed.*all installed MCP servers.*RestartMcpServers once/s);
+  expect(prompt).toContain("existing Paperclip connection");
+  expect(prompt).toContain("paperclip_grok_search_tasks");
+  expect(prompt).toContain("paperclip_grok_create_task");
+  expect(prompt).toContain("paperclip_grok_comment_task");
+  expect(prompt).toContain("paperclip_grok_update_task");
+  expect(prompt).toMatch(/Do not call any task tool.*paperclip_grok_request_turn.*assignment.*tool from another app/s);
+  expect(prompt).toContain("use those direct tools by default");
 });

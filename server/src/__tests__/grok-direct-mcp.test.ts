@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, createDb,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
   dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues, mcpMutationReceipts,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -230,6 +230,25 @@ describe("direct Grok agent MCP through the task routes", () => {
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(0);
     expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.companyId, f.companyId))).toHaveLength(0);
     expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.companyId, f.companyId))).map(row => row.kind)).toEqual(["verify"]);
+  });
+
+  it("creates an assigned task in backlog without scheduling a run", async () => {
+    const f = await fixture();
+    const app = makeApp();
+    const input = {
+      title: "Order the next batch of cables",
+      status: "backlog",
+      assigneeAgentId: f.agentId,
+      requestId: randomUUID(),
+    };
+    const created = await direct(app, f.token, "paperclip_grok_create_task", input);
+    expect(created.task).toMatchObject({ status: "backlog", assigneeAgentId: f.agentId });
+    expect(await direct(app, f.token, "paperclip_grok_create_task", input)).toEqual(created);
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toMatchObject([
+      { id: created.task.id, title: input.title, status: "backlog", assigneeAgentId: f.agentId, createdByAgentId: f.agentId },
+    ]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toHaveLength(0);
   });
 
   it("preserves one ordinary task, comment, and status change across dropped responses and duplicates", async () => {

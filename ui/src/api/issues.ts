@@ -806,6 +806,7 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
@@ -815,6 +816,7 @@ export const issuesApi = {
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
       }),
       hasCommentReceipt,
     ),

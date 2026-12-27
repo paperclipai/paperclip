@@ -47,6 +47,14 @@ fresh check after the previous one settles. The last exchange records past
 activity. If a new check loses its response, retry in the same view to check
 the original request.
 
+If a connected Bot still shows older Paperclip tools after an upgrade, select
+**Copy tool refresh prompt** in Runtime and paste it into that Bot’s chat.
+Grok checks the saved tools and task creation status options, then uses
+`RestartMcpServers` once if it needs to refresh them.
+This briefly reconnects all installed MCP servers. The saved Paperclip
+connection, credentials, permissions, app settings, and routine stay in place.
+Grok checks that the direct task tools are available without calling them.
+
 If Runtime shows **Agent access ended**, inspect and stop any open work, then
 use **Disconnect agent access** to remove the old pairing. Select **Reconnect
 agent access** on the same agent. Select **Copy code** and paste the one-use
@@ -82,11 +90,13 @@ personal chat threads through these tools.
 | Find a task by title, project, status or assignee | `paperclip_grok_search_tasks` |
 | Read a saved task document | `paperclip_grok_read_document` |
 | Find assignees or projects | `paperclip_grok_list_agents`, `paperclip_grok_list_people`, `paperclip_grok_list_projects` |
-| Create one task and optionally assign it | `paperclip_grok_create_task` |
+| Create one task with an optional assignee and status | `paperclip_grok_create_task` |
 | Send feedback on a task | `paperclip_grok_comment_task` |
 | Change task details, assignment or status | `paperclip_grok_update_task` |
 
 A lookup creates no task or run. A direct write uses the regular task API.
+Use `status: "backlog"` on creation to save the task without scheduling work,
+even if the task has an assignee. Omit `status` to create it in `todo`.
 Paperclip admits up to 20 new direct task changes per agent in a rolling minute.
 A repeated request with the same ID and arguments reads the original receipt.
 This also works when the change itself started an assignment, provided the

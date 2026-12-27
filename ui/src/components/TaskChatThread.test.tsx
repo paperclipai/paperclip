@@ -20,6 +20,7 @@ import {
   loadTaskChatQueuedMessages,
   TaskChatThread,
 } from "./TaskChatThread";
+import type { TranscriptEntry } from "@/adapters";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import { STARTUP_LABEL_SHOW_DELAY_MS, startupLabelHoldMs } from "./task-chat/run-startup-stage";
 import { QUEUED_START_GRACE_MS } from "./task-chat/useWaitingToStart";
@@ -1027,6 +1028,22 @@ beforeEach(() => {
     expect((runtimeMode === "native" ? transcriptHookRuns.native : transcriptHookRuns.legacy).at(-1)).toMatchObject([{ id: "saved-run" }]);
     expect(container.querySelector('[data-testid="mock-editor"]')).toBe(editor);
     expect(editor?.textContent).toBe("Keep this draft");
+  });
+
+  it("loads a steered run on open, because its saved reply does not hold what came before the message", async () => {
+    const [user, , , agent] = createLongThreadComments();
+    transcriptState.hydratedRunIds = new Set(["steered-run"]);
+    nativeTranscriptState.hydratedRunIds = new Set(["steered-run"]);
+    render(<TaskChatThread issueId="saved-steered-task" compactHistory onAdd={async () => {}} onExpandHistory={vi.fn()}
+      linkedRuns={[{ ...retryRun, runId: "steered-run", status: "succeeded", startedAt: retryRun.createdAt },
+        { ...retryRun, runId: "plain-run", status: "succeeded", startedAt: retryRun.createdAt }]}
+      comments={[
+        { ...user, id: "joined", steeredIntoRunId: "steered-run", conversationAnchorAt: new Date(user!.createdAt) },
+        { ...agent, id: "steered-answer", authorType: "agent" as const, authorAgentId: "agent-1", body: "Saved steered reply", runId: "steered-run" },
+        { ...agent, id: "plain-answer", authorType: "agent" as const, authorAgentId: "agent-1", body: "Saved plain reply", runId: "plain-run" },
+      ]} />);
+    await settleThreadLayout();
+    expect((runtimeMode === "native" ? transcriptHookRuns.native : transcriptHookRuns.legacy).at(-1)).toMatchObject([{ id: "steered-run" }]);
   });
 
   it("defers completed saved-reply runs in persistent agent chats while still hydrating required chat runs", async () => {
@@ -3775,6 +3792,132 @@ describe("TaskChatThread runtime transcript selection", () => {
       requestKind: "permission_approval", resolution: { action: "decline" } });
   });
 
+  it.each([["live", "unknown"], ["live", "final"], ["settled", "progress"], ["settled", "unknown"], ["settled", "final"]] as const)(
+    "keeps a %s %s message whole above the message that joined while it was written", (phase, channel) => {
+      const runId = `story-${phase}-${channel}`;
+      const live = phase === "live";
+      const story = { itemId: "story" };
+      nativeTranscriptState.transcriptByRun.set(runId, [
+        ...(live
+          ? [{ ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit ", channel), ...story, delta: true },
+            { ...assistantEntry("2026-08-25T18:00:03.000Z", "the lamp.", channel), ...story, delta: true }]
+          : [{ ...assistantEntry("2026-08-25T18:00:03.000Z", "The keeper lit the lamp.", channel), ...story, startedTs: "2026-08-25T18:00:01.000Z" }]),
+        ...(live ? [] : [{ ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "final"), itemId: "reply" }]),
+      ]);
+      const comment = { companyId: "company-1", issueId: "issue-1", authorAgentId: null, authorUserId: null, presentation: null, metadata: null };
+      renderThread({
+        comments: [
+          { ...comment, id: "joined", authorType: "user", authorUserId: "user-1", body: "Name her Marisol.", runId: null,
+            consumedByRunId: runId, steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z"),
+            createdAt: new Date("2026-08-25T18:00:02.000Z"), updatedAt: new Date("2026-08-25T18:00:02.000Z") },
+          ...(live ? [] : [{ ...comment, id: "saved-reply", authorType: "agent" as const, authorAgentId: "agent-1", body: "Marisol it is.", runId,
+            createdAt: new Date("2026-08-25T18:00:05.000Z"), updatedAt: new Date("2026-08-25T18:00:05.000Z") }]),
+        ],
+        onAdd: async () => {},
+        ...(live
+          ? { issueStatus: "in_progress", activeRun: { id: runId, runtimeMode: "native", status: "running", invocationSource: "issue",
+            triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z", finishedAt: null, createdAt: "2026-08-25T18:00:00.000Z",
+            agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" } }
+          : { linkedRuns: [{ runId, runtimeMode: "native", status: "succeeded", agentId: "agent-1", agentName: "Runner",
+            adapterType: "paperclip_runner", createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z",
+            finishedAt: "2026-08-25T18:00:05.000Z", resultJson: { presentationDecision: {
+              schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "saved-reply" } } }] }),
+      });
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
+      if (!live) expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
+    });
+
+  it("keeps the work before a steered message on screen while the finished run is loaded", () => {
+    const runId = "steered-handover";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit the lamp.", "progress"), itemId: "story" },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "final"), itemId: "reply" },
+    ]);
+    const run = { runtimeMode: "native" as const, invocationSource: "issue", triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z",
+      createdAt: "2026-08-25T18:00:00.000Z", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" };
+    const props = {
+      issueId: "steered-handover", onAdd: async () => {}, issueStatus: "in_progress",
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    const expectStoryAbove = () => {
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.split("Marisol it is.")).toHaveLength(2);
+      expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
+      expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
+    };
+    renderThread({ ...props, activeRun: { ...run, id: runId, status: "running", finishedAt: null } });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [], linkedRuns: [{ ...run, runId, status: "running", finishedAt: null }] });
+    expectStoryAbove();
+    renderThread({ ...props, activeRun: null, liveRuns: [],
+      linkedRuns: [{ ...run, runId, status: "succeeded", finishedAt: "2026-08-25T18:00:05.000Z" }] });
+    expectStoryAbove();
+  });
+
+  it("keeps an unfinished tool on screen when a steered run ends", () => {
+    const runId = "steered-unfinished-tool";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { kind: "tool_call", ts: "2026-08-25T18:00:01.000Z", name: "command_execution", toolUseId: "tool-1", input: { command: "light-the-lamp" } },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "progress"), itemId: "reply" },
+    ]);
+    const props = {
+      issueId: "steered-unfinished-tool", onAdd: async () => {}, issueStatus: "in_progress",
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    renderThread({ ...props, activeRun: { id: runId, runtimeMode: "native", status: "running", invocationSource: "issue", triggerDetail: null,
+      startedAt: "2026-08-25T18:00:00.000Z", finishedAt: null, createdAt: "2026-08-25T18:00:00.000Z",
+      agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" } });
+    expect(container.textContent?.split("Ran commands")).toHaveLength(2);
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expect(container.textContent).toContain("Marisol it is.");
+    expect(container.textContent?.split("Ran commands")).toHaveLength(2);
+  });
+
+  it("never removes a chat answer between its last word and the saved reply", () => {
+    const runId = "native-chat-answer";
+    const reply = "Got it: the new animal is a parrot.";
+    const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+    const comment = { companyId: "company-1", issueId: "issue-1", authorAgentId: null, authorUserId: null, presentation: null, metadata: null };
+    const joined = { ...comment, id: "joined", authorType: "user" as const, authorUserId: "user-1", body: "Got it?", runId: null, consumedByRunId: runId,
+      steeredIntoRunId: runId, conversationAnchorAt: new Date(at(2)), createdAt: new Date(at(2)), updatedAt: new Date(at(2)) };
+    const saved = { ...comment, id: "saved", authorType: "agent" as const, authorAgentId: "agent-1", body: reply, runId, createdAt: new Date(at(7)), updatedAt: new Date(at(7)) };
+    const nativeResult = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: reply,
+      continuation: { kind: "response_wake", idempotencyKey: "chat-reply" } };
+    const run = { runId, runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+      createdAt: at(0), startedAt: at(0), finishedAt: at(6) };
+    const streamed: TranscriptEntry = { ...assistantEntry(at(4), reply, "unknown"), itemId: "answer", delta: true } as TranscriptEntry;
+    const completed: TranscriptEntry = { ...assistantEntry(at(5), reply, "final"), itemId: "answer", startedTs: at(4) } as TranscriptEntry;
+    const accepted: TranscriptEntry = { kind: "run_result", ts: at(5), disposition: "yielded", summary: reply, objectiveSatisfied: false,
+      verification: [], remainingWork: [], blocker: null, artifacts: [], summaryIsReply: true };
+    const show = (entries: TranscriptEntry[], phase: "live" | "settling" | "saved") => {
+      nativeTranscriptState.transcriptByRun.set(runId, entries);
+      renderThread({
+        comments: phase === "saved" ? [joined, saved] : [joined],
+        conversationMode: true,
+        onAdd: async () => {},
+        issueStatus: "in_progress",
+        activeRun: phase === "live" ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: phase === "live" ? [] : [{ ...run, status: "succeeded", resultJson: { nativeResult, ...(phase === "saved" ? { presentationDecision: {
+          schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "saved" } } : {}) } }],
+      });
+      expect(container.textContent?.split(reply)).toHaveLength(2);
+    };
+    show([streamed], "live");
+    show([completed], "live");
+    show([streamed, accepted], "live");
+    show([streamed, accepted], "settling");
+    show([completed, accepted], "live");
+    show([completed, accepted], "settling");
+    show([completed, accepted], "saved");
+  });
+
   it("labels the live tail as a continuation after the steering bubble", () => {
     nativeTranscriptState.transcriptByRun.set("native-live-steered", [
       assistantEntry("2026-08-25T18:00:01.000Z", "Work before steering.", "progress"),
@@ -3825,7 +3968,8 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(
       container.querySelector('[data-testid="task-chat-turn-status-header"]')
         ?.textContent,
-    ).toContain("Continued after steering · Working for");
+    ).toMatch(/^Working for/);
+    expect(container.textContent).not.toMatch(/Continued after steering|Worked for/);
     expect(container.textContent).toContain(
       new Date("2026-08-25T17:59:32.000Z").toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }),
     );
@@ -6392,24 +6536,17 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     expect(occurrenceCount(queuedComment.body)).toBe(1);
   });
 
-  it("automatically delivers an in-conversation follow-up when steering becomes available", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2099-01-01T00:00:00Z"));
-    try {
-      const onSteerQueuedComment = vi.fn(async () => {});
-      const props = { conversationMode: true, comments: [queuedComment], onAdd: async () => {}, onSteerQueuedComment,
-        onEditQueuedComment: async () => {}, queuedCommentQueue: queue };
-      render(<TaskChatThread {...props} queuedCommentQueue={{ ...queue, steeringDisposition: "temporarily_unavailable" }} />);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-      expect(onSteerQueuedComment).not.toHaveBeenCalled();
-      render(<TaskChatThread {...props} />);
-      expect(container.querySelector('[data-testid="task-chat-human-bubble"]')?.textContent).toBe(queuedComment.body);
-      expect(occurrenceCount(queuedComment.body)).toBe(1);
-      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
-      expect(onSteerQueuedComment).toHaveBeenCalledExactlyOnceWith(queuedComment.id, queue.revision);
-    } finally {
-      vi.useRealTimers();
-    }
+  it("reports the queued message open in the editor, so it is not delivered unsaved", async () => {
+    const onQueuedCommentEditingChange = vi.fn();
+    const props = { comments: [queuedComment], onAdd: async () => {}, onEditQueuedComment: async () => {},
+      onQueuedCommentEditingChange, queuedCommentQueue: queue };
+    render(<TaskChatThread {...props} />);
+    expect(onQueuedCommentEditingChange).toHaveBeenLastCalledWith(null);
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Queued message actions"]')!;
+    await act(async () => { trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+    const edit = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(item => item.textContent?.includes("Edit message"))!;
+    await act(async () => { edit.click(); });
+    expect(onQueuedCommentEditingChange).toHaveBeenLastCalledWith(queuedComment.id);
   });
 
   it("hides queued actions while paused and restores the queue after resume", () => {
@@ -6496,9 +6633,8 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     let rejectDelivery!: (error: Error) => void;
     const delivery = new Promise<void>((_, reject) => { rejectDelivery = reject; });
     const actionQueue = { ...queue, protocol: action === "interrupt" ? "legacy" as const : queue.protocol };
-    // Exercises the explicit Steer button, so automatic steering is off here.
     const props = { comments: [queuedComment], onAdd: async () => {}, queuedCommentQueue: actionQueue,
-      onSteerQueuedComment: () => delivery, onInterruptQueued: () => delivery, queuedMessageAutoSteerDelayMs: null };
+      onSteerQueuedComment: () => delivery, onInterruptQueued: () => delivery };
     render(<TaskChatThread {...props} />);
     await act(async () => {
       container.querySelector<HTMLButtonElement>(`[data-testid="task-chat-queued-${action}-queued-prp-1"]`)!.click();

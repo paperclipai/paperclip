@@ -49,7 +49,6 @@ export function findLoadedNativeRunner(
 export function getAntigravityAvailability(
   adapters: readonly AdapterInfo[] | undefined,
   options: {
-    cloud: unknown;
     harnessPolicy: Pick<CloudHarnessPolicy, "isCloudRunnerProviderAllowed">;
     requireQualifiedOrCandidate?: boolean;
   },
@@ -66,7 +65,7 @@ export function getAntigravityAvailability(
     (!nativeRunner?.supportedAdapters ||
       nativeRunner.supportedAdapters.includes("antigravity_runtime"));
   const available =
-    (!options.cloud || options.harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
+    options.harnessPolicy.isCloudRunnerProviderAllowed("antigravity") &&
     runnerSupports &&
     (options.requireQualifiedOrCandidate === false || qualified || Boolean(candidate));
 
@@ -86,7 +85,6 @@ export function getAntigravityAvailability(
  */
 export function resolveCoreModelSources(options: {
   adapters?: readonly AdapterInfo[];
-  cloud: unknown;
   harnessPolicy: Pick<
     CloudHarnessPolicy,
     "isCloudHarnessAllowed" | "isCloudRunnerProviderAllowed"
@@ -94,7 +92,7 @@ export function resolveCoreModelSources(options: {
   disabledTypes?: ReadonlySet<string>;
   requireListedServerAdapter?: boolean;
 }): CoreModelSourceEntry[] {
-  const { adapters, cloud, harnessPolicy, disabledTypes, requireListedServerAdapter = false } =
+  const { adapters, harnessPolicy, disabledTypes, requireListedServerAdapter = false } =
     options;
   const serverEnabledTypes = adapters
     ? new Set(adapters.filter((adapter) => !adapter.disabled).map((adapter) => adapter.type))
@@ -114,7 +112,7 @@ export function resolveCoreModelSources(options: {
       if (requireListedServerAdapter && serverEnabledTypes && !serverEnabledTypes.has(adapter.type)) {
         return false;
       }
-      if (cloud && !harnessPolicy.isCloudHarnessAllowed(adapter.type)) return false;
+      if (!harnessPolicy.isCloudHarnessAllowed(adapter.type)) return false;
       return true;
     })
     .map((adapter) => ({
@@ -123,7 +121,7 @@ export function resolveCoreModelSources(options: {
       provider: providerMetaForAdapter(adapter.type).aiProvider,
     }));
 
-  if (getAntigravityAvailability(adapters, { cloud, harnessPolicy }).available) {
+  if (getAntigravityAvailability(adapters, { harnessPolicy }).available) {
     listed.push({
       ...getAdapterDisplay("antigravity_runtime"),
       type: "antigravity_runtime",

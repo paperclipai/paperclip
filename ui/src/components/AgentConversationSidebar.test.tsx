@@ -305,7 +305,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(alert?.closest(".agent-contact-actions")).toBeNull();
   });
 
-  it("renders the desktop topNavSwitcher with the 3D watching character, unread badge, and picker", () => {
+  it("renders the desktop topNavSwitcher with the 3D watching character, name only, unread badge, and picker", () => {
     const characterSpy = vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
       <span data-testid="top-nav-3d-character">{agent?.name}</span>
     ));
@@ -330,8 +330,10 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(trigger).not.toBeNull();
     expect(trigger?.getAttribute("aria-label")).toBe("Switch agent. Currently Antigravity");
     expect(trigger?.textContent).toContain("Antigravity");
-    expect(trigger?.textContent).toContain("Staff Engineer");
+    expect(trigger?.textContent).not.toContain("Staff Engineer");
     expect(trigger?.textContent).toContain("4");
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="More actions for Antigravity"]')).toBeNull();
     expect(container.querySelector('[data-testid="top-nav-3d-character"]')?.textContent).toBe("Antigravity");
     expect(characterSpy).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -359,11 +361,10 @@ describe("AgentConversationSidebar row kebab menu", () => {
     );
   });
 
-  it("exposes the pin action and orders pinned agents first in topNavSwitcher", () => {
+  it("omits pin controls in topNavSwitcher while ordering pinned agents first in the picker", () => {
     vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
       <span data-testid="top-nav-3d-character">{agent?.name}</span>
     ));
-    const onPinClick = vi.fn();
 
     renderSidebar({
       topNavSwitcher: true,
@@ -375,21 +376,14 @@ describe("AgentConversationSidebar row kebab menu", () => {
       pinnedAgentIds: ["agent-2"],
       pinError: "Couldn't save pin preference.",
       renderAgentAction: (agent) => (
-        <button type="button" aria-label={`Pin ${agent.name}`} onClick={() => onPinClick(agent.id)}>
+        <button type="button" aria-label={`Pin ${agent.name}`}>
           Pin
         </button>
       ),
     });
 
-    const pinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Antigravity"]');
-    expect(pinButton).not.toBeNull();
-    act(() => {
-      pinButton!.click();
-    });
-    expect(onPinClick).toHaveBeenCalledWith("agent-1");
-
-    const alert = container.querySelector('[role="alert"]');
-    expect(alert?.textContent).toBe("Couldn't save pin preference.");
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
 
     const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
     act(() => {
@@ -399,6 +393,32 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const options = Array.from(document.body.querySelectorAll('[role="option"]'));
     expect(options[0]?.textContent).toContain("Second Helper");
     expect(options[1]?.textContent).toContain("Antigravity");
+  });
+
+  it("renders only the three-dots actions menu in topNavActions", () => {
+    const onConfigureAgent = vi.fn();
+    const onViewAgentTasks = vi.fn();
+
+    renderSidebar({
+      topNavActions: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+      ],
+      activeId: "agent-1",
+      onConfigureAgent,
+      onViewAgentTasks,
+    });
+
+    expect(container.querySelector('[data-desktop-contextual-nav="agent-chat"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+
+    openMenu("Antigravity");
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toBe("Configure Antigravity");
+    expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/antigravity/runtime");
+    expect(items[1]?.textContent).toBe("View Antigravity's Tasks");
+    expect(items[1]?.getAttribute("href")).toBe("/PAP/issues?participantAgentId=agent-1&view=all");
   });
 
   it("orders pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {

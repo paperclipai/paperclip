@@ -9,6 +9,7 @@ import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentatio
 import type {
   IssueCommentAuthorType,
   IssueCommentMetadataRowType,
+  MinichatContextKind,
   IssueCommentPresentationKind,
   IssueCommentPresentationTone,
   IssueCommentPresentationDensity,
@@ -1338,9 +1339,26 @@ export interface IssueCommentMetadataSection {
   rows: IssueCommentMetadataRow[];
 }
 
+export interface MinichatContextParam {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+export interface MinichatPageContextPayload {
+  kind: MinichatContextKind;
+  kindLabel: string;
+  entityTitle: string;
+  entityId?: string;
+  pageUrl: string;
+  params: MinichatContextParam[];
+}
+
 export interface IssueCommentMetadata {
   version: 1;
   onboardingWelcomeAgentId?: string;
+  /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
+  pageContext?: MinichatPageContextPayload;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;

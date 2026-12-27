@@ -20,7 +20,7 @@ import {
 import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link, useLocation, useParams } from "@/lib/router";
+import { useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { TaskDetailSurface } from "./IssueDetail";
 import { isUuidLike, type Issue } from "@paperclipai/shared";
@@ -417,14 +417,6 @@ export function AgentChat() {
   if (!canRenderEarly && (!loaded || agents.isPending || session.isPending || (historyAgent.isFetching && !agent) || reconnecting))
     return (
       <p className="text-sm text-muted-foreground">Loading conversation…</p>
-    );
-  if (!enabled && !effectiveChat)
-    return (
-      <p className="text-sm text-muted-foreground">
-        Agent Chat is disabled for this instance. An administrator can enable it in{" "}
-        <Link className="underline underline-offset-4" to="/company/settings/instance/experimental#experimental-enableAgentChat">Experimental settings</Link>.
-        {" "}Your workspace preference does not change Chat availability. Existing history remains available through task links.
-      </p>
     );
   const failed = [agentsView, chatView, ...(rosterAgent ? [] : [historyView])].find((view) => view.kind === "error");
   if (failed)

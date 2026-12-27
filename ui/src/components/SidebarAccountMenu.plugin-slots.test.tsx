@@ -8,7 +8,6 @@ import { queryKeys } from "@/lib/queryKeys";
 import { _resetPluginModuleLoader, registerPluginReactComponent } from "@/plugins/slots";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarAccountMenu } from "./SidebarAccountMenu";
-import { SidebarAccountMenu as ProductionSidebarAccountMenu } from "./SidebarAccountMenu.production";
 
 const mockUsePluginSlots = vi.hoisted(() => vi.fn());
 const mockUseHiddenSettings = vi.hoisted(() => vi.fn());
@@ -163,6 +162,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
 
     expect(container.querySelector('[data-testid="plugin-slot-slack-feedback"]')?.textContent).toBe("Slack feedback (plugin)");
+    expect(container.querySelector('a[aria-label="Share feedback"]')).toBeNull();
     const accountAction = document.body.querySelector('[data-testid="plugin-slot-account-invite"]');
     expect(accountAction?.textContent).toBe("Invite (plugin)");
     expect(accountAction?.nextElementSibling?.getAttribute("href")).toBe("/company/settings");
@@ -170,7 +170,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     await act(async () => root.unmount());
   });
 
-  it("renders sidebarAccountMenuHeaderMeta with menuOpen in both menu variants", async () => {
+  it("renders sidebarAccountMenuHeaderMeta with menuOpen", async () => {
     registerPluginReactComponent(
       "paperclip-cloud.plugin-observability",
       "StagingCommitMeta",
@@ -211,7 +211,7 @@ describe("SidebarAccountMenu plugin slots", () => {
       return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
     });
 
-    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+    for (const MenuComponent of [SidebarAccountMenu]) {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       client.setQueryData(queryKeys.health, {
         status: "ok",
@@ -286,7 +286,7 @@ describe("SidebarAccountMenu plugin slots", () => {
         });
       }
 
-      for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+      for (const MenuComponent of [SidebarAccountMenu]) {
         consoleErrorSpy.mockClear();
         const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
         client.setQueryData(queryKeys.health, {
@@ -338,7 +338,7 @@ describe("SidebarAccountMenu plugin slots", () => {
     });
     mockUseCanInviteCompanyMembers.mockImplementation((enabled?: boolean) => Boolean(enabled));
 
-    for (const MenuComponent of [SidebarAccountMenu, ProductionSidebarAccountMenu]) {
+    for (const MenuComponent of [SidebarAccountMenu]) {
       mockUseCanInviteCompanyMembers.mockClear();
       mockUseHiddenSettings.mockReturnValue({
         hidden: new Set(["company.invites"]),
@@ -387,5 +387,93 @@ describe("SidebarAccountMenu plugin slots", () => {
 
       await act(async () => root.unmount());
     }
+  });
+
+  it("renders the standalone Share feedback link whenever no sidebarFooterAction plugin slot is mounted", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <SidebarAccountMenu deploymentMode="authenticated" open />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const feedbackLink = container.querySelector('a[aria-label="Share feedback"]');
+    expect(feedbackLink).not.toBeNull();
+    expect(feedbackLink?.getAttribute("href")).toBe("https://paperclip.ing/feedback");
+
+    await act(async () => root.unmount());
+  });
+
+  it("falls back to the standalone Share feedback link when a sidebarFooterAction plugin module fails to load", async () => {
+    mockUsePluginSlots.mockImplementation(({ slotTypes }: { slotTypes: string[] }) => {
+      if (slotTypes.includes("sidebarFooterAction")) {
+        return {
+          slots: [
+            {
+              id: "broken-feedback-1",
+              type: "sidebarFooterAction",
+              displayName: "Broken feedback (plugin)",
+              exportName: "MissingExport",
+              pluginId: "plugin-support",
+              pluginKey: "paperclip-cloud.plugin-support",
+              pluginDisplayName: "Paperclip Support",
+              pluginVersion: "0.1.7",
+            },
+            {
+              id: "broken-feedback-2",
+              type: "sidebarFooterAction",
+              displayName: "Broken feedback 2 (plugin)",
+              exportName: "AnotherMissingExport",
+              pluginId: "plugin-support-2",
+              pluginKey: "paperclip-cloud.plugin-support-2",
+              pluginDisplayName: "Paperclip Support 2",
+              pluginVersion: "0.1.7",
+            },
+          ],
+          isLoading: false,
+          errorMessage: null,
+          error: null,
+          retry: vi.fn(),
+        };
+      }
+      return { slots: [], isLoading: false, errorMessage: null, error: null, retry: vi.fn() };
+    });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <SidebarAccountMenu deploymentMode="authenticated" open />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const feedbackLinks = container.querySelectorAll('a[aria-label="Share feedback"]');
+    expect(feedbackLinks).toHaveLength(1);
+    expect(feedbackLinks[0]?.getAttribute("href")).toBe("https://paperclip.ing/feedback");
+
+    await act(async () => root.unmount());
   });
 });

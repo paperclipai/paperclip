@@ -192,4 +192,54 @@ describe("AiConnectionCredentialStep", () => {
       }),
     );
   });
+
+  it("prefers an active platform-managed plugin environment over Paperclip Sandbox (Legacy) when instance default is unset under managed-sandbox-only", async () => {
+    listEnvironments.mockResolvedValue([
+      ...MULTIPLE_ENVIRONMENTS,
+      {
+        id: "env-plugin-sandbox",
+        name: "Paperclip Sandbox",
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: "paperclip.agent-computer", driverKey: "unikraft-tasks", driverConfig: {} },
+        metadata: {
+          managedByPaperclip: true,
+          managedPluginEnvironment: "paperclip.agent-computer:unikraft-tasks",
+        },
+      },
+    ]);
+    getCapabilities.mockResolvedValue({
+      pluginLoginTargets: {},
+      loginPtyDrivers: {
+        "paperclip.agent-computer:unikraft-tasks": {
+          supportsLoginPty: true,
+          supportsAgentlessLogin: true,
+          loginAdapters: ["claude_local", "codex_local"],
+        },
+      },
+      sandboxProviders: {
+        daytona: { supportsLoginPty: true },
+      },
+    });
+    getInstanceSettings.mockResolvedValue({ defaultEnvironmentId: null });
+    getExperimentalSettings.mockResolvedValue({ enableManagedSandboxOnly: true });
+
+    renderWithQuery(
+      <AiConnectionCredentialStep
+        companyId="company-1"
+        provider="openai"
+        name="OpenAI connection"
+        ownership="shared"
+        agentIds={[]}
+        allAgents
+        onComplete={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    await flush();
+    await flush();
+
+    const lastCall = agentProviderConnectionProps.mock.calls.at(-1)?.[0];
+    expect(lastCall?.environmentId).toBe("env-plugin-sandbox");
+  });
 });

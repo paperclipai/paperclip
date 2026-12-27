@@ -1318,7 +1318,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
               </section>
             ) : null}
             {openRow.networkConnections ? null : <PluginConnector name={openRow.name} host={pluginHost(openRow.entry?.methods)} signIn={pluginSignIn(openRow.entry?.methods)} />}
-            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} onNavigate={navigate} />
+            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} />
             <PluginPermissions
               companyId={selectedCompanyId}
               connections={openRow.connections}

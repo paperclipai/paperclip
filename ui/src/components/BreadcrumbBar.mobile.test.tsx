@@ -4,7 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BreadcrumbBar } from "./BreadcrumbBar";
-import { BreadcrumbBar as ProductionBreadcrumbBar } from "./BreadcrumbBar.production";
 import { BreadcrumbProvider, useBreadcrumbs, type Breadcrumb, type BreadcrumbPanelControl } from "../context/BreadcrumbContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -14,6 +13,7 @@ const mockState = vi.hoisted(() => ({
   toggleSidebar: vi.fn(),
   panelVisible: false,
   togglePanelVisible: vi.fn(),
+  globalToolbarSlots: [] as { id: string }[],
 }));
 
 vi.mock("../context/SidebarContext", () => ({
@@ -38,8 +38,9 @@ vi.mock("../context/CompanyContext", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
-  PluginSlotOutlet: () => null,
+  usePluginSlots: () => ({ slots: mockState.globalToolbarSlots }),
+  PluginSlotOutlet: ({ slotTypes }: { slotTypes?: string[] }) =>
+    slotTypes?.includes("globalToolbarButton") ? <button type="button">Support</button> : null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
@@ -86,6 +87,7 @@ describe("BreadcrumbBar mobile behavior", () => {
   beforeEach(() => {
     mockState.isMobile = true;
     mockState.panelVisible = false;
+    mockState.globalToolbarSlots = [];
     mockState.toggleSidebar.mockReset();
     mockState.togglePanelVisible.mockReset();
     container = document.createElement("div");
@@ -191,12 +193,7 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(items[1]!.className).toContain("min-w-0");
   });
 
-  it.each([
-    ["BreadcrumbBar", BreadcrumbBar],
-    ["ProductionBreadcrumbBar", ProductionBreadcrumbBar],
-  ] as const)(
-    "preserves the Open sidebar menu button when a custom mobileToolbar is rendered in %s",
-    (_label, BarComponent) => {
+  it("preserves the Open sidebar menu button when a custom mobileToolbar is rendered in BreadcrumbBar", () => {
       act(() => {
         root.render(
           <MemoryRouter>
@@ -205,7 +202,7 @@ describe("BreadcrumbBar mobile behavior", () => {
                 crumbs={[{ label: "Task" }]}
                 mobileToolbar={<div data-testid="custom-mobile-toolbar">Back to inbox</div>}
               />
-              <BarComponent />
+              <BreadcrumbBar />
             </BreadcrumbProvider>
           </MemoryRouter>,
         );
@@ -219,6 +216,41 @@ describe("BreadcrumbBar mobile behavior", () => {
         menuButton!.click();
       });
       expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
-    },
-  );
+    });
+
+  it("matches single-crumb section heading typography with titleAddon and places toolbarAction to the left of Support", () => {
+    mockState.isMobile = false;
+    mockState.globalToolbarSlots = [{ id: "support" }];
+    act(() => {
+      root.render(
+        <MemoryRouter>
+          <BreadcrumbProvider>
+            <SeedBreadcrumbs crumbs={[{ label: "Chat" }]} />
+            <BreadcrumbBar
+              titleAddon={<button type="button">Mayer</button>}
+              toolbarAction={<button type="button" aria-label="More actions for Mayer">...</button>}
+            />
+          </BreadcrumbProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const heading = container.querySelector("h1");
+    expect(heading?.textContent).toBe("Chat");
+    expect(heading?.className).toContain("text-section");
+    expect(heading?.className).toContain("font-semibold");
+    expect(heading?.className).toContain("tracking-title");
+    expect(heading?.className).toContain("text-foreground");
+    expect(heading?.className).not.toContain("text-muted-foreground");
+
+    const moreActions = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Mayer"]');
+    const support = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent === "Support",
+    );
+    expect(moreActions).not.toBeNull();
+    expect(support).not.toBeNull();
+    expect(
+      Boolean(moreActions!.compareDocumentPosition(support!) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
 });

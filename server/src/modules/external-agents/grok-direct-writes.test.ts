@@ -26,6 +26,7 @@ describe("Grok direct write capabilities", () => {
     const task = { id: taskId, companyId, identifier: "GROK-7", status: "todo", assigneeUserId: userId };
     const api = vi.fn().mockResolvedValue({ ...task, title: "Review the roadmap", description: "Private work details" });
     const input = create.schema.parse({ title: "Review the roadmap", requestId, assigneeUserId: userId });
+    expect(input).not.toHaveProperty("status");
     expect(await create.run(principal, { ...input, companyId }, api, origin)).toEqual({
       task,
       url: `${origin}/GROK/issues/GROK-7`,
@@ -34,6 +35,17 @@ describe("Grok direct write capabilities", () => {
       title: "Review the roadmap", assigneeUserId: userId, status: "todo", allowDuplicate: true,
       idempotencyKey: `grok-mcp:${principal.grant.id}:${requestId}`,
     });
+  });
+
+  it("passes backlog through the create route with an assignee", async () => {
+    const task = { id: taskId, companyId, status: "backlog", assigneeAgentId: agentId };
+    const api = vi.fn().mockResolvedValue(task);
+    const input = create.schema.parse({ title: "Review the roadmap", requestId, status: "backlog", assigneeAgentId: agentId });
+    expect(await create.run(principal, { ...input, companyId }, api, origin)).toMatchObject({ task });
+    expect(api).toHaveBeenCalledExactlyOnceWith(principal, "POST", `/companies/${companyId}/issues`, expect.objectContaining({
+      status: "backlog", assigneeAgentId: agentId,
+    }));
+    expect(create.schema.safeParse({ title: "Review the roadmap", requestId, status: "done" }).success).toBe(false);
   });
 
   it("uses ordinary comment and update routes, with agent attribution and no run metadata", async () => {

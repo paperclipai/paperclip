@@ -25,6 +25,7 @@ export interface AgentConversationSidebarProps {
   compact?: boolean;
   mobileSwitcher?: boolean;
   topNavSwitcher?: boolean;
+  topNavActions?: boolean;
   /** Agents with a saved conversation; defaults to every listed agent. */
   existingChatAgentIds?: readonly string[];
   availableAgents?: Agent[];
@@ -56,7 +57,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, topNavSwitcher = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -84,10 +85,10 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   const pinnedIds = useMemo(() => new Set(pinnedAgentIds), [pinnedAgentIds]);
   const isSwitcher = mobileSwitcher || topNavSwitcher;
   const activeAgent = useMemo(() => {
-    if (!isSwitcher) return undefined;
+    if (!isSwitcher && !topNavActions) return undefined;
     if (providedActiveAgent !== undefined) return providedActiveAgent;
     return activeId ? agents.find((agent) => agent.id === activeId) : undefined;
-  }, [activeId, agents, isSwitcher, providedActiveAgent]);
+  }, [activeId, agents, isSwitcher, providedActiveAgent, topNavActions]);
   const otherUnreadCount = useMemo(() => {
     if (!isSwitcher || !unreadMessageCounts) return 0;
     let total = 0;
@@ -106,9 +107,9 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       size="sm"
       data-desktop-contextual-nav="agent-chat"
       aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : "Choose an agent"}
-      className="h-12 max-w-full justify-between gap-2.5 rounded-nav px-2 text-left text-foreground hover:bg-accent/60"
+      className="h-11 max-w-full justify-between gap-2 rounded-nav px-2 text-left text-foreground hover:bg-accent/60"
     >
-      <span className="flex min-w-0 items-center gap-2.5">
+      <span className="flex min-w-0 items-center gap-2">
         {activeAgent ? (
           !activeAgent.appearance?.customAvatarAssetId ? (
             <AgentCharacter
@@ -126,15 +127,8 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
             <Users className="size-4" aria-hidden="true" />
           </span>
         )}
-        <span className="flex min-w-0 flex-col">
-          <span className="truncate text-sm font-semibold leading-tight text-foreground">
-            {activeAgent ? activeAgent.name : "Choose an agent"}
-          </span>
-          {activeAgent ? (
-            <span className="truncate text-xs font-normal leading-tight text-muted-foreground">
-              {activeAgent.status === "terminated" ? "Terminated" : (activeAgent.title ?? activeAgent.role)}
-            </span>
-          ) : null}
+        <span className="truncate text-base font-semibold tracking-title text-foreground">
+          {activeAgent ? activeAgent.name : "Choose an agent"}
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
@@ -201,54 +195,50 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       if (!signal?.aborted) setSearch("");
     }} />;
   if (compact) return picker;
+  if (topNavActions) {
+    if (!activeAgent) return null;
+    const routeRef = encodeURIComponent(activeAgent.status === "terminated" ? activeAgent.id : agentRouteRef(activeAgent));
+    const configureHref = agentDetailHref(routeRef, "runtime");
+    const tasksHref = `/issues?participantAgentId=${encodeURIComponent(activeAgent.id)}&view=all`;
+    return (
+      <DropdownMenu
+        open={openMenuAgentId === activeAgent.id}
+        onOpenChange={(open) => {
+          setOpenMenuAgentId(open ? activeAgent.id : null);
+        }}
+      >
+        <DropdownMenuTrigger asChild>
+          <button
+            type="button"
+            data-experimental-dec-chat-actions="true"
+            aria-label={`More actions for ${activeAgent.name}`}
+            title={`More actions for ${activeAgent.name}`}
+            className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
+          >
+            <MoreVertical aria-hidden="true" className="size-4" />
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="max-w-72">
+          <DropdownMenuItem asChild>
+            <Link to={configureHref} onClick={() => onConfigureAgent?.(activeAgent)}>
+              <Settings2 aria-hidden="true" className="size-4" />
+              <span className="truncate">Configure {activeAgent.name}</span>
+            </Link>
+          </DropdownMenuItem>
+          <DropdownMenuItem asChild>
+            <Link to={tasksHref} onClick={() => onViewAgentTasks?.(activeAgent)}>
+              <CircleCheck aria-hidden="true" className="size-4" />
+              <span className="truncate">View {activeAgent.name}&apos;s Tasks</span>
+            </Link>
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    );
+  }
   if (topNavSwitcher) {
-    const routeRef = activeAgent
-      ? encodeURIComponent(activeAgent.status === "terminated" ? activeAgent.id : agentRouteRef(activeAgent))
-      : null;
-    const configureHref = routeRef ? agentDetailHref(routeRef, "runtime") : null;
-    const tasksHref = activeAgent ? `/issues?participantAgentId=${encodeURIComponent(activeAgent.id)}&view=all` : null;
     return (
       <div className="flex min-w-0 items-center gap-1" data-experimental-dec-chat-nav="true">
         {picker}
-        {activeAgent ? renderAgentAction?.(activeAgent) : null}
-        {activeAgent && configureHref && tasksHref ? (
-          <DropdownMenu
-            open={openMenuAgentId === activeAgent.id}
-            onOpenChange={(open) => {
-              setOpenMenuAgentId(open ? activeAgent.id : null);
-            }}
-          >
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label={`More actions for ${activeAgent.name}`}
-                title={`More actions for ${activeAgent.name}`}
-                className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:text-foreground"
-              >
-                <MoreVertical aria-hidden="true" className="size-4" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="max-w-72">
-              <DropdownMenuItem asChild>
-                <Link to={configureHref} onClick={() => onConfigureAgent?.(activeAgent)}>
-                  <Settings2 aria-hidden="true" className="size-4" />
-                  <span className="truncate">Configure {activeAgent.name}</span>
-                </Link>
-              </DropdownMenuItem>
-              <DropdownMenuItem asChild>
-                <Link to={tasksHref} onClick={() => onViewAgentTasks?.(activeAgent)}>
-                  <CircleCheck aria-hidden="true" className="size-4" />
-                  <span className="truncate">View {activeAgent.name}&apos;s Tasks</span>
-                </Link>
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-        {pinError ? (
-          <span role="alert" className="text-xs text-destructive">
-            {pinError}
-          </span>
-        ) : null}
         {historyError && onRetryHistory ? (
           <Button variant="outline" size="sm" onClick={onRetryHistory} className="shrink-0">
             Retry chat history
