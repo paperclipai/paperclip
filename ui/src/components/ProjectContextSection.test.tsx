@@ -338,26 +338,22 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       const addChatsItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
         el.textContent?.includes("Add chats"),
       ) as HTMLElement;
-      await act(async () => {
-        addChatsItem.click();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
+      await act(async () => addChatsItem.click());
 
       // Check all 120 chats and confirm -> must batch into 100 + 20
-      const checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
-      expect(checkboxes).toHaveLength(120);
+      const checkboxes = await vi.waitFor(() => {
+        const boxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+        expect(boxes).toHaveLength(chatCount);
+        return boxes;
+      });
       await act(async () => {
         for (const box of checkboxes) box.click();
       });
       const confirmBtn = [...document.querySelectorAll("button")].find((b) =>
         b.textContent === "Add (120)",
       )!;
-      await act(async () => {
-        confirmBtn.click();
-        await new Promise((resolve) => setTimeout(resolve, 0));
-      });
-
-      expect(projectsApi.addContextLinks).toHaveBeenCalledTimes(2);
+      await act(async () => confirmBtn.click());
+      await vi.waitFor(() => expect(projectsApi.addContextLinks).toHaveBeenCalledTimes(2));
       const firstBatch = vi.mocked(projectsApi.addContextLinks).mock.calls[0]?.[1] as { chatIssueIds?: string[] };
       const secondBatch = vi.mocked(projectsApi.addContextLinks).mock.calls[1]?.[1] as { chatIssueIds?: string[] };
       expect(firstBatch.chatIssueIds).toHaveLength(100);
