@@ -203,6 +203,7 @@ import {
   steeredMessageAnchorAt,
   type LivePlacement,
 } from "../lib/live-steering";
+import { useSentWhileIdle, useStartedRuns } from "../hooks/useMessageStart";
 import { useLiveSteeringDelivery, useLiveSteeringState, useTurnHandover } from "../hooks/useLiveSteering";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
@@ -1446,6 +1447,7 @@ type IssueDetailChatTabProps = {
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
+  sentWhileIdleCommentIds: ReadonlySet<string>;
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1626,6 +1628,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   initialHistoryError = false,
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
+  sentWhileIdleCommentIds,
   interactions,
   documents,
   createdTasks,
@@ -2061,6 +2064,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const livePlacements = useTurnHandover({
     issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue, discardedIds: withdrawnCommentIds,
   });
+  const startedRuns = useStartedRuns(issueId, resolvedActiveRun, resolvedLiveRuns);
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??
@@ -2134,8 +2138,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
       });
     }
-    for (const run of [resolvedActiveRun, ...resolvedLiveRuns]) {
-      if (!run || run.status !== "running" || !run.startedAt) continue;
+    for (const run of startedRuns) {
+      if (!run.startedAt) continue;
       const anchorAt = new Date(run.startedAt).toISOString();
       for (const commentId of [run.contextCommentId, run.contextWakeCommentId]) {
         if (!commentId) continue;
@@ -2518,13 +2522,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     queuedCommentReason,
     resolvedActivity,
     resolvedLinkedRuns,
-    resolvedActiveRun,
-    resolvedLiveRuns,
+    startedRuns,
     interruptibleIssueRun,
   ]);
   const startingCommentIds = useMemo(() =>
-    startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns),
-    [authoritativeQueuedCommentQueue, resolvedLinkedRuns]);
+    startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns,
+      interruptibleIssueRun?.status === "running" ? undefined : sentWhileIdleCommentIds),
+    [authoritativeQueuedCommentQueue, interruptibleIssueRun, resolvedLinkedRuns, sentWhileIdleCommentIds]);
   const effectiveQueuedCommentQueue = useMemo(() => {
     if (!queuedCommentQueueEnabled) return null;
     const deliveredCommentRunIds = new Map<string, string>();
@@ -3742,6 +3746,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [optimisticComments, setOptimisticComments] = useState<
     OptimisticIssueComment[]
   >([]);
+  const [sentWhileIdleCommentIds, markSentWhileIdle] = useSentWhileIdle();
   const [locallyQueuedCommentRunIds, setLocallyQueuedCommentRunIds] = useState<
     Map<string, string>
   >(() => new Map());
@@ -5963,7 +5968,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.issues.queuedComments(issueId ?? comment.issueId),
         });
-      }
+      } else if (context?.optimisticCommentId) markSentWhileIdle(comment.id);
       if (issue?.conversationAgentId) {
         captureAgentChatMessageSent(
           issue.originKind === "onboarding_chat" ? "onboarding_chat" : "agent_chat",
@@ -6510,7 +6515,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.issues.queuedComments(issueId!),
         });
-      }
+      } else if (comment && context?.optimisticCommentId) markSentWhileIdle(comment.id);
       if (comment) {
         if (paginatedConversation) retainComment(comment);
         if (context?.optimisticCommentId)
@@ -10084,6 +10089,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                     void refetchWorkProducts();
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
+                  sentWhileIdleCommentIds={sentWhileIdleCommentIds}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}
