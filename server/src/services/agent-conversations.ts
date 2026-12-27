@@ -286,7 +286,8 @@ export async function prepareConversationTurn(
             where completed.company_id = ${run.companyId}::uuid and completed.agent_id = ${issue.conversationAgentId}::uuid
               and completed.status = 'succeeded' and completed.context_snapshot->>'issueId' = ${issueId}
               and completed.context_snapshot->>'conversationSessionGeneration' = ${String(generation)}
-              and coalesce(completed.context_snapshot->>'wakeCommentId', completed.context_snapshot->>'commentId') = issue_comments.id::text
+              and (coalesce(completed.context_snapshot->>'wakeCommentId', completed.context_snapshot->>'commentId') = issue_comments.id::text
+                or completed.result_json->'queuedSteeringAcknowledgements'->issue_comments.id::text->>'status' = 'acknowledged')
               and (exists (select 1 from issue_comments reply where reply.company_id = ${run.companyId}::uuid
                 and reply.issue_id = ${issueId}::uuid and reply.created_by_run_id = completed.id
                 and reply.origin = 'comment' and reply.author_agent_id = ${issue.conversationAgentId}::uuid and reply.deleted_at is null)

@@ -195,6 +195,15 @@ import {
   normalizeIssueQueuedCommentQueue,
   startingQueuedCommentIds,
 } from "../lib/issue-queued-comment-queue";
+import {
+  agentUsuallySteers,
+  CONVERSATION_LIVE_STEERING_GRACE_MS,
+  LIVE_STEERING_GRACE_MS,
+  liveSteeringPlacements,
+  steeredMessageAnchorAt,
+  type LivePlacement,
+} from "../lib/live-steering";
+import { useLiveSteeringDelivery, useLiveSteeringState, useTurnHandover } from "../hooks/useLiveSteering";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
   hasLegacyIssueDetailQuery,
@@ -1821,6 +1830,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
     refetchInterval: (query) => {
       if (!queuedCommentQueueEnabled) return false;
+      if (query.state.data?.entries.length && query.state.data.protocol === "paperclip_runner_v1" &&
+        query.state.data.steeringDisposition === "temporarily_unavailable") return 1500;
       const hasPendingEntries =
         (query.state.data?.entries.length ?? 0) > 0 || locallyQueuedCommentRunIds.size > 0;
       if (hasLiveConnection) {
@@ -1846,6 +1857,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     >
   >(() => new Map());
+  const [editingQueuedCommentId, setEditingQueuedCommentId] = useState<string | null>(null);
+  const liveSteering = useLiveSteeringState(issueId, authoritativeQueuedCommentQueue,
+    conversationMode ? CONVERSATION_LIVE_STEERING_GRACE_MS : LIVE_STEERING_GRACE_MS);
   const [localInterruptPlacements, setLocalInterruptPlacements] = useState<
     ReadonlyMap<
       string,
@@ -2021,6 +2035,30 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       hasStoredOutput: (run.logBytes ?? 0) > 0,
     }));
   }, [liveRunIds, resolvedLinkedRuns]);
+  const liveRunAgent = liveRuntimeRun?.adapterType === "paperclip_runner" ? agentMap.get(liveRuntimeRun.agentId) : null;
+  const liveRunUsuallySteers = agentUsuallySteers(liveRunAgent);
+  const liveRuntimeRunId = liveRuntimeRun?.id ?? null;
+  const joiningPlacements = useMemo(() => !queuedCommentQueueEnabled ? new Map<string, LivePlacement>() :
+    liveSteeringPlacements({
+      comments,
+      queue: authoritativeQueuedCommentQueue,
+      locallyQueuedRunIds: locallyQueuedCommentRunIds,
+      activeRun: interruptibleIssueRun,
+      currentUserId,
+      liveRunIds,
+      expectsSteering: (runId) => liveRunUsuallySteers && runId === liveRuntimeRunId,
+      failedKeys: liveSteering.failedKeys,
+      endedKeys: liveSteering.endedKeys,
+      editingCommentId: editingQueuedCommentId,
+      graceExpired: liveSteering.graceExpired,
+    }), [authoritativeQueuedCommentQueue, comments, currentUserId, editingQueuedCommentId, interruptibleIssueRun, liveRunIds, liveRunUsuallySteers,
+    liveRuntimeRunId, liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
+  const withdrawnCommentIds = useMemo(() => new Set(resolvedActivity.flatMap((event) =>
+    (event.action === "issue.queued_comment_discarded" || event.action === "issue.comment_cancelled") &&
+      typeof event.details?.commentId === "string" ? [event.details.commentId] : [])), [resolvedActivity]);
+  const livePlacements = useTurnHandover({
+    issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue, discardedIds: withdrawnCommentIds,
+  });
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??
@@ -2117,9 +2155,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     // Same-turn steering has a durable PRP acknowledgement and a matching
-    // activity fact keyed by commentId/targetRunId. Its acknowledgement time,
-    // not the comment submission time, is the causal conversation slot. Use
-    // only the first acknowledgement; an idempotent replay emits a diagnostic
+    // activity fact keyed by commentId/targetRunId. A message that joined the
+    // turn right away keeps its submission slot; one that waited in the queue
+    // takes the acknowledgement time, its causal conversation slot. Use only the first acknowledgement; an idempotent replay emits a diagnostic
     // activity row with duplicate=true but must not move the message later.
     const steeringEvents = resolvedActivity
       .filter((evt) => evt.action === "issue.queued_comment_steered")
@@ -2128,6 +2166,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
       );
     const steeringSequenceByRunId = new Map<string, number>();
+    const sentAtByCommentId = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
     for (const evt of steeringEvents) {
       const details = evt.details ?? {};
       if (details["duplicate"] === true) continue;
@@ -2138,12 +2177,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ? details["targetRunId"]
           : null;
       if (!commentId || !targetRunId) continue;
-      const anchorAt =
-        evt.createdAt instanceof Date
-          ? evt.createdAt.toISOString()
-          : evt.createdAt;
+      if (!Number.isFinite(new Date(evt.createdAt).getTime())) continue;
+      const anchorAt = steeredMessageAnchorAt(evt.createdAt, sentAtByCommentId.get(commentId));
       const anchorMs = new Date(anchorAt).getTime();
-      if (!Number.isFinite(anchorMs)) continue;
       const sequence = steeringSequenceByRunId.get(targetRunId) ?? 0;
       steeringSequenceByRunId.set(targetRunId, sequence + 1);
       inputPlacementByCommentId.set(commentId, {
@@ -2160,9 +2196,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // their submission time in the conversation, not in the queue.
     const firstTurnRunId = authoritativeQueuedCommentQueue?.targetRunId ?? null;
     if (firstTurnRunId) {
-      const createdAtById = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
       authoritativeQueuedCommentQueue?.firstTurnCommentIds?.forEach((commentId, sequence) => {
-        const createdAt = createdAtById.get(commentId);
+        const createdAt = sentAtByCommentId.get(commentId);
         if (inputPlacementByCommentId.has(commentId) || !createdAt) return;
         const anchorAt = new Date(createdAt).toISOString();
         inputPlacementByCommentId.set(commentId, {
@@ -2175,7 +2210,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
       });
     }
-    for (const [commentId, placement] of localSteeringPlacements) {
+    for (const [commentId, placement] of [...localSteeringPlacements, ...livePlacements]) {
       if (inputPlacementByCommentId.has(commentId)) continue;
       inputPlacementByCommentId.set(commentId, {
         runId: placement.targetRunId,
@@ -2222,6 +2257,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const loadedCommentIds = new Set(comments.map((comment) => comment.id));
     for (const placement of [
       ...localSteeringPlacements.values(),
+      ...livePlacements.values(),
       ...localInterruptPlacements.values(),
     ]) {
       if (placement.comment && !loadedCommentIds.has(placement.comment.id)) {
@@ -2473,6 +2509,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     classicTaskInterfaceEnabled,
     interactions,
     liveRunIds,
+    livePlacements,
     localSteeringPlacements,
     localInterruptPlacements,
     locallyQueuedCommentRunIds,
@@ -2503,6 +2540,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             (entry) =>
               !consumedQueuedCommentIds.has(entry.comment.id) &&
               !discardedQueuedCommentIds.has(entry.comment.id) &&
+              !livePlacements.has(entry.comment.id) &&
               !deliveredCommentQueueIds.get(entry.comment.id)?.includes(
                 authoritativeQueuedCommentQueue.queueId ?? "",
               ) &&
@@ -2551,6 +2589,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     consumedQueuedCommentIds,
     discardedQueuedCommentIds,
     issueId,
+    livePlacements,
     liveRunIds,
     liveRuntimeRun,
     assigneeUsesPaperclipRunner,
@@ -2611,8 +2650,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [issueId, issueQueryRef],
   );
   const undoableId = useMemo(
-    () => visibleQueuedCommentQueue ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
-    [commentsForThread, currentUserId, interactions, visibleQueuedCommentQueue],
+    () => authoritativeQueuedCommentQueue?.entries.length ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
+    [commentsForThread, currentUserId, interactions, authoritativeQueuedCommentQueue],
   );
 
   const storeQueuedCommentQueue = useCallback(
@@ -2708,14 +2747,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
 
   const steerQueuedComment = useCallback(
-    async (commentId: string, revision: string) => {
-      const queueId = effectiveQueuedCommentQueue?.queueId;
-      const targetRunId = effectiveQueuedCommentQueue?.targetRunId;
+    async (commentId: string, revision: string, liveQueue?: IssueQueuedCommentQueue) => {
+      const queue = liveQueue ?? effectiveQueuedCommentQueue;
+      const queueId = queue?.queueId;
+      const targetRunId = queue?.targetRunId;
       if (!queueId || !targetRunId)
         throw new Error(
           "The queued message no longer has an active run target.",
         );
-      const anchorAt = new Date().toISOString();
+      const comment = queue.entries.find((entry) => entry.comment.id === commentId)?.comment;
+      const anchorAt = (liveQueue && comment ? new Date(comment.createdAt) : new Date()).toISOString();
       setLocalSteeringPlacements((current) => {
         const next = new Map(current);
         const sequence = [...current.values()].filter(
@@ -2725,9 +2766,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           targetRunId,
           anchorAt,
           sequence,
-          comment: effectiveQueuedCommentQueue?.entries.find(
-            (entry) => entry.comment.id === commentId,
-          )?.comment,
+          comment,
         });
         return next;
       });
@@ -2746,6 +2785,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // control as soon as delivery is acknowledged, even on a slow refetch.
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueId) }),
           invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(issueId),
@@ -2775,6 +2815,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       storeQueuedCommentQueue,
     ],
   );
+
+  useLiveSteeringDelivery({
+    enabled: queuedCommentQueueEnabled,
+    queue: authoritativeQueuedCommentQueue,
+    failedKeys: liveSteering.failedKeys,
+    consumedIds: consumedQueuedCommentIds,
+    editingCommentId: editingQueuedCommentId,
+    steer: (entry, queue) => steerQueuedComment(entry.comment.id, queue.revision, queue),
+    fail: liveSteering.fail,
+  });
 
   const interruptQueuedComments = useCallback(
     async (runId: string | null) => {
@@ -3121,6 +3171,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onEditQueuedComment={editQueuedComment}
             onReorderQueuedComments={reorderQueuedComments}
             onSteerQueuedComment={steerQueuedComment}
+            onQueuedCommentEditingChange={setEditingQueuedCommentId}
             onDiscardQueuedComment={discardQueuedComment}
             onDeleteComment={onDeleteComment}
             onCancelQueued={onCancelQueued}

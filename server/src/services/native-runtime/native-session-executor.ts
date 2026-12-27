@@ -478,6 +478,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { registerLiveRunnerGoalController } from "../runner-goal-control-broker.js";
 import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
 import { currentControllerProcessStamp, currentProcessSpaceHash } from "../controller-process-identity.js";
+import { terminateLocalService } from "../local-service-supervisor.js";
 import { proveOwnerGone } from "../owner-proof.js";
 import {
   binaryTargetFromHeader,
@@ -504,6 +505,7 @@ import {
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
+import { localProcessFamily, runningLocalProcessFamily, type LocalProcess } from "./native-workspace-owner-stop-proof.js";
 import {
   currentNativeControllerIdentity,
   evaluateNativeControllerTakeover,
@@ -1418,6 +1420,10 @@ type WarmNativeSession = {
 const WARM_CLOSE_FAILURE_DETAIL_MAX = 2_000;
 const WARM_NATIVE_SESSION_CLOSE_CONCURRENCY = 4;
 export const WARM_IDLE_CLOSE_RETRY_MS = 5_000;
+export const LOCAL_WARM_IDLE_SESSION_LIMIT = 8;
+const RESERVED_SESSION_IDLE_RETRY_MS = 100;
+const ABANDONED_LOCAL_RUNNER_EXIT_MS = 3_000;
+const abandonedLocalRunnerFamilies = new Map<string, LocalProcess[]>();
 export const WARM_IDLE_CLOSE_MAX_RETRIES = 3;
 
 export function describeWarmCloseFailure(error: unknown): string {
@@ -7327,8 +7333,18 @@ function retirementReasonName(kind: keyof typeof RETIREMENT_REASON_NAMES, value:
  * this run received a different sandbox (created or replacement) it can never
  * be adopted here. Its terminal state is then as knowable as a per-turn
  * owner's: the same committed result, released lease, stopped controller and
- * settled journal prove it finished, so the same retirement applies. A local
- * warm Runner, or a resumed sandbox that still holds it, keeps the live path.
+ * settled journal prove it finished, so the same retirement applies. A resumed
+ * sandbox that still holds it keeps the live path.
+ *
+ * A local warm Runner stays `ready` the same way, and a killed controller never
+ * suspends it. It is retired only under the local proof above: its recorded
+ * process, process group and provider processes are all stopped. A Runner that
+ * outlived its killed controller can only retry a connection nobody accepts, so
+ * with `stopAbandonedLocalRunner` this stops it first, once every other proof
+ * holds and its PID, start time, group and process space match the record. Its
+ * child processes can sit in their own groups and exit later. They are followed
+ * from before the stop, with anything they start, get the same time to exit,
+ * and are then killed as the Runner would have done. The owner stays unfinished while any of them still runs.
  */
 async function inspectFinishedPerTurnRunnerdOwner(input: {
   db: Db;
@@ -7338,6 +7354,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   projectedControlBytes?: string;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   pluginCheckpointUnavailableConfirmed?: boolean;
+  stopAbandonedLocalRunner?: boolean;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
 }): Promise<{ finished: true; run: typeof heartbeatRuns.$inferSelect; recheck: () => Promise<string | null> }
   | { finished: false; refused: string }> {
@@ -7348,7 +7365,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   const refuse = (refused: string) => ({ finished: false as const, refused });
   const lifecycle = input.execution.session.lifecyclePolicy.mode;
   const localRunner = !target || target.kind === "local";
-  if (lifecycle !== "per_turn" && !(lifecycle === "warm" && !localRunner)) return refuse("lifecycle_not_per_turn");
+  if (lifecycle !== "per_turn" && lifecycle !== "warm") return refuse("lifecycle_not_per_turn");
   let confirmedGonePluginTask = false;
   if (!localRunner) {
     confirmedGonePluginTask = Boolean(
@@ -7460,16 +7477,42 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
       .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
         inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES])))
       .orderBy(desc(heartbeatRunEvents.id)).limit(100);
-    return proveNativeLocalRunnerStopped({
+    const familyRuns = await abandonedLocalRunnerFamilyRuns(run.id);
+    const proof = await proveNativeLocalRunnerStopped({
       processPid: receipt?.processPid ?? run.processPid,
       processGroupId: receipt?.processGroupId ?? run.processGroupId,
       processStartedAt: receipt ? null : run.processStartedAt,
       runnerStopRecorded: receipt !== null,
       providerProcesses: nativeProviderProcessIdentities(record(profile.sessionCheckpoint), providerEvents),
     });
+    return proof.stopped && familyRuns
+      ? { stopped: false, reason: "provider_process_alive" } : proof;
   };
   if (localRunner) {
-    const runnerStopped = await proveLocalRunnerStopped();
+    let runnerStopped = await proveLocalRunnerStopped();
+    const { processPid, processGroupId, processHostHash } = prior.run;
+    if (!runnerStopped.stopped && runnerStopped.reason === "runner_process_alive" && input.stopAbandonedLocalRunner
+      && !provenFinishedHere && processPid && processGroupId === processPid && processHostHash === currentProcessSpaceHash()) {
+      const family = await localProcessFamily(processPid).catch(() => []);
+      if (family.length === 0) return refuse("provider_process_identity_unverifiable");
+      abandonedLocalRunnerFamilies.set(prior.run.id, family);
+      const waitUntilStopped = async (kill: boolean) => {
+        const deadline = Date.now() + ABANDONED_LOCAL_RUNNER_EXIT_MS;
+        runnerStopped = await proveLocalRunnerStopped();
+        while (!runnerStopped.stopped && Date.now() < deadline) {
+          for (const { pid } of kill ? abandonedLocalRunnerFamilies.get(prior!.run.id) ?? [] : []) {
+            try { process.kill(pid, "SIGKILL"); } catch { continue; }
+          }
+          await new Promise(resolve => setTimeout(resolve, 50));
+          runnerStopped = await proveLocalRunnerStopped();
+        }
+      };
+      await Promise.all([
+        terminateLocalService({ pid: processPid, processGroupId }).catch(() => undefined),
+        waitUntilStopped(false),
+      ]);
+      if (!runnerStopped.stopped) await waitUntilStopped(true);
+    }
     if (!runnerStopped.stopped) return refuse(runnerStopped.reason);
   }
   // Earlier rejected admissions can quarantine the same projection. Each copy
@@ -7566,7 +7609,8 @@ async function waitForPriorRemoteSandboxLeasesToEnd(db: Db, input: {
 
 async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspectFinishedPerTurnRunnerdOwner>[0])
   : Promise<{ retired: true } | { retired: false; refused: string }> {
-  let proof = await inspectFinishedPerTurnRunnerdOwner(input);
+  const retiring = { ...input, stopAbandonedLocalRunner: true };
+  let proof = await inspectFinishedPerTurnRunnerdOwner(retiring);
   if (!proof.finished && proof.refused === "prior_lease_active" && typeof input.identity.runId === "string" && input.identity.runId) {
     const target = input.runnerExecutionTarget;
     const currentProviderLeaseId = target?.kind === "remote" && target.transport === "sandbox"
@@ -7577,7 +7621,7 @@ async function retireFinishedPerTurnRunnerdOwner(input: Parameters<typeof inspec
       runId: input.identity.runId,
       currentProviderLeaseId,
     })) {
-      proof = await inspectFinishedPerTurnRunnerdOwner(input);
+      proof = await inspectFinishedPerTurnRunnerdOwner(retiring);
     }
   }
   if (!proof.finished) return { retired: false, refused: proof.refused };
@@ -8388,12 +8432,15 @@ async function migrateRunnerdStateRoot(input: {
 }
 
 // A terminal warm run can lose its controller before session.suspend. Older
-// controllers quarantined even fully settled state in that case. Recover the
+// controllers quarantined even fully settled state in that case. A Runner that
+// outlived its killed controller is stopped first, under the same proof as its
+// retirement, so its conversation is resumed instead of replaced. Recover the
 // exact provider thread, never bootstrap a replacement from an ambiguous root.
 async function recoverQuiescentRunnerdState(input: {
   db: Db;
   execution: NativeExecutionInput;
   scoped: string;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
   installableRoutinesEnabled?: boolean;
   codeModeEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
@@ -8438,7 +8485,9 @@ async function recoverQuiescentRunnerdState(input: {
     processPid: number;
     processGroupId: number;
   }> = [];
-  for (const root of candidates) {
+  const pendingRoots = [...candidates];
+  const stoppedRoots = new Set<string>();
+  for (const root of pendingRoots) {
     if (!isSafeNativeStateDirectory(root)) continue;
     const identity = readRunnerdDurableIdentity(root);
     if (!durableIdentityMatchesSession(identity, input.execution)) continue;
@@ -8483,7 +8532,7 @@ async function recoverQuiescentRunnerdState(input: {
           "itemId",
         ].some((key) => runner[key] !== identity[key]) ||
         !Array.isArray(runner.outbox) ||
-        runner.outbox.length !== 0 ||
+        runner.outbox.some((event) => record(event).eventType !== "harness.diagnostic") ||
         runner.pendingTerminalDelivery !== null ||
         !Array.isArray(events) ||
         !isSettledRemoteWarmControlState(control, identity) ||
@@ -8596,11 +8645,20 @@ async function recoverQuiescentRunnerdState(input: {
         latestIdentity.issueId !== previous.binding.issueId ||
         checkpoint.activeTurnId !== null ||
         !Array.isArray(checkpoint.pendingRuntimeRequests) ||
-        checkpoint.pendingRuntimeRequests.length !== 0 ||
-        !localProcessDefinitelyGone(priorProcess?.processPid) ||
-        !localProcessDefinitelyGone(priorProcess?.processGroupId, true)
+        checkpoint.pendingRuntimeRequests.length !== 0
       )
         continue;
+      const priorProcessGone = () => localProcessDefinitelyGone(priorProcess?.processPid)
+        && localProcessDefinitelyGone(priorProcess?.processGroupId, true);
+      if (!priorProcessGone() && root === input.scoped && !stoppedRoots.has(root)) {
+        const stopped = await inspectFinishedPerTurnRunnerdOwner({ ...input, root, identity, stopAbandonedLocalRunner: true }).catch(() => null);
+        if (!stopped?.finished) continue;
+        stoppedRoots.add(root);
+        pendingRoots.push(root);
+        continue;
+      }
+      if (await abandonedLocalRunnerFamilyRuns(identity.runId)) continue;
+      if (!priorProcessGone()) continue;
       // Provider processes are normally inside the runner group. Check any
       // independently recorded child identities too, including detached ones.
       const processIds = [
@@ -8694,7 +8752,7 @@ async function recoverQuiescentRunnerdState(input: {
   writeFileSync(
     temporary,
     // A grace-expired runner's failure cause is resolved by this proof.
-    JSON.stringify({ ...candidate.runner, lifecycle: "suspended",
+    JSON.stringify({ ...candidate.runner, lifecycle: "suspended", outbox: [],
       ...(candidate.runner.recoverableFailure === "transport_reconnect_grace_exceeded" ? { recoverableFailure: null } : {}) }),
     { encoding: "utf8", mode: 0o600, flag: "wx" },
   );
@@ -8703,6 +8761,15 @@ async function recoverQuiescentRunnerdState(input: {
     "stdout",
     `[paperclip-runner] Automatically recovered settled session from run ${candidate.runId}; preserving the existing provider thread.\n`,
   );
+}
+
+async function abandonedLocalRunnerFamilyRuns(runId: string): Promise<boolean> {
+  const known = abandonedLocalRunnerFamilies.get(runId);
+  if (!known) return false;
+  const running = await runningLocalProcessFamily(known).catch(() => known);
+  if (running.length > 0) abandonedLocalRunnerFamilies.set(runId, running);
+  else abandonedLocalRunnerFamilies.delete(runId);
+  return running.length > 0;
 }
 
 function localProcessDefinitelyGone(value: unknown, group = false): boolean {
@@ -11647,6 +11714,18 @@ async function releaseWarmNativeSession(
     return;
   }
   armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseDelay(idleTimeoutMs));
+  closeOldestIdleLocalWarmSessions();
+}
+
+function closeOldestIdleLocalWarmSessions(): void {
+  const idle = [...warmNativeSessions].filter(([sessionId, entry]) => entry.idleTimer !== null && !entry.busy
+    && !entry.released && !entry.preparingRunId && !executingRunnerdSessionScopes.has(sessionId) && entry.idleCloseRetries === undefined
+    && !entry.providerLeaseId && !entry.pluginTaskId && !entry.sandboxRunner && !closingWarmNativeSessions.has(sessionId));
+  idle.sort(([, left], [, right]) => left.lastActivityAt.localeCompare(right.lastActivityAt));
+  for (const [sessionId, entry] of idle.slice(0, Math.max(0, idle.length - LOCAL_WARM_IDLE_SESSION_LIMIT))) {
+    clearTimeout(entry.idleTimer!);
+    armWarmNativeSessionIdleTimer(sessionId, entry, 0);
+  }
 }
 
 function armWarmNativeSessionIdleTimer(
@@ -11661,7 +11740,7 @@ function armWarmNativeSessionIdleTimer(
       // A continuation has reserved this scope and is still preparing. It
       // verifies this idle owner as the prior run's authority; suspending it
       // underneath that check makes the ready state look indeterminate.
-      armWarmNativeSessionIdleTimer(sessionId, current, idleTimeoutMs);
+      armWarmNativeSessionIdleTimer(sessionId, current, Math.max(idleTimeoutMs, RESERVED_SESSION_IDLE_RETRY_MS));
       return;
     }
     current.busy = true;
@@ -13008,7 +13087,7 @@ export async function steerNativeSession(input: {
   } catch (error) {
     if (error instanceof NativeSessionSteeringError) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    if (/stale|terminal|active turn/i.test(message)) {
+    if (/stale|terminal|active[ _]turn/i.test(message)) {
       throw new NativeSessionSteeringError(
         "steering_stale_turn",
         "The target turn is no longer active.",
@@ -14092,6 +14171,7 @@ export async function executePaperclipNativeSession(input: {
             input.execution.binding.runId
         ) {
           executingRunnerdSessionScopes.delete(sessionScopeId);
+          closeOldestIdleLocalWarmSessions();
         }
         startup.resolve(null);
         startup.settle();

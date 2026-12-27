@@ -1237,11 +1237,11 @@ describe("PaperclipControlPlanePort conformance", () => {
     try {
       const later = [2, 3, 4].map(sourceSeq => f.port.appendEvent(f.event(sourceSeq, "tool.execution.progressed"), f.streamed));
       await new Promise(resolve => setTimeout(resolve, 50));
-      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(0);
+      expect(statements.filter(text => text.startsWith("with snapshot_run as"))).toHaveLength(0);
       release();
       await expect(first).resolves.toMatchObject({ cursor: 1, disposition: "committed" });
       expect((await Promise.all(later)).map(receipt => receipt.cursor)).toEqual([2, 3, 4]);
-      expect(statements.filter(text => /^begin/i.test(text))).toHaveLength(1);
+      expect(statements.filter(text => text.startsWith("with snapshot_run as"))).toHaveLength(1);
     } finally { options.debug = undefined; }
     const boundary = await f.port.appendEvent(f.event(5, "tool.execution.started"));
     expect(boundary).toMatchObject({ cursor: 5, disposition: "committed" });
