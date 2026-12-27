@@ -37253,6 +37253,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
 
       const { environmentService } = await import("../environments.js");
       const envSvc = environmentService(fixture.pgDb);
+      const usageDeliveryModule = await import("./native-usage-delivery.js");
+      const actualUsageDelivery = await vi.importActual<typeof import("./native-usage-delivery.js")>("./native-usage-delivery.js");
+      const originalCreateUsageDelivery = vi.mocked(usageDeliveryModule.createNativeUsageDelivery).getMockImplementation()!;
+      vi.mocked(usageDeliveryModule.createNativeUsageDelivery).mockImplementation(actualUsageDelivery.createNativeUsageDelivery);
       const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
       const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
       let restoreSpy: ReturnType<typeof vi.spyOn> | undefined;
@@ -39495,6 +39499,10 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
 
       const { environmentService } = await import("../environments.js");
       const envSvc = environmentService(fixture.pgDb);
+      const usageDeliveryModule = await import("./native-usage-delivery.js");
+      const actualUsageDelivery = await vi.importActual<typeof import("./native-usage-delivery.js")>("./native-usage-delivery.js");
+      const originalCreateUsageDelivery = vi.mocked(usageDeliveryModule.createNativeUsageDelivery).getMockImplementation()!;
+      vi.mocked(usageDeliveryModule.createNativeUsageDelivery).mockImplementation(actualUsageDelivery.createNativeUsageDelivery);
       const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
       const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
       const ownerSpy = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner");
@@ -39730,6 +39738,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         expect(completeIdx).toBeGreaterThan(stopIdx);
         expect(task2Idx).toBeGreaterThan(completeIdx);
       } finally {
+        vi.mocked(usageDeliveryModule.createNativeUsageDelivery).mockImplementation(originalCreateUsageDelivery);
         state.createBackend.mockReset().mockImplementation(originalCreateBackend);
         ownerSpy.mockRestore();
         inspected.mockRestore();
