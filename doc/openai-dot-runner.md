@@ -390,6 +390,12 @@ server-side authorization.
 | Feedback | `submit_complaint`, `submit_suggestion` |
 | Completion | `paperclip_finish`, `paperclip_block`; a separate review run offers its limited read catalog and `resolve_review` |
 
+`set_task_monitor` requires a future UTC `nextCheckAt` ending in `Z` when
+setting a monitor. An optional `timeoutAt` must be later. If the tool returns
+`invalid_task_monitor`, this attempt made no change. Correct the arguments
+and send a new tool request. If the request is still pending, check its
+operation status using the original request ID before assuming it failed.
+
 Enable **Read task attachments** on the Dot agent to expose `list_task_attachments`
 and `read_task_attachment` on new assignments. This setting is off by default,
 requires operator consent, and sends file contents to OpenAI. It is independent

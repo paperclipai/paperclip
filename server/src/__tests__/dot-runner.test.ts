@@ -3232,6 +3232,26 @@ describe("durable Dot Runner integration", () => {
               .toMatchObject({ status: "completed", isError: true, result: { code: "paperclip_runner_tool_not_advertised" } });
           }, { timeout: 5000 });
         }
+        if (provider === "openai_dot" && !managed) {
+          const idempotencyKey = randomUUID();
+          const future = new Date(Date.now() + 300_000).toISOString();
+          const schedule = async (nextCheckAt: string, isError: boolean) => {
+            const requestId = randomUUID();
+            const input = { name: "set_task_monitor", arguments: { idempotencyKey, monitor: { nextCheckAt, notes: "Check the report." } } };
+            await f.broker.operation(f.principal, assignment!.id, requestId, "tool", input);
+            await vi.waitFor(async () => {
+              expect(await f.broker.operationStatus(f.principal, assignment!.id, requestId)).toMatchObject({
+                status: "completed", isError, result: isError
+                  ? { outcome: "failed", code: "invalid_task_monitor" }
+                  : { monitor: { nextCheckAt: future } },
+              });
+            }, { timeout: 5000 });
+          };
+          await schedule(future.replace("Z", "+00:00"), true);
+          await schedule(new Date(0).toISOString(), true);
+          expect((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.monitorNextCheckAt).toBeNull();
+          await schedule(future, false);
+        }
         expect(JSON.stringify(work)).not.toContain("fixture-gateway-secret");
         let uploadedDeliverableId: string | undefined;
         if (provider === "grok_bot") {

@@ -5,7 +5,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
-import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildIssueMonitorTriggeredPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -13,17 +13,15 @@ import { finalizeNativeRun } from "./native-run-finalizer.js";
 import * as monitorDelivery from "./native-monitor-delivery.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 
-const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
-const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-if (!embeddedPostgresSupport.supported) {
-  console.warn(`Skipping embedded Postgres native task monitor tests on this host: ${embeddedPostgresSupport.reason ?? "unsupported environment"}`);
+if (!recoveryPostgresSupport.supported) {
+  console.warn(`Skipping native task monitor tests on this host: ${recoveryPostgresSupport.reason ?? "unsupported environment"}`);
 }
 
-describeEmbeddedPostgres("native task monitors", () => {
-  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+describe.skipIf(!recoveryPostgresSupport.supported)("native task monitors", () => {
+  let temporary: Awaited<ReturnType<typeof startRecoveryPostgres>>;
   let db: ReturnType<typeof createDb>;
   beforeAll(async () => {
-    temporary = await startEmbeddedPostgresTestDatabase("native-task-monitor-");
+    temporary = await startRecoveryPostgres("native-task-monitor-");
     db = createDb(temporary.connectionString);
   });
   afterAll(async () => { await temporary?.cleanup(); });
@@ -64,6 +62,45 @@ describeEmbeddedPostgres("native task monitors", () => {
     await expect(value.call({ idempotencyKey: "too-long-replacement", monitor: { ...value.monitor, notes: notes + "x" } }))
       .rejects.toThrow(/monitor[\s\S]*notes[\s\S]*500/);
     expect(await value.read()).toEqual(saved);
+  });
+
+  async function addOwner(companyId: string) {
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+    return userId;
+  }
+
+  it.each(["Dot", "Muse"])("rejects invalid %s schedules without a mutation receipt or a wake", async runtime => {
+    const value = await fixture();
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...value.binding,
+      ...(runtime === "Muse"
+        ? { museRuntime: true, externalAuthorizingUserId: await addOwner(value.companyId) }
+        : { dotRuntime: true }),
+    });
+    const input = { idempotencyKey: "schedule", monitor: value.monitor };
+    const call = (monitor: Record<string, unknown>) => ({
+      tool: "set_task_monitor", callId: randomUUID(), arguments: { ...input, monitor },
+    });
+    const events: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.issueMonitors, event => { events.push(event); });
+    try {
+      const before = await value.read();
+      const bad = call({ ...value.monitor, notes: "x".repeat(501) });
+      await expect(authority.execute(bad)).resolves.toMatchObject({ outcome: "failed", code: "invalid_task_monitor" });
+      await expect(authority.recover(bad)).rejects.toThrow(/500/);
+      await expect(authority.execute(call({ ...value.monitor, timeoutAt: value.monitor.nextCheckAt })))
+        .resolves.toMatchObject({ outcome: "failed", code: "invalid_task_monitor", message: expect.stringContaining("later than") });
+      expect(await value.read()).toEqual(before);
+      expect(events).toEqual([]);
+      await expect(authority.execute(call(value.monitor))).resolves.toMatchObject({ replayed: false });
+      await expect(authority.execute(call(value.monitor))).resolves.toMatchObject({ replayed: true });
+      await expect(authority.execute(call({ ...value.monitor, notes: "Different" }))).rejects.toThrow("idempotency_conflict");
+      await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, value.issueId));
+      await expect(authority.execute(call(value.monitor))).rejects.toThrow();
+      expect(events).toEqual(["intent", "settled"]);
+    } finally { unsubscribe(); }
   });
 
   it("notifies committed monitor changes for another owned task without replay or authorization wakeups", async () => {
@@ -151,9 +188,7 @@ describeEmbeddedPostgres("native task monitors", () => {
   });
 
   it("rechecks the responsible user's permissions before mutation and replay", async () => {
-    const value = await fixture(), userId = randomUUID();
-    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companyMemberships).values({ companyId: value.companyId, principalType: "user", principalId: userId, membershipRole: "owner" });
+    const value = await fixture(), userId = await addOwner(value.companyId);
     await db.update(heartbeatRuns).set({ responsibleUserId: userId }).where(eq(heartbeatRuns.id, value.runId));
     const original = { idempotencyKey: "authorized", monitor: value.monitor };
     await value.call(original);
