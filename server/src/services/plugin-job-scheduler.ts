@@ -119,7 +119,9 @@ function nextCron(schedule: string, now: Date): Date | null {
   return schedule && !validateCron(schedule) ? nextCronTick(parseCron(schedule), now) : null;
 }
 
-export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler {
+export function createPluginJobScheduler(options: PluginJobSchedulerOptions): PluginJobScheduler & {
+  hasUnsettledJobs(): boolean;
+} {
   const { db, jobStore, workerManager, tickIntervalMs = 30_000,
     jobTimeoutMs = 5 * 60_000, settlementTimeoutMs = 30_000, maxConcurrentJobs = 10 } = options;
   const log = logger.child({ service: "plugin-job-scheduler" });
@@ -537,6 +539,7 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
       })());
     },
     tick,
+    hasUnsettledJobs: () => activeJobs.size > 0 || pendingSettlements.size > 0,
     setDispatchGuard(guard) {
       dispatchGuard = guard;
     },

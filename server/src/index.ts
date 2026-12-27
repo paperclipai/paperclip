@@ -1243,7 +1243,9 @@ async function startServerWithDatabaseTeardown(
   // another host or container prove this boot gone after it is replaced.
   registerControllerInstanceDb(db as any);
   const controllerInstanceLeaseWork = controllerInstanceLeaseEnabled()
-    ? registerControllerInstanceLeaseWork(db as any, deliveryWork) : null;
+    ? registerControllerInstanceLeaseWork(db as any, deliveryWork, {
+      hasLocalWork: app.locals.hasUnsettledPluginJobs,
+    }) : null;
   if (controllerInstanceLeaseWork) server.on("close", () => { void controllerInstanceLeaseWork.stop(); });
   const unregisterPeerRunControl = registerPeerRunControlHandler(db as any);
   server.on("close", unregisterPeerRunControl);
