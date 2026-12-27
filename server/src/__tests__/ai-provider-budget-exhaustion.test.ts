@@ -3,19 +3,26 @@ import {
   AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
   aiProviderCatalogResultSchema,
   aiProviderPluginManagedHarnessSchema,
+  readProviderFailure,
 } from "@paperclipai/shared";
 import {
   AiProviderBudgetExhaustedError,
+  assertSingleAgentStarterBindingInTransaction,
   findExhaustedBoundAiProviderPluginKey,
+  findPoolSingleAgentStarterPluginKey,
+  findSingleAgentStarterPluginKey,
+  hasConflictingSingleAgentStarterBinding,
   isAiProviderBudgetExhaustedError,
   isAiProviderBudgetExhaustedMessage,
   shouldCheckAiProviderBudgetExhaustion,
+  SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE,
 } from "../services/ai-provider-exhaustion-signal.js";
 import {
   aiProviderPluginService,
   resetAiProviderPluginCachesForTest,
 } from "../services/ai-provider-plugin.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { projectTaskInterruption } from "../services/task-interruption-presentation.js";
 
 function createQueryChain<T>(rows: T[]) {
   const chain: Record<string, unknown> = {};
@@ -66,6 +73,12 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(shouldCheckAiProviderBudgetExhaustion("adapter_failed")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("provider_quota")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("acpx_turn_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("acpx_auth_required")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("codex_auth_required")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("native_provider_terminal_failed")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_session_open_rejected")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("native_session_interrupted")).toBe(true);
+    expect(shouldCheckAiProviderBudgetExhaustion("provider_invalid_credentials")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("provider_rate_limited")).toBe(true);
     expect(shouldCheckAiProviderBudgetExhaustion("cancelled")).toBe(false);
     expect(shouldCheckAiProviderBudgetExhaustion("configuration_incomplete")).toBe(false);
@@ -136,6 +149,7 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
       expect((caught as AiProviderBudgetExhaustedError).pluginKey).toBe(
         "example.plugin-managed-ai",
       );
+      expect((caught as AiProviderBudgetExhaustedError).connectionId).toBe("conn-1");
       expect(events).toContainEqual({
         type: "ai_provider.budget_exhausted",
         payload: {
@@ -351,5 +365,321 @@ describe("ai-provider plugin generic budget exhaustion & onboarding contracts", 
     expect(exhaustedPluginKey).toBe("example.plugin-pooled-ai");
     expect(call).toHaveBeenCalledTimes(1);
     expect(call).toHaveBeenCalledWith("plugin-row-pooled", "getAiProviderCatalog", {});
+  });
+
+  it("enforces single-agent starter limit for hideFromProviderPicker + onboardingAutoAssign plugins", async () => {
+    const starterConnection = {
+      id: "conn-starter-1",
+      config: {
+        ai: {
+          provider: "openai",
+          method: "api_key",
+          routing: {
+            kind: "plugin",
+            pluginKey: "example.starter-ai",
+            protocol: "chat",
+            models: [],
+          },
+        },
+      },
+    };
+    const starterPluginRow = {
+      manifestJson: {
+        capabilities: ["ai.providers.provide"],
+        aiProvider: {
+          name: "Starter AI",
+          description: "Starter inference",
+          protocol: "chat",
+          harnesses: ["opencode_local"],
+          managedHarness: {
+            baseHarness: "opencode_local",
+            label: "Starter AI",
+            hideFromPlugins: true,
+            hideModelSelector: true,
+            autoEnable: true,
+            hideFromProviderPicker: true,
+            onboardingAutoAssign: true,
+          },
+        },
+      },
+    };
+
+    // Detects starter plugin key.
+    const dbDetect = { select: vi.fn(() => createQueryChain([starterPluginRow])) } as never;
+    expect(await findSingleAgentStarterPluginKey(dbDetect, starterConnection)).toBe("example.starter-ai");
+
+    // Re-saving the same first agent in the same company is allowed.
+    const sameAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSame = { select: vi.fn(() => createQueryChain(sameAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSame, "company-1", starterConnection, "agent-1")).toBe(false);
+
+    // Binding a second agent in the same company conflicts with the existing active starter agent.
+    const secondAgentQueue: unknown[][] = [
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const dbSecond = { select: vi.fn(() => createQueryChain(secondAgentQueue.shift() ?? [])) } as never;
+    expect(await hasConflictingSingleAgentStarterBinding(dbSecond, "company-1", starterConnection, "agent-2")).toBe(true);
+
+    // Transactional assertion acquires a company+plugin advisory lock and rejects a second agent.
+    const txQueue: unknown[][] = [
+      [starterConnection],
+      [starterPluginRow],
+      [{ id: "conn-starter-1" }],
+      [{ id: "agent-1", runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } } }],
+    ];
+    const execute = vi.fn().mockResolvedValue(undefined);
+    const tx = {
+      select: vi.fn(() => createQueryChain(txQueue.shift() ?? [])),
+      execute,
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(tx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { connectionId: "conn-starter-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Connection pools containing a starter connection are detected with batched plugin queries and rejected.
+    const batchedStarterPluginRow = {
+      pluginKey: "example.starter-ai",
+      manifestJson: starterPluginRow.manifestJson,
+    };
+    const secondMemberConnection = {
+      id: "conn-starter-2",
+      config: starterConnection.config,
+    };
+    const poolDetectQueue: unknown[][] = [[starterConnection, secondMemberConnection], [batchedStarterPluginRow]];
+    const poolSelect = vi.fn(() => createQueryChain(poolDetectQueue.shift() ?? []));
+    const dbPoolDetect = { select: poolSelect } as never;
+    expect(
+      await findPoolSingleAgentStarterPluginKey(dbPoolDetect, "company-1", [
+        "conn-starter-1",
+        "conn-starter-2",
+      ]),
+    ).toBe("example.starter-ai");
+    expect(poolSelect).toHaveBeenCalledTimes(2);
+
+    const poolTxQueue: unknown[][] = [
+      [{ id: "pool-1", config: { aiRouter: { pluginKey: "example.router" } } }],
+      [
+        {
+          config: {
+            members: [
+              { id: "m1", binding: { connectionId: "conn-starter-1", grantId: "grant-1", provider: "openai", method: "api_key", mode: "shared" } },
+            ],
+          },
+        },
+      ],
+      [starterConnection],
+      [batchedStarterPluginRow],
+    ];
+    const poolTx = {
+      select: vi.fn(() => createQueryChain(poolTxQueue.shift() ?? [])),
+      execute: vi.fn().mockResolvedValue(undefined),
+    } as never;
+    await expect(
+      assertSingleAgentStarterBindingInTransaction(poolTx, {
+        companyId: "company-1",
+        targetAgentId: "agent-2",
+        runtimeConfig: { aiConnection: { mode: "router", connectionId: "pool-1" } },
+      }),
+    ).rejects.toMatchObject({
+      status: 422,
+      details: { code: SINGLE_AGENT_STARTER_LIMIT_ERROR_CODE },
+    });
+  });
+
+  it("projects ai_provider_budget_exhausted without Sign-in required and suppresses stale reconnect once the agent switches connections", () => {
+    const issue = {
+      id: "issue-1",
+      companyId: "company-1",
+      status: "blocked",
+      assigneeAgentId: "agent-1",
+      projectId: null,
+    };
+
+    // Exhausted plugin AI provider must not present as "Sign-in required" even
+    // if a valid mid-run authentication providerFailure was attached.
+    const rawMidRunAuthFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "openai",
+      category: "authentication",
+      retryability: "requires_action",
+      phase: "turn",
+      message: "402 key limit exceeded",
+    };
+    expect(readProviderFailure(rawMidRunAuthFailure)).not.toBeNull();
+    const exhaustedPresentation = projectTaskInterruption(issue, {
+      run: {
+        id: "run-budget-1",
+        agentId: "agent-1",
+        status: "failed",
+        scheduledRetryAt: null,
+        errorCode: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+        livenessState: "failed",
+        resultJson: {
+          aiProviderBudgetExhausted: {
+            pluginKey: "example.starter-ai",
+            connectionId: "conn-starter",
+          },
+          providerFailure: rawMidRunAuthFailure,
+        },
+      },
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-starter" },
+      paused: false,
+      approval: false,
+    });
+    expect(exhaustedPresentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+      retryWait: {
+        reason: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+      },
+    });
+    expect(exhaustedPresentation?.providerFailure).toBeUndefined();
+
+    // Unchanged connection pool runs (where aiConnectionId resolves to the pool ID
+    // from contextSnapshot.aiRouterSelection.poolId) must preserve reconnect prompts
+    // and providerFailure details until the agent switches away from that pool.
+    const pooledAuthRun = {
+      id: "run-pool-auth",
+      agentId: "agent-1",
+      status: "failed",
+      scheduledRetryAt: null,
+      errorCode: "acpx_auth_required",
+      livenessState: "failed",
+      aiConnectionId: "pool-1",
+      resultJson: {
+        providerFailure: rawMidRunAuthFailure,
+      },
+    };
+    const unchangedPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "pool-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(unchangedPoolPresentation).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      canRetry: true,
+    });
+    expect(unchangedPoolPresentation?.providerFailure).toMatchObject({
+      provider: "openai",
+      category: "authentication",
+    });
+
+    const switchedFromPoolPresentation = projectTaskInterruption(issue, {
+      run: pooledAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(switchedFromPoolPresentation).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(switchedFromPoolPresentation?.providerFailure).toBeUndefined();
+
+    // Once the agent switches to a new AI connection, both a legacy
+    // configuration_incomplete ("Sign-in required") failure and an exhausted
+    // starter failure clear their stale provider/reconnect prompts.
+    const legacyAuthRun = {
+      id: "run-legacy-auth",
+      agentId: "agent-1",
+      status: "failed",
+      scheduledRetryAt: null,
+      errorCode: "configuration_incomplete",
+      livenessState: "failed",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "ai_connection_unavailable",
+          fingerprint: `ai:agent-1:user-1:${JSON.stringify({ connectionId: "conn-starter", provider: "openai" })}`,
+        },
+      },
+    };
+    expect(
+      projectTaskInterruption(issue, {
+        run: legacyAuthRun,
+        agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-starter" },
+        paused: false,
+        approval: false,
+      }),
+    ).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "reconnect",
+      canRetry: true,
+    });
+    expect(
+      projectTaskInterruption(issue, {
+        run: { ...legacyAuthRun, livenessState: "blocked" },
+        agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+        paused: false,
+        approval: false,
+      }),
+    ).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+
+    const supersededLegacy = projectTaskInterruption(issue, {
+      run: legacyAuthRun,
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(supersededLegacy).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(supersededLegacy?.retryWait).toBeUndefined();
+
+    const supersededExhausted = projectTaskInterruption(issue, {
+      run: {
+        id: "run-budget-1",
+        agentId: "agent-1",
+        status: "failed",
+        scheduledRetryAt: null,
+        errorCode: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+        livenessState: "failed",
+        resultJson: {
+          aiProviderBudgetExhausted: {
+            pluginKey: "example.starter-ai",
+            connectionId: "conn-starter",
+          },
+        },
+      },
+      agent: { status: "idle", pauseReason: null, aiConnectionId: "conn-claude-1" },
+      paused: false,
+      approval: false,
+    });
+    expect(supersededExhausted).toMatchObject({
+      responsibility: "system",
+      state: "failed",
+      canRetry: true,
+      userAction: null,
+    });
+    expect(supersededExhausted?.retryWait).toBeUndefined();
   });
 });

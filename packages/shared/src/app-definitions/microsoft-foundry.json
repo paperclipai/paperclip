@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "experimentalFeatureKey": "enableAzureFoundry",
   "slug": "microsoft-foundry",
   "name": "Microsoft Foundry",
   "description": "Connect an Azure Microsoft Foundry project for model inference, hosted agent sandboxes (BYO AKS), and discovering deployed Foundry agents.",

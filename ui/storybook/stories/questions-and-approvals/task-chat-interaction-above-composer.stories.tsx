@@ -5,6 +5,7 @@ import { expect, userEvent, within } from "storybook/test";
 import { ONBOARDING_WELCOME_CHOICE_KEY_PREFIX, type IssueThreadInteraction, type IssueWorkMode } from "@paperclipai/shared";
 import { ChevronLeft, Ellipsis } from "lucide-react";
 import { MobileBottomNav } from "@/components/MobileBottomNav";
+import { disambiguateToolActionQueueItems } from "@/components/TaskChatThread";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatComposerDock } from "@/components/task-chat/TaskChatComposerDock";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
@@ -637,5 +638,168 @@ export const BatchToolReview: Story = {
     await expect(canvas.getByTestId("task-chat-composer-takeover-progress")).toHaveTextContent("3 of 4");
     await userEvent.click(canvas.getByRole("button", { name: "Approve & run" }));
     await expect(canvas.getByTestId("task-chat-composer-takeover-progress")).toHaveTextContent("3 of 3");
+  },
+};
+
+const sameToolSupportReplies: IssueThreadInteraction[] = [
+  {
+    ...pendingToolActionWriteInteraction,
+    id: "interaction-same-tool-1",
+    title: "Approve tool action",
+    payload: {
+      ...pendingToolActionWriteInteraction.payload,
+      toolAction: {
+        ...pendingToolActionWriteInteraction.payload.toolAction!,
+        actionRequestId: "same-tool-req-1",
+        invocationId: "same-tool-inv-1",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
+        risk: "destructive",
+        previewMarkdown:
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Markdown Content:**\n\nHi Maya,\n\nSorry you hit this issue — we merged the fix and it is live now. Could you try again?",
+      },
+    },
+  },
+  {
+    ...pendingToolActionWriteInteraction,
+    id: "interaction-same-tool-2",
+    title: "Approve tool action",
+    payload: {
+      ...pendingToolActionWriteInteraction.payload,
+      toolAction: {
+        ...pendingToolActionWriteInteraction.payload.toolAction!,
+        actionRequestId: "same-tool-req-2",
+        invocationId: "same-tool-inv-2",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
+        risk: "destructive",
+        previewMarkdown:
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Channel:** #customer-support\n\n**Markdown Content:**\n\nHi Jordan,\n\nWe fixed the API key permissions regression in the latest release. Let us know if it works cleanly now.",
+      },
+    },
+  },
+  {
+    ...pendingToolActionWriteInteraction,
+    id: "interaction-same-tool-3",
+    title: "Approve tool action",
+    payload: {
+      ...pendingToolActionWriteInteraction.payload,
+      toolAction: {
+        ...pendingToolActionWriteInteraction.payload.toolAction!,
+        actionRequestId: "same-tool-req-3",
+        invocationId: "same-tool-inv-3",
+        appDisplayName: "Plain Customer Support",
+        toolName: "plain.replyToCustomerSupportThread",
+        toolDisplayName: "replyToCustomerSupportThread",
+        risk: "destructive",
+        previewMarkdown:
+          "replyToCustomerSupportThread. This can permanently change or remove data. · **Subject:** Re: Gateway onboarding\n\n**Markdown Content:**\n\nHi Alex,\n\nOutbound gateway testing without a managed sandbox is now supported.",
+      },
+    },
+  },
+];
+
+function SameToolBatchReviewAboveComposer() {
+  const [workMode, setWorkMode] = useState<IssueWorkMode>("standard");
+  const [open, setOpen] = useState(true);
+  const [queue, setQueue] = useState<IssueThreadInteraction[]>(sameToolSupportReplies);
+  const [selectedId, setSelectedId] = useState<string>(sameToolSupportReplies[0]!.id);
+
+  const activeIndex = Math.max(0, queue.findIndex((item) => item.id === selectedId));
+  const activeInteraction = queue[activeIndex] ?? null;
+
+  const resolveCurrent = () => {
+    if (!activeInteraction) return;
+    const remaining = queue.filter((item) => item.id !== activeInteraction.id);
+    setQueue(remaining);
+    if (remaining.length > 0) {
+      setSelectedId(remaining[Math.min(activeIndex, remaining.length - 1)]!.id);
+    } else {
+      setOpen(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-screen flex-col bg-background p-6 text-foreground">
+      <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col">
+        <div className="flex-1 space-y-3 py-6">
+          {queue.map((interaction) => (
+            <TaskChatInteractionCard
+              key={interaction.id}
+              item={{ id: `interaction:${interaction.id}`, kind: "interaction", interaction }}
+              presentation="timeline"
+              agentMap={storybookAgentMap}
+              currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+              onReviewRequest={(id) => {
+                setSelectedId(id);
+                setOpen(true);
+              }}
+            />
+          ))}
+        </div>
+        <TaskChatComposer
+          onAdd={async () => {}}
+          workMode={workMode}
+          onWorkModeChange={setWorkMode}
+          enableReassign
+          currentAssigneeValue="agent:codex"
+          reassignOptions={assignees}
+          agentMap={agentMap}
+          takeover={open && activeInteraction ? {
+            id: activeInteraction.id,
+            label: "Approve tool action",
+            pendingCount: queue.length,
+            pendingIndex: activeIndex,
+            pendingItems: queue.length > 1
+              ? disambiguateToolActionQueueItems(
+                  queue.map((item) => {
+                    const action = item.kind === "request_confirmation" ? item.payload.toolAction : null;
+                    return {
+                      id: item.id,
+                      baseLabel: action ? `${action.appDisplayName} · ${action.toolDisplayName}` : "Approve tool action",
+                      active: item.id === activeInteraction.id,
+                      toolAction: action,
+                    };
+                  }),
+                )
+              : undefined,
+            hideLabel: true,
+            hideSkip: true,
+            content: (
+              <TaskChatInteractionCard
+                key={activeInteraction.id}
+                item={{ id: `interaction:${activeInteraction.id}`, kind: "interaction", interaction: activeInteraction }}
+                presentation="takeover"
+                agentMap={storybookAgentMap}
+                currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+                onAcceptInteraction={async () => resolveCurrent()}
+                onRejectInteraction={async () => resolveCurrent()}
+              />
+            ),
+            onDismiss: () => setOpen(false),
+            onSkip: () => resolveCurrent(),
+            onShowPrevious: () => setSelectedId(queue[activeIndex <= 0 ? queue.length - 1 : activeIndex - 1]!.id),
+            onShowNext: () => setSelectedId(queue[(activeIndex + 1) % queue.length]!.id),
+            onSelectPending: (id) => setSelectedId(id),
+          } : null}
+        />
+      </div>
+    </div>
+  );
+}
+
+/** Batch of same-tool outbound customer replies disambiguated by message excerpt in both queue pills and timeline rows. */
+export const SameToolBatchReview: Story = {
+  render: () => <SameToolBatchReviewAboveComposer />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const queue = canvas.getByTestId("task-chat-composer-pending-queue");
+    const details = within(queue).getAllByTestId("pending-queue-item-detail");
+    await expect(details).toHaveLength(3);
+    await expect(details[0]).toHaveTextContent(/Hi Maya/);
+    await expect(details[1]).toHaveTextContent(/Hi Jordan/);
+    await expect(details[2]).toHaveTextContent(/Re: Gateway onboarding/);
   },
 };

@@ -2,13 +2,12 @@ import "./csp-bootstrap";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
-import { lazy, StrictMode, Suspense, useEffect } from "react";
+import { StrictMode, useEffect } from "react";
 import * as ReactDOM from "react-dom";
 import { BrowserRouter } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
-import { SentryGate } from "./components/SentryGate";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
@@ -34,7 +33,7 @@ import { getOrCreatePaperclipReactRoot } from "./lib/react-root";
 import { startServiceWorkerUpdates } from "./lib/service-worker-updates";
 import { connectivity } from "./lib/connectivity";
 import { bindConnectivity, createAppQueryClient } from "./lib/query-client";
-import { captureQueryException } from "./lib/sentry";
+import { reportQueryException, startBrowserPageDiagnostics } from "./lib/browser-error-reporter";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
@@ -48,12 +47,6 @@ import {
 } from "./lib/local-operator";
 import "@mdxeditor/editor/style.css";
 import "./index.css";
-
-const ReplayWorkContentVisibility = lazy(() =>
-  import("./lib/analytics/replay-work-content").then((module) => ({
-    default: module.ReplayWorkContentVisibility,
-  })),
-);
 
 captureLocalOperatorToken();
 installLocalOperatorFetch();
@@ -69,6 +62,8 @@ startPerfMeasureReaper();
 startChunkLoadRecovery();
 
 startTranslationDomGuard();
+
+startBrowserPageDiagnostics();
 
 // The global mutation error toast is raised from the MutationCache, outside
 // React; the bridge below hands it the ToastProvider's pushToast.
@@ -90,7 +85,7 @@ function MutationErrorToastBridge() {
 const queryClient = createAppQueryClient(
   {
     connectivity,
-    reportError: (error, queryKey) => captureQueryException(error, queryKey),
+    reportError: (error, queryKey) => reportQueryException(error, queryKey),
     notifyMutationError: ({ title, body }) => pushMutationErrorToast?.({ title, body, tone: "error" }),
   },
   {
@@ -158,13 +153,9 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
   <StrictMode>
     <AppErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <SentryGate />
         <ThemeProvider>
           <BrowserRouter>
             <CompanyProvider>
-              <Suspense fallback={null}>
-                <ReplayWorkContentVisibility />
-              </Suspense>
               <EditorAutocompleteProvider>
                 <ToastProvider>
                   <MutationErrorToastBridge />

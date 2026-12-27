@@ -195,6 +195,10 @@ describe("durable Grok routine qualification", () => {
     expect(list.status).toBe(200);
     const names = list.body.result.tools.map((tool: {name: string}) => tool.name);
     expect(names).toContain("paperclip_grok_ack_wake");
+    const inboxTool = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_inbox");
+    expect(inboxTool.description).toContain("Continue paging only when a page contains 50 items and nextCursor advances.");
+    expect(inboxTool.description).not.toMatch(/drain after every (?:event|routine wake)/i);
+    expect(inboxTool.inputSchema.properties.after).toMatchObject({ type: "integer", minimum: 0 });
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
     expect(listTools).toHaveBeenCalledTimes(1);
@@ -226,6 +230,9 @@ describe("durable Grok routine qualification", () => {
     const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
     const assignment = read.body.result.structuredContent.result;
     expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
+    expect(assignment.toolUsageInstructions).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+    expect(assignment.toolUsageInstructions).toContain("Follow the current assignment instructions if an older routine gives different inbox or completion steps.");
+    expect(assignment.completionInstructions).toContain("Use one paperclip_grok_finish call");
     const firstPickup = await pickup();
     const repeatedPickup = await pickup();
     expect(firstPickup.assignment).toEqual(assignment);
@@ -235,6 +242,41 @@ describe("durable Grok routine qualification", () => {
     expect(late.offerAvailable).toBe(false);
     expect(late).not.toHaveProperty("assignment");
     expect(late).not.toHaveProperty("assignmentId");
+  });
+
+  it("preserves a correction arriving after the first Grok inbox page", async () => {
+    const f = await fixture();
+    const verified = await verification(f);
+    await f.service.send(f.company.id, f.agent.id, verified.id);
+    await f.service.acknowledge(f.principal, acknowledgement(verified));
+    const { work } = await f.admitWork("accepted");
+    const extension = createDotRunnerMcpTools(db);
+    const inbox = async (after: number) => {
+      const { result } = await extension.callTool(f.principal, "paperclip_grok_inbox", { after });
+      return result as Awaited<ReturnType<ReturnType<typeof dotRunnerBroker>["mailbox"]>>;
+    };
+    const baseline = await inbox(0);
+    const reference = {
+      companyId: f.company.id, bindingId: f.pairing.bindingId, bindingGeneration: baseline.generation, assignmentId: work.id,
+    };
+    const old = await db.insert(dotMailboxItems).values(Array.from({ length: 50 }, () => ({
+      ...reference, kind: "operation_result" as const, sourceEventId: randomUUID(),
+      references: { assignmentId: work.id, requestId: randomUUID() },
+    }))).returning({ id: dotMailboxItems.id });
+    const first = await inbox(baseline.nextCursor);
+    expect(first.items.map(item => item.id)).toEqual(old.map(item => item.id));
+    expect(first.nextCursor).toEqual(first.items.at(-1)?.id);
+
+    const commentId = randomUUID();
+    await db.insert(dotMailboxItems).values({
+      ...reference, kind: "follow_up", sourceEventId: randomUUID(), references: { assignmentId: work.id, commentId },
+    });
+    const second = await inbox(first.nextCursor);
+    expect(second.items).toEqual([expect.objectContaining({
+      assignmentId: work.id, kind: "follow_up", references: { assignmentId: work.id, commentId },
+    })]);
+    expect(second.nextCursor).toEqual(second.items[0]!.id);
+    expect(await inbox(second.nextCursor)).toMatchObject({ nextCursor: second.nextCursor, items: [] });
   });
 
   it("rejects acknowledgement after the authorizing person loses permission to manage the agent", async () => {

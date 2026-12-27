@@ -3,6 +3,7 @@ import { onboardingWelcomeQuestionPayload, type IssueDocument } from "@paperclip
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { ConnectedRoutineTemplateOfferCard } from "@/components/routines/ConnectedRoutineTemplateOfferCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
@@ -69,6 +70,16 @@ export function TaskChatInteractionCard({
   if (interaction.kind === "suggest_routine") {
     return presentation === "timeline" ? <RoutineSuggestionCard interaction={interaction} /> : null;
   }
+  if (interaction.kind === "recommend_routine_template") {
+    return presentation === "timeline" ? (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={cardProps.onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={cardProps.onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={cardProps.onUndoDeclineRoutineTemplateOffer}
+      />
+    ) : null;
+  }
   // So does a proposed bar: it sits in the conversation where it was made.
   if (interaction.kind === "propose_responsibility_bar") {
     return presentation === "timeline" ? <BarProposalCard interaction={interaction} /> : null;
@@ -109,12 +120,33 @@ export function TaskChatInteractionCard({
     if (presentation === "takeover") {
       return <IssueThreadInteractionCard interaction={interaction} {...cardProps} />;
     }
+    const paragraphs = action.previewMarkdown
+      .split(/\n\s*\n/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    const firstParagraph = paragraphs[0] || action.toolDisplayName;
+    const bodyExcerpt =
+      paragraphs.length > 1
+        ? markdownToPlainText(
+            paragraphs
+              .slice(1)
+              .filter((part) => !/^\*\*[^*\n]+:\*\*$/.test(part))
+              .join(" "),
+          )
+            .replace(/\s+/g, " ")
+            .trim()
+        : "";
     return (
       <div id={anchorId} data-interaction-id={interaction.id} data-testid="task-chat-tool-review" className="w-full space-y-2">
         {interaction.status === "pending" ? (
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <AppLogo name={action.appDisplayName || action.toolDisplayName} size={36} />
-            <div className="min-w-0 flex-1"><MarkdownBody>{action.previewMarkdown.split(/\n\s*\n/)[0] || action.toolDisplayName}</MarkdownBody></div>
+            <div className="min-w-0 flex-1">
+              <MarkdownBody>{firstParagraph}</MarkdownBody>
+              {bodyExcerpt ? (
+                <p className="mt-0.5 truncate text-xs text-muted-foreground">{bodyExcerpt}</p>
+              ) : null}
+            </div>
             <Button className="ml-auto" size="sm" variant="outline" disabled={!onReviewRequest} onClick={() => onReviewRequest?.(interaction.id)}>Review request</Button>
           </div>
         ) : (

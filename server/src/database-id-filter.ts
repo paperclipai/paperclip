@@ -4,6 +4,10 @@ export function inUuidArray(column: SQLWrapper, ids: readonly string[]) {
   return sql<boolean>`${column} = any(${sql.param(ids)}::uuid[])`;
 }
 
+export function inTextArray(column: SQLWrapper, values: readonly string[]) {
+  return sql<boolean>`${column} = any(${sql.param(values)}::text[])`;
+}
+
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function isCanonicalUuid(value: string): boolean {

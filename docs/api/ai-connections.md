@@ -127,6 +127,23 @@ custom Hosted Agents. Every endpoint enforces company access, responsible-user
 grant visibility (organization grants or personal grants owned by the acting
 responsible user), and sets `Cache-Control: no-store`.
 
+> **Experimental feature gate (`enableAzureFoundry`, default `false`):**
+> Creating new `microsoft-foundry` AI connections and calling any
+> `/api/companies/{companyId}/microsoft-foundry/connections*` endpoint requires
+> `enableAzureFoundry: true` in instance experimental settings
+> (`PATCH /api/instance/settings/experimental`). When `enableAzureFoundry` is
+> `false` (the default), these endpoints fail with `422 Unprocessable Entity`:
+>
+> ```json
+> {
+>   "error": "Microsoft Foundry is an experimental feature and is not enabled on this instance.",
+>   "details": { "code": "microsoft_foundry_disabled" }
+> }
+> ```
+>
+> Existing saved connections remain readable via `GET /api/companies/{companyId}/ai-connections`
+> and can still be reconnected in place.
+
 ### List Microsoft Foundry Connections
 
 ```

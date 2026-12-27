@@ -1347,14 +1347,6 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   const editingEnvironmentId = mode === "edit" ? routeEnvironmentId ?? null : null;
   const [environmentForm, setEnvironmentForm] = useState<EnvironmentFormState>(createEmptyEnvironmentForm);
   const hasConnectedTailnet = tailscaleConnections.data?.some(connection => connection.status === "connected") ?? false;
-  const foundryConnectionsQuery = useQuery({
-    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
-    enabled:
-      isEnvironmentFormPage &&
-      Boolean(selectedCompanyId) &&
-      environmentForm.driver === "sandbox" &&
-      environmentForm.sandboxProvider === "azure-foundry",
-  });
   const environmentVariablesEditorRef = useRef<EnvironmentVariablesEditorHandle | null>(null);
   const initializedFormKeyRef = useRef<string | null>(null);
   // Fingerprint of the form as initialized; null until the form page has loaded its data.
@@ -1390,15 +1382,22 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
 
   const experimentalSettingsQuery = useQuery({ queryKey: queryKeys.instance.experimentalSettings, queryFn: () => instanceSettingsApi.getExperimental() });
   const experimentalSettings = experimentalSettingsQuery.data;
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   const managedSandboxOnly = experimentalSettings?.enableManagedSandboxOnly === true;
+  const azureFoundryEnabled = experimentalSettings?.enableAzureFoundry === true;
+  const foundryConnectionsQuery = useQuery({
+    ...microsoftFoundryConnectionsQuery(selectedCompanyId ?? ""),
+    enabled:
+      azureFoundryEnabled &&
+      isEnvironmentFormPage &&
+      Boolean(selectedCompanyId) &&
+      environmentForm.driver === "sandbox" &&
+      environmentForm.sandboxProvider === "azure-foundry",
+  });
 
-  const environmentsQuery = useQuery(
-    companyEnvironmentsQuery(selectedCompanyId, { enabled: environmentsEnabled }),
-  );
+  const environmentsQuery = useQuery(companyEnvironmentsQuery(selectedCompanyId));
   const { data: environments } = environmentsQuery;
   const environmentsView = useQueryView(environmentsQuery);
-  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || !environmentsEnabled || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
+  usePageContentReady(!experimentalSettingsQuery.isPending && (!selectedCompanyId || (!environmentsQuery.isPending && environmentsView.kind !== "reconnecting")));
   const savedEnvironments = environments ?? [];
   // Delete preflight: the blast radius names what still references the
   // environment, and the agent list identifies which of this company's agents
@@ -1426,7 +1425,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
       ? ["environment-secret-refs", editingEnvironmentId]
       : ["environment-secret-refs", "none"],
     queryFn: () => environmentsApi.secretRefs(editingEnvironmentId!),
-    enabled: Boolean(editingEnvironmentId) && environmentsEnabled,
+    enabled: Boolean(editingEnvironmentId),
   });
   const environmentSecretRefsView = useQueryView(environmentSecretRefsQuery);
   const environmentSecretRefHints = useMemo<SecretRefHintsContextValue>(() => {
@@ -1448,7 +1447,7 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
     }
     return { status: "ready", hints };
   }, [editingEnvironmentId, environmentSecretRefsQuery.data, environmentSecretRefsView.kind]);
-  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId) && environmentsEnabled, staleTime: 60_000, refetchOnWindowFocus: false });
+  const { data: environmentCapabilities } = useQuery({ queryKey: selectedCompanyId ? ["environment-capabilities", selectedCompanyId] : ["environment-capabilities", "none"], queryFn: () => environmentsApi.capabilities(selectedCompanyId!), enabled: Boolean(selectedCompanyId), staleTime: 60_000, refetchOnWindowFocus: false });
 
   const { data: secrets } = useQuery(companySecretsQueryOptions(selectedCompanyId));
   const createSecret = useMutation({
@@ -1842,7 +1841,12 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
   }
 
   const discoveredPluginSandboxProviders = Object.entries(environmentCapabilities?.sandboxProviders ?? {})
-    .filter(([provider, capability]) => provider !== "fake" && capability.supportsRunExecution)
+    .filter(
+      ([provider, capability]) =>
+        provider !== "fake" &&
+        capability.supportsRunExecution &&
+        (azureFoundryEnabled || provider !== "azure-foundry"),
+    )
     .map(([provider, capability]) => ({
       provider,
       displayName: capability.displayName || provider,
@@ -2003,16 +2007,6 @@ export function CompanyEnvironments({ mode = "list" }: CompanyEnvironmentsProps)
 
   if (!selectedCompanyId) {
     return <div className="text-sm text-muted-foreground">Select an organization context to manage environment secrets and bindings.</div>;
-  }
-
-  if (!environmentsEnabled) {
-    return (
-      <div className="max-w-6xl space-y-4">
-        <div className="text-sm text-muted-foreground">
-          Enable Environments in instance experimental settings to manage shared execution targets.
-        </div>
-      </div>
-    );
   }
 
   return (

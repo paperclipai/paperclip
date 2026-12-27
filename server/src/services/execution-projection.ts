@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -26,6 +26,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -295,7 +296,7 @@ export async function executionProjectionsForRuns(
     // Read each provider journal once for the batch, never once per task.
     museRunIds.length
       ? read(async () => db
-        .select({ runId: museRunnerAssignments.runId })
+        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt })
         .from(museRunnerAssignments)
         .innerJoin(museAgentBindings, and(
           eq(museAgentBindings.id, museRunnerAssignments.bindingId),
@@ -452,7 +453,7 @@ export async function executionProjectionsForRuns(
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
-  for (const { runId } of museOffered) waitingByRun.set(runId, { provider: "muse" });
+  for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
   for (const { runId, provider, offeredAt } of dotJournalOffered) {
     if (dotJournalProviderByRun.get(runId) === provider) {
       waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
@@ -489,9 +490,21 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
+  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
+  const revisionWaitParentRuns = runs.filter((run) => {
+    if (run.status !== "failed") return false;
+    const coordinator = coordinatorByRun.get(run.id);
+    if (text(coordinator?.failureDetail?.successorRunId)) return false;
+    return (
+      run.errorCode === RUNNER_REVISION_MISMATCH_CODE ||
+      coordinator?.failureCode === RUNNER_REVISION_MISMATCH_CODE
+    );
+  });
+  const revisionWaitParentIds = revisionWaitParentRuns.map((run) => run.id);
+  const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -503,7 +516,32 @@ export async function executionProjectionsForRuns(
     distinctPredecessors.length > 0 && distinctPredecessors.length <= MAX_PREDECESSOR_CLEANUP_CHECKS
       ? timePhase("predecessor_cleanup", () => read(() => pendingRunCleanupRunIds(db, companyId, distinctPredecessors)))
       : Promise.resolve(new Set<string>()),
+    revisionWaitParentIds.length
+      ? read(async () => db
+        .select({
+          id: heartbeatRuns.id,
+          retryOfRunId: heartbeatRuns.retryOfRunId,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, companyId),
+            inUuidArray(heartbeatRuns.agentId, revisionWaitAgentIds),
+            inUuidArray(heartbeatRuns.retryOfRunId, revisionWaitParentIds),
+            isNotNull(heartbeatRuns.retryOfRunId),
+            sql`${heartbeatRuns.scheduledRetryReason} = 'runner_revision_wait'`,
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
+      : Promise.resolve([]),
   ]);
+
+  const revisionWaitSuccessorByRun = new Map<string, string>();
+  for (const row of revisionWaitSuccessors) {
+    if (row.retryOfRunId && !revisionWaitSuccessorByRun.has(row.retryOfRunId)) {
+      revisionWaitSuccessorByRun.set(row.retryOfRunId, row.id);
+    }
+  }
 
   const settlingPredecessorKeys = new Set<string>();
   const cleanupRequiredKeys = new Set<string>();
@@ -521,7 +559,6 @@ export async function executionProjectionsForRuns(
     }
   }
 
-  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
   const responseWaitIssueById = new Map(lookedUpIssues.map((row) => [row.id, row]));
   const currentResponseWait = (run: Run) => {
     const issue = responseWaitIssueById.get(issueIdOf(run) ?? "");
@@ -553,6 +590,7 @@ export async function executionProjectionsForRuns(
         agentQueueByRun.get(run.id),
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         cleanupRequiredKeys.has(run.id),
+        revisionWaitSuccessorByRun.get(run.id) ?? null,
       ),
     );
   }
@@ -584,9 +622,10 @@ export function projectExecution(
   /** The open task of the same routine that holds the routine's one execution. */
   routineHolder?: string,
   predecessorCleanupRequired = false,
+  retrySuccessorRunId: string | null = null,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
-  const successorRunId = text(detail.successorRunId);
+  const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
   const projection: ExecutionProjection = {
     // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
     // a failed native run is stoppable only while its retry is still pending.
@@ -802,8 +841,10 @@ export function projectExecution(
         /* No execution confirmation. */
       }
     }
-    if (leaseConfirmed && waitingForProvider) {
-      projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
+    if (waitingForProvider && (leaseConfirmed || (waitingForProvider.provider === "muse" && !coordinator))) {
+      projection.nextAction = waitingForProvider.provider === "muse"
+        ? "Muse has not accepted this assignment yet."
+        : "The assignment is offered. Waiting for the external agent to accept it.";
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }

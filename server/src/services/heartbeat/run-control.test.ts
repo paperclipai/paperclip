@@ -13,7 +13,7 @@ import {
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
 import { HttpError } from "../../errors.js";
-import { captureException } from "../../sentry.js";
+import { reportServerError } from "../../error-reporter.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
@@ -1029,7 +1029,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       });
       expect(control.controller.signal.aborted).toBe(true);
       // Only a Stop that never settles is reported, from the same execution.
-      expect(reportAdapterStopIfUnsettled).toHaveBeenCalledWith(control.settled, captureException,
+      expect(reportAdapterStopIfUnsettled).toHaveBeenCalledWith(control.settled, reportServerError,
         expect.objectContaining({ runId: run.id, adapterType: "codex_local", runtimeMode: "legacy", abortRequested: true }), control,
         { stopRequestedAt: expect.any(Number) });
       // Its report bound runs from the Stop request, before the response wait.

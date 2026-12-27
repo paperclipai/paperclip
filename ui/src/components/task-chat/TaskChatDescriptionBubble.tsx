@@ -10,6 +10,7 @@ import type { SchemaBlock } from "@paperclipai/shared";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
+import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { useCoordinatorPresentation } from "../coordinator/CoordinatorPresentation";
 import { CoordinatorRelativeTime } from "../coordinator/CoordinatorRelativeTime";
 
@@ -53,22 +54,13 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
-/**
- * The task description as the requester's first chat bubble (PAP-375):
- * human-created tasks get the blue user bubble, agent-created tasks the
- * agent-side card with the avatar header — same chrome as TaskChatBubble. The
- * body is the live issue.description. Human-authored blue bubbles are
- * presentation-only; agent-authored descriptions retain the hover edit
- * affordance. Long descriptions fold at ~12 lines behind a Show more curtain;
- * an empty description renders a muted ghost row that opens the editor — never
- * an empty bubble.
- */
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
   const coordinator = useCoordinatorPresentation();
   const [editing, setEditing] = useState(false);
   const isHuman = brief.author === "human";
+  const hasCopyableText = brief.description.trim().length > 0;
   const hasDescription =
-    brief.description.trim().length > 0 || Boolean(brief.schemaBlocks?.length);
+    hasCopyableText || Boolean(brief.schemaBlocks?.length);
 
   if (editing) {
     return (
@@ -178,7 +170,22 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
           </button>
         ) : null}
       </div>
-      {timestamp ? (
+      {isHuman ? (
+        hasCopyableText || timestamp ? (
+          <div className="flex items-center gap-1">
+            {hasCopyableText ? (
+              <div className="transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/brief:opacity-100 sm:group-focus-within/brief:opacity-100 pointer-coarse:opacity-100">
+                <TaskChatBubbleActions copyText={brief.description} />
+              </div>
+            ) : null}
+            {timestamp ? (
+              <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+                {timestamp}
+              </span>
+            ) : null}
+          </div>
+        ) : null
+      ) : timestamp ? (
         <span className="px-1 text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
       ) : null}
     </div>

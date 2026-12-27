@@ -1173,6 +1173,12 @@ impl AuthenticatedTransport {
     }
 
     pub(crate) fn send_json(&mut self, value: &Value) -> Result<(), DurableRunnerError> {
+        #[cfg(test)]
+        if let Some(failed_kind) = tests::take_injected_send_failure(value) {
+            return Err(DurableRunnerError::invalid(format!(
+                "WebSocket transport failed: injected {failed_kind} send failure"
+            )));
+        }
         let bytes = serde_json::to_vec(value)
             .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         if bytes.len() > self.max_frame_bytes {
@@ -1820,6 +1826,7 @@ mod tests {
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");
+    include!("tests/ping_transport_reconnect.rs");
 
     use std::net::{IpAddr, Ipv4Addr, TcpListener};
     use std::path::PathBuf;
@@ -1831,6 +1838,38 @@ mod tests {
     use tungstenite::{accept, client};
 
     use super::*;
+
+    thread_local! {
+        static FAIL_NEXT_SEND_KIND: std::cell::RefCell<Option<&'static str>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn take_injected_send_failure(value: &Value) -> Option<&'static str> {
+        let kind = value.get("kind").and_then(Value::as_str)?;
+        FAIL_NEXT_SEND_KIND.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if *guard == Some(kind) {
+                guard.take()
+            } else {
+                None
+            }
+        })
+    }
+
+    struct FailNextSendKindGuard;
+
+    impl FailNextSendKindGuard {
+        fn new(kind: &'static str) -> Self {
+            FAIL_NEXT_SEND_KIND.with(|slot| *slot.borrow_mut() = Some(kind));
+            Self
+        }
+    }
+
+    impl Drop for FailNextSendKindGuard {
+        fn drop(&mut self) {
+            FAIL_NEXT_SEND_KIND.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
 
     fn config(port: u16) -> DurableRunnerConfig {
         DurableRunnerConfig {

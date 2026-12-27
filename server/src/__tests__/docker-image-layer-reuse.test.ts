@@ -38,6 +38,16 @@ function copiesFrom(body: string, stage: string): string[] {
 }
 
 it("copies installed dependencies and static assets as linked layers before the per-commit app files", () => {
+  const build = stageBody("build");
+  expect(
+    /^FROM deps AS build\b/m.test(build),
+    "build stage should inherit directly from deps instead of copying 2.9 GB of node_modules across stages",
+  ).toBe(true);
+  expect(
+    copiesFrom(build, "deps"),
+    "build stage should not redundantly COPY --from=deps when inheriting from deps",
+  ).toHaveLength(0);
+
   const production = stageBody("production");
   const copies = instructions(production, "COPY");
   const dependencies = copies.findIndex((line) =>

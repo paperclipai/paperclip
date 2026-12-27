@@ -78,8 +78,11 @@ it("delivers an opted-in request once when its plugin enters the catalog", async
     await check();
     expect(inbox).toHaveLength(0);
     const visible = await availablePluginNames(db);
-    expect(visible.has("mem0")).toBe(false);
+    expect(visible.has("mem0")).toBe(true);
+    expect(visible.has("paperclip-notebook")).toBe(false);
     expect(visible.has("slackbot")).toBe(false);
+    expect(visible.has("microsoft-teams-bot")).toBe(false);
+    expect(visible.has("microsoft-teams")).toBe(true);
     const pluginKey = "qa-available-tomorrow";
     const [plugin] = await db.insert(plugins).values({
       pluginKey, packageName: pluginKey, version: "1.0.0",

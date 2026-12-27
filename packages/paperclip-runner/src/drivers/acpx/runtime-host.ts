@@ -84,6 +84,7 @@ import {
   type AcpxProviderRuntimePolicy,
 } from "./runtime-sandbox.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
+import { AcpxTurnSettledError } from "./turn-controls.js";
 
 export const ACPX_TURN_CANCELLATION_SHUTDOWN_BOUND_MS = 2_000;
 const RUNTIME_ADMISSION_VERIFICATION_TIMEOUT_MS = 8_000;
@@ -1184,7 +1185,7 @@ export class AcpxRuntimeHost {
   async steerActiveTurn(text: string, turnId?: string): Promise<void> {
     const turn = this.#activeTurn;
     if (this.#closed || this.#closingStarted || !turn || (turnId !== undefined && turn.requestId !== turnId)) {
-      throw new Error("ACPX steering does not own an active turn");
+      throw new AcpxTurnSettledError();
     }
     if (!this.steeringCapability()?.steering || !this.#runtime.steerActiveTurn) {
       throw new Error("ACPX active steering is unavailable");

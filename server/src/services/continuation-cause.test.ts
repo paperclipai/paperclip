@@ -3,9 +3,12 @@ import {
   canContinueRecoveryRunAutomatically,
   continuationCauseIsSystemOwned,
   continuesAutomatically,
+  isRestartClassFailureCode,
   isSetupFailureBeforeProviderWork,
   isSystemOwnedFailureCode,
   isWaitRetryFailureCode,
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 } from "./continuation-cause.js";
 import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
@@ -250,6 +253,35 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(isSetupFailureBeforeProviderWork(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
+
+    const pluginTerminationUnconfirmedRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      error: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED)).toBe(false);
+    expect(isSetupFailureBeforeProviderWork(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically({ ...pluginTerminationUnconfirmedRun, resultJson: null })).toBe(false);
+
+    const pluginLeaseMismatchRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      error: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: null,
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH)).toBe(true);
+    expect(isSetupFailureBeforeProviderWork(pluginLeaseMismatchRun)).toBe(false);
+    expect(continuesAutomatically(pluginLeaseMismatchRun)).toBe(true);
 
     const portableOwnershipRun = {
       status: "failed",

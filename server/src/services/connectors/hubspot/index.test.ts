@@ -36,7 +36,7 @@ describe("hubspot REST connector", () => {
   });
 
   it("validates current catalog entry hashes for every tool", () => {
-    expect(HUBSPOT_TOOLS).toHaveLength(23);
+    expect(HUBSPOT_TOOLS).toHaveLength(25);
     for (const tool of HUBSPOT_TOOLS) {
       expect(isCurrentHubspotCatalogEntry({
         toolName: tool.name,
@@ -95,6 +95,15 @@ describe("hubspot REST connector", () => {
       }
       if (url.includes("/crm/v3/objects/notes") && method === "POST") {
         return jsonResponse({ id: "501", properties: (body as Record<string, unknown>)?.properties }, 201);
+      }
+      if (url.includes("/crm/v3/objects/tasks") && method === "GET") {
+        return jsonResponse({
+          results: [{ id: "551", properties: { hs_task_subject: "Follow up on ABM page", hs_task_status: "NOT_STARTED" } }],
+          paging: { next: { after: "552" } },
+        });
+      }
+      if (url.includes("/crm/v3/objects/tasks") && method === "POST") {
+        return jsonResponse({ id: "552", properties: (body as Record<string, unknown>)?.properties }, 201);
       }
       if (url.includes("/crm/v3/lists/search") && method === "POST") {
         return jsonResponse({
@@ -185,6 +194,41 @@ describe("hubspot REST connector", () => {
     expect(note.id).toBe("501");
     const noteCall = calls.find(c => c.url.includes("/notes"));
     expect((noteCall?.body as Record<string, unknown>)?.associations).toHaveLength(3);
+
+    const listedTasks = await client.invoke("hubspot_list_tasks", { limit: 10, after: "550" }) as { tasks: unknown[]; nextAfter: string | null };
+    expect(listedTasks.tasks).toHaveLength(1);
+    expect(listedTasks.nextAfter).toBe("552");
+
+    const createdTask = await client.invoke("hubspot_create_task", {
+      subject: "Review personalized ABM page",
+      body: "Approve draft email and landing page before outreach.",
+      status: "NOT_STARTED",
+      priority: "HIGH",
+      type: "TODO",
+      timestamp: "2026-12-24T10:00:00.000Z",
+      ownerId: "777",
+      contactId: "102",
+      companyId: "202",
+      dealId: "302",
+    }) as { id: string };
+    expect(createdTask.id).toBe("552");
+    const taskCall = calls.find(c => c.method === "POST" && c.url.includes("/crm/v3/objects/tasks"));
+    expect(taskCall?.body).toEqual({
+      properties: {
+        hs_timestamp: "2026-12-24T10:00:00.000Z",
+        hs_task_subject: "Review personalized ABM page",
+        hs_task_status: "NOT_STARTED",
+        hs_task_type: "TODO",
+        hs_task_body: "Approve draft email and landing page before outreach.",
+        hs_task_priority: "HIGH",
+        hubspot_owner_id: "777",
+      },
+      associations: [
+        { to: { id: "102" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 204 }] },
+        { to: { id: "202" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 192 }] },
+        { to: { id: "302" }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 216 }] },
+      ],
+    });
 
     const searchedLists = await client.invoke("hubspot_search_lists", { query: "ABM", objectTypeId: "0-2", processingTypes: ["MANUAL"], count: 15, offset: 5 }) as {
       lists: Array<{ listId: string; name: string }>;
@@ -351,6 +395,8 @@ describe("hubspot REST connector", () => {
       "GET https://api.hubapi.com/crm/v3/objects/deals?limit=20&properties=dealname%2Cdealstage%2Cpipeline%2Camount%2Cclosedate",
       "POST https://api.hubapi.com/crm/v3/objects/deals",
       "POST https://api.hubapi.com/crm/v3/objects/notes",
+      "GET https://api.hubapi.com/crm/v3/objects/tasks?limit=10&after=550&properties=hs_timestamp%2Chs_task_subject%2Chs_task_body%2Chs_task_status%2Chs_task_priority%2Chs_task_type%2Chubspot_owner_id",
+      "POST https://api.hubapi.com/crm/v3/objects/tasks",
       "POST https://api.hubapi.com/crm/v3/lists/search",
       "GET https://api.hubapi.com/crm/v3/lists/42",
       "GET https://api.hubapi.com/crm/v3/lists/42/memberships?limit=25&after=cursor-1",
@@ -377,6 +423,8 @@ describe("hubspot REST connector", () => {
       ["hubspot_list_deals", "read"],
       ["hubspot_create_deal", "write"],
       ["hubspot_create_note", "write"],
+      ["hubspot_list_tasks", "read"],
+      ["hubspot_create_task", "write"],
       ["hubspot_search_lists", "read"],
       ["hubspot_get_list", "read"],
       ["hubspot_get_list_memberships", "read"],
@@ -415,6 +463,10 @@ describe("hubspot REST connector", () => {
     await expect(client.invoke("hubspot_search_lists", {})).rejects.toThrow(/invalid CRM lists search response/i);
     await expect(client.invoke("hubspot_get_list", { listId: "42" })).rejects.toThrow(/invalid list record/i);
     await expect(client.invoke("hubspot_list_email_events", {})).rejects.toThrow(/invalid email events response/i);
+    await expect(client.invoke("hubspot_create_task", { subject: "Follow up" })).rejects.toThrow(/invalid CRM task record/i);
+
+    const malformedTaskList = hubspotClient(AUTH_HEADERS, async () => jsonResponse({ results: [{}] }));
+    await expect(malformedTaskList.invoke("hubspot_list_tasks", {})).rejects.toThrow(/invalid CRM task record/i);
 
     const rateLimited = hubspotClient(AUTH_HEADERS, async () => jsonResponse({}, 429));
     await expect(rateLimited.invoke("hubspot_list_contacts", {})).rejects.toThrow(/rate limited/i);

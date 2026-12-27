@@ -542,3 +542,75 @@ it("keeps newer dispatched configChanged payload when an older overlapping reply
   }
   expect(idleWorkSnapshot().active).toBe(baseline);
 }, 15_000);
+
+it("retires hung trial inference RPC workers after grace, prevents duplicate holds, and restores idle sleep readiness", async () => {
+  const baseline = idleWorkSnapshot().active;
+  const manager = createPluginWorkerManager();
+  const pluginId = "fixture.trial-inference-hang";
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginId,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Trial inference hang fixture",
+    description: "Fixture worker proving hung trial inference RPCs recover cleanly for idle sleep",
+    author: "Paperclip",
+    categories: ["connector"],
+    capabilities: ["ai.trial.provide"],
+    entrypoints: { worker: "worker.cjs" },
+  };
+  const entrypointPath = path.join(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "fixtures/plugin-worker-fast-response-hang.cjs",
+  );
+  try {
+    const handle = await manager.startWorker(pluginId, {
+      entrypointPath,
+      manifest,
+      config: { mode: "hang" },
+      instanceInfo: { instanceId: "fixture-instance", hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: {},
+      crashRecovery: { minBackoffMs: 25 },
+    });
+    const initialToken = handle.processToken;
+
+    await expect(
+      manager.call(pluginId, "getTrialInferenceStatus", { companyId: "c1" }, 60),
+    ).rejects.toThrow("timed out");
+    expect(idleWorkSnapshot().active).toBe(baseline + 1);
+
+    // Repeated trial call during grace window fails fast without piling up extra holds
+    await expect(
+      manager.call(
+        pluginId,
+        "resolveTrialInferenceCredentials",
+        { companyId: "c1", purpose: "fast_response" },
+        60,
+      ),
+    ).rejects.toThrow('unsettled timed-out "resolveTrialInferenceCredentials" call');
+    expect(idleWorkSnapshot().active).toBe(baseline + 1);
+
+    // Worker retires after bounded grace, releases idle hold on exit, and restarts cleanly
+    await vi.waitFor(() => {
+      expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(handle.status).toBe("running");
+      expect(handle.processToken).not.toBe(initialToken);
+    }, { timeout: 4_000 });
+
+    const drain = startTaskDrain({ ttlMs: 5_000, purpose: "idle" });
+    try {
+      const idle = await manager.inspectIdleSleep!({
+        ownerId: drain.ownerId!,
+        expiresAt: drain.expiresAt!.getTime(),
+      });
+      expect(idle.backgroundWork).toBe("none");
+      expect(idle.pluginIds).toContain(pluginId);
+    } finally {
+      manager.releaseIdleSleep?.();
+      stopTaskDrain();
+    }
+  } finally {
+    await manager.stopAll();
+  }
+  expect(idleWorkSnapshot().active).toBe(baseline);
+}, 15_000);

@@ -1,7 +1,12 @@
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { and, eq, gte, sql } from "drizzle-orm";
 import { agents, dotRunnerAssignments, grokBotDispatches, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { captureRunFailure, type RunFailureStatus } from "../sentry.js";
+import {
+  readRunFailureReportingMode,
+  reportServerRunFailure,
+  type RunFailureReportingMode,
+  type RunFailureStatus,
+} from "../error-reporter.js";
 import {
   collectRunFailureDiagnostics,
   collectRunFailureHostTokenSecrets,
@@ -15,7 +20,6 @@ import { logger } from "../middleware/logger.js";
 import { isUnexpectedRunCancellation } from "./run-cancellation.js";
 import { readConnectionFailure, type ConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { isOwnedAiConnectionSelectionRejection } from "./ai-connection-configuration-failure.js";
-import { readRunFailureReportingMode, type RunFailureReportingMode } from "../sentry-run-failure-policy.js";
 import { RESTRICTED_WORKSPACE_SOURCE_REASON } from "./workspace-source-restriction.js";
 import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED } from "./plugin-runner-ai-connection.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "./project-storage-environment-reason.js";
@@ -30,6 +34,8 @@ import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "./repository-catalog-unavailable-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "./managed-project-auth-check-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "./plugin-runner-task-cleanup-pending-error.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
+import { REMOTE_WORKSPACE_RESTORE_FAILED_CODE } from "./remote-workspace-transport.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
 import { readProviderFailure } from "@paperclipai/shared";
@@ -429,6 +435,16 @@ function isScheduledPluginTaskCleanupRetry(run: HeartbeatRun, options: RunFailur
     options.pluginTaskCleanupRetry === "scheduled";
 }
 
+function isScheduledEnvironmentProviderRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE &&
+    options.environmentProviderRetry === "scheduled";
+}
+
+function isScheduledRemoteWorkspaceRestoreRetry(run: HeartbeatRun, options: RunFailureReportOptions): boolean {
+  return run.status === "failed" && run.errorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE &&
+    options.remoteWorkspaceRestoreRetry === "scheduled";
+}
+
 /**
  * The predecessor session on a reused sandbox could not be retired (for
  * example, its idle warm Runner exited), so this run did no provider work and
@@ -525,7 +541,8 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
   if (options.reviewedChatRetry === "pending" || options.sandboxResumeRetry === "pending"
     || options.workspaceStorageRetry === "pending" || options.repositoryCatalogRetry === "pending"
     || options.runnerRevisionRetry === "pending" || options.projectAuthCheckRetry === "pending"
-    || options.pluginTaskCleanupRetry === "pending" || options.predecessorRetirementRetry === "pending") return Promise.resolve();
+    || options.pluginTaskCleanupRetry === "pending" || options.predecessorRetirementRetry === "pending"
+    || options.environmentProviderRetry === "pending" || options.remoteWorkspaceRestoreRetry === "pending") return Promise.resolve();
   if (isUndecidedNativeRunnerRevisionMismatch(run, options)) return Promise.resolve();
   if (mode === "unexpected" && (
     isMissingSecretConfigurationBlocker(run, options) ||
@@ -549,6 +566,8 @@ export function reportRunFailure(db: Db, run: HeartbeatRun, options: RunFailureR
     isScheduledProjectAuthCheckRetry(run, options) ||
     isScheduledPluginTaskCleanupRetry(run, options) ||
     isScheduledPredecessorRetirementRetry(run, options) ||
+    isScheduledEnvironmentProviderRetry(run, options) ||
+    isScheduledRemoteWorkspaceRestoreRetry(run, options) ||
     isRestartInterruptedSetup(run)
   )) return Promise.resolve();
   const runStatus = run.status;
@@ -612,7 +631,7 @@ async function captureTerminalRunFailure(
       const { createRunSecretRedactionRegistry } = await import("./run-secret-redaction.js");
       redacted = await createRunSecretRedactionRegistry(db).redactForRun(run.companyId, run.id, snapshot);
     }
-    captureRunFailure({
+    reportServerRunFailure({
       companyId: run.companyId,
       agentId: run.agentId,
       taskId,
@@ -629,7 +648,8 @@ async function captureTerminalRunFailure(
       diagnostics: sanitizeRunFailureDiagnostics(redacted.diagnostics),
     });
   } catch (err) {
-    logger.warn({ err, runId: run.id }, "failed to report run failure to Sentry");
+    const errorName = err instanceof Error ? err.name : typeof err;
+    logger.warn({ errorName, runId: run.id }, "failed to report run failure");
   }
 }
 

@@ -144,5 +144,28 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, table.idempotencyKey)
       .where(sql`${table.idempotencyKey} IS NOT NULL`)
       .concurrently(),
+    // Idle-sleep-safety unknown-status and coalesced wake checks (disjoint from
+    // activeStatusIdx so company/active queries never compete with these).
+    unknownStatusIdx: index("agent_wakeup_requests_unknown_status_idx")
+      .on(table.id)
+      .where(sql`${table.status} NOT IN ('completed', 'failed', 'cancelled', 'skipped', 'timed_out', 'coalesced', 'queued', 'deferred_issue_execution', 'claimed')`)
+      .concurrently(),
+    coalescedUnfinishedIdx: index("agent_wakeup_requests_coalesced_unfinished_idx")
+      .on(table.id)
+      .where(sql`${table.status} = 'coalesced' AND ${table.finishedAt} IS NULL`)
+      .concurrently(),
+    coalescedFinishedRunIdx: index("agent_wakeup_requests_coalesced_finished_run_idx")
+      .on(table.runId, table.companyId, table.agentId)
+      .where(sql`${table.status} = 'coalesced' AND ${table.finishedAt} IS NOT NULL`)
+      .concurrently(),
+    // Ownership invariant I3 (`checkAdmissionIndependence`) and I4 (`checkExactlyOnceIntents`).
+    admissionRefusalUpdatedIdx: index("agent_wakeup_requests_admission_refusal_updated_idx")
+      .on(table.updatedAt, table.id)
+      .where(sql`${table.error} IS NOT NULL OR (${table.payload}->'executionWait'->>'message') IS NOT NULL`)
+      .concurrently(),
+    skippedFailedUpdatedIdx: index("agent_wakeup_requests_skipped_failed_updated_idx")
+      .on(table.updatedAt, table.id)
+      .where(sql`${table.status} IN ('skipped', 'failed')`)
+      .concurrently(),
   }),
 );
