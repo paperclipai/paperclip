@@ -1006,6 +1006,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       .select({
         runId: nativeRunFinalizations.runId,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+        recoveryState: nativeRunFinalizations.recoveryState,
       })
       .from(nativeRunFinalizations)
       .innerJoin(
@@ -1025,10 +1026,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     for (const scheduled of scheduledNativeRetries) {
       if (scheduled.nextAttemptAt) {
-        scheduleNativeSessionResumeDispatch(
-          scheduled.runId,
-          scheduled.nextAttemptAt,
-        );
+        if (scheduled.recoveryState === "bootstrap_incomplete") {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+            "restart",
+          );
+        } else {
+          scheduleNativeSessionResumeDispatch(
+            scheduled.runId,
+            scheduled.nextAttemptAt,
+          );
+        }
       }
     }
     const preparationRenewals = new Map<string, NativeExecutionLeaseRenewal>();
@@ -1094,8 +1103,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           await appendRunEvent(run, {
             eventType: "native.recovery.transition",
             stream: "system",
-            level: disposition.kind === "blocked" || (disposition.kind === "awaiting_evidence"
-              && disposition.reason === NATIVE_RESTART_RECOVERY_FAILED) ? "warn" : "info",
+            level: (disposition.kind === "blocked" && disposition.reason !== "unclaimed_failed_predecessor_settled")
+              || (disposition.kind === "awaiting_evidence"
+                && disposition.reason === NATIVE_RESTART_RECOVERY_FAILED) ? "warn" : "info",
             message:
               disposition.kind === "reattach_existing_runner" ||
               disposition.kind === "reattach_remote_runner"
@@ -1112,7 +1122,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                         ? "Native restart recovery found an already-finalized result"
                         : disposition.reason === "native_startup_cleanup_pending"
                           ? "Native startup timed out; cancellation and verified cleanup are queued"
-                          : "Native restart recovery blocked ambiguous or conflicting ownership",
+                          : disposition.reason === "unclaimed_failed_predecessor_settled"
+                            ? "Native restart recovery settled an unclaimed failed predecessor so its successor can start"
+                            : "Native restart recovery blocked ambiguous or conflicting ownership",
             payload: {
               restartKind: isClaim ? disposition.restartKind : restartKind, ...(options?.trigger ? { trigger: options.trigger } : {}),
               recoveryRequestId: isClaim

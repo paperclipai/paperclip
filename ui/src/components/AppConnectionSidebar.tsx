@@ -7,6 +7,7 @@ import { toolsApi } from "@/api/tools";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import {
   APP_TABS,
   appApplicationTabHref,
@@ -43,18 +44,12 @@ function useAppDetailNavigation(props: AppDetailSidebarProps) {
     refetchOnWindowFocus: false,
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: props.kind === "application" && !!selectedCompanyId,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const galleryQuery = useQuery({
     queryKey: queryKeys.apps.gallery(selectedCompanyId ?? "__none__"),

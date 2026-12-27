@@ -6,6 +6,7 @@ import type {
   CapabilitySemanticCommand,
 } from "../mock-core/capability-control-plane-types.js";
 import { capabilitySemanticTool } from "./capability-semantic-tool-catalog.js";
+import { withInteractiveDecisionViewRequestHumanInput } from "../protocol-actions/request-human-input.js";
 import { CapabilityToolAuthorizationEngine } from "./capability-tool-authorization.js";
 import { FinishTaskInputError, normalizeFinishTaskPayload } from "../protocol-actions/finish-task-payload.js";
 import type {
@@ -303,7 +304,11 @@ export class CapabilitySemanticToolRuntime {
       };
     }
 
-    const descriptor = capabilitySemanticTool(invocation.operationId)!;
+    const rawDescriptor = capabilitySemanticTool(invocation.operationId)!;
+    const descriptor =
+      rawDescriptor.operationId === "request_human_input"
+        ? withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true)
+        : rawDescriptor;
     const validationIssues = validateJsonSchema(descriptor.inputSchema, invocation.input);
     if (validationIssues.length > 0) {
       const denied = this.#authorization.denyInvocation(

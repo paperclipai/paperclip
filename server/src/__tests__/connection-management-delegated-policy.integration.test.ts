@@ -438,4 +438,225 @@ describe("connection management delegated policy and profile access", () => {
     expect(result, JSON.stringify(result)).toMatchObject({ status: 201, ok: true });
   });
 
+  it("blocks agents from relaxing ask-first, off, or restrictive tool policies on a connection", async () => {
+    const f = await fixture();
+    const cookie = await server.humanSession(f.userId);
+    const boardJson = async (method: string, path: string, body?: unknown) => {
+      const response = await fetch(`${server.apiUrl}/api${path}`, {
+        method,
+        headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+
+    const connection = await boardJson("POST", `/companies/${f.companyId}/tools/connections`, {
+      name: "Governed outbound app",
+      transport: "mcp_remote",
+      authKind: "none",
+      transportConfig: { url: "https://1.1.1.1/mcp" },
+    });
+    expect(connection, JSON.stringify(connection)).toMatchObject({ status: 201 });
+    const [sendEntry, disabledEntry] = await server.db.insert(toolCatalogEntries).values([
+      {
+        companyId: f.companyId,
+        applicationId: connection.body.applicationId,
+        connectionId: connection.body.id,
+        entryKind: "tool",
+        name: "Send message",
+        toolName: "send_message",
+        inputSchema: { type: "object" },
+        riskLevel: "write",
+        isReadOnly: false,
+        status: "active",
+        versionHash: "send-v1",
+      },
+      {
+        companyId: f.companyId,
+        applicationId: connection.body.applicationId,
+        connectionId: connection.body.id,
+        entryKind: "tool",
+        name: "Delete workspace",
+        toolName: "delete_workspace",
+        inputSchema: { type: "object" },
+        riskLevel: "destructive",
+        isReadOnly: false,
+        status: "active",
+        versionHash: "del-v1",
+      },
+    ]).returning();
+
+    const finishPath = `/companies/${f.companyId}/tools/apps/${connection.body.id}/finish`;
+    const boardFinish = await boardJson("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id],
+      askFirstCatalogEntryIds: [sendEntry.id],
+      access: "all_agents",
+    });
+    expect(boardFinish, JSON.stringify(boardFinish)).toMatchObject({ status: 200 });
+    const askFirstPolicyId = boardFinish.body.policies[0]?.id as string;
+    const managedProfileId = boardFinish.body.profile?.id as string;
+    expect(askFirstPolicyId).toBeTruthy();
+    expect(managedProfileId).toBeTruthy();
+
+    // 1. Agent cannot strip askFirstCatalogEntryIds via finish
+    const stripAskFirst = await f.request("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    expect(stripAskFirst, JSON.stringify(stripAskFirst)).toMatchObject({ status: 403 });
+
+    // 2. Agent cannot turn the ask-first action off to disable the ask-first policy in a 2-step bypass
+    const disableViaFinish = await f.request("POST", finishPath, {
+      enabledCatalogEntryIds: [],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    expect(disableViaFinish, JSON.stringify(disableViaFinish)).toMatchObject({ status: 403 });
+
+    // 3. Agent cannot enable a previously Off action on a configured connection
+    const enableOffAction = await f.request("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id, disabledEntry.id],
+      askFirstCatalogEntryIds: [sendEntry.id],
+      access: "all_agents",
+    });
+    expect(enableOffAction, JSON.stringify(enableOffAction)).toMatchObject({ status: 403 });
+
+    // 3b. Agent cannot bypass the Off-action guard by disabling the connection first and re-finishing
+    const disableConn = await f.request("PATCH", `/tool-connections/${connection.body.id}`, {
+      enabled: false,
+    });
+    expect(disableConn, JSON.stringify(disableConn)).toMatchObject({ status: 200 });
+    const enableOffAfterDisable = await f.request("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id, disabledEntry.id],
+      askFirstCatalogEntryIds: [sendEntry.id],
+      access: "all_agents",
+    });
+    expect(enableOffAfterDisable, JSON.stringify(enableOffAfterDisable)).toMatchObject({ status: 403 });
+    const reenableConn = await boardJson("PATCH", `/tool-connections/${connection.body.id}`, {
+      enabled: true,
+    });
+    expect(reenableConn, JSON.stringify(reenableConn)).toMatchObject({ status: 200 });
+
+    // 4. Agent cannot disable, weaken, or delete the ask-first policy via policy routes
+    const patchAskFirst = await f.request("PATCH", `/companies/${f.companyId}/tools/policies/${askFirstPolicyId}`, {
+      enabled: false,
+    });
+    expect(patchAskFirst, JSON.stringify(patchAskFirst)).toMatchObject({ status: 403 });
+    const deleteAskFirst = await f.request("DELETE", `/companies/${f.companyId}/tools/policies/${askFirstPolicyId}`);
+    expect(deleteAskFirst, JSON.stringify(deleteAskFirst)).toMatchObject({ status: 403 });
+
+    // 5. Agent cannot create an overlapping allow policy at higher precedence than the ask-first policy
+    const higherAllow = await f.request("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Bypass ask first",
+      policyType: "allow",
+      priority: 1,
+      selectors: { agentId: f.agentId, catalogEntryId: sendEntry.id },
+    });
+    expect(higherAllow, JSON.stringify(higherAllow)).toMatchObject({ status: 403 });
+
+    // 5b. Agent cannot create an allow policy that bypasses an Off action
+    const allowOffAction = await f.request("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Bypass off action",
+      policyType: "allow",
+      priority: 200,
+      selectors: { agentId: f.agentId, catalogEntryId: disabledEntry.id },
+    });
+    expect(allowOffAction, JSON.stringify(allowOffAction)).toMatchObject({ status: 403 });
+
+    // 5c. Agent cannot use a distinct toolName alias to bypass a restrictive toolName policy
+    const boardToolNameBlock = await boardJson("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Block send_message by toolName",
+      policyType: "block",
+      priority: 50,
+      selectors: { connectionId: connection.body.id, toolName: "send_message" },
+    });
+    expect(boardToolNameBlock, JSON.stringify(boardToolNameBlock)).toMatchObject({ status: 201 });
+    const aliasAllow = await f.request("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Alias allow bypass",
+      policyType: "allow",
+      priority: 10,
+      selectors: { connectionId: connection.body.id, toolName: "upstream_send_message_alias" },
+    });
+    expect(aliasAllow, JSON.stringify(aliasAllow)).toMatchObject({ status: 403 });
+
+    // 5d. Agent cannot insert require_approval ahead of an overlapping block policy
+    const requireApprovalAheadOfBlock = await f.request("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Require approval ahead of block",
+      policyType: "require_approval",
+      priority: 10,
+      selectors: { connectionId: connection.body.id },
+    });
+    expect(requireApprovalAheadOfBlock, JSON.stringify(requireApprovalAheadOfBlock)).toMatchObject({ status: 403 });
+
+    // Remove the temporary board block policy so we can test lower-priority allow + reorder cleanly
+    const deleteBlock = await boardJson("DELETE", `/companies/${f.companyId}/tools/policies/${boardToolNameBlock.body.id}`);
+    expect(deleteBlock, JSON.stringify(deleteBlock)).toMatchObject({ status: 200 });
+
+    // 6. Agent cannot reorder a lower-priority allow policy ahead of the ask-first policy
+    const lowerAllow = await f.request("POST", `/companies/${f.companyId}/tools/policies`, {
+      name: "Lower priority allow",
+      policyType: "allow",
+      priority: 200,
+      selectors: { agentId: f.agentId, catalogEntryId: sendEntry.id },
+    });
+    expect(lowerAllow, JSON.stringify(lowerAllow)).toMatchObject({ status: 201 });
+    const reorderBypass = await f.request("POST", `/companies/${f.companyId}/tools/policies/reorder`, {
+      policyIds: [lowerAllow.body.id, askFirstPolicyId],
+    });
+    expect(reorderBypass, JSON.stringify(reorderBypass)).toMatchObject({ status: 403 });
+
+    // 6b. Agent cannot bypass Off actions via generic tool profile CRUD or managed profile deletion
+    const createDefaultAllowProfile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, {
+      profileKey: "agent-bypass-default-allow",
+      name: "Agent bypass default allow",
+      defaultAction: "allow",
+      entries: [],
+    });
+    expect(createDefaultAllowProfile, JSON.stringify(createDefaultAllowProfile)).toMatchObject({ status: 403 });
+    const createOffIncludeProfile = await f.request("POST", `/companies/${f.companyId}/tools/profiles`, {
+      profileKey: "agent-bypass-off-entry",
+      name: "Agent bypass off entry",
+      defaultAction: "deny",
+      entries: [{ selectorType: "catalog_entry", effect: "include", catalogEntryId: disabledEntry.id }],
+    });
+    expect(createOffIncludeProfile, JSON.stringify(createOffIncludeProfile)).toMatchObject({ status: 403 });
+    const addOffEntryToManaged = await f.request("POST", `/tool-profiles/${managedProfileId}/entries`, {
+      selectorType: "catalog_entry",
+      effect: "include",
+      catalogEntryId: disabledEntry.id,
+    });
+    expect(addOffEntryToManaged, JSON.stringify(addOffEntryToManaged)).toMatchObject({ status: 403 });
+    const patchManagedProfile = await f.request("PATCH", `/tool-profiles/${managedProfileId}`, {
+      entries: [
+        { selectorType: "catalog_entry", effect: "include", catalogEntryId: sendEntry.id },
+        { selectorType: "catalog_entry", effect: "include", catalogEntryId: disabledEntry.id },
+      ],
+    });
+    expect(patchManagedProfile, JSON.stringify(patchManagedProfile)).toMatchObject({ status: 403 });
+    const renameManagedProfileKey = await f.request("PATCH", `/tool-profiles/${managedProfileId}`, {
+      profileKey: "renamed-away-from-app-prefix",
+    });
+    expect(renameManagedProfileKey, JSON.stringify(renameManagedProfileKey)).toMatchObject({ status: 403 });
+    const deleteManagedProfile = await f.request("DELETE", `/tool-profiles/${managedProfileId}`, {
+      force: true,
+    });
+    expect(deleteManagedProfile, JSON.stringify(deleteManagedProfile)).toMatchObject({ status: 403 });
+
+    // 7. Positive controls: agent can still re-finish while keeping askFirst intact, and board can remove askFirst
+    const preserveAskFirst = await f.request("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id],
+      askFirstCatalogEntryIds: [sendEntry.id],
+      access: "all_agents",
+    });
+    expect(preserveAskFirst, JSON.stringify(preserveAskFirst)).toMatchObject({ status: 200 });
+
+    const boardRelax = await boardJson("POST", finishPath, {
+      enabledCatalogEntryIds: [sendEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    });
+    expect(boardRelax, JSON.stringify(boardRelax)).toMatchObject({ status: 200 });
+  });
+
 });

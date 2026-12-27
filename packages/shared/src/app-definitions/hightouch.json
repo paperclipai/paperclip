@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "hightouch",
+  "name": "Hightouch",
+  "description": "Inspect Reverse ETL syncs, sync runs, models, destinations, and sources, and trigger sync runs via Hightouch's REST API v1.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/hightouch.svg"
+  },
+  "urlPatterns": [
+    "https://api.hightouch.com/api/v1",
+    "https://api.hightouch.com/api/v1/*",
+    "https://app.hightouch.com/*",
+    "https://hightouch.com/*"
+  ],
+  "docsUrl": "https://hightouch.com/docs/api-reference",
+  "agentInstructions": {
+    "id": "hightouch-default-v1",
+    "version": 1,
+    "text": "Use Hightouch to inspect Reverse ETL syncs, sync run history, models, destinations, and data warehouse sources, or trigger sync runs:\n- Start with read-only tools (`hightouch_list_syncs`, `hightouch_get_sync`, `hightouch_list_sync_runs`, `hightouch_list_models`, `hightouch_list_destinations`, `hightouch_list_sources`) before triggering a sync.\n- Confirm with the user before setting `fullResync: true` or `resetCDC: true` on `hightouch_trigger_sync` because those flags reprocess all rows in the downstream destination.\n- If `hightouch_trigger_sync` fails or returns `hightouch_outcome_unknown`, check `hightouch_list_sync_runs` before retrying to avoid duplicate runs."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://hightouch.com/docs/api-reference",
+    "read": [
+      "hightouch_get_sync",
+      "hightouch_list_destinations",
+      "hightouch_list_models",
+      "hightouch_list_sources",
+      "hightouch_list_sync_runs",
+      "hightouch_list_syncs"
+    ],
+    "write": [
+      "hightouch_trigger_sync"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Hightouch API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Hightouch directly with a vaulted Workspace API key (`Authorization: Bearer` header).",
+      "defaults": {
+        "serverUrl": "https://api.hightouch.com/api/v1"
+      },
+      "guidanceMd": "Open Hightouch Settings -> API keys (https://app.hightouch.com/settings/api-keys), create a Workspace API key, and paste it here. Paperclip stores the key in its encrypted vault and sends it as a Bearer token.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "apiKey",
+          "label": "Hightouch Workspace API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Hightouch Workspace API key",
+          "secret": true,
+          "helperMd": "Create a Workspace API key under Settings -> API keys. Paperclip invokes only reviewed read endpoints and manual sync triggers."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.hightouch.com/settings/api-keys",
+        "docs": "https://hightouch.com/docs/api-reference"
+      }
+    }
+  ]
+}

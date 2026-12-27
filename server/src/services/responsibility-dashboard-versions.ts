@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, companySkills, issues, projects, responsibilities, responsibilityAreas, responsibilityDashboardVersions, responsibilityLinks, routines } from "@paperclipai/db";
 import {
@@ -120,7 +120,7 @@ export function responsibilityDashboardVersionService(db: Db) {
     createdNow: readonly string[] = [],
     touched: readonly string[] = [],
   ): Promise<ResponsibilityDashboardSnapshot> {
-    const [rows, linkRows] = await Promise.all([
+    const [rows, linkRows, ownerAreas] = await Promise.all([
       database.select({
         id: responsibilities.id,
         title: responsibilities.title,
@@ -151,6 +151,16 @@ export function responsibilityDashboardVersionService(db: Db) {
           eq(responsibilities.ownerUserId, ownerUserId),
           eq(responsibilities.status, "active"),
         )),
+      database.select({
+        id: responsibilityAreas.id,
+        title: responsibilityAreas.title,
+        status: responsibilityAreas.status,
+        sortOrder: responsibilityAreas.sortOrder,
+        description: responsibilityAreas.description,
+      }).from(responsibilityAreas).where(and(
+        eq(responsibilityAreas.ownerUserId, ownerUserId),
+        eq(responsibilityAreas.companyId, companyId),
+      )),
     ]);
     const linksBy = new Map<string, ResponsibilityDashboardSnapshotLinks>();
     for (const link of linkRows) {
@@ -171,23 +181,11 @@ export function responsibilityDashboardVersionService(db: Db) {
     const items = rows.map(({ description, runByAgentId, evidence, healthOverride, healthNote, ...item }) => ({
       ...item, links: sortedLinks(item.id), description, runByAgentId, evidence, healthOverride, healthNote,
     }));
-    const referenced = [...new Set(items.map((item) => item.areaId).filter((value): value is string => value !== null))];
-    // An area a change is about to touch is held whatever its status, so undoing a restore archives it again.
-    const touchedIds = touched.filter((value) => !referenced.includes(value));
-    const areas = await database.select({
-      id: responsibilityAreas.id,
-      title: responsibilityAreas.title,
-      status: responsibilityAreas.status,
-      sortOrder: responsibilityAreas.sortOrder,
-      description: responsibilityAreas.description,
-    }).from(responsibilityAreas).where(and(
-      eq(responsibilityAreas.ownerUserId, ownerUserId), eq(responsibilityAreas.companyId, companyId),
-      or(
-        referenced.length > 0 ? inArray(responsibilityAreas.id, referenced) : undefined,
-        ne(responsibilityAreas.status, "archived"),
-        touchedIds.length > 0 ? inArray(responsibilityAreas.id, touchedIds) : undefined,
-      ),
-    ));
+    const referenced = new Set(items.map((item) => item.areaId).filter((value): value is string => value !== null));
+    const touchedSet = new Set(touched);
+    const areas = ownerAreas.filter(
+      (area) => area.status !== "archived" || referenced.has(area.id) || touchedSet.has(area.id),
+    );
     return {
       version: 1,
       areas: areas.sort((a, b) => a.id.localeCompare(b.id)),
@@ -548,11 +546,15 @@ export function responsibilityDashboardVersionService(db: Db) {
       link.projectId ? `project:${link.projectId}` : link.issueId ? `issue:${link.issueId}`
         : link.routineId ? `routine:${link.routineId}` : `skill:${link.skillId}`;
     const have = new Set(current.map(keyOf));
-    for (const link of current) {
-      if (wanted.has(keyOf(link))) continue;
-      await tx.delete(responsibilityLinks).where(eq(responsibilityLinks.id, link.id));
-      const [targetType, targetId] = keyOf(link).split(":");
-      events.push({ action: "responsibility.unlinked", entityType: "responsibility", entityId: row.id, details: { linkId: link.id, targetType, targetId, ...source } });
+    const toDelete = current
+      .filter((link) => !wanted.has(keyOf(link)))
+      .sort((a, b) => keyOf(a).localeCompare(keyOf(b)));
+    if (toDelete.length > 0) {
+      await tx.delete(responsibilityLinks).where(inArray(responsibilityLinks.id, toDelete.map((link) => link.id)));
+      for (const link of toDelete) {
+        const [targetType, targetId] = keyOf(link).split(":");
+        events.push({ action: "responsibility.unlinked", entityType: "responsibility", entityId: row.id, details: { linkId: link.id, targetType, targetId, ...source } });
+      }
     }
     const missing = [...wanted].filter((key) => !have.has(key)).map((key) => key.split(":") as [string, string]);
     const idsOf = (kind: string) => missing.filter(([type]) => type === kind).map(([, id]) => id);
@@ -573,17 +575,25 @@ export function responsibilityDashboardVersionService(db: Db) {
       ...liveRoutines.map((item) => `routine:${item.id}`),
       ...liveSkills.map((item) => `skill:${item.id}`),
     ]);
-    for (const [kind, id] of missing) {
-      if (!live.has(`${kind}:${id}`)) continue;
-      const [inserted] = await tx.insert(responsibilityLinks).values({
+    const toInsert = missing
+      .filter(([kind, id]) => live.has(`${kind}:${id}`))
+      .map(([kind, id]) => ({
         companyId,
         responsibilityId: row.id,
         projectId: kind === "project" ? id : null,
         issueId: kind === "issue" ? id : null,
         routineId: kind === "routine" ? id : null,
         skillId: kind === "skill" ? id : null,
-      }).onConflictDoNothing().returning();
-      if (inserted) events.push({ action: "responsibility.linked", entityType: "responsibility", entityId: row.id, details: { linkId: inserted.id, targetType: kind, targetId: id, ...source } });
+      }));
+    if (toInsert.length > 0) {
+      const inserted = await tx.insert(responsibilityLinks).values(toInsert).onConflictDoNothing().returning();
+      const insertedByKey = new Map(inserted.map((link) => [keyOf(link), link]));
+      for (const [kind, id] of missing) {
+        const link = insertedByKey.get(`${kind}:${id}`);
+        if (link) {
+          events.push({ action: "responsibility.linked", entityType: "responsibility", entityId: row.id, details: { linkId: link.id, targetType: kind, targetId: id, ...source } });
+        }
+      }
     }
     return events;
   }

@@ -134,3 +134,25 @@ test('invalid identities and API faults cannot issue a write', () => {
   assert.throws(() => f.execute(), /API unavailable/);
   assert.equal(f.writes.length, 0);
 });
+
+test('retryEligiblePolicy ignores policy aggregator failures but refuses when another suite failed', () => {
+  const withAggregators = fixture({
+    jobs: [
+      job,
+      { ...job, id: 204, name: 'ci / verify', conclusion: 'failure', steps: [] },
+      { ...job, id: 205, name: 'ci / e2e', conclusion: 'failure', steps: [] },
+      { ...job, id: 206, name: 'ci / Runner support suite (1/2)', conclusion: 'success', steps: [] },
+    ],
+  });
+  assert.deepEqual(withAggregators.execute(), { rerun: true, jobId: job.id });
+  assert.deepEqual(withAggregators.writes, [`repos/${repository}/actions/jobs/${job.id}/rerun`]);
+
+  const withRealSuiteFailure = fixture({
+    jobs: [
+      job,
+      { ...job, id: 206, name: 'ci / Runner support suite (1/2)', conclusion: 'failure', steps: [{ name: 'Run suite', conclusion: 'failure' }] },
+    ],
+  });
+  assert.equal(withRealSuiteFailure.execute().rerun, false);
+  assert.equal(withRealSuiteFailure.writes.length, 0);
+});

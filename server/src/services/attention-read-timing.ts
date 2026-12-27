@@ -31,6 +31,7 @@ export type AttentionReadPhase =
   | "enrichment"
   | "blocked_work_counts"
   | "presentation"
+  | "prioritization"
   | "receipts";
 
 export type AttentionHistoryPhase =

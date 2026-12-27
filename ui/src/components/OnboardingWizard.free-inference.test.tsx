@@ -13,6 +13,7 @@ const mockCloudInferenceTrackTelemetry = vi.fn().mockResolvedValue(undefined);
 const mockAgentsList = vi.fn();
 const mockAgentsCreate = vi.fn();
 const mockGetExperimental = vi.fn();
+const mockAiConnectionsList = vi.fn();
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -27,12 +28,17 @@ vi.mock("@/api/cloud-inference", () => ({
   },
 }));
 
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: { list: () => mockAiConnectionsList() },
+}));
+
 vi.mock("../api/agents", () => ({
   agentsApi: {
     list: (...args: unknown[]) => mockAgentsList(...args),
     create: (...args: unknown[]) => mockAgentsCreate(...args),
     get: vi.fn(),
     hire: vi.fn(),
+    update: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -43,7 +49,8 @@ vi.mock("../api/instanceSettings", () => ({
   },
 }));
 
-vi.mock("../api/companies-query", () => ({
+vi.mock("../api/companies-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/companies-query")>()),
   useCompanyListQuery: () => ({
     isSuccess: true,
     isFetching: false,
@@ -120,6 +127,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
   mockAgentsList.mockResolvedValue([]);
+  mockAiConnectionsList.mockResolvedValue({ currentUserId: "u1", connections: [], pools: [], pluginProviders: [] });
   mockAgentsCreate.mockResolvedValue({
     id: "draft-1",
     companyId: "company-1",
@@ -158,12 +166,23 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
     // Still pending: must NOT create a provisional setup draft yet.
     expect(mockAgentsCreate).not.toHaveBeenCalled();
 
-    // Resolve to free_inference_1: must STILL NOT create a setup draft.
+    // Resolve session to free_inference_1 while status is still pending:
+    // Step 3 must wait for status to finish loading (primary button disabled/loading)
+    // and must NOT create a setup draft prematurely.
     resolveSession({
       session: { id: "s1", userId: "u1" },
       user: { id: "u1", email: "founder@example.com", name: "Founder" },
       onboardingVariant: "free_inference_1",
     });
+    await flushQueries();
+
+    expect(mockAgentsCreate).not.toHaveBeenCalled();
+    const loadingPrimary = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("Starting..."),
+    );
+    expect(loadingPrimary?.disabled).toBe(true);
+
+    // Resolve status with an eligible defaultModel: "Start chatting" becomes available.
     resolveStatus({
       enabled: true,
       onboardingVariant: "free_inference_1",
@@ -186,6 +205,34 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
 
     expect(mockAgentsCreate).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Start chatting");
+  });
+
+  it.each([
+    { status: "revoked", offered: true },
+    { status: "needs_attention", offered: false },
+  ])("offers the starter trial: $offered, when the only connection is $status", async ({ status, offered }) => {
+    mockAuthGetSession.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "founder@example.com", name: "Founder" },
+      onboardingVariant: "free_inference_1",
+    });
+    mockCloudInferenceGetStatus.mockResolvedValue({
+      enabled: true,
+      onboardingVariant: "free_inference_1",
+      status: "active",
+      defaultModel: "openrouter/openai/gpt-6-luna",
+    });
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "u1",
+      connections: [{ id: "c1", grantId: "g1", provider: "anthropic", method: "api_key", status }],
+      pools: [],
+      pluginProviders: [],
+    });
+
+    mountWizard();
+    await flushQueries(10);
+
+    expect(document.body.textContent?.includes("Start chatting")).toBe(offered);
   });
 
   it("creates the Step 3 setup draft once baseline resolves", async () => {
@@ -224,5 +271,46 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
         onboardingFirstAgent: true,
       }),
     );
+  });
+
+  it("falls back to the connect-provider step when cloud-inference status fails for free_inference_1", async () => {
+    mockAuthGetSession.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "founder@example.com", name: "Founder" },
+      onboardingVariant: "free_inference_1",
+    });
+    mockCloudInferenceGetStatus.mockRejectedValue(new Error("Service unavailable"));
+
+    mountWizard();
+    await flushQueries(10);
+
+    // Must not trap the user on a broken "Start chatting" button; offer "Next" instead.
+    const buttons = Array.from(document.body.querySelectorAll("button"));
+    const nextButton = buttons.find((btn) => btn.textContent?.trim() === "Next");
+    const startChattingButton = buttons.find((btn) => btn.textContent?.trim() === "Start chatting");
+    expect(startChattingButton).toBeUndefined();
+    expect(nextButton).toBeDefined();
+
+    // Fill agent name so Next is enabled, click Next, and verify the wizard advances to Step 4.
+    const nameInput = document.body.querySelector<HTMLInputElement>("#onboarding-agent-name");
+    expect(nameInput).not.toBeNull();
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      valueSetter?.call(nameInput, "Nova");
+      nameInput!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flushQueries();
+
+    const enabledNext = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Next",
+    );
+    expect(enabledNext?.disabled).toBe(false);
+    await act(async () => {
+      enabledNext?.click();
+    });
+    await flushQueries();
+
+    expect(document.body.textContent).toContain("Connect a model");
+    expect(document.body.querySelector('[aria-label="Model source"]')).not.toBeNull();
   });
 });

@@ -16,6 +16,7 @@ import {
 import { heartbeatService } from "../services/heartbeat.js";
 import { hasPendingRunCleanup } from "../services/execution-blocker.js";
 import { executionProjectionForRun } from "../services/execution-projection.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { registerNativeCleanupReleaseWake } from "../services/native-runtime/native-cleanup-release-wake.js";
@@ -135,6 +136,11 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
         phase: "queued",
         cause: "previous_run_settling",
       });
+      const [pendingIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await taskInterruptionPresentation(db, pendingIssue!)).toMatchObject({
+        state: "working",
+        canRetry: false,
+      });
 
       settle();
       await expect.poll(async () => (await readRun(run.id)).status, { timeout: 15_000 }).not.toBe("queued");
@@ -177,6 +183,15 @@ describeEmbeddedPostgres("queued native run behind the task's previous session c
       phase: "recovery_needed",
       cause: "previous_run_cleanup_required",
       recoveryOwner: "board",
+    });
+    const [blockedIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(await taskInterruptionPresentation(db, blockedIssue!)).toMatchObject({
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: expect.stringContaining("cleanup did not finish automatically"),
+      },
     });
   });
 

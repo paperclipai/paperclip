@@ -148,7 +148,7 @@ Use comments incrementally:
 
 Read enough ancestor/comment context to understand _why_ the task exists and what changed. Do not reflexively reload the whole thread on every heartbeat.
 
-Tasks and comments may also include `kvLabels` (key-value metadata), `channelPath` (when filed in an accessible channel), `schemaBlocks` (validated `<name>@<version>` JSON blocks), and `resultSchemaRef` (a required completion schema). For atomic compare-and-swap label updates, use `PATCH /api/issues/{issueId}/kv-labels` (`{ "set": { "k": "v" }, "unset": ["old"], "if": { "k": null } }`).
+Tasks and comments may also include `kvLabels` (key-value metadata), `channelPath` (when filed in an accessible channel), `schemaBlocks` (validated `<name>@<version>` JSON blocks), and `resultSchemaRef` (a required completion schema). For atomic compare-and-swap label updates, use `PATCH /api/issues/{issueId}/kv-labels` (`{ "set": { "k": "v" }, "unset": ["old"], "if": { "k": null } }`). For the native `create_task` tool, send labels in the creation call as an array of entries, for example `"kvLabels": [{"key":"stage","value":"implement"}]`. The REST issue creation API and task read responses represent labels as a map, for example `"kvLabels": {"stage":"implement"}`.
 
 **Execution-policy review/approval wakes.** If the issue is `in_review` with `executionState`, inspect `currentStageType`, `currentParticipant`, `returnAssignee`, and `lastDecisionOutcome`.
 
@@ -272,6 +272,14 @@ Headers: X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
 - **`instructions`** must stand on their own: what each run should do and deliver, written out in full (no `{{placeholders}}`). Each run starts fresh from them.
 - **`message`** is one plain sentence in your own voice. Say "task" and "routine"; never "issue", cron, trigger or other internals.
 - The person sees a card with your offer and can accept or decline. Accepting creates the routine with you as its agent, in the task's project and under the task's responsibilities. You are not woken by their answer, so do not wait for it or mention the offer in other comments.
+
+### Recommend a vetted routine template (Installable Routines)
+
+When Installable Routines is enabled (`enableInstallableRoutines`), Paperclip exposes a vetted routine template catalog alongside bespoke routine offers:
+
+- **Search first:** Call `search_routine_templates` (`GET /api/companies/{companyId}/routine-templates?q=&category=&connection=&role=`) to see matching templates, their company-specific connection readiness, suggested agent, and `alreadyInstalled` status. Skip templates where `alreadyInstalled: true` unless the person explicitly asks for another copy.
+- **Inspect before recommending:** Call `get_routine_template` (`GET /api/companies/{companyId}/routine-templates/{templateRef}`) to read the full `instructions`, `setupFields` (with auto-filled defaults), and `defaultSchedule`.
+- **Drop an inline recommendation card:** Call `recommend_routine_template` (`POST /api/issues/{issueId}/routine-template-offers` with `templateRef`, one plain-language `reason`, `idempotencyKey`, and optional `title`, `assigneeAgentId`, `projectId`, `schedule`, `timezone`, `setupValues`, or `customizedInstructions`). The card is inline and non-blocking; the person can customize and install or dismiss it in one click without waking you.
 
 ### Areas and responsibilities
 
@@ -415,7 +423,7 @@ Five issue-thread interaction kinds are supported. Pick the smallest kind that f
 | `request_confirmation`          | Single yes/no decision bound to a target (e.g. accept a plan revision, approve a launch).    | Multi-select choices, free-form answers, or proposing tasks a responder can pick from.             |
 | `request_checkbox_confirmation` | A responder selects any subset of a known list (up to 200 options) and then confirms or rejects. | Yes/no decisions (use `request_confirmation`), or proposing new tasks (use `suggest_tasks`).        |
 | `request_item_verdicts`         | A responder approves/rejects/defers individual known items, potentially over multiple submits. | One-shot multi-select decisions (use `request_checkbox_confirmation`) or task creation choices.    |
-| `request_decision_view`         | A responder reviews rich multi-part content (copy tabs, inline edits, visual comparisons, rollout controls) in a sandboxed interactive HTML/JS surface and submits structured JSON + summary. | Simple yes/no (`request_confirmation`), plain lists (`request_checkbox_confirmation`), or short Q&A (`ask_user_questions`). |
+| `request_decision_view`         | When enabled on the instance (`decision_view` in `request_human_input`), a responder reviews or edits multiple items side-by-side (customer replies, launch copy tabs, visual picks, diffs, budgets) in a sandboxed HTML/JS surface and submits structured JSON + summary. | Simple yes/no (`request_confirmation`), plain lists (`request_checkbox_confirmation`), or short Q&A (`ask_user_questions`). |
 | `ask_user_questions`            | Short structured form: a handful of typed questions, each with answers/options/text.         | Selecting many items from a long list, or single accept/reject decisions.                          |
 | `suggest_tasks`                 | Proposing concrete tasks for a responder to accept; accepted tasks become real tasks (one nesting level). | Confirming a plan or an arbitrary selection. Tasks are the unit; not arbitrary ids.                |
 | `decision`                      | Effects span other issues, create a cross-issue bundle, or must stand alone from one thread. | The response belongs only to the current issue; use an issue-thread interaction instead.           |

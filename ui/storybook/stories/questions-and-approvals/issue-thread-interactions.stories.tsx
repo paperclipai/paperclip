@@ -35,6 +35,9 @@ import {
   legacyRestrictedRequestConfirmationInteraction,
   notCreatorRequestConfirmationInteraction,
   pendingToolActionDestructiveInteraction,
+  pendingToolActionGmailSendInteraction,
+  pendingToolActionPlainReplyInteraction,
+  pendingToolActionSlackPostInteraction,
   pendingToolActionWriteInteraction,
   pendingToolActionLongProposalInteraction,
   runningToolActionInteraction,
@@ -957,13 +960,16 @@ export const ConnectionIntentSetupDialogMobile: Story = {
 function ToolActionCard({
   interaction,
   interactive = false,
+  presentationVariant = "default",
 }: {
   interaction: RequestConfirmationInteraction;
   interactive?: boolean;
+  presentationVariant?: "default" | "coordinator-decision";
 }) {
   return (
     <IssueThreadInteractionCard
       interaction={interaction}
+      presentationVariant={presentationVariant}
       agentMap={storybookAgentMap}
       currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
       userLabelMap={boardUserLabels}
@@ -972,6 +978,91 @@ function ToolActionCard({
     />
   );
 }
+
+export const ToolActionReadablePreviews: Story = {
+  render: () => (
+    <StoryFrame>
+      <Section
+        eyebrow="Readable tool previews · Full inline cards"
+        title="Nested envelopes, REST metadata, and long multiline message bodies"
+      >
+        <div className="space-y-6">
+          <ScenarioCard
+            title="Plain · replyToThread (nested { input } envelope)"
+            description="Unwraps the GraphQL input envelope, hides raw threadId, and renders the full multiline markdown reply inside a bounded scrollable preview."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionPlainReplyInteraction}
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Gmail · sendEmail (nested recipient + primitive array + body)"
+            description="Formats recipient arrays and nested objects on the summary line above the full email body, with raw Arguments JSON collapsed below."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionGmailSendInteraction}
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Slack · postMessage (channel metadata + long multiline text)"
+            description="Shows the target channel alongside the full multiline message in a scrollable preview container."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionSlackPostInteraction}
+              interactive
+            />
+          </ScenarioCard>
+        </div>
+      </Section>
+    </StoryFrame>
+  ),
+};
+
+export const ToolActionReadablePreviewsCompact: Story = {
+  render: () => (
+    <StoryFrame>
+      <Section
+        eyebrow="Readable tool previews · Compact composer takeover"
+        title="Compact decision cards with scrollable multiline previews"
+      >
+        <div className="space-y-6">
+          <ScenarioCard
+            title="Plain · replyToThread (compact)"
+            description="Compact composer takeover renders the unwrapped markdown reply in a scrollable container above collapsed Arguments."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionPlainReplyInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Gmail · sendEmail (compact)"
+            description="Compact composer takeover surfaces recipients, subject, and full email body without blowing out card height."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionGmailSendInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+          <ScenarioCard
+            title="Slack · postMessage (compact)"
+            description="Compact composer takeover shows channel metadata and the full multiline post in a scrollable preview."
+          >
+            <ToolActionCard
+              interaction={pendingToolActionSlackPostInteraction}
+              presentationVariant="coordinator-decision"
+              interactive
+            />
+          </ScenarioCard>
+        </div>
+      </Section>
+    </StoryFrame>
+  ),
+};
 
 export const ToolActionPendingWrite: Story = {
   render: () => (

@@ -1,12 +1,22 @@
+import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
-import { TaskChatProjectCreatedCard } from "./TaskChatProjectCreatedCard";
-import { TaskChatRecordActivityCard } from "./TaskChatRecordActivityCard";
-import { TaskChatSkillCreatedCard } from "./TaskChatSkillCreatedCard";
-import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
-import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+const LazyTaskChatProjectCreatedCard = lazy(() =>
+  import("./TaskChatProjectCreatedCard").then((m) => ({
+    default: m.TaskChatProjectCreatedCard,
+  })),
+);
+const LazyTaskChatSkillCreatedCard = lazy(() =>
+  import("./TaskChatSkillCreatedCard").then((m) => ({
+    default: m.TaskChatSkillCreatedCard,
+  })),
+);
+const LazyTaskChatTaskCreatedCard = lazy(() =>
+  import("./TaskChatTaskCreatedCard").then((m) => ({
+    default: m.TaskChatTaskCreatedCard,
+  })),
+);
 import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
@@ -32,13 +42,88 @@ import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { compactAdjacentErrors, isRetryableFailureMarker } from "./adjacent-errors";
 import { CoordinatorChatTaskHandoff } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
 import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatPendingQuestion } from "@/components/coordinator/CoordinatorChatPendingQuestions";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+type TaskChatRecordActivityCardComponent =
+  typeof import("./TaskChatRecordActivityCard")["TaskChatRecordActivityCard"];
+let resolvedTaskChatRecordActivityCard: TaskChatRecordActivityCardComponent | null = null;
+let taskChatRecordActivityCardPromise: Promise<TaskChatRecordActivityCardComponent> | null = null;
+
+export function getResolvedTaskChatRecordActivityCard(): TaskChatRecordActivityCardComponent | null {
+  return resolvedTaskChatRecordActivityCard;
+}
+
+export function loadTaskChatRecordActivityCard(): Promise<TaskChatRecordActivityCardComponent> {
+  if (resolvedTaskChatRecordActivityCard) return Promise.resolve(resolvedTaskChatRecordActivityCard);
+  if (!taskChatRecordActivityCardPromise) {
+    taskChatRecordActivityCardPromise = import("./TaskChatRecordActivityCard").then((m) => {
+      resolvedTaskChatRecordActivityCard = m.TaskChatRecordActivityCard;
+      return m.TaskChatRecordActivityCard;
+    });
+  }
+  return taskChatRecordActivityCardPromise;
+}
+
+const LazyTaskChatRecordActivityCard = lazy(() =>
+  loadTaskChatRecordActivityCard().then((Component) => ({ default: Component })),
+);
+
+type TaskChatRoutineEditCardComponent =
+  typeof import("./TaskChatRoutineEditCard")["TaskChatRoutineEditCard"];
+let resolvedTaskChatRoutineEditCard: TaskChatRoutineEditCardComponent | null = null;
+let taskChatRoutineEditCardPromise: Promise<TaskChatRoutineEditCardComponent> | null = null;
+
+export function getResolvedTaskChatRoutineEditCard(): TaskChatRoutineEditCardComponent | null {
+  return resolvedTaskChatRoutineEditCard;
+}
+
+export function loadTaskChatRoutineEditCard(): Promise<TaskChatRoutineEditCardComponent> {
+  if (resolvedTaskChatRoutineEditCard) return Promise.resolve(resolvedTaskChatRoutineEditCard);
+  if (!taskChatRoutineEditCardPromise) {
+    taskChatRoutineEditCardPromise = import("./TaskChatRoutineEditCard").then((m) => {
+      resolvedTaskChatRoutineEditCard = m.TaskChatRoutineEditCard;
+      return m.TaskChatRoutineEditCard;
+    });
+  }
+  return taskChatRoutineEditCardPromise;
+}
+
+const LazyTaskChatRoutineEditCard = lazy(() =>
+  loadTaskChatRoutineEditCard().then((Component) => ({ default: Component })),
+);
+type TaskChatProtocolCardComponent =
+  typeof import("./TaskChatProtocolCard")["TaskChatProtocolCard"];
+let resolvedTaskChatProtocolCard: TaskChatProtocolCardComponent | null = null;
+let taskChatProtocolCardPromise: Promise<TaskChatProtocolCardComponent> | null = null;
+
+export function getResolvedTaskChatProtocolCard(): TaskChatProtocolCardComponent | null {
+  return resolvedTaskChatProtocolCard;
+}
+
+export function loadTaskChatProtocolCard(): Promise<TaskChatProtocolCardComponent> {
+  if (resolvedTaskChatProtocolCard) return Promise.resolve(resolvedTaskChatProtocolCard);
+  if (!taskChatProtocolCardPromise) {
+    taskChatProtocolCardPromise = import("./TaskChatProtocolCard").then((m) => {
+      resolvedTaskChatProtocolCard = m.TaskChatProtocolCard;
+      return m.TaskChatProtocolCard;
+    });
+  }
+  return taskChatProtocolCardPromise;
+}
+
+const LazyTaskChatProtocolCard = lazy(() =>
+  loadTaskChatProtocolCard().then((Component) => ({ default: Component })),
+);
 
 const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
@@ -221,10 +306,27 @@ function renderItem(
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
-    case "project_created": return <TaskChatProjectCreatedCard item={item} />;
-    case "skill_created": return <TaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} />;
-    case "task_created": return <TaskChatTaskCreatedCard item={item} />;
-    case "record_activity": return <TaskChatRecordActivityCard item={item} companyId={companyId} />;
+    case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
+    case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
+    case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
+    case "record_activity": {
+      const RecordActivityCard =
+        resolvedTaskChatRecordActivityCard ?? LazyTaskChatRecordActivityCard;
+      return (
+        <Suspense fallback={null}>
+          <RecordActivityCard item={item} companyId={companyId} />
+        </Suspense>
+      );
+    }
+    case "routine_edit": {
+      const RoutineEditCard =
+        resolvedTaskChatRoutineEditCard ?? LazyTaskChatRoutineEditCard;
+      return (
+        <Suspense fallback={null}>
+          <RoutineEditCard item={item} companyId={companyId} />
+        </Suspense>
+      );
+    }
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -277,7 +379,7 @@ function renderItem(
         : null;
       // Plugin chat embeds (e.g. Browser / Desktop) render directly below the agent's reply.
       const pluginEmbeds = pluginEmbedRunId
-        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
+        ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
         : null;
       const bubble = (
         <TaskChatBubble
@@ -363,7 +465,7 @@ function renderItem(
       return <TaskChatSubagentTree subagents={item.subagents} />;
     case "turn": {
       const pluginEmbeds = pluginEmbedRunId
-        ? <PluginChatTurnEmbeds runId={pluginEmbedRunId} />
+        ? <Suspense fallback={null}><LazyPluginChatTurnEmbeds runId={pluginEmbedRunId} /></Suspense>
         : null;
       return (
         <>
@@ -394,13 +496,17 @@ function renderItem(
         </>
       );
     }
-    case "protocol":
+    case "protocol": {
+      const ProtocolCard = resolvedTaskChatProtocolCard ?? LazyTaskChatProtocolCard;
       return (
-        <TaskChatProtocolCard
-          item={item}
-          onRuntimeRequestDecision={onRuntimeRequestDecision}
-        />
+        <Suspense fallback={null}>
+          <ProtocolCard
+            item={item}
+            onRuntimeRequestDecision={onRuntimeRequestDecision}
+          />
+        </Suspense>
       );
+    }
     default: {
       // Exhaustiveness guard: a new item kind must add a branch above.
       const _never: never = item;
@@ -633,6 +739,36 @@ function signatureOf(it: TaskChatItem): number {
       (n, child) => n + signatureOf(child),
       it.summary.length + (it.interstitial?.text.length ?? 0),
     );
+  }
+  if (it.kind === "record_activity") {
+    const { presentation } = it;
+    const suppCount = it.supplementaryNotices?.length ?? 0;
+    if (presentation.variant === "table") {
+      return 1 + presentation.rows.length + presentation.totalCount + suppCount;
+    }
+    if (presentation.variant === "bulk") {
+      return (
+        1 +
+        presentation.groups.reduce((n, g) => n + g.rows.length + g.totalCount, presentation.groups.length) +
+        suppCount
+      );
+    }
+    if (presentation.variant === "updated") {
+      return 1 + presentation.diffs.length + (presentation.notesSummary ? 1 : 0) + suppCount;
+    }
+    if (presentation.variant === "cleanup") {
+      return 1 + presentation.items.length + suppCount;
+    }
+    if (presentation.variant === "single") {
+      return 1 + presentation.record.properties.length + (presentation.record.generation ?? 0) + suppCount;
+    }
+    return 1 + suppCount;
+  }
+  if (it.kind === "routine_edit") {
+    if (it.presentation.variant === "diff") {
+      return 1 + it.presentation.card.fieldChanges.length + (it.presentation.card.toRevisionNumber ?? 0);
+    }
+    return 1;
   }
   return 1;
 }

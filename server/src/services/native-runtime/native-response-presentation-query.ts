@@ -198,13 +198,11 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
   const conversationTurn = buildConversationTurnCondition(db, result.turnId);
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
-    endpointId: chatActions.endpointId, principalId: chatActions.principalId,
+    wakeupRequestId: heartbeatRuns.wakeupRequestId,
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`coalesce(${task} and ${result.disposition} in ('done', 'needs_review', 'blocked'), false)`.as("task_reply"),
   }).from(heartbeatRuns)
     .innerJoin(nativeRunFinalizations, sourceRunBinding())
-    .leftJoin(chatActions, and(eq(chatActions.id, heartbeatRuns.wakeupRequestId),
-      eq(chatActions.companyId, heartbeatRuns.companyId)))
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
     .innerJoinLateral(result, sql`true`)
     .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
@@ -240,7 +238,7 @@ function succeededCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: S
 function failedYieldedCandidateQuery(db: QueryBuilder, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
   return db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
     issueId: nativeRunFinalizations.issueId, agentId: heartbeatRuns.agentId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
-    endpointId: chatActions.endpointId, principalId: chatActions.principalId,
+    wakeupRequestId: heartbeatRuns.wakeupRequestId,
     publicationNextAttemptAt: sql<string | null>`${heartbeatRuns.resultJson} #>> '{responsePublication,nextAttemptAt}'`.as("publication_next_attempt_at"),
     taskReply: sql<boolean>`false`.as("task_reply"),
   }).from(nativeRunResults)
@@ -254,8 +252,6 @@ function failedYieldedCandidateQuery(db: QueryBuilder, scope?: QueryScope, after
       sourceRunBinding(),
       eq(heartbeatRuns.completionContractId, nativeRunResults.completionContractId),
     ))
-    .leftJoin(chatActions, and(eq(chatActions.id, heartbeatRuns.wakeupRequestId),
-      eq(chatActions.companyId, heartbeatRuns.companyId)))
     .innerJoin(issues, and(eq(issues.id, nativeRunFinalizations.issueId), eq(issues.companyId, nativeRunFinalizations.companyId)))
     .innerJoin(decision, and(eq(decision.id, nativeRunFinalizations.decisionId),
       eq(decision.companyId, nativeRunFinalizations.companyId), eq(decision.issueId, nativeRunFinalizations.issueId),
@@ -331,6 +327,28 @@ const nativeResponsePresentationPrecheckStatements = preparedStatements((db: Db,
     .prepare(`native_response_presentation_precheck_${shape.replaceAll(":", "_")}`);
 });
 
+function selectSplitCandidates(db: Pick<Db, "select">, scope?: QueryScope, after?: ScopeValue, checkPendingEffects = true) {
+  const qb = new QueryBuilder();
+  const candidates = splitCandidateQuery(scope, after, checkPendingEffects).as("candidate");
+  const ordered = qb.select().from(candidates).orderBy(asc(candidates.id)).limit(100).as("ordered_candidate");
+  return db.select({
+    id: ordered.id,
+    companyId: ordered.companyId,
+    issueId: ordered.issueId,
+    agentId: ordered.agentId,
+    nextAttemptAt: ordered.nextAttemptAt,
+    endpointId: chatActions.endpointId,
+    principalId: chatActions.principalId,
+    publicationNextAttemptAt: ordered.publicationNextAttemptAt,
+    taskReply: ordered.taskReply,
+  }).from(ordered)
+    .leftJoin(chatActions, and(
+      eq(chatActions.id, ordered.wakeupRequestId),
+      eq(chatActions.companyId, ordered.companyId),
+    ))
+    .orderBy(asc(ordered.id));
+}
+
 const nativeResponsePresentationCandidateStatements = preparedStatements((db: Db, shape: CandidateShape) => {
   const [hasCompany, hasIssue, hasRun, hasAgent, hasAfter, checkPendingEffects] = shape.split(":").map((flag) => flag === "1");
   const scope = scopeFromShape(hasCompany!, hasIssue!, hasRun!, hasAgent!);
@@ -340,8 +358,7 @@ const nativeResponsePresentationCandidateStatements = preparedStatements((db: Db
     const candidates = exactRunCandidateQuery(scope, after).as("candidate");
     return db.select().from(candidates).prepare(name);
   }
-  const candidates = splitCandidateQuery(scope, after, checkPendingEffects!).as("candidate");
-  return db.select().from(candidates).orderBy(asc(candidates.id)).limit(100).prepare(name);
+  return selectSplitCandidates(db, scope, after, checkPendingEffects!).prepare(name);
 });
 
 export function nativeResponsePresentationCandidates(
@@ -354,8 +371,7 @@ export function nativeResponsePresentationCandidates(
     const candidates = exactRunCandidateQuery(scope, after).as("candidate");
     return db.select().from(candidates);
   }
-  const candidates = splitCandidateQuery(scope, after, checkPendingEffects).as("candidate");
-  return db.select().from(candidates).orderBy(asc(candidates.id)).limit(100);
+  return selectSplitCandidates(db, scope, after, checkPendingEffects);
 }
 
 type PendingEffectsPrecheckShape = `${0 | 1}:${0 | 1}`;
@@ -400,21 +416,30 @@ async function hasPendingStatusDecisionEffects(db: Pick<Db, "select">, scope?: N
   return Boolean(row);
 }
 
-export async function readNativeResponsePresentationCandidates(db: Pick<Db, "select">, scope?: NativeResponsePresentationScope, after?: string) {
+export async function readNativeResponsePresentationCandidates(
+  db: Pick<Db, "select">,
+  scope?: NativeResponsePresentationScope,
+  after?: string,
+  options?: { skipPrecheck?: boolean },
+) {
   if (supportsPreparedStatements(db)) {
     const params = scopeParams(scope, after);
     if (scope?.runId) {
-      const [source] = await nativeResponsePresentationPrecheckStatements(db, precheckShape(scope)).execute(params);
-      if (!source) return [];
+      if (!options?.skipPrecheck) {
+        const [source] = await nativeResponsePresentationPrecheckStatements(db, precheckShape(scope)).execute(params);
+        if (!source) return [];
+      }
       return nativeResponsePresentationCandidateStatements(db, candidateShape(scope, after, true)).execute(params);
     }
     const checkPendingEffects = await hasPendingStatusDecisionEffects(db, scope);
     return nativeResponsePresentationCandidateStatements(db, candidateShape(scope, after, checkPendingEffects)).execute(params);
   }
   if (scope?.runId) {
-    const [source] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
-      .innerJoin(heartbeatRuns, sourceRunBinding()).where(and(sourceScope(scope), pendingSource()));
-    if (!source) return [];
+    if (!options?.skipPrecheck) {
+      const [source] = await db.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .innerJoin(heartbeatRuns, sourceRunBinding()).where(and(sourceScope(scope), pendingSource()));
+      if (!source) return [];
+    }
     return nativeResponsePresentationCandidates(db, scope, after, true);
   }
   const checkPendingEffects = await hasPendingStatusDecisionEffects(db, scope);

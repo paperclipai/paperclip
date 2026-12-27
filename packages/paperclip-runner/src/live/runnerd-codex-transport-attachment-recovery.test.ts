@@ -731,8 +731,13 @@ it.each<WarmAttachRecoveryCase>([
         join(stateDirectory, "runner", "codex-provider-state.json"),
       );
       recoveredOwner = desired.runId;
+      const observedResumeSpans: string[] = [];
       resumed = createCapabilityRunnerdCodexTransport({
         ...options,
+        measureOperation: async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+          if (name.startsWith("runner.resume.")) observedResumeSpans.push(name);
+          return fn();
+        },
         get authorityRunId() { return ordinaryFollowup ? recoveredOwner : undefined; },
         ...(ordinaryFollowup === true
           ? {
@@ -1054,6 +1059,12 @@ it.each<WarmAttachRecoveryCase>([
         expect([...routes.keys()]).toEqual([
           `/api/runner/v1/connect/${desired.runId}`,
         ]);
+        expect(observedResumeSpans).toEqual(
+          expect.arrayContaining([
+            "runner.resume.registration",
+            "runner.resume.activate",
+          ]),
+        );
       }
       const calls = (await readFile(callsPath, "utf8")).trim().split(/\r?\n/);
       expect(calls.filter((call) => call === "process-start")).toHaveLength(2);

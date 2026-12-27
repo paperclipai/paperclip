@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type IssueSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
-import { issuesApi } from "@/api/issues";
 import { recentTasksApi } from "@/api/recentTasks";
 import { queryKeys } from "@/lib/queryKeys";
 import {
@@ -17,6 +16,12 @@ import {
   updateRecentTaskSnapshots,
   type RecentTaskEntry,
 } from "@/lib/recent-tasks";
+import {
+  RECENT_TASK_SUMMARY_STALE_TIME_MS,
+  ensureNavigationSummaryInvalidationSync,
+  fetchRecentTaskSummariesWithDelta,
+} from "./recentTasksSummaryCache";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { useLiveSidebarTasks } from "./useLiveSidebarTasks";
 
 type RecentTasksUpdatedDetail = {
@@ -52,6 +57,8 @@ export function useRecentTasks({
     [companyId, userId],
   );
   const queryClient = useQueryClient();
+  const chatChromeReady = useChatInitialLoadSettled();
+  ensureNavigationSummaryInvalidationSync(queryClient);
   const [snapshot, setSnapshot] = useState(() => ({
     storageKey,
     entries: storageKey && companyId ? readRecentTasks(storageKey, companyId) : [],
@@ -85,8 +92,9 @@ export function useRecentTasks({
       const list = imported ?? await recentTasksApi.list(companyId!, { signal });
       return { ...list, fetchToken };
     },
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && chatChromeReady,
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const serverList = listQuery.data;
   useEffect(() => {
@@ -112,7 +120,7 @@ export function useRecentTasks({
   const initialListSettled =
     !companyId
     || listQuery.isError
-    || (listQuery.isFetched && (!serverList || (appliedServerList.storageKey === storageKey && appliedServerList.serverList === serverList)));
+    || (listQuery.isFetched && (!serverList || appliedServerList.storageKey === storageKey));
 
   const [hydrationExpansion, setHydrationExpansion] = useState<{ storageKey: string | null; extra: number }>({
     storageKey,
@@ -154,33 +162,27 @@ export function useRecentTasks({
       extra: (previous.storageKey === storageKey ? previous.extra : 0) + ISSUE_SUMMARIES_MAX_IDS,
     }));
   };
+  const summaryScopeUserId = userId ?? "__local_board__";
   const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
   const summaryQuery = useQuery({
     queryKey: summaryKey,
-    queryFn: async ({ signal }) => {
-      // One request covers a typical list. Longer lists fetch their chunks a
-      // few at a time rather than one after another or all at once.
-      const chunks: string[][] = [];
-      for (let offset = 0; offset < queryIds.length; offset += ISSUE_SUMMARIES_MAX_IDS) {
-        chunks.push(queryIds.slice(offset, offset + ISSUE_SUMMARIES_MAX_IDS));
-      }
-      const results: IssueSummary[][] = new Array(chunks.length);
-      let next = 0;
-      const worker = async () => {
-        while (next < chunks.length) {
-          const index = next++;
-          results[index] = await issuesApi.summaries(companyId!, chunks[index]!, { signal, navigation: true });
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(RECENT_TASK_SUMMARY_CONCURRENCY, chunks.length) }, worker));
-      return results.flat();
-    },
-    enabled: Boolean(companyId && queryIds.length && initialListSettled),
-    staleTime: 30_000,
+    queryFn: ({ signal }) => fetchRecentTaskSummariesWithDelta({
+      queryClient,
+      companyId: companyId!,
+      scopeUserId: summaryScopeUserId,
+      batchQueryKey: summaryKey,
+      queryIds,
+      staleTimeMs: RECENT_TASK_SUMMARY_STALE_TIME_MS,
+      concurrency: RECENT_TASK_SUMMARY_CONCURRENCY,
+      signal,
+    }),
+    enabled: Boolean(companyId && queryIds.length && initialListSettled && chatChromeReady),
+    staleTime: RECENT_TASK_SUMMARY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     // Membership changes can keep already verified personal rows visible while
     // the new candidates load. Never carry facts across account/company scopes.
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
-      && previousQuery?.queryKey[3] === (userId ?? "__local_board__") ? previous : undefined,
+      && previousQuery?.queryKey[3] === summaryScopeUserId ? previous : undefined,
   });
   const summaries = summaryQuery.isSuccess ? summaryQuery.data : undefined;
   const [lastConfirmed, setLastConfirmed] = useState<{

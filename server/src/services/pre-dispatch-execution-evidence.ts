@@ -90,13 +90,20 @@ export function settledRetryPredecessorPredicate() {
     end)`;
 }
 
+const executionReconciliationCausesSql = sql.join(
+  EXECUTION_RECONCILIATION_CAUSES.map((cause) => sql.raw(`'${cause.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
+
 /** A reconciliation hold that still blocks execution: open, or resolved with
  * automatic replay blocked. Shared by the task blocker and the retry-chain proof. */
 export function effectiveReconciliationHoldPredicate() {
   return and(
-    inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]),
-    or(inArray(issueRecoveryActions.status, ["active", "escalated"]),
-      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+    sql`${issueRecoveryActions.cause} in (${executionReconciliationCausesSql})`,
+    or(
+      sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+      sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
+    ),
   )!;
 }
 

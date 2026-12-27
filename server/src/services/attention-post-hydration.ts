@@ -187,6 +187,8 @@ export async function loadAttentionPresentationBundle(params: {
   interactionDetailMetaByDedupKey: ReadonlyMap<string, InteractionDetailMeta>;
   blockedOwnerByDedupKey: ReadonlyMap<string, BlockedOwnerMeta>;
   readMetadataAgentId: (item: AttentionItem) => string | null;
+  preloadedContextByIssueId?: Map<string, DeferredIssueContext>;
+  extraAgentIds?: readonly string[];
 }): Promise<AttentionPresentationBundle> {
   const {
     readDb,
@@ -201,6 +203,8 @@ export async function loadAttentionPresentationBundle(params: {
     interactionDetailMetaByDedupKey,
     blockedOwnerByDedupKey,
     readMetadataAgentId,
+    preloadedContextByIssueId,
+    extraAgentIds,
   } = params;
 
   const pageContextIssueIds: string[] = [];
@@ -281,7 +285,7 @@ export async function loadAttentionPresentationBundle(params: {
     return Promise.resolve([]);
   };
 
-  const uniqueAgentIds = [...new Set(pageAgentIds)];
+  const uniqueAgentIds = [...new Set([...pageAgentIds, ...(extraAgentIds ?? [])])];
   const preloadedAgentNames = new Map<string, string>();
   const missingAgentIds: string[] = [];
   for (const agentId of uniqueAgentIds) {
@@ -291,8 +295,9 @@ export async function loadAttentionPresentationBundle(params: {
   }
 
   const supportSession = isCloudSupportSession(actor);
-  const contextByIssueIdPromise =
-    pageContextIssueIds.length > 0
+  const contextByIssueIdPromise = preloadedContextByIssueId
+    ? Promise.resolve(preloadedContextByIssueId)
+    : pageContextIssueIds.length > 0
       ? loadIssueContextByIds(readDb, companyId, pageContextIssueIds, readCondition, { alreadyReadChecked: true })
       : Promise.resolve(new Map<string, DeferredIssueContext>());
 

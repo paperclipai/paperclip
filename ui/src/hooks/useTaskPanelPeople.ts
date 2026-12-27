@@ -14,16 +14,16 @@ export interface TaskPanelPerson {
 
 const UNASSIGNED = "Unassigned";
 
-export function useTaskPanelPeople(companyId: string) {
+export function useTaskPanelPeople(companyId: string, enabled = true) {
   const { data: agents } = useQuery({
     queryKey: queryKeys.agents.list(companyId),
     queryFn: () => agentsApi.list(companyId),
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && enabled,
   });
   const { data: directory } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId),
     queryFn: () => accessApi.listUserDirectory(companyId),
-    enabled: Boolean(companyId),
+    enabled: Boolean(companyId) && enabled,
   });
   const agentMap = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
   const userMap = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory?.users]);

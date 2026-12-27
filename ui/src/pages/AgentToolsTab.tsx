@@ -12,6 +12,7 @@ import {
 export { policyGovernsAgent };
 import { Link } from "@/lib/router";
 import { queryKeys } from "../lib/queryKeys";
+import { toolCatalogQuery } from "../lib/tools-queries";
 import { toolsApi } from "../api/tools";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
@@ -467,12 +468,7 @@ export function AgentToolsTab({ agent, companyId }: { agent: AgentDetailRecord; 
   // "Denied tools (suppressed)" we need the full company catalog, which is only
   // exposed per-connection — same aggregation the Applications tab uses.
   const catalogQueries = useQueries({
-    queries: connectionList.map((connection) => ({
-      queryKey: queryKeys.tools.catalog(connection.id),
-      queryFn: ({ signal }) => toolsApi.listCatalog(connection.id, { signal }),
-      staleTime: 60_000,
-      refetchOnWindowFocus: false,
-    })),
+    queries: connectionList.map((connection) => toolCatalogQuery(connection.id)),
   });
 
   const connectionNameById = useMemo(() => {

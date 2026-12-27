@@ -40,7 +40,10 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       scroller.scrollBy({ left: deltaX * horizontalUnit, top: deltaY * verticalUnit, behavior: "instant" });
     };
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
-    const measure = () => thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
+    const measure = () => {
+      if (thread.dataset.takeoverScrollScrub === "true") return;
+      thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
+    };
     measure();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
     observer?.observe(dock);

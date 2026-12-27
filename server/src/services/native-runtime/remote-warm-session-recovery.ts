@@ -95,6 +95,36 @@ export function isIndeterminateControllerCommand(command: Record<string, unknown
       record(record(command.result).result).code === "execution_indeterminate"));
 }
 
+/** True for an unexecuted recovery barrier (`command_resume_probe_*` `runner.drain` with empty payload). */
+export function isUnsettledRecoveryProbeDrainCommand(command: Record<string, unknown>): boolean {
+  return (
+    command.type === "runner.drain" &&
+    command.status === "pending" &&
+    command.result == null &&
+    typeof command.commandId === "string" &&
+    command.commandId.startsWith("command_resume_probe_") &&
+    Object.keys(record(command.payload)).length === 0
+  );
+}
+
+/** True when `commands[index]` and every subsequent command are unexecuted recovery-probe drains. */
+export function isTrailingRecoveryProbeDrainCommand(
+  commands: readonly Record<string, unknown>[],
+  index: number,
+): boolean {
+  const command = commands[index];
+  if (!command || !isUnsettledRecoveryProbeDrainCommand(command)) return false;
+  if (!commands.slice(index + 1).every(isUnsettledRecoveryProbeDrainCommand)) return false;
+  if (!Number.isSafeInteger(command.controllerSeq)) return true;
+  const seq = Number(command.controllerSeq);
+  return commands.every(
+    (other) =>
+      !Number.isSafeInteger(other.controllerSeq) ||
+      Number(other.controllerSeq) <= seq ||
+      isUnsettledRecoveryProbeDrainCommand(other),
+  );
+}
+
 export function unsettledControllerCommands(commands: readonly Record<string, unknown>[]): Record<string, unknown>[] {
   const lastCompletedTurnStart = Math.max(-1, ...commands
     .filter(command => command.type === "turn.start" && command.status === "completed")
@@ -112,8 +142,16 @@ export function unsettledControllerCommands(commands: readonly Record<string, un
 export function isSettledRemoteWarmControlState(control: Record<string, unknown>, identity: Record<string, unknown>): boolean {
   const commands = control.commands;
   const events = control.committedEvents;
-  if (!Array.isArray(commands) || unsettledControllerCommands(commands.map(record)).length > 0 ||
-      !Array.isArray(events) || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  if (!Array.isArray(commands) || !Array.isArray(events)
+    || Object.entries(identity).some(([key, value]) => record(control.identity)[key] !== value)) return false;
+  const commandRecords = commands.map(record);
+  const trailingProbeSet = new Set(
+    commandRecords.filter((_, index) => isTrailingRecoveryProbeDrainCommand(commandRecords, index)),
+  );
+  const remainingUnsettled = unsettledControllerCommands(commandRecords).filter(
+    (command) => !trailingProbeSet.has(command),
+  );
+  if (remainingUnsettled.length > 0) return false;
   const terminalIndex = events.findLastIndex(event => record(event).eventType === "run.terminal");
   if (terminalIndex < 0) return false;
   const matchesSession = (event: unknown) => {

@@ -3,6 +3,6 @@
   "Statement": [{
     "Effect": "Allow",
     "Action": ["s3:PutObject", "s3:GetObject", "s3:AbortMultipartUpload"],
-    "Resource": "arn:aws:s3:::paperclipai-runner-e2e-history-078455283791-us-east-1/storybook/branches/*"
+    "Resource": "arn:aws:s3:::<S3_BUCKET>/storybook/branches/*"
   }]
 }

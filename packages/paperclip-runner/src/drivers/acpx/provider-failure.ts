@@ -162,14 +162,22 @@ function untypedProviderCategory(
  * limits. Only an exhausted account allowance is a provider limit; the
  * provider's own title distinguishes it.
  */
+const SESSION_QUOTA_LIMIT_QUALIFIER =
+  /(?:(?:org|organization|team|workspace|account|plan)(?:(?:'|’)s)?|monthly|weekly|daily|hourly|annual|yearly|extra|billing|subscription|spend(?:ing)?|usage|credit|allowance|quota|session|\d+-(?:hour|day|minute|week|month))/;
+
+const SESSION_QUOTA_EXHAUSTED = new RegExp([
+  /no available quota/.source,
+  /usage limit/.source,
+  String.raw`you(?:'|’)ve hit your (?:(?:[\w-]+ )|(?:${SESSION_QUOTA_LIMIT_QUALIFIER.source} ){1,4})?limit\b`,
+  /out of (?:extra )?usage/.source,
+  /quota (?:limit )?exceeded/.source,
+].join("|"), "i");
+
 function sessionLimitCategory(failure: AcpxTerminalSessionFailure | undefined): ProviderFailure["category"] | undefined {
   if (failure?.category !== "limit") return undefined;
   const text = [failure.title, failure.details].filter(value => typeof value === "string").join("\n");
   if (/\brate[- ]limit/i.test(text)) return "rate_limit";
-  if (
-    /no available quota|usage limit|you(?:'|’)ve hit your (?:[\w-]+ )?limit|out of (?:extra )?usage|quota (?:limit )?exceeded/i.test(text)
-    || CREDIT_BALANCE_TOO_LOW.test(text)
-  ) {
+  if (SESSION_QUOTA_EXHAUSTED.test(text) || CREDIT_BALANCE_TOO_LOW.test(text)) {
     return "quota_exhausted";
   }
   return undefined;

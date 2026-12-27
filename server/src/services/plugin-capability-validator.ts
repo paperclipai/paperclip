@@ -172,6 +172,11 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   companyMembersHeaderAction: "ui.action.register",
   sidebarFooterAction: "ui.action.register",
   sidebarAccountMenuAction: "ui.action.register",
+  sidebarAccountMenuHeaderMeta: "ui.action.register",
+  chatSetupMethod: "ui.action.register",
+  onboardingStepBanner: "ui.action.register",
+  trialBlockedBanner: "ui.action.register",
+  trialGateOverlay: "ui.action.register",
   toolbarButton: "ui.action.register",
   contextMenuItem: "ui.action.register",
   commentAnnotation: "ui.commentAnnotation.register",
@@ -179,6 +184,7 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   settingsPage: "instance.settings.register",
   companySettingsPage: "instance.settings.register",
   routeSidebar: "ui.sidebar.register",
+  resourceAccessAudience: "ui.action.register",
 };
 
 /**
@@ -212,6 +218,7 @@ const FEATURE_CAPABILITIES: Record<string, PluginCapability> = {
   apps: "connectors.provide",
   jobs: "jobs.schedule",
   webhooks: "webhooks.receive",
+  webhookBroker: "webhooks.broker.provide",
   database: "database.namespace.migrate",
   environmentDrivers: "environment.drivers.register",
   workspaceProvider: "workspaces.manage",

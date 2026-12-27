@@ -11,6 +11,7 @@ import { ConnectionIntentInteractionBody } from "./ConnectionIntentInteractionBo
 const mocks = vi.hoisted(() => ({
   setupOptions: vi.fn(),
   decline: vi.fn(),
+  setupFlowProps: vi.fn(),
 }));
 
 vi.mock("@/api/connection-intents", () => ({
@@ -41,7 +42,10 @@ vi.mock("@/lib/router", () => ({
 }));
 
 vi.mock("./ConnectionSetupFlow", () => ({
-  ConnectionSetupFlow: () => <div data-testid="setup-flow" />,
+  ConnectionSetupFlow: (props: Record<string, unknown>) => {
+    mocks.setupFlowProps(props);
+    return <div data-testid="setup-flow" />;
+  },
 }));
 
 function buildInteraction(): ConnectionIntentInteraction {
@@ -161,6 +165,75 @@ describe("ConnectionIntentInteractionBody setup-options caching", () => {
     await vi.waitFor(() => expect(mocks.decline).toHaveBeenCalledTimes(1));
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ["connection-intent", interaction.id, "setup-options"],
+    });
+  });
+
+  it("locks setup to the requesting agent and forces a new connection when requestedAgentLowTrust is true", async () => {
+    const interaction: ConnectionIntentInteraction = {
+      ...buildInteraction(),
+      id: "intent-low-trust",
+      title: "Connect Plain",
+      payload: {
+        version: 1,
+        serviceSlug: "plain",
+        serviceName: "Plain",
+        requestingAgentId: "agent-low-trust",
+        requestingAgentName: "Plain Support",
+        phase: "requested",
+      },
+    };
+    mocks.setupOptions.mockResolvedValue({
+      version: 1,
+      interaction,
+      service: {
+        service: "plain",
+        name: "Plain",
+        description: null,
+        logoUrl: null,
+        methods: [],
+        source: "catalog",
+        state: "available",
+        connectionId: null,
+      },
+      existingConnections: [],
+      requestedAgentId: "agent-low-trust",
+      requestedAgentLowTrust: true,
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectionIntentInteractionBody
+            interaction={interaction}
+            currentUserId="user-1"
+            addresseeLabel="User One"
+            renderSetup={(props) => {
+              mocks.setupFlowProps(props);
+              return <div data-testid="setup-flow" />;
+            }}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await vi.waitFor(() => {
+      expect(mocks.setupOptions).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Low-trust agents can’t use company-wide connections");
+    });
+
+    const connectButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.trim() === "Connect",
+    );
+    expect(connectButton).toBeTruthy();
+    await act(async () => {
+      connectButton!.click();
+    });
+    await vi.waitFor(() => expect(mocks.setupFlowProps).toHaveBeenCalled());
+    const lastProps = mocks.setupFlowProps.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(lastProps).toMatchObject({
+      requestedAgentId: "agent-low-trust",
+      requiredAgentId: undefined,
+      forceNewConnection: true,
     });
   });
 });

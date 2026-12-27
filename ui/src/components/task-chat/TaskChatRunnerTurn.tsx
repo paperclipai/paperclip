@@ -4,9 +4,8 @@ import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -24,15 +23,26 @@ import { formatTaskChatTimestamp, replyCopyText } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("./TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
 import {
   buildTurnTimelineRows,
   isTerminalRunStatus,
   omitProgressRepeatedByResponse,
   paperclipRunnerFinalResponse,
+  unclassifiedTextAsProgress,
   paperclipRunnerTimelineItems,
 } from "./transcript-adapter";
 
@@ -81,12 +91,14 @@ function RunnerTurnStatus({
   finishedAtMs,
   continuedAfterSteering = false,
   waitingLabel,
+  waitingForProvider,
 }: {
   status: string;
   startedAtMs: number | null;
   finishedAtMs?: number | null;
   continuedAfterSteering?: boolean;
   waitingLabel?: string | null;
+  waitingForProvider: boolean;
 }) {
   const terminal = isTerminalRunStatus(status);
   useSecondTick(!terminal && startedAtMs != null);
@@ -104,6 +116,7 @@ function RunnerTurnStatus({
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
+  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
 
   return (
     <span
@@ -113,8 +126,8 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className="group-has-[[data-work-disclosure]]/runner:hidden"> · </span></span> : null}
-      <span className="group-has-[[data-work-disclosure]]/runner:hidden">{label}<span data-conversation-meta="">{suffix}</span></span>
+      {continuedAfterSteering && terminal ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
 }
@@ -174,12 +187,27 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 }
 
 /** One identity stays mounted while admission discovers the run's renderer. */
-export function TaskChatRunnerHeader({ statusContent, ...props }: RunnerHeaderProps & { statusContent?: ReactNode }) {
+export function TaskChatRunnerHeader({ statusContent, waitAction, ...props }: RunnerHeaderProps & {
+  statusContent?: ReactNode;
+  waitAction?: ReactNode;
+}) {
   const waitingToStart = useRunnerWaitingToStart(props);
-  return <div className="flex min-h-6 min-w-0 items-center gap-2 pb-1" data-testid="task-chat-runner-identity-row">
+  const waitingLabel = runnerWaitingLabel(props, waitingToStart);
+  const agentQueue = agentQueueWaitFor(props);
+  const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
+  const grokPickupWait = waitingForProvider && Boolean(waitAction);
+  const offeredAtMs = grokPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
+  const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
+  const providerPickupDelayed = useWaitingToStart(pickupStartedAtMs !== null, pickupStartedAtMs);
+  const showWaitAction = !statusContent && !agentQueue &&
+    (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
+  const waitingAction = showWaitAction ? waitAction : null;
+  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
     {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {statusContent ?? (agentQueueWaitFor(props) ? <AgentQueueWait queue={agentQueueWaitFor(props)!} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={props.startedAtMs} finishedAtMs={props.finishedAtMs}
-      continuedAfterSteering={props.continuedAfterSteering} waitingLabel={runnerWaitingLabel(props, waitingToStart)} />}
+    {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
+      finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
+      waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
+    {waitingAction}
   </div>;
 }
 
@@ -234,6 +262,7 @@ export function TaskChatRunnerTurn({
   status,
   execution,
   preparationLabel,
+  waitAction,
   startupStage = null,
   startupSessionResumed = false,
   startedAtMs,
@@ -259,6 +288,7 @@ export function TaskChatRunnerTurn({
   execution?: ExecutionProjection | null;
   /** Presentation only while Send/Retry admission has no run yet. */
   preparationLabel?: string;
+  waitAction?: ReactNode;
   /** The claimed run's current startup step, until its agent turn starts. */
   startupStage?: RunStartupStage | null;
   startupSessionResumed?: boolean;
@@ -313,15 +343,15 @@ export function TaskChatRunnerTurn({
   // always replaces a structured summary fallback, even when it is shorter;
   // within either class, displayed answer text remains monotonic.
   const finalRef = useRef<{
-    runId?: string | null;
+    turnId?: string;
     item?: TaskChatMessageItem;
     providerText?: boolean;
-  }>({ runId });
-  if (finalRef.current.runId !== runId) finalRef.current = { runId };
+  }>({ turnId });
+  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
   // A provider final can arrive before the accepted yielded result. Clear any
   // replay latch once the control plane establishes that this turn is waiting
   // for continuation; only an authored (non-wait) final is re-latched below.
-  if (yielded || awaitingContinuation) finalRef.current = { runId };
+  if (yielded || awaitingContinuation) finalRef.current = { turnId };
   if (
     observedFinal &&
     (!finalRef.current.item ||
@@ -337,7 +367,7 @@ export function TaskChatRunnerTurn({
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);
   const timelineRows = buildTurnTimelineRows(
-    remainingItems,
+    terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
   );
 
@@ -360,10 +390,12 @@ export function TaskChatRunnerTurn({
     ) : row.kind === "subagent_group" ? (
       <TaskChatSubagentTree subagents={row.subagents} />
     ) : row.kind === "protocol" ? (
-      <TaskChatProtocolCard
-        item={row}
-        onRuntimeRequestDecision={onRuntimeRequestDecision}
-      />
+      <Suspense fallback={null}>
+        <LazyTaskChatProtocolCard
+          item={row}
+          onRuntimeRequestDecision={onRuntimeRequestDecision}
+        />
+      </Suspense>
     ) : null} />;
 
   return (
@@ -373,7 +405,7 @@ export function TaskChatRunnerTurn({
       data-phase={status === "queued" ? "startup" : undefined}
     >
       {showHeader && !appendToFastReply ? <TaskChatRunnerHeader runId={runId} agentName={fastReplyText ? null : agentName} agentIcon={agentIcon} agent={agent}
-        status={status} execution={execution} preparationLabel={preparationLabel} startedAtMs={startedAtMs}
+        status={status} execution={execution} preparationLabel={preparationLabel} waitAction={waitAction} startedAtMs={startedAtMs}
         finishedAtMs={finishedAtMs} continuedAfterSteering={continuedAfterSteering} /> : null}
       <TaskChatRunHealthBanner failures={mcpStartupFailures} />
       {activityUnavailable ? (
@@ -393,8 +425,11 @@ export function TaskChatRunnerTurn({
           streaming={!terminal && final.streaming && remainingItems.length === timelineItems.length}
           showIdentity={!fastReplyText && continuedAfterSteering} />
       ) : null}
-      <PluginChatTurnEmbeds runId={runId} />
-      {!final && currentActivityItems.length === 0 && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
+      <Suspense fallback={null}>
+        <LazyPluginChatTurnEmbeds runId={runId} />
+      </Suspense>
+      {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
+        && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
           startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
