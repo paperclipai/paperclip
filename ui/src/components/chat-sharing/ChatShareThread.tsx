@@ -19,9 +19,8 @@ export function ChatShareScope({ items, children }: { items: readonly TaskChatIt
   return <ChatShareSelectionProvider items={items}>{children}</ChatShareSelectionProvider>;
 }
 
-function useSelectionText(attachments: readonly IssueAttachment[]): () => string {
-  const selection = useChatShareSelection()!;
-  const attachmentsByComment = useMemo(() => {
+function useAttachmentsByComment(attachments: readonly IssueAttachment[]) {
+  return useMemo(() => {
     const map = new Map<string, Array<{ name: string; contentType: string | null }>>();
     for (const attachment of attachments) {
       if (!attachment.issueCommentId) continue;
@@ -31,6 +30,11 @@ function useSelectionText(attachments: readonly IssueAttachment[]): () => string
     }
     return map;
   }, [attachments]);
+}
+
+function useSelectionText(attachments: readonly IssueAttachment[]): () => string {
+  const selection = useChatShareSelection()!;
+  const attachmentsByComment = useAttachmentsByComment(attachments);
   return () =>
     selectionAsMarkdown(selection.picked, {
       attachmentsByComment,
@@ -119,7 +123,7 @@ export function ChatShareDock({
 }
 
 function ShareStep({ attachments, ...props }: Omit<Parameters<typeof ChatShareComposer>[0], "selectionText"> & { attachments: readonly IssueAttachment[] }) {
-  return <ChatShareComposer {...props} selectionText={useSelectionText(attachments)} />;
+  return <ChatShareComposer {...props} selectionText={useSelectionText(attachments)} filesByComment={useAttachmentsByComment(attachments)} />;
 }
 
 /**

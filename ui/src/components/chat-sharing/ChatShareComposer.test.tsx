@@ -26,6 +26,7 @@ vi.mock("@/api/access", () => ({
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [{ id: "buyer", name: "Print Buyer", status: "idle" }] } }));
 vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: api.pushToast }) }));
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
+vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
 
 const COMMENT = "11111111-1111-4111-8111-111111111111";
 const ITEMS: TaskChatItem[] = [{ id: COMMENT, kind: "message", author: "agent", authorName: "Designer", text: "Approved." }];
@@ -103,6 +104,17 @@ describe("chat share composer", () => {
     expect(api.addComment.mock.calls[0]![1]).toBe("Shared from ACM-3 · Brand deck:\n\n> **Designer**\n>\n> Approved.");
     expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor and Print Buyer" }));
     expect(container.querySelector("[data-stage]")).toBeNull();
+  });
+
+  it("previews what the recipient will get", async () => {
+    await mount("open");
+    expect(container.querySelector("[data-testid=chat-share-excerpt]")).toBeNull();
+    await click(container.querySelector("button[aria-expanded]"));
+    const excerpt = container.querySelector("[data-testid=chat-share-excerpt]");
+    expect(excerpt?.textContent).toContain("Designer");
+    expect(excerpt?.textContent).toContain("1 message");
+    await click(container.querySelector("button[aria-expanded]"));
+    expect(container.querySelector("[data-testid=chat-share-excerpt]")).toBeNull();
   });
 
   it("warns and holds back a person the server says cannot open the task", async () => {

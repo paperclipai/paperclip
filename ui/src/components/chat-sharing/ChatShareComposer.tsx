@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ArrowUp, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
+import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
 import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
 import { issuesApi } from "@/api/issues";
@@ -14,6 +14,7 @@ import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuer
 import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "../task-chat/composer-surface";
+import { ChatShareExcerpt, type ExcerptFile } from "./ChatShareExcerpt";
 import { useChatShareSelection } from "./selection";
 import { describeSelection, shareRefsForItem } from "./share-items";
 
@@ -73,12 +74,15 @@ export function ChatShareComposer({
   mobile,
   streamlined,
   selectionText,
+  filesByComment,
 }: {
   companyId: string;
   issueId: string;
   currentUserId: string | null;
   /** The picked rows as text, for the message posted to an agent's chat. */
   selectionText: () => string;
+  /** Files attached to each picked message, shown by name in the preview. */
+  filesByComment?: ReadonlyMap<string, readonly ExcerptFile[]>;
   mobile: boolean;
   streamlined: boolean;
 }) {
@@ -87,6 +91,7 @@ export function ChatShareComposer({
   const [recipients, setRecipients] = useState<Person[]>([]);
   const [query, setQuery] = useState("");
   const [note, setNote] = useState("");
+  const [previewOpen, setPreviewOpen] = useState(false);
 
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const issue = useQuery({ queryKey: queryKeys.issues.detail(issueId), queryFn: () => issuesApi.get(issueId), staleTime: 60_000 });
@@ -245,13 +250,23 @@ export function ChatShareComposer({
           </span>
         </p>
       ) : null}
-      <div className="flex items-center gap-3 px-2 py-1">
+      <button
+        type="button"
+        aria-expanded={previewOpen}
+        onClick={() => setPreviewOpen((current) => !current)}
+        className="flex w-full items-center gap-3 rounded-xl px-2 py-1 text-left outline-none transition-colors hover:bg-accent focus-visible:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+      >
         <ChatShareStack count={selection.count} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="text-sm font-medium text-foreground first-letter:uppercase">{summary}</span>
           {taskLabel ? <span className="truncate text-xs text-muted-foreground">{taskLabel}</span> : null}
         </span>
-      </div>
+        <span className="flex items-center gap-1 text-xs text-muted-foreground">
+          {previewOpen ? "Hide" : "Preview"}
+          <ChevronDown className={cn("size-3.5 transition-transform motion-reduce:transition-none", previewOpen && "rotate-180")} />
+        </span>
+      </button>
+      {previewOpen ? <ChatShareExcerpt rows={selection.rows} picked={selection.picked} filesByComment={filesByComment} /> : null}
       <textarea
         value={note}
         onChange={(event) => setNote(event.target.value)}
