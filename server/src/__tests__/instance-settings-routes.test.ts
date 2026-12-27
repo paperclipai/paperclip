@@ -265,7 +265,7 @@ describe("instance settings routes", () => {
     const enabled = { enableThreeColumnDecisionInbox: true };
     const cloudAdmin = { ...localAdminActor(), userId: "owner", source: "cloud_tenant", canManageExperimentalSettings: true };
     beforeEach(() => {
-      vi.stubEnv("PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS", "employee");
+      vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", JSON.stringify({ enableThreeColumnDecisionInbox: ["employee"] }));
       mockInstanceSettingsService.getExperimental.mockResolvedValue(enabled);
       mockInstanceSettingsService.get.mockResolvedValue({ experimental: enabled });
       mockInstanceSettingsService.updateExperimental.mockImplementation(async patch => ({
@@ -277,6 +277,7 @@ describe("instance settings routes", () => {
     it.each([
       localAdminActor(),
       cloudAdmin,
+      { ...cloudAdmin, userId: "employee", supportSession: true },
       { ...localAdminActor(), source: "session", userId: "other", userEmail: "employee@paperclip.ing" },
       { ...localAdminActor(), source: "board_key", userId: "employee" },
     ])("keeps the experiment off for an unverified $source actor", async actor => {
@@ -293,7 +294,7 @@ describe("instance settings routes", () => {
     });
 
     it.each([
-      { ...cloudAdmin, supportSession: true },
+      { ...cloudAdmin, userId: "employee" },
       { ...localAdminActor(), source: "session", userId: "employee" },
     ])("recognizes employees in a $source session without changing other readers", async actor => {
       const app = createApp(actor);
@@ -306,6 +307,15 @@ describe("instance settings routes", () => {
       expect(other.body.enableThreeColumnDecisionInbox).toBe(false);
       expect(enabled.enableThreeColumnDecisionInbox).toBe(true);
     });
+
+    it.each([undefined, "not-json", '{"enableThreeColumnDecisionInbox":"employee"}'])(
+      "keeps restricted features off without a valid grant (%s)", async raw => {
+        vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", raw);
+        const app = createApp({ ...cloudAdmin, userId: "employee" });
+        expect((await request(app).get(path)).body.enableThreeColumnDecisionInbox).toBe(false);
+        await request(app).patch(path).send(enabled).expect(403);
+      },
+    );
 
     it("does not grant employee users permission to manage other settings", async () => {
       const app = createApp({ ...localAdminActor(), source: "session", userId: "employee", isInstanceAdmin: false });

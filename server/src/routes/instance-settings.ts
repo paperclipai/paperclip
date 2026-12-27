@@ -17,8 +17,7 @@ import {
   getCloudStackContext,
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
-import { getHiddenSettings } from "../services/settings-visibility.js";
-import { isCloudSupportSession } from "../services/cloud-support-session.js";
+import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -99,17 +98,8 @@ function assertCanManageInstanceSettings(req: Request) {
   throw forbidden("Instance admin access required");
 }
 
-function canUseThreeColumnDecisionInbox(req: Request): boolean {
-  const actor = req.actor;
-  if (isCloudSupportSession(actor)) return true;
-  if (actor.type !== "board" || !actor.userId ||
-      (actor.source !== "session" && actor.source !== "cloud_tenant")) return false;
-  return (process.env.PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS ?? "")
-    .split(",").some(id => id.trim() === actor.userId);
-}
-
 function experimentalForViewer(req: Request, settings: InstanceExperimentalSettingsWithManaged) {
-  if (canUseThreeColumnDecisionInbox(req)) return { ...settings, canUseThreeColumnDecisionInbox: true };
+  if (hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) return { ...settings, canUseThreeColumnDecisionInbox: true };
   if (!settings.enableThreeColumnDecisionInbox) return settings;
   return { ...settings, enableThreeColumnDecisionInbox: false };
 }
@@ -287,8 +277,8 @@ export function instanceSettingsRoutes(
     validate(patchInstanceExperimentalSettingsSchema),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
-      if ("enableThreeColumnDecisionInbox" in req.body && !canUseThreeColumnDecisionInbox(req)) {
-        throw forbidden("The 3-column decision inbox is restricted to Paperclip employees.");
+      if ("enableThreeColumnDecisionInbox" in req.body && !hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) {
+        throw forbidden("This account does not have access to the 3-column decision inbox.");
       }
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.

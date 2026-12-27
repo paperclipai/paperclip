@@ -12,6 +12,7 @@ import type {
 } from "@paperclipai/shared";
 import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -144,10 +145,7 @@ export function InstanceExperimentalSettings() {
     ]);
   }, [setBreadcrumbs]);
 
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const experimentalQuery = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =
     experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);

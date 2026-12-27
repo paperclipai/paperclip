@@ -25,11 +25,13 @@ Tokens are either:
 - **Agent run JWTs** — short-lived tokens injected during heartbeats (`PAPERCLIP_API_KEY`)
 - **User session cookies** — for users using the web UI
 
-## Experimental inbox access
+## Restricted experimental features
 
-The instance settings and experimental settings responses include `canUseThreeColumnDecisionInbox: true` only for eligible employee sessions. All other callers see `enableThreeColumnDecisionInbox` as false, even when the instance has enabled the experiment. A PATCH that includes this switch requires both employee access and permission to manage experimental settings. The server ignores any client-supplied eligibility field.
+Operators can supply `PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS` as a JSON object. Each key names a restricted feature. The value is an array of board user IDs. Only features that explicitly check grants use this configuration. No grant changes the usual permission to manage settings.
 
-The server recognizes verified Cloud staff support sessions. For employees who sign in directly, set `PAPERCLIP_DECISION_INBOX_EMPLOYEE_IDS` to a comma-separated list of their verified board user IDs. Do not list an impersonated workspace owner. The local shared user and API keys cannot access the experiment.
+For the 3-column inbox pilot, the operator must supply verified Paperclip employee IDs only. For example, `{"enableThreeColumnDecisionInbox":["employee-user-id"]}` grants access to one account. Remove the ID to revoke access and restart the server after configuration changes. Missing or invalid grants deny access. Shared local users, impersonated sessions and API keys are ineligible.
+
+The instance settings and experimental settings responses include `canUseThreeColumnDecisionInbox: true` only for eligible sessions. Other callers see `enableThreeColumnDecisionInbox` as false. A PATCH that includes this switch requires both the grant and permission to manage experimental settings. Clients cannot set their own eligibility.
 
 ## Request Format
 

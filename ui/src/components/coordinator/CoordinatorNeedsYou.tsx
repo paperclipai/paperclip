@@ -453,7 +453,9 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     for (const item of currentItems.slice(0, renderLimit)) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
         : groupBy === "agent" ? item.originAgentName ?? "Other agents" : groupBy === "project" ? item.project?.name ?? "No project" : "";
-      result.set(label, [...(result.get(label) ?? []), item]);
+      const group = result.get(label);
+      if (group) group.push(item);
+      else result.set(label, [item]);
     }
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];

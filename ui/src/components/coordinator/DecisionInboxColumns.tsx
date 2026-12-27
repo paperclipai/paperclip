@@ -30,6 +30,9 @@ export function DecisionInboxColumns({
   const detail = useRef<HTMLDivElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   const [edited, setEdited] = useState(() => new Set<string>());
+  function keepDraft(id: string) {
+    if (!edited.has(id)) setEdited(prev => new Set(prev).add(id));
+  }
   useEffect(() => {
     row.current?.scrollIntoView?.({ block: "nearest" });
     if (detail.current) detail.current.scrollTop = 0;
@@ -123,8 +126,11 @@ export function DecisionInboxColumns({
               <div
                 key={item.id}
                 hidden={!active}
-                onChangeCapture={() => {
-                  if (!edited.has(item.id)) setEdited((prev) => new Set(prev).add(item.id));
+                onChangeCapture={() => keepDraft(item.id)}
+                onClickCapture={event => {
+                  if (event.target instanceof Element && event.target.closest("button, [role=radio], [role=checkbox], [role=option]")) {
+                    keepDraft(item.id);
+                  }
                 }}
               >
                 {renderCard(item)}

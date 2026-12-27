@@ -9,6 +9,7 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const fixture = vi.hoisted(() => ({
+  resolverRendered: vi.fn(),
   byView: {} as Record<string, AttentionItem[]>,
   listCalls: [] as Array<{ view?: string }>,
   agents: [] as Agent[] | null,
@@ -57,7 +58,10 @@ vi.mock("motion/react", () => ({
 }));
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
-vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span> }));
+vi.mock("@/components/AttentionInteractionResolver", () => ({ AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => {
+  fixture.resolverRendered(interactionId);
+  return <span>{interactionId}</span>;
+} }));
 
 function Location() { return <output data-location>{useLocation().search}</output>; }
 
@@ -146,6 +150,30 @@ const location = () => container.querySelector("[data-location]")?.textContent;
 const listedViews = () => fixture.listCalls.map((call) => call.view);
 
 describe("Needs You keeps its toolbar between visits", () => {
+  it("bounds resolver work when paging through 320 requests and changing rows", async () => {
+    fixture.byView = { mine: Array.from({ length: 320 }, (_, i) => card(String(i), i)) };
+    let renders = 0;
+    fixture.resolverRendered.mockImplementation(() => {
+      if (++renders > 32) throw new Error("Inactive decision rows mounted resolvers");
+    });
+    try {
+      await visit("/decisions", true);
+      const rows = () => container.querySelectorAll<HTMLButtonElement>("[data-decision-row]");
+      await vi.waitFor(() => expect(rows()).toHaveLength(40));
+      for (let page = 2; page <= 8; page++) {
+        const more = Array.from(container.querySelectorAll("button")).find(el => el.textContent === "Show more decisions");
+        await act(async () => more!.click());
+        expect(rows()).toHaveLength(40 * page);
+      }
+      await act(async () => rows()[319].click());
+      expect(cards()).toEqual([rows()[319].dataset.decisionRow]);
+      expect(renders).toBeGreaterThan(0);
+      expect(renders).toBeLessThanOrEqual(32);
+    } finally {
+      fixture.resolverRendered.mockReset();
+    }
+  });
+
   it("lists the authorized feed and opens only the selected card in the experimental inbox", async () => {
     fixture.byView = { mine: [card("one", 1), card("two", 2)] };
     await visit("/decisions", true);
