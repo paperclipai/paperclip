@@ -10607,7 +10607,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               useSidePanel={taskChatShellEnabled}
             />
           ) : null}
-          {!isEmbeddedPanel ? <ScrollToBottom /> : null}
+          {!isEmbeddedPanel && !taskChatShellEnabled ? <ScrollToBottom /> : null}
         </div>
       </IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskRecordPanelContext.Provider></TaskPanelPeekContext.Provider>
       </AgentChatReadProvider>
