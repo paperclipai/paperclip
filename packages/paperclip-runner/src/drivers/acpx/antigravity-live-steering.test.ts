@@ -66,6 +66,7 @@ async function open(scenario: string, overrides: Partial<AcpxRuntimePortOpenOpti
   const runtime = await openAntigravityAcpRuntime({
     profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-4-argon-medium", qualificationModel: "gemini-4-argon-medium" },
     cwd: root, stateDirectory: join(root, "state"), providerSessionKey: "key-1",
+    systemInstructions: "",
     permissionMode: "approve-all", permissionPolicy: { defaultAction: "approve" },
     credentialFenceFds: null, activateCredentialFenceOwner: null,
     launchEnvironment: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, mcpServers: [],
@@ -221,12 +222,27 @@ describe("AntigravityLivePrompts", () => {
     await expect(prompts.result).rejects.toThrow("provider failed");
   });
 
-  it("does not confirm a correction that gets no reaction", async () => {
-    const { sent, prompts } = controlled();
-    await expect(prompts.steer("one")).rejects.toThrow("did not acknowledge");
+  it("keeps corrections that get a slow answer and sends each one once", async () => {
+    const { sent, prompts, onAccepted } = controlled();
+    await Promise.all([prompts.steer("one"), prompts.steer("two")]);
+    expect(sent.map((entry) => entry.text)).toEqual(["first", "one"]);
+    expect(onAccepted).not.toHaveBeenCalled();
     sent[0]!.reply({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(sent).toHaveLength(3));
     sent[1]!.reply({ stopReason: "end_turn" });
+    sent[2]!.reply({ stopReason: "end_turn" });
     await prompts.result;
+    expect(sent.map((entry) => entry.text)).toEqual(["first", "one", "two"]);
+    expect(onAccepted).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails the turn when a correction is refused after it was acknowledged", async () => {
+    const { sent, prompts } = controlled();
+    await prompts.steer("one");
+    sent[1]!.fail(new Error("too large"));
+    await new Promise((resolve) => setTimeout(resolve, 1));
+    sent[0]!.reply({ stopReason: "end_turn" });
+    await expect(prompts.result).rejects.toThrow("too large");
   });
 
   it("drops waiting corrections on cancel", async () => {

@@ -100,7 +100,7 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     const { turnId } = await session.startTurn({ message: { role: "user", text: "First" } });
     await respond("answer-1", "user-1", "One");
     const steer = (text: string) => session.steer!({ turnId, message: { role: "user", text } });
-    return { session, events, state, turnId, respond, idle, steer, terminal: () => events.filter(isTerminal).map((event) => event.eventType) };
+    return { session, events, prompts, state, turnId, respond, idle, steer, terminal: () => events.filter(isTerminal).map((event) => event.eventType) };
   }
 
   it("keeps the turn open for the response that follows the idle report", async () => {
@@ -116,13 +116,28 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     expect(fixture.terminal()).toEqual(["turn.completed"]);
   });
 
-  it("completes the turn when no response follows", async () => {
+  it("asks once for the missing response and reports only the person's message as read", async () => {
     const fixture = await controlled();
     await fixture.steer("Second");
     await fixture.idle();
     await vi.advanceTimersByTimeAsync(10_001);
+    expect(fixture.prompts.slice(1)).toEqual(["Second", expect.stringContaining("did not answer it yet")]);
+    await fixture.respond("answer-2", "user-3", "Two");
+    expect(fixture.events.filter(isRead).map((event) => event.itemId)).toEqual([expect.stringMatching(/:input$/), "user-2"]);
+    await fixture.idle();
     expect(fixture.terminal()).toEqual(["turn.completed"]);
+  });
+
+  it("fails the turn when the message stays unread, so recovery still delivers it", async () => {
+    const fixture = await controlled();
+    await fixture.steer("Second");
+    await fixture.idle();
+    await vi.advanceTimersByTimeAsync(10_001);
+    await fixture.idle();
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(fixture.terminal()).toEqual(["turn.failed"]);
     expect(fixture.events.filter(isRead)).toHaveLength(1);
+    expect(fixture.prompts).toHaveLength(3);
   });
 
   it("stops an idle turn that waits for such a response", async () => {

@@ -890,6 +890,9 @@ describe("Codex ACPX runtime adapter", () => {
 
   it("steers a running Grok turn, shows what the model read, and cancels a turn Grok starts too late", async () => {
     const pending = pendingExtensionTurn("turn-1");
+    let created!: AcpRuntimeOptions;
+    const wire = (direction: "inbound" | "outbound", message: Record<string, unknown>) =>
+      created.onAcpMessage!(direction, { jsonrpc: "2.0", ...message } as never);
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
     pending.turn.events = (async function* () {
@@ -899,9 +902,6 @@ describe("Codex ACPX runtime adapter", () => {
     })() as never;
     const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async (_input: unknown): Promise<unknown> => ({ status: "queued" })) });
     vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
-    let created!: AcpRuntimeOptions;
-    const wire = (direction: "inbound" | "outbound", message: Record<string, unknown>) =>
-      created.onAcpMessage!(direction, { jsonrpc: "2.0", ...message } as never);
     const options = openOptions(fakeCommand());
     options.profile = { ...options.profile, agent: "grok" };
     const port = await openQualifiedAcpxRuntime(options, {

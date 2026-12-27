@@ -292,6 +292,8 @@ interface OpenCodeRuntime {
 
 /** How long an idle turn stays open for the response to a message it has already accepted. */
 const STEERED_RESPONSE_GRACE_MS = 10_000;
+const REQUESTED_STEERED_RESPONSE_GRACE_MS = 30_000;
+const UNREAD_MESSAGE_PROMPT = "The user sent a message while you worked, and you did not answer it yet. Read it above, act on it, and answer the user.";
 
 const CAPABILITIES: NativeSessionCapabilities = {
   toolCatalog: OPENCODE_TOOL_CATALOG,
@@ -647,6 +649,7 @@ class OpenCodeHarnessSession implements HarnessSession {
   readonly #messageRoles = new Map<string, string>();
   readonly #steeredMessages = new OpenCodeSteeredMessages();
   #steeredTurnTimer: ReturnType<typeof setTimeout> | undefined;
+  #steeredResponseRequested = false;
   readonly #pendingMessageParts = new Map<
     string,
     Array<Record<string, unknown>>
@@ -987,6 +990,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#interruptedTurnId = null;
     this.#pendingCompactionId = null;
     this.#steeredMessages.reset();
+    this.#steeredResponseRequested = false;
     this.#clearSteeredTurnTimer();
     this.#runningNativeToolParts.clear();
     for (const id of this.#messageRoles.keys()) this.#priorTurnMessageIds.add(id);
@@ -1290,18 +1294,38 @@ class OpenCodeHarnessSession implements HarnessSession {
     this.#steeredTurnTimer = undefined;
   }
 
-  /** An idle report can precede the response to a message that arrived as the turn ended. */
+  /**
+   * An idle report can precede the response to a message that arrived as the
+   * turn ended. When none follows, ask for it once. A completed turn counts as
+   * proof that its messages were read, so a turn with an unread one fails.
+   */
   #awaitSteeredResponse(turnId: string): boolean {
     if (this.#interruptedTurnId === turnId || !this.#steeredMessages.unread) return false;
     if (!this.#steeredTurnTimer) {
       this.#steeredTurnTimer = setTimeout(() => {
         this.#steeredTurnTimer = undefined;
-        this.#steeredMessages.drop();
-        this.#completeIdleTurn(turnId);
-      }, STEERED_RESPONSE_GRACE_MS);
+        if (this.#activeTurnId !== turnId) return;
+        if (this.#steeredResponseRequested) return this.#failUnreadSteeredTurn(turnId);
+        this.#steeredResponseRequested = true;
+        this.#steeredMessages.add(UNREAD_MESSAGE_PROMPT, true);
+        this.#awaitSteeredResponse(turnId);
+        void this.#submitPrompt(UNREAD_MESSAGE_PROMPT).catch(() => this.#failUnreadSteeredTurn(turnId));
+      }, this.#steeredResponseRequested ? REQUESTED_STEERED_RESPONSE_GRACE_MS : STEERED_RESPONSE_GRACE_MS);
       this.#steeredTurnTimer.unref();
     }
     return true;
+  }
+
+  #failUnreadSteeredTurn(turnId: string): void {
+    if (this.#closed || this.#activeTurnId !== turnId || this.#interruptedTurnId === turnId) return;
+    this.#clearSteeredTurnTimer();
+    this.#liveness.clear(turnId);
+    this.#settlePendingRuntimeRequestsForTurn(turnId);
+    this.#emit("turn.failed", {
+      status: "failed", error: { code: "opencode_steered_message_unread", message: "OpenCode did not read a message that arrived during the turn.", retryable: false },
+    }, { turnId });
+    this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
+    this.#activeTurnId = null;
   }
 
   #completeIdleTurn(turnId: string): void {

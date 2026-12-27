@@ -1,4 +1,4 @@
-interface SteeredMessage { text: string; messageId: string | null }
+interface SteeredMessage { text: string; messageId: string | null; own: boolean }
 
 /**
  * Messages submitted into a running OpenCode turn.
@@ -16,12 +16,11 @@ export class OpenCodeSteeredMessages {
     this.#ownInputRead = false;
   }
 
-  drop(): void { this.#waiting = []; }
-
   get unread(): boolean { return this.#waiting.length > 0; }
 
-  add(text: string): () => void {
-    const message: SteeredMessage = { text, messageId: null };
+  /** `own` marks a prompt of the driver, which is not reported as read. */
+  add(text: string, own = false): () => void {
+    const message: SteeredMessage = { text, messageId: null, own };
     this.#waiting.push(message);
     return () => { this.#waiting = this.#waiting.filter((entry) => entry !== message); };
   }
@@ -38,7 +37,7 @@ export class OpenCodeSteeredMessages {
     const read: Array<string | null> = this.#ownInputRead ? [] : [null];
     this.#ownInputRead = true;
     const newest = parentId ? this.#waiting.findIndex((entry) => entry.messageId === parentId) : -1;
-    if (newest >= 0) read.push(...this.#waiting.splice(0, newest + 1).map((entry) => entry.messageId));
+    if (newest >= 0) read.push(...this.#waiting.splice(0, newest + 1).filter((entry) => !entry.own).map((entry) => entry.messageId));
     return read;
   }
 }

@@ -7,6 +7,7 @@ const MAX_BUSY_RETRIES = 40;
 
 interface SteeredPrompt {
   text: string;
+  acknowledged: boolean;
   acknowledge: () => void;
   reject: (error: Error) => void;
 }
@@ -23,6 +24,10 @@ interface SteeredPrompt {
  * While a permission request waits for its answer, Antigravity refuses a new
  * prompt. Such a message is held and sent after the answer, or as the turn's
  * next prompt.
+ *
+ * A held message, or one that Antigravity is slow to answer, is acknowledged:
+ * it can still run, so the caller must not send it again. If such a message is
+ * refused after all, the turn fails, and recovery delivers it.
  */
 export class AntigravityLivePrompts {
   readonly result: Promise<Json>;
@@ -37,6 +42,7 @@ export class AntigravityLivePrompts {
   #usage: Json | null = null;
   #reply: Json | null = null;
   #failure: { error: unknown } | null = null;
+  #lost: { error: unknown } | null = null;
 
   constructor(private readonly options: {
     send: (text: string) => Promise<Json>;
@@ -55,8 +61,14 @@ export class AntigravityLivePrompts {
   steer(text: string): Promise<void> {
     if (this.#ended || this.#cancelled) return Promise.reject(new AcpxTurnSettledError());
     return new Promise<void>((resolve, reject) => {
-      this.#queue.push({ text, acknowledge: resolve, reject });
-      if (this.#permissionRequests > 0) resolve();
+      const prompt: SteeredPrompt = {
+        text, acknowledged: false, reject,
+        acknowledge: () => { clearTimeout(timer); prompt.acknowledged = true; resolve(); },
+      };
+      const timer = setTimeout(prompt.acknowledge, this.options.acknowledgementTimeoutMs ?? DEFAULT_ACKNOWLEDGEMENT_TIMEOUT_MS);
+      timer.unref();
+      this.#queue.push(prompt);
+      if (this.#permissionRequests > 0) prompt.acknowledge();
       void this.#sendQueued();
     });
   }
@@ -99,6 +111,7 @@ export class AntigravityLivePrompts {
 
   #endWhenIdle(): void {
     if (this.#ended || this.#open.size > 0 || this.#sending) return;
+    if (this.#lost && !this.#cancelled) this.#failure = this.#lost;
     if (this.#queue.length > 0 && !this.#cancelled && !this.#failure) {
       void this.#sendQueued();
       return;
@@ -129,6 +142,8 @@ export class AntigravityLivePrompts {
         if (outcome === "accepted") {
           this.options.onAccepted();
           prompt.acknowledge();
+        } else if (prompt.acknowledged && !this.#cancelled) {
+          this.#lost = { error: outcome };
         } else {
           prompt.reject(outcome);
         }
@@ -147,19 +162,10 @@ export class AntigravityLivePrompts {
     const own = this.#track(request, () => accepted);
     request.catch((error: unknown) => { refusal = error; });
     if (running.length === 0) accepted = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const answered = await Promise.race([
-      own.then(() => true),
-      ...running.map((entry) => entry.then(() => true)),
-      ...(running.length === 0 ? [Promise.resolve(true)] : []),
-      new Promise<false>((resolve) => {
-        timer = setTimeout(() => resolve(false), this.options.acknowledgementTimeoutMs ?? DEFAULT_ACKNOWLEDGEMENT_TIMEOUT_MS);
-      }),
-    ]);
-    clearTimeout(timer);
+    await Promise.race([own, ...running, ...(running.length === 0 ? [Promise.resolve()] : [])]);
     if (refusal === undefined) {
       accepted = true;
-      return answered ? "accepted" : new Error("Antigravity did not acknowledge the message in time");
+      return "accepted";
     }
     if (isWaitingForPermission(refusal)) return "busy";
     return refusal instanceof Error ? refusal : new Error("Antigravity refused the message");
