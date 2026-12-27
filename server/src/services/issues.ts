@@ -3252,8 +3252,16 @@ async function getWorkspaceInheritanceIssue(
       projectWorkspaceId: issues.projectWorkspaceId,
       executionWorkspaceId: issues.executionWorkspaceId,
       executionWorkspaceSettings: issues.executionWorkspaceSettings,
+      projectWorkspaceProjectId: projectWorkspaces.projectId,
     })
     .from(issues)
+    .leftJoin(
+      projectWorkspaces,
+      and(
+        eq(projectWorkspaces.id, issues.projectWorkspaceId),
+        eq(projectWorkspaces.companyId, issues.companyId),
+      ),
+    )
     .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)))
     .then((rows) => rows[0] ?? null);
   if (!issue) {
@@ -11882,7 +11890,22 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       // valid inside the parent's project, so do not forward it across that
       // boundary; create() then resolves the target project's own workspaces.
       const childProjectId = issueData.projectId ?? parent.projectId;
-      const childInheritsParentProject = childProjectId === parent.projectId;
+      const parentProjectWorkspaceProjectId =
+        childProjectId === parent.projectId && parent.projectWorkspaceId
+          ? await childDb
+              .select({ projectId: projectWorkspaces.projectId })
+              .from(projectWorkspaces)
+              .where(
+                and(
+                  eq(projectWorkspaces.id, parent.projectWorkspaceId),
+                  eq(projectWorkspaces.companyId, parent.companyId),
+                ),
+              )
+              .then((rows) => rows[0]?.projectId ?? null)
+          : null;
+      const childInheritsParentProject =
+        childProjectId === parent.projectId &&
+        (parent.projectWorkspaceId == null || parentProjectWorkspaceProjectId === childProjectId);
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
@@ -12690,8 +12713,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           // project-match assertions below and the create is impossible without
           // the caller naming the target workspaces explicitly.
           const inheritsSourceProject =
-            issueData.projectId == null ||
-            issueData.projectId === workspaceSource.projectId;
+            (issueData.projectId == null ||
+              issueData.projectId === workspaceSource.projectId) &&
+            (workspaceSource.projectWorkspaceId == null ||
+              workspaceSource.projectWorkspaceProjectId === issueData.projectId);
           if (
             inheritsSourceProject &&
             issueData.projectWorkspaceId === undefined &&

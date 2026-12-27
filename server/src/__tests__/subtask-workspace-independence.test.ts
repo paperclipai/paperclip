@@ -415,4 +415,41 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
       expect((await readIssue(fixture.parentIssueId)).executionWorkspaceId).toBe(fixture.parentWorkspaceId);
     });
   });
+
+  it("does not inherit a parent project workspace that belongs to another project", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Other project",
+      status: "in_progress",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Other workspace",
+      cwd: "/workspaces/other",
+      isPrimary: true,
+      sharedWorkspaceKey: "other-workspace-key",
+    });
+    await db.update(issues).set({ projectWorkspaceId: otherProjectWorkspaceId }).where(eq(issues.id, fixture.parentIssueId));
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
+
+    const viaCreate = await issueService(db).create(fixture.companyId, {
+      parentId: fixture.parentIssueId,
+      title: "Child via create",
+    });
+    expect(viaCreate.projectId).toBe(fixture.projectId);
+    expect(viaCreate.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
+  });
 });
