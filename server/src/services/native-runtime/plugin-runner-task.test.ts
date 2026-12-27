@@ -3226,7 +3226,9 @@ describe("plugin runner task error cause preservation", () => {
       const failureError = await registration.failure.catch(error => error);
       expect((readyError as Error).message).toBe("Plugin Runner status unavailable; reconcile the saved task");
       expect((readyError as Error).cause).toBe(statusError);
-      expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+      expect((failureError as Error).message).toBe(
+        "Plugin Runner operation failed; reconcile the saved task: Plugin Runner status unavailable; reconcile the saved task",
+      );
       expect((failureError as Error).cause).toBe(readyError);
       expect(readPluginTaskError(failureError)).toEqual({
         operation: "status",
@@ -3274,7 +3276,9 @@ describe("plugin runner task error cause preservation", () => {
     const readyError = await registration.ready().catch(error => error);
     const failureError = await registration.failure.catch(error => error);
     expect(readyError).toBe(mismatchError);
-    expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+    expect((failureError as Error).message).toBe(
+      "Plugin Runner operation failed; reconcile the saved task: The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
+    );
     expect((failureError as Error).cause).toBe(mismatchError);
     expect(readEnvironmentTaskErrorCode(failureError)).toBe("runner_revision_mismatch");
     expect(readPluginTaskError(failureError)).toEqual({
@@ -3322,12 +3326,41 @@ describe("plugin runner task error cause preservation", () => {
       registration.activate();
 
       const failureError = await registration.failure.catch(error => error);
-      expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+      expect((failureError as Error).message).toBe(
+        "Plugin Runner operation failed; reconcile the saved task: Plugin Runner status unavailable; reconcile the saved task",
+      );
       expect(((failureError as Error).cause as Error).message).toBe("Plugin Runner status unavailable; reconcile the saved task");
       expect((((failureError as Error).cause as Error).cause as Error).message).toBe("status socket lost");
       await registration.release("detach");
     } finally {
       now.mockRestore();
     }
+  });
+
+  it("includes plain transport cause message in registration.failure when startup fails without pluginTaskError", async () => {
+    const { task } = provider();
+    const transportError = new Error("provider_transport_failed: submit rpc closed");
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "codex",
+      pollMs: 1,
+      onDispatched: async () => {
+        throw transportError;
+      },
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    owner.launcher(launchSpec());
+    registration.activate();
+
+    const failureError = await registration.failure.catch(error => error);
+    expect((failureError as Error).message).toBe(
+      "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed",
+    );
+    expect((failureError as Error).cause).toBe(transportError);
+    await registration.release("detach");
   });
 });
