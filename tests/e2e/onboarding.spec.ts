@@ -463,11 +463,14 @@ test.describe("Onboarding wizard", () => {
       await pendingPrompt;
       await route.fulfill({ json: { authorizationUrl: "https://claude.ai/oauth/authorize?late=true", transportAdvisory: null } }).catch(() => {});
     });
-    await source.click();
-    await promptRequest;
-    await back.click();
-    await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
-    finishPrompt();
+    try {
+      await source.click();
+      await promptRequest;
+      await back.click();
+      await expect.poll(() => page.evaluate(() => (window as typeof window & { cancelledLoginPrompts: number }).cancelledLoginPrompts)).toBe(1);
+    } finally {
+      finishPrompt();
+    }
     await expect(source).toHaveAttribute("aria-checked", "false");
     await expect.poll(() => cancellations).toBe(2);
     await expect(cardInstruction).toHaveCount(0);
