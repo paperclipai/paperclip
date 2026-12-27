@@ -87,10 +87,10 @@ describe("Antigravity sandbox tool OOM preference", () => {
 
       const interactive = await execFileAsync(
         "/bin/bash",
-        ["-i", "-c", "cat /proc/self/oom_score_adj"],
+        ["-i", "-c", 'printf "OOM_SCORE=%s\\n" "$(cat /proc/self/oom_score_adj)"'],
         { env: sandbox.launchEnvironment, timeout: 10_000 },
       );
-      expect(interactive.stdout.trim()).toBe("1000");
+      expect(interactive.stdout).toContain("OOM_SCORE=1000");
 
       expect((await readFile("/proc/self/oom_score_adj", "utf8")).trim()).toBe(parentScore);
     }
