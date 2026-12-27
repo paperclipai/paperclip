@@ -281,6 +281,20 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
       .toMatchObject({ actorAgentId: f.sender, permission: "canAssignTasksToAgents" });
   });
 
+  it("delivers a blockers-resolved wake from a completer that cannot assign tasks", async () => {
+    const f = await seed();
+    const context = { issueId: f.issueId, wakeReason: "issue_blockers_resolved" };
+    const [receipt] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.recipient,
+      source: "automation", triggerDetail: "system", reason: "issue_blockers_resolved", runId: f.run.id,
+      requestedByActorType: "agent", requestedByActorId: f.sender,
+      payload: { issueId: f.issueId, resolvedBlockerIssueId: randomUUID(), blockerIssueIds: [randomUUID()] },
+    }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: receipt!.id, contextSnapshot: context }).where(eq(heartbeatRuns.id, f.run.id));
+    await restriction(f.sender, { canAssignTasksToAgents: false });
+    expect((await recheckQueuedRunInteractions(db, await readRun(f.run.id))).denied).toBe(false);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id)))[0]!.status).not.toBe("skipped");
+  });
+
   it("preserves a server-authorized import routine's source company at delivery", async () => {
     const source = await seed(), target = await seed();
     const receipt = await wake(target, { actorType: "agent", actorId: source.sender });

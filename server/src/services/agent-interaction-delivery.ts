@@ -337,6 +337,10 @@ async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wa
     }
   }
   if (actorType === "user") return null;
+  // A resolved blocker only notifies the waiting assignee; the completing
+  // agent neither assigned nor commented on the dependent task, so its
+  // outgoing interaction permissions must not gate this wake.
+  if (reason === "issue_blockers_resolved") return null;
   if (actorType === "agent" && actorId) {
     const payload = record(wake?.payload);
     const texts = agentWakeInteractionTexts(payload);
