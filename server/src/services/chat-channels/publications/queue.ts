@@ -180,10 +180,14 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
     );
   }
 
+  const BLOCKED_CONVERSATION_SCAN_INTERVAL_MS = 60_000;
   const BLOCKED_CONVERSATION_WARN_INTERVAL_MS = 15 * 60_000;
   const blockedConversationWarnings = new Map<string, { blocked: number; at: number }>();
+  let nextBlockedConversationScanAt = 0;
 
   async function warnConversationsBlockedByUnknownDelivery() {
+    if (Date.now() < nextBlockedConversationScanAt) return;
+    nextBlockedConversationScanAt = Date.now() + BLOCKED_CONVERSATION_SCAN_INTERVAL_MS;
     const blocker = alias(chatPublications, "blocking_chat_publications");
     const rows = await db
       .select({

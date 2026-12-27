@@ -718,65 +718,148 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
       },
     );
 
+    const unconfirmedTelegramEdit = () =>
+      Object.assign(new Error("Network error calling Telegram editMessageText"), {
+        name: "NetworkError",
+        code: "NETWORK_ERROR",
+        adapter: "telegram",
+      });
+
+    async function seedFinalBeforeLaterPublication(
+      f: Awaited<ReturnType<typeof closeProgressFixture>>,
+    ) {
+      const comment = await addSelectedChatFinal({
+        agentId: f.assignedAgentId,
+        body: "Final that replaces the progress bubble",
+        companyId: f.companyId,
+        issueId: f.conversation.issueId,
+        runId: f.runId,
+      });
+      const [final] = await db
+        .select()
+        .from(chatPublications)
+        .where(eq(chatPublications.commentId, comment.id));
+      const [later] = await db
+        .insert(chatPublications)
+        .values({
+          companyId: f.companyId,
+          endpointId: f.endpoint.id,
+          conversationId: f.conversation.id,
+          issueId: f.conversation.issueId,
+          idempotencyKey: `later:${randomUUID()}`,
+          payload: { text: "Later publication in the same conversation" },
+          state: "pending",
+          createdAt: new Date(final!.createdAt.getTime() + 1000),
+        })
+        .returning();
+      return { final: final!, later: later! };
+    }
+
+    async function makeDue(publicationId: string) {
+      await db
+        .update(chatPublications)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(eq(chatPublications.id, publicationId));
+    }
+
     it("retries an unconfirmed Telegram edit and then delivers the conversation's later publication", async () => {
       const f = await closeProgressFixture();
-      f.providerRuntime.editError = Object.assign(
-        new Error("Network error calling Telegram editMessageText"),
-        { name: "NetworkError", code: "NETWORK_ERROR", adapter: "telegram" },
-      );
+      f.providerRuntime.editError = unconfirmedTelegramEdit();
       try {
-        const comment = await addSelectedChatFinal({
-          agentId: f.assignedAgentId,
-          body: "Final that replaces the progress bubble",
-          companyId: f.companyId,
-          issueId: f.conversation.issueId,
-          runId: f.runId,
-        });
-        const [final] = await db
-          .select()
-          .from(chatPublications)
-          .where(eq(chatPublications.commentId, comment.id));
-        const [later] = await db
-          .insert(chatPublications)
-          .values({
-            companyId: f.companyId,
-            endpointId: f.endpoint.id,
-            conversationId: f.conversation.id,
-            issueId: f.conversation.issueId,
-            idempotencyKey: `later:${randomUUID()}`,
-            payload: { text: "Later publication in the same conversation" },
-            state: "pending",
-            createdAt: new Date(final!.createdAt.getTime() + 1000),
-          })
-          .returning();
+        const { final, later } = await seedFinalBeforeLaterPublication(f);
         const beforePosts = f.providerRuntime.posts.length;
         await f.service.processPendingPublications();
-        expect(await readChatPublicationsById(final!.id)).toEqual([
+        expect(await readChatPublicationsById(final.id)).toEqual([
           expect.objectContaining({ state: "retry", attempts: 1 }),
         ]);
-        expect(await readChatPublicationsById(later!.id)).toEqual([
+        expect(await readChatPublicationsById(later.id)).toEqual([
           expect.objectContaining({ state: "pending", attempts: 0 }),
         ]);
 
         f.providerRuntime.editError = null;
-        await db
-          .update(chatPublications)
-          .set({ nextAttemptAt: new Date(Date.now() - 1000) })
-          .where(eq(chatPublications.id, final!.id));
+        await makeDue(final.id);
         await f.service.processPendingPublications();
-        expect(await readChatPublicationsById(final!.id)).toEqual([
+        expect(await readChatPublicationsById(final.id)).toEqual([
           expect.objectContaining({ state: "published", attempts: 2 }),
         ]);
         expect(f.providerRuntime.edits.at(-1)).toMatchObject({
           messageId: f.progressMessageId,
           text: "Final that replaces the progress bubble",
         });
-        expect(await readChatPublicationsById(later!.id)).toEqual([
+        expect(await readChatPublicationsById(later.id)).toEqual([
           expect.objectContaining({ state: "published" }),
         ]);
         expect(f.providerRuntime.posts.slice(beforePosts).map((post) => post.text)).toEqual([
           "Later publication in the same conversation",
         ]);
+      } finally {
+        await retirePublicationFixture(f.service, f.endpoint.id);
+      }
+    });
+
+    it("treats an unconfirmed Telegram edit that was applied as published on retry", async () => {
+      const f = await closeProgressFixture();
+      f.providerRuntime.editError = unconfirmedTelegramEdit();
+      try {
+        const { final, later } = await seedFinalBeforeLaterPublication(f);
+        const beforePosts = f.providerRuntime.posts.length;
+        await f.service.processPendingPublications();
+        expect(await readChatPublicationsById(final.id)).toEqual([
+          expect.objectContaining({ state: "retry", attempts: 1 }),
+        ]);
+
+        f.providerRuntime.editError = new Error(
+          "Bad Request: message is not modified: specified new message content and reply markup are exactly the same",
+        );
+        await makeDue(final.id);
+        await f.service.processPendingPublications();
+        expect(await readChatPublicationsById(final.id)).toEqual([
+          expect.objectContaining({
+            state: "published",
+            attempts: 2,
+            providerMessageId: f.progressMessageId,
+          }),
+        ]);
+        expect(await readChatPublicationsById(later.id)).toEqual([
+          expect.objectContaining({ state: "published" }),
+        ]);
+        expect(f.providerRuntime.posts.slice(beforePosts).map((post) => post.text)).toEqual([
+          "Later publication in the same conversation",
+        ]);
+      } finally {
+        await retirePublicationFixture(f.service, f.endpoint.id);
+      }
+    });
+
+    it("fails a Telegram edit that stays unconfirmed after the attempt cap and releases the conversation", async () => {
+      const f = await closeProgressFixture();
+      f.providerRuntime.editError = unconfirmedTelegramEdit();
+      try {
+        const { final, later } = await seedFinalBeforeLaterPublication(f);
+        const beforePosts = f.providerRuntime.posts.length;
+        for (let attempt = 1; attempt <= 5; attempt += 1) {
+          await f.service.processPendingPublications();
+          expect(await readChatPublicationsById(final.id)).toEqual([
+            expect.objectContaining({
+              state: attempt < 5 ? "retry" : "failed",
+              attempts: attempt,
+            }),
+          ]);
+          await makeDue(final.id);
+        }
+        f.providerRuntime.editError = null;
+        await f.service.processPendingPublications();
+        expect(await readChatPublicationsById(later.id)).toEqual([
+          expect.objectContaining({ state: "published" }),
+        ]);
+        expect(f.providerRuntime.posts.slice(beforePosts).map((post) => post.text)).toEqual([
+          "Later publication in the same conversation",
+        ]);
+        const activity = await f.service.listActivity(f.endpoint.id);
+        expect(activity.find((item) => item.id === final.id)).toMatchObject({
+          status: "failed",
+          replayable: true,
+        });
       } finally {
         await retirePublicationFixture(f.service, f.endpoint.id);
       }
@@ -814,6 +897,8 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
           })
           .returning();
         const warn = vi.spyOn(logger, "warn");
+        const realNow = Date.now.bind(Date);
+        const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
         try {
           await f.service.processPendingPublications();
           expect(warn).toHaveBeenCalledWith(
@@ -826,6 +911,7 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
             expect.stringContaining("delivery_unknown"),
           );
         } finally {
+          clock.mockRestore();
           warn.mockRestore();
         }
         expect(await readChatPublicationsById(waiting!.id)).toEqual([

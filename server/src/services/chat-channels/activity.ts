@@ -284,46 +284,43 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
         inArray(chatActions.deliveryId, deliveries.map((row) => row.id)),
       )) : [];
     const ambiguousProviderEffectDeliveryIds = new Set(ambiguousEffects.map((row) => row.deliveryId));
-    const transferRows = publications.length
-      ? await db
-          .select(fileTransferProjectionColumns)
-          .from(chatTeamsFileTransfers)
-          .innerJoin(
-            chatPublications,
-            and(
-              eq(chatPublications.id, chatTeamsFileTransfers.publicationId),
-              eq(chatPublications.companyId, chatTeamsFileTransfers.companyId),
-              eq(
-                chatPublications.endpointId,
-                chatTeamsFileTransfers.endpointId,
-              ),
-              eq(
-                chatPublications.conversationId,
-                chatTeamsFileTransfers.conversationId,
-              ),
-            ),
-          )
-          .where(
-            and(
-              eq(chatTeamsFileTransfers.companyId, publications[0]!.companyId),
-              eq(chatTeamsFileTransfers.endpointId, endpointId),
-              inArray(
-                chatTeamsFileTransfers.publicationId,
-                publications.map((row) => row.id),
-              ),
-            ),
-          )
-      : [];
-    const transfers = new Map(
-      transferRows.map((row) => [row.publicationId, row]),
-    );
     const waitingIds = publications
       .filter((row) => row.state === "pending" || row.state === "retry")
       .map((row) => row.id);
     const blocker = alias(chatPublications, "blocking_chat_publications");
-    const blockedBy = new Map(
-      (waitingIds.length
-        ? await db
+    const [transferRows, blockerRows] = await Promise.all([
+      publications.length
+        ? db
+            .select(fileTransferProjectionColumns)
+            .from(chatTeamsFileTransfers)
+            .innerJoin(
+              chatPublications,
+              and(
+                eq(chatPublications.id, chatTeamsFileTransfers.publicationId),
+                eq(chatPublications.companyId, chatTeamsFileTransfers.companyId),
+                eq(
+                  chatPublications.endpointId,
+                  chatTeamsFileTransfers.endpointId,
+                ),
+                eq(
+                  chatPublications.conversationId,
+                  chatTeamsFileTransfers.conversationId,
+                ),
+              ),
+            )
+            .where(
+              and(
+                eq(chatTeamsFileTransfers.companyId, publications[0]!.companyId),
+                eq(chatTeamsFileTransfers.endpointId, endpointId),
+                inArray(
+                  chatTeamsFileTransfers.publicationId,
+                  publications.map((row) => row.id),
+                ),
+              ),
+            )
+        : [],
+      waitingIds.length
+        ? db
             .selectDistinctOn([chatPublications.id], {
               id: chatPublications.id,
               blockerId: blocker.id,
@@ -339,9 +336,12 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
             )
             .where(inArray(chatPublications.id, waitingIds))
             .orderBy(chatPublications.id, asc(blocker.createdAt))
-        : []
-      ).map((row) => [row.id, row.blockerId]),
+        : [],
+    ]);
+    const transfers = new Map(
+      transferRows.map((row) => [row.publicationId, row]),
     );
+    const blockedBy = new Map(blockerRows.map((row) => [row.id, row.blockerId]));
     const cancellableConflicts = new Map<string, number>();
     for (const transfer of transferRows) {
       if (transfer.phase !== "conflict") continue;

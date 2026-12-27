@@ -1,6 +1,7 @@
 import { teamsPublicationCard } from "../microsoft-teams/cards.js";
 import { slackPublicationCard } from "../slack/cards.js";
 import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
+import { telegramEditFailure } from "../telegram/edit-failure.js";
 import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
@@ -60,7 +61,7 @@ import {
   renderPublicationTransportText,
 } from "../../chat-publication-text-parts.js";
 
-import { ChatProviderEditUnconfirmedError, classifyChatPublicationError } from "../../chat-publication-errors.js";
+import { classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import {
   prepareTeamsInlineImage,
@@ -113,6 +114,10 @@ function isProviderEditUnchangedError(
   return provider === "telegram" && isTelegramMessageNotModifiedError(error);
 }
 
+function providerEditFailure(provider: ChatProvider, error: unknown): unknown {
+  return provider === "telegram" ? telegramEditFailure(error) : error;
+}
+
 async function editOrPostProviderPublication<T>(
   provider: ChatProvider,
   edit: () => Promise<T>,
@@ -125,11 +130,9 @@ async function editOrPostProviderPublication<T>(
     if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
       return notModifiedResult();
     }
-    const kind = classifyChatPublicationError(error, 1).kind;
-    if (kind === "resource_unavailable") return await post();
-    if (provider === "telegram" && kind === "delivery_unknown")
-      throw new ChatProviderEditUnconfirmedError(error);
-    throw error;
+    if (classifyChatPublicationError(error, 1).kind === "resource_unavailable")
+      return await post();
+    throw providerEditFailure(provider, error);
   }
 }
 
