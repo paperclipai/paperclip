@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { eq } from "drizzle-orm";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
-import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins, agents } from "@paperclipai/db";
 import { environmentTaskOperationSchema, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
@@ -62,7 +62,11 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
   ];
   describeEmbeddedPostgres(`plugin Runner eviction through the Core execution entry (${harness}, ${exit}${switched ? `, ${firstLifecycle} to ${nextLifecycle}` : ""})`, () => {
     let currentCase: { teardown?: () => Promise<void> } | undefined;
+    const parkDelay = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+    beforeEach(() => { process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = "0"; });
     afterEach(async () => {
+      if (parkDelay === undefined) delete process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS;
+      else process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS = parkDelay;
       const finished = currentCase;
       currentCase = undefined;
       await finished?.teardown?.();
