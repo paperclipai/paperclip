@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { ANTIGRAVITY_ADMISSION_SCHEMA, ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE, AntigravityAdmissionError, AntigravitySavedStateIncompatibleError, createAntigravityAdmission } from "./antigravity-admission.js";
+import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
 
 const content = "  Exact governance 🧷\n\n";
 const model = "caller/model-not-in-catalog";
-const initialize = { agentInfo: { name: "antigravity-acp", version: "1.5.2" }, agentCapabilities: { _meta: { antigravity: { paperclipAdmission: 1 } } } };
+const initialize = { agentInfo: { name: "antigravity-acp", version: ANTIGRAVITY_RUNTIME_VERSION }, agentCapabilities: { _meta: { antigravity: { paperclipAdmission: 1 } } } };
 function fixture() {
   const admission = createAntigravityAdmission(content, model);
   const guard = admission.createGuard();

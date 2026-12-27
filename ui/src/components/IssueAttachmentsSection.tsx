@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "@/lib/file-drop-target";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { isTextAttachment } from "@/lib/issue-attachments";
@@ -148,7 +149,7 @@ function MarkdownAttachmentCard({
           <p className="px-1 py-2 text-xs text-destructive">Could not load markdown preview.</p>
         ) : (
           <FoldCurtain>
-            <MarkdownBody className="paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7" softBreaks={false}>
+            <MarkdownBody replayContent="work" className="paperclip-edit-in-place-content min-h-(--sz-220px) text-sm leading-7" softBreaks={false}>
               {data ?? ""}
             </MarkdownBody>
           </FoldCurtain>
@@ -293,7 +294,7 @@ export function IssueAttachmentsSection({
       )}
 
       {imageAttachments.length > 0 && (
-        <div className="grid grid-cols-4 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {imageAttachments.map((attachment) => (
             <div
               key={attachment.id}
@@ -317,7 +318,7 @@ export function IssueAttachmentsSection({
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      className="rounded bg-destructive px-2 py-0.5 text-xs text-white hover:bg-destructive/80"
+                      className={`rounded bg-destructive px-2 py-0.5 text-xs ${uiStyle("text-white", "text-destructive-foreground")} hover:bg-destructive/80`}
                       onClick={(event) => {
                         event.stopPropagation();
                         confirmDelete(attachment.id);

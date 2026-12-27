@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { QueryClient } from "@tanstack/react-query";
 import type { AttentionItem } from "@paperclipai/shared";
-import { attentionRecordQueryKeys } from "./attention-record-views";
+import { attentionRecordQueryKeys, invalidateInteractionRecordViews } from "./attention-record-views";
 import { queryKeys } from "./queryKeys";
 
 function item(sourceKind: AttentionItem["sourceKind"], subject: Partial<AttentionItem["subject"]>, overrides: Partial<AttentionItem> = {}) {
@@ -57,5 +58,30 @@ describe("attentionRecordQueryKeys (PAP-771: one record, many views)", () => {
       queryKeys.attention("company-1"),
       queryKeys.access.joinRequests("company-1"),
     ]);
+  });
+});
+
+describe("invalidateInteractionRecordViews", () => {
+  it("cancels and invalidates all interaction record views by default, and skips cancelling attention when cancelAttention is false", () => {
+    const client = new QueryClient();
+    const cancel = vi.spyOn(client, "cancelQueries");
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+
+    invalidateInteractionRecordViews(client, "company-1");
+    expect(cancel).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+
+    cancel.mockClear();
+    invalidate.mockClear();
+
+    invalidateInteractionRecordViews(client, "company-1", undefined, { cancelAttention: false });
+    expect(cancel).not.toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
+    expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "pending-questions"] });
+    expect(cancel).toHaveBeenCalledWith({ queryKey: ["issues", "decision-receipts"] });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: queryKeys.attention("company-1") });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["issues", "interactions"] });
+    client.clear();
   });
 });

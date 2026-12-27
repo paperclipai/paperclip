@@ -170,7 +170,7 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
   function personCancelRequest(input: { companyId: string; issueId: string; runId: string }) {
     const requestedAt = new Date().toISOString();
     return {
-      cancellation: { reason: "Cancelled by a board operator", source: "operator", expected: true,
+      cancellation: { reason: "Cancelled by a user", source: "operator", expected: true,
         initiator: { id: "board-user", type: "user" }, recordedAt: requestedAt },
       cancelledByUserId: "board-user",
       cancelledByActorType: "user",
@@ -273,6 +273,75 @@ describeEmbeddedPostgres("heartbeat terminalizeRunOnLeaseRelease", () => {
     }).where(eq(heartbeatRuns.id, runId)).returning();
     const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(run!);
     expect(terminal).toMatchObject({ status: "cancelled", error: null, errorCode: null });
+  });
+
+  const githubSupersessionCancelResult = (input: { companyId: string; issueId: string; runId: string }) => ({
+    cancellation: {
+      reason: "Superseded by a newer GitHub review push.",
+      source: "control_plane",
+      expected: true,
+      initiator: { type: "system" },
+      recordedAt: new Date().toISOString(),
+    },
+    startupCancellation: {
+      reason: "Superseded by a newer GitHub review push.",
+      errorCode: "github_review_superseded",
+      recordedAt: new Date().toISOString(),
+    },
+    nativeCancellation: {
+      schema: "paperclip.native-cancellation.v1",
+      runId: input.runId,
+      companyId: input.companyId,
+      issueId: input.issueId,
+      scope: "run",
+      reasonCode: "cancellation_run_only",
+      dispatched: true,
+      dispatchState: "acknowledged",
+      intentAuditId: randomUUID(),
+      acknowledgementAuditId: randomUUID(),
+    },
+  });
+
+  it("preserves an acknowledged GitHub review supersession Stop when teardown wins the finalizer race", async () => {
+    const { companyId, issueId, runId } = await seed({ issueStatus: "in_progress", runStatus: "running" });
+    const [run] = await db.update(heartbeatRuns).set({
+      nativeIssueId: issueId,
+      resultJson: githubSupersessionCancelResult({ companyId, issueId, runId }),
+    }).where(eq(heartbeatRuns.id, runId)).returning();
+    const terminal = await heartbeatService(db).terminalizeRunOnLeaseRelease(run!);
+    expect(terminal).toMatchObject({ status: "cancelled", error: null, errorCode: "github_review_superseded" });
+  });
+
+  it("ends a run cancelled when an acknowledged GitHub supersession Stop commits while teardown's write waits", async () => {
+    const { companyId, issueId, runId, run: staleRun } = await seed({ issueStatus: "in_progress", runStatus: "running" });
+    const other = createDb(tempDb!.connectionString);
+    let locked!: () => void, release!: () => void;
+    const lockHeld = new Promise<void>(resolve => { locked = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const stop = other.transaction(async tx => {
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+        locked();
+        await gate;
+        await tx.update(heartbeatRuns).set({
+          nativeIssueId: issueId,
+          resultJson: githubSupersessionCancelResult({ companyId, issueId, runId }),
+        }).where(eq(heartbeatRuns.id, runId));
+      });
+      await lockHeld;
+      const teardown = heartbeatService(db).terminalizeRunOnLeaseRelease(staleRun);
+      await vi.waitFor(async () => {
+        const waiting = await db.execute(sql`select 1 from pg_stat_activity
+          where wait_event_type = 'Lock' and datname = current_database() and query ilike '%heartbeat_runs%'`);
+        expect(waiting.length).toBeGreaterThan(0);
+      }, { timeout: 10_000 });
+      release();
+      await stop;
+      expect(await teardown).toMatchObject({ status: "cancelled", error: null, errorCode: "github_review_superseded" });
+    } finally {
+      release();
+      await other.$client.end();
+    }
   });
 
   it("forces a still-queued run to interrupted when the lease releases before it starts", async () => {

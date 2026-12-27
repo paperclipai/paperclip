@@ -1,3 +1,4 @@
+import { parseAssigneeValue } from "./assignees";
 import {
   RECENT_SELECTION_DISPLAY_LIMIT,
   readRecentSelectionIds,
@@ -33,6 +34,14 @@ export function getRecentAssigneeSelectionIds(companyId?: string): string[] {
   });
 }
 
+export function getCompanyRecentAssigneeSelectionIds(companyId: string): string[] {
+  const scopedRecents = getRecentAssigneeSelectionIds(companyId);
+  // Older history has no company key. Agent IDs identify their company;
+  // human IDs can belong to several companies and cannot be migrated safely.
+  return scopedRecents.length ? scopedRecents
+    : getRecentAssigneeSelectionIds().filter((value) => value.startsWith("agent:"));
+}
+
 export function trackRecentAssignee(agentId: string, companyId?: string): void {
   trackRecentSelectionId(STORAGE_KEY, agentSelectionId(agentId));
   if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, agentSelectionId(agentId));
@@ -41,6 +50,12 @@ export function trackRecentAssignee(agentId: string, companyId?: string): void {
 export function trackRecentAssigneeUser(userId: string, companyId?: string): void {
   trackRecentSelectionId(STORAGE_KEY, userSelectionId(userId));
   if (companyId) trackRecentSelectionId(`${STORAGE_KEY}:${companyId}`, userSelectionId(userId));
+}
+
+export function trackRecentAssigneeSelection(value: string, companyId: string): void {
+  const { assigneeAgentId, assigneeUserId } = parseAssigneeValue(value);
+  if (assigneeAgentId) trackRecentAssignee(assigneeAgentId, companyId);
+  if (assigneeUserId) trackRecentAssigneeUser(assigneeUserId, companyId);
 }
 
 export function sortAgentsByRecency<T extends { id: string; name: string }>(

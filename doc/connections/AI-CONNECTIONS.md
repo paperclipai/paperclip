@@ -4,7 +4,8 @@ AI accounts use the existing Apps/Connections substrate. Manage them at
 `/:company/apps`; select their use beside an agent's harness/model settings.
 Onboarding, new-agent setup, account creation/reconnect, and inline task requests
 reuse `AdapterLoginPanel`, its existing login controllers, and `AdapterLoginChrome`.
-For Codex and Claude subscriptions on an agent computer, Connections selects an
+For a subscription on an agent computer (Claude, Codex or Grok, when the
+computer's driver supports that adapter), Connections selects an
 eligible computer in the chosen company and sign-in environment when the user
 starts sign-in. The session keeps that computer until it ends. Connection
 ownership and permissions still come from the account setup.
@@ -56,9 +57,43 @@ aborted read hides the session ID, a separate owner lookup releases the attempt
 before a replacement can start. Cleanup checks the abandoned environment and
 account intent, so a conflicting settings sign-in stays active.
 Selecting a subscription again starts a fresh attempt. Reloading the page can
-still resume a sign-in that was not cancelled.
+resume a sign-in that is still in progress. After Claude stores the credential,
+you can immediately start sign-in for another account.
 
 Storybook's simulated controllers and page annotations do not run in the app.
+
+## Task recovery after account repair
+
+A pending AI connection request is rechecked against the agent's saved account
+selection. Reconnecting an account, changing the personal default, changing the
+agent's account or harness, and changing account eligibility or the human audience
+notify the existing connection continuation worker after the write commits.
+
+The source must be a failed authentication or missing-account run on the same
+task and agent, addressed to the current responsible user. Setup requests keep
+their existing completion path.
+
+For tasks in progress or in review, the worker expires an obsolete request when
+the selected account is healthy and both the responsible user and agent have
+access. This is a system observation, not a human approval. It changes no
+credential, grant, default or agent binding. A resumed run uses a fresh provider
+session and normal task admission. Separate questions and approvals still block
+continuation. Manual blocks, closed tasks, and reassignment remain protected.
+A blocked task resumes only when that same failed run still owns its active AI
+configuration recovery action. Accounts that still need explicit adoption retain
+their setup request.
+If another failure or blocker takes over after retirement, the obsolete delivery
+settles without waking the task.
+Earlier retired cards recheck current account access without needing to own a
+later block. A later repair can therefore resume through its own recovery action.
+After an explicit provider change, an expired request for the old provider does
+not constrain the new selection. Pending requests and access checks for the
+current provider still block continuation when required.
+
+Database fixture coverage is in `ai-connections.test.ts`. It covers
+repair, permission failures, separate review gates, duplicate delivery and
+transaction commit/rollback notifications. It does not establish live provider
+login or deployed recovery.
 
 ## Compatibility and selection
 
@@ -270,6 +305,7 @@ does not establish usage access. This probe cannot add scopes to a stored token.
 | Claude subscription | `GET https://api.anthropic.com/api/oauth/usage`, with stored OAuth token and `anthropic-beta: oauth-2025-04-20` | Legacy and structured session/weekly/scoped windows, monthly extra usage, structured spend when legacy extra usage is absent |
 | Grok subscription | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`, with stored token and `x-xai-token-auth: xai-grok-cli` | Included-plan utilization/period when reported, separately reported on-demand allowance and prepaid balance in USD cents |
 | OpenRouter API key | `GET https://openrouter.ai/api/v1/key` | Key credit cap, reset cadence, free-model daily request cap when returned |
+| Boundless API key | `GET https://api.inference.boundless.network/v1/credits` (or EU origin) | Team credit balance/spend and per-key budget cap when returned |
 | Other API-key methods | No supported single-key allowance endpoint | Explicit `unsupported`; no provider or secret read |
 
 These subscription sources are provider-client endpoints, not a promise of a
@@ -380,6 +416,12 @@ After explicit, validated adoption, the durable delivery reopens only the
 blocked task whose latest failure and active configuration recovery still match
 the card. A newer failure, reassignment, manual hold, or restricted external chat
 does not resume through an old card.
+
+Codex CLI authentication failures are classified from protocol error events and
+process diagnostics. Command output and agent messages may quote application
+errors such as "expired refresh token" during a source review; those quotes do
+not invalidate the selected AI connection. A non-authentication provider failure
+keeps its original message and does not request sign-in again on that basis.
 
 An attributed managed credential is marked as needing reauthorization only if
 its stored generation still matches the failed run. Late failures cannot
@@ -619,16 +661,18 @@ the server preserves the managed binding and will not restore legacy fallback.
 
 Local installations do not need a sandbox to connect a subscription. Connections,
 onboarding, and agent setup share `LocalProviderLoginInstructions` and
-`useLocalAiLogin`. Claude and Codex start a local provider process behind the
-browser sign-in card. Claude accepts the authorization code in that card; Codex
-displays its device code there. The user does not run a shell command. Each
+`useLocalAiLogin`. Claude, Codex, and Grok start a local provider process behind
+the browser sign-in card. Claude accepts the authorization code in that card; Codex
+displays its device code there. Grok CLI 2.x opens a sign-in method menu; the
+runner chooses "Sign in with Grok" and shows the Cursor-hosted sign-in link,
+or the x.ai device code from older CLI releases. The user does not run a shell
+command. Each
 local runner requires Python 3 for its pseudo-terminal (included in the Docker
 image) and the corresponding provider CLI on the Paperclip host. Each
 attempt retains a private credential home. The home is never seeded with the
 operator's existing login: copying a rotating refresh token would
 allow managed runs to invalidate credentials still used by legacy agents or the
 operator's terminal. The user completes browser sign-in, then clicks Connect.
-Grok retains its terminal sign-in flow until it has a local browser login runner.
 
 Google Antigravity sign-in uses the pinned native ACP runtime installed with
 `paperclipai runtime setup antigravity`. Its browser redirect returns to a
@@ -639,6 +683,19 @@ Google CLI, browser, Workspace, or Drive credential. Connection readiness waits
 for native onboarding and physical login-process retirement. Cancellation and
 expiry await retirement before removing the private home. After a server restart,
 start a new Google sign-in attempt.
+
+Disconnecting a Google Antigravity account, or removing its connection, deletes
+the sign-in that Paperclip saved for it. Paperclip does not revoke the sign-in at
+Google. The sign-in uses the OAuth client of Google's own Antigravity runtime, not
+a Paperclip client, and Google revocation removes the grant for the whole client.
+A revoke would also sign the person out of their own Antigravity app or CLI and
+out of every other Paperclip connection for that Google account. The disconnect
+says that the sign-in stays valid at Google until the person removes it in their
+Google account. Paperclip keeps a saved sign-in that another connection or target
+still uses. If the delete fails, the grant keeps its reference, and disconnecting
+again retries the delete. A reconnect that saves a new version first is never
+deleted. The disconnect also releases work held by that account's usage limits in
+the same transaction as the grant revocation.
 
 Antigravity task execution remains pending acceptance. Its managed subscription
 path is local and turn-by-turn: native execution retires before refreshed tokens
@@ -700,7 +757,7 @@ Claude, Codex, and Grok check only their connection-specific login home. The
 health response selects whether a self-hosted user may sign in.
 
 Leaving and returning to a local sign-in screen resumes its active attempt. Navigation
-does not delete its credential home. **Start sign-in again**
+does not delete its credential home. **Restart sign-in**
 explicitly cancels the old attempt; abandoned attempts expire after 30 minutes.
 Completed and expired attempts are cleaned up through the existing lifecycle.
 
@@ -814,7 +871,7 @@ fallback. Cloud cutover must settle any observed legacy credential files first.
 
 ## Advanced provider routing (2026-10-02)
 
-Use the regular rows on **Connectors** to add OpenRouter, Amazon Bedrock,
+Use the regular rows on **Connectors** to add OpenRouter, Boundless, You.com Inference Router, Amazon Bedrock,
 Google Gemini, a Responses API, Messages API, Chat Completions API, or local
 endpoint connection. Each row has its own Connect action and saved accounts.
 The catalog tags these entries `model-provider`; no category UI is shown.
@@ -835,11 +892,11 @@ credentials belong to the connection; the model belongs to the agent.
 
 | Harness | Implemented managed routes |
 | --- | --- |
-| Codex legacy and Codex New Runner (app-server) | OpenRouter; custom/local OpenAI Responses endpoints |
-| Claude legacy and Claude New Runner (ACPX) | OpenRouter; custom/local Anthropic Messages; Bedrock API key |
-| OpenCode legacy and New Runner | OpenRouter; custom/local Chat Completions |
+| Codex legacy and Codex New Runner (app-server) | OpenRouter, Boundless, You.com, custom/local OpenAI Responses endpoints |
+| Claude legacy and Claude New Runner (ACPX) | OpenRouter, Boundless, You.com, custom/local Anthropic Messages; Bedrock API key |
+| OpenCode legacy and New Runner | OpenRouter, Boundless, You.com, custom/local Chat Completions |
 | Pi legacy and New Runner | OpenRouter; native OpenAI, Anthropic, and Google API keys with a matching `provider/model` |
-| Hermes local | OpenRouter; custom/local Chat Completions |
+| Hermes local | OpenRouter, Boundless, You.com, custom/local Chat Completions |
 | Gemini CLI, Grok | Their native API connections; custom routes are not advertised |
 
 Migration `0306` adds Google to both account-default provider constraints. Local
@@ -851,6 +908,17 @@ and legacy `acpx_local` are excluded: external agents retain their own model
 configuration, and `acpx_local` is retired. Cursor/Copilot custom routing, Pi custom gateways and Bedrock,
 Vertex, ambient AWS identity, arbitrary authentication headers, and automatic
 catalog discovery for custom gateways are not part of this implementation.
+
+For [You.com Inference Router](https://you.com/docs/guides/inference-router/quickstart),
+select **You.com Inference Router** and enter a [You.com API key](https://you.com/platform).
+Paperclip verifies the key with `GET https://api.you.com/v1/models` and saves up to
+200 model IDs and display names with that connection. Reconnect to refresh the
+list if the account's access changes. Select a model on the agent and test it
+in the execution environment. Codex uses Responses, Claude uses Messages, and
+OpenCode and Hermes use Chat Completions. For plugin-backed Runner environments,
+select OpenCode. These environments cannot pass routed credentials to Codex or
+Claude Code. The separate **You.com** MCP connector
+provides web tools and does not grant inference access.
 
 OpenRouter connections without an explicit model list automatically load its public
 [model catalog](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties),
@@ -883,9 +951,12 @@ Only fixed official provider endpoints receive control-plane key checks. Custom
 endpoints and Bedrock are exercised by the selected harness in the selected
 execution environment, through **Run test**. Saving a custom connection records
 configuration; it is not proof that the model can respond. HTTPS is required for
-remote URLs; loopback endpoints may use HTTP. Localhost refers to the agent’s
-execution environment, including when it is a sandbox. URLs cannot contain user
-credentials, query parameters, or fragments.
+remote gateway URLs; local endpoints may use HTTP for loopback and literal
+private-network IP addresses (RFC 1918 LAN and IPv6 ULA, excluding CGNAT,
+link-local, and cloud metadata addresses such as `169.254.0.0/16`,
+`100.100.100.200`, `fe80::/10`, and `fd00:ec2::254`). Local addresses refer to
+the agent’s execution environment, including when it is a sandbox. URLs cannot
+contain user credentials, query parameters, or fragments.
 
 Managed Grok uses a disposable runtime home. Paperclip does not retain or restore
 Grok transcript files into host temporary directories: private file modes do not

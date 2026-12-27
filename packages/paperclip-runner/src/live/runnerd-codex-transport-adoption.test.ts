@@ -214,7 +214,7 @@ async function verifyLiveRunnerAdoption(
     adopted = createCapabilityRunnerdCodexTransport({
       ...options,
       ...(preparedTask && !adoptionAuthorization.startsWith("legacy") ? { authorizeRunnerAdoption } : {}),
-      ...(uncertainAtClose ? { closeGraceMs: 2_000 } : {}),
+      ...(uncertainAtClose || stopExitProofFault !== undefined ? { closeGraceMs: 2_000 } : {}),
       ...(livenessUnverifiedWhileConnected ? { runnerReconnectGraceMs: livenessUnverifiedWhileConnected === "within-grace" ? 60_000 : 2_000 } : {}),
       ...(semanticRecoveryMode === "cleanup-only" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
       // Hash different stable bytes without replacing the real runner artifact

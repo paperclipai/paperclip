@@ -17,7 +17,7 @@ const serverIds = CATALOG.families.flatMap(family => antigravityFamilyModelIds(f
 
 describe("Antigravity model ids", () => {
   it("round-trips every server catalog id exactly, including all Gemini 4 levels", () => {
-    expect(serverIds).toHaveLength(28);
+    expect(serverIds).toHaveLength(25);
     for (const id of serverIds) {
       const variant = parseAntigravityModelId(id, { catalog: "server" });
       expect(variant, id).not.toBeNull();
@@ -59,26 +59,27 @@ describe("Antigravity model ids", () => {
 });
 
 describe("Antigravity API-key suggestions", () => {
-  it("lists the live API-key catalog first, then every Gemini 4 level marked as needing a paid plan", () => {
+  it("lists the live 1.5.19 API-key catalog with Gemini 4 marked as needing a paid plan", () => {
     const models = antigravityApiKeyModels();
-    expect(models.slice(0, 14).map(model => model.id)).toEqual([
+    expect(models).toHaveLength(25);
+    expect(ANTIGRAVITY_API_KEY_DEFAULT_MODEL).toBe("gemini-3.1-pro-low");
+    const gemini4 = models.filter(model => model.id.startsWith("gemini-4-"));
+    const gemini3 = models.filter(model => !model.id.startsWith("gemini-4-"));
+    expect(gemini4.map(model => model.id)).toEqual([
+      "gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-neon-medium", "gemini-4-neon-low",
+      "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low",
+      "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
+      "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
+    ]);
+    expect(gemini3.map(model => model.id)).toEqual([
       "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low",
       "gemini-3.7-flash-high", "gemini-3.7-flash-medium", "gemini-3.7-flash-low",
       "gemini-3.6-flash-high", "gemini-3.6-flash-medium", "gemini-3.6-flash-low",
-      "gemini-3.5-flash-high", "gemini-3.5-flash-medium", "gemini-3.5-flash-low",
       "gemini-3.1-pro-high", "gemini-3.1-pro-low",
-    ]);
-    expect(ANTIGRAVITY_API_KEY_DEFAULT_MODEL).toBe("gemini-3.8-flash-high");
-    const gemini4 = models.slice(14);
-    expect(gemini4.map(model => model.id)).toEqual([
-      "gemini-4-carbon-medium", "gemini-4-carbon-high", "gemini-4-carbon-low",
-      "gemini-4-neon-high", "gemini-4-neon-extra_high", "gemini-4-neon-medium", "gemini-4-neon-low",
-      "gemini-4-hydrogen-high", "gemini-4-hydrogen-extra_high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low",
-      "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low",
     ]);
     expect(gemini4.every(model => model.label.endsWith("needs a paid Gemini API plan"))).toBe(true);
     expect(gemini4.every(model => antigravityModelNeedsPaidGeminiApiPlan(model.id))).toBe(true);
-    expect(models.slice(0, 14).some(model => antigravityModelNeedsPaidGeminiApiPlan(model.id))).toBe(false);
+    expect(gemini3.some(model => antigravityModelNeedsPaidGeminiApiPlan(model.id))).toBe(false);
   });
 
   it("names family and level for the picker", () => {

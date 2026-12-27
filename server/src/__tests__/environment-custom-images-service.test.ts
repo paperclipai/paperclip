@@ -35,6 +35,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const externalTestDatabase = resolveExternalTestDatabaseUrl("PAPERCLIP_CUSTOM_IMAGE_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalTestDatabase ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
@@ -189,7 +190,7 @@ describeEmbeddedPostgres("environmentCustomImageService", () => {
     const companyId = randomUUID();
     const environmentId = randomUUID();
     await db.insert(companies).values(
-      { id: companyId, name: "Acme", issuePrefix: `A${companyId.slice(0, 4)}` },
+      { id: companyId, name: "Acme", issuePrefix: uniqueIssuePrefix("A") },
     );
     await db.insert(environments).values({
       id: environmentId,
@@ -1101,7 +1102,7 @@ describeEmbeddedPostgres("environmentCustomImageService reconciliation", () => {
     const companyId = randomUUID();
     const environmentId = randomUUID();
     await db.insert(companies).values(
-      { id: companyId, name: "Acme", issuePrefix: `A${companyId.slice(0, 4)}` },
+      { id: companyId, name: "Acme", issuePrefix: uniqueIssuePrefix("A") },
     );
     await db.insert(environments).values({
       id: environmentId,
@@ -1422,7 +1423,7 @@ describeEmbeddedPostgres("environmentCustomImageService relink", () => {
     const companyId = randomUUID();
     const environmentId = randomUUID();
     await db.insert(companies).values(
-      { id: companyId, name: "Acme", issuePrefix: `A${companyId.slice(0, 4)}` },
+      { id: companyId, name: "Acme", issuePrefix: uniqueIssuePrefix("A") },
     );
     await db.insert(environments).values({
       id: environmentId,
@@ -1828,5 +1829,82 @@ describeEmbeddedPostgres("environmentCustomImageService relink", () => {
       companyId,
     });
     expect(relinked.classification).toBe("unclassified");
+  });
+
+  it("throttles custom-image lastUsedAt writes within the refresh interval while still applying the template", async () => {
+    const {
+      ENVIRONMENT_CUSTOM_IMAGE_LAST_USED_REFRESH_INTERVAL_MS,
+      applyActiveEnvironmentCustomImageTemplateRowForRuntime,
+    } = await import("../services/environment-custom-image-runtime.js");
+
+    const baseConfig = {
+      provider: "daytona",
+      image: "daytonaio/sandbox:0.8.0",
+      reuseLease: true,
+    } as any;
+    const now = new Date("2026-07-09T12:00:00.000Z");
+    const makeRow = (lastUsedAt: Date | null) => ({
+      id: "template-throttle-1",
+      environmentId: "env-1",
+      provider: "daytona",
+      templateKind: "snapshot",
+      templateRef: "snapshot-active",
+      sourceTemplateRef: "daytonaio/sandbox:0.8.0",
+      sourceEnvironmentConfigFingerprint: fingerprintEnvironmentSandboxProviderConfig(baseConfig, {
+        excludePaths: ENVIRONMENT_CUSTOM_IMAGE_CONFIG_FINGERPRINT_EXCLUDED_PATHS,
+      }),
+      status: "active",
+      createdByUserId: null,
+      createdByAgentId: null,
+      capturedAt: new Date("2026-07-09T00:00:00.000Z"),
+      lastUsedAt,
+      supersededByTemplateId: null,
+      metadata: null,
+      createdAt: new Date("2026-07-09T00:00:00.000Z"),
+      updatedAt: new Date("2026-07-09T00:00:00.000Z"),
+    }) as any;
+
+    let updateCalls = 0;
+    const mockUpdateDb = {
+      update: () => ({
+        set: () => ({
+          where: async () => {
+            updateCalls += 1;
+          },
+        }),
+      }),
+    } as any;
+
+    const resolvedIdentities: string[] = [];
+    // Recent lastUsedAt within the refresh window skips the UPDATE.
+    const recentResult = await applyActiveEnvironmentCustomImageTemplateRowForRuntime(mockUpdateDb, {
+      row: makeRow(new Date(now.getTime() - ENVIRONMENT_CUSTOM_IMAGE_LAST_USED_REFRESH_INTERVAL_MS + 1_000)),
+      baseConfig,
+      runtimeConfig: { ...baseConfig },
+      now,
+      onResolvedTemplate: (identity) => resolvedIdentities.push(identity.id),
+    });
+    expect(updateCalls).toBe(0);
+    expect(resolvedIdentities).toEqual(["template-throttle-1"]);
+    expect((recentResult as Record<string, unknown>).snapshot).toBe("snapshot-active");
+
+    // Stale lastUsedAt (past the refresh window) performs the UPDATE.
+    await applyActiveEnvironmentCustomImageTemplateRowForRuntime(mockUpdateDb, {
+      row: makeRow(new Date(now.getTime() - ENVIRONMENT_CUSTOM_IMAGE_LAST_USED_REFRESH_INTERVAL_MS - 1_000)),
+      baseConfig,
+      runtimeConfig: { ...baseConfig },
+      now,
+      onResolvedTemplate: (identity) => resolvedIdentities.push(identity.id),
+    });
+    expect(updateCalls).toBe(1);
+
+    // Null lastUsedAt performs the UPDATE.
+    await applyActiveEnvironmentCustomImageTemplateRowForRuntime(mockUpdateDb, {
+      row: makeRow(null),
+      baseConfig,
+      runtimeConfig: { ...baseConfig },
+      now,
+    });
+    expect(updateCalls).toBe(2);
   });
 });

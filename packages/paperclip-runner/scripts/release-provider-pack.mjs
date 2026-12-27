@@ -70,8 +70,7 @@ export function verifyReleaseProviderPack(identity, sourceRevision, target = "li
 }
 
 /** A released profile requires exactly one ordinary entry; a pending one at
- * most one candidate. Either way the closure is the release's frozen PATCHED
- * Linux closure, never the vendor closure. */
+ * most one candidate. Either way the closure matches the release's frozen Linux closure. */
 function verifyReleaseAntigravity(payload, profile, frozen) {
   const ordinary = payload.providers?.antigravity, candidate = payload.candidateProviders?.antigravity;
   const mismatch = () => { throw new Error("Remote provider-pack Antigravity identity does not match this release"); };
@@ -83,7 +82,7 @@ function verifyReleaseAntigravity(payload, profile, frozen) {
   const platform = frozen?.platforms?.["linux-x64"];
   if (frozen?.schema !== "paperclip.antigravity_distribution.v1" || frozen.version !== profile.agentServerVersion
     || platform?.provisioning !== "verified-closure" || !/^[a-f0-9]{64}$/.test(platform.closureSha256 ?? "")
-    || platform.closureSha256 === platform.vendorClosureSha256
+    || (platform.vendorClosureSha256 !== undefined && platform.closureSha256 === platform.vendorClosureSha256)
     || entry.version !== profile.agentServerVersion || entry.profileDigest !== profile.commandDigest
     || entry.closureDigest !== `sha256:${platform.closureSha256}`
     || entry.qualification !== (pending ? "pending" : "qualified") || entry.path !== "provider-assets/antigravity/linux-x64"

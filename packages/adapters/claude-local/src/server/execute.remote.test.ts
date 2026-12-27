@@ -16,6 +16,7 @@ const {
   syncDirectoryToSsh,
   runSshCommand,
   startAdapterExecutionTargetPaperclipBridge,
+  prepareAdapterExecutionTargetRuntimeSpy,
 } = vi.hoisted(() => ({
   executeAcp: vi.fn(async (_ctx?: unknown) => ({ exitCode: 0, signal: null, timedOut: false, resultJson: { engine: "acp" } })),
   runChildProcess: vi.fn(async (_runId: string, _command: string, args: string[]): Promise<RunProcessResult> => ({
@@ -47,6 +48,7 @@ const {
     },
     stop: async () => {},
   })),
+  prepareAdapterExecutionTargetRuntimeSpy: vi.fn(),
 }));
 
 vi.mock("./acp.js", async (importOriginal) => {
@@ -85,6 +87,28 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
   );
   return {
     ...actual,
+    prepareAdapterExecutionTargetRuntime: async (
+      ...args: Parameters<typeof actual.prepareAdapterExecutionTargetRuntime>
+    ) => {
+      prepareAdapterExecutionTargetRuntimeSpy(...args);
+      const [input] = args;
+      if (input.target?.kind === "remote" && input.target.transport === "sandbox") {
+        return {
+          target: input.target,
+          workspaceRemoteDir: input.target.remoteCwd,
+          runtimeRootDir: "/remote/.paperclip-runtime/claude",
+          assetDirs: {
+            skills: "/remote/.paperclip-runtime/claude/skills",
+            "mcp-config": "/remote/.paperclip-runtime/claude/mcp-config",
+          },
+          additionalSourceDirs: {},
+          additionalSourceFailures: [],
+          workspaceSyncSnapshot: null,
+          restoreWorkspace: async () => {},
+        };
+      }
+      return actual.prepareAdapterExecutionTargetRuntime(...args);
+    },
     startAdapterExecutionTargetPaperclipBridge,
   };
 });
@@ -759,6 +783,7 @@ describe("claude remote execution", () => {
       ["claude-fable-5-1", "2.1.251", "2.1.247"],
       ["claude-opus-5-5", "2.1.280", "2.1.279"],
       ["claude-sonnet-5-5", "2.1.284", "2.1.283"],
+      ["claude-haiku-5-5", "2.1.293", "2.1.292"],
     ])("rejects %s before launch below CLI %s", async (model, minimumVersion, detectedVersion) => {
       runChildProcess.mockResolvedValueOnce({
         exitCode: 0,
@@ -872,6 +897,132 @@ describe("claude remote execution", () => {
     expect(retry).not.toContain("## Compact assignment");
     expect(retry.indexOf("comment-first")).toBeLessThan(retry.indexOf("comment-second"));
     expect(retry.split("Append the same ledger entry.")).toHaveLength(3);
+  });
+
+  it("keeps the host authToken out of remote CLI setup commands and hands Claude only the bridge token", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-remote-token-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const hostSecret = "pcp_host_jwt_super_secret_token";
+
+    await execute({
+      runId: "run-remote-token-isolation",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Coder", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      authToken: hostSecret,
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledWith(
+      expect.objectContaining({ hostApiToken: hostSecret }),
+    );
+    for (const sshCall of runSshCommand.mock.calls) {
+      expect(JSON.stringify(sshCall)).not.toContain(hostSecret);
+    }
+    for (const childCall of runChildProcess.mock.calls) {
+      expect(JSON.stringify(childCall)).not.toContain(hostSecret);
+    }
+    const mainCall = runChildProcess.mock.calls.find(call => !call[2].includes("--version")) as unknown as
+      | [string, string, string[], { env: Record<string, string> }]
+      | undefined;
+    expect(mainCall?.[3].env.PAPERCLIP_API_KEY).toBe("bridge-token");
+  });
+
+  it("omits the raw host authToken and project-tools entry from staged mcp-config.json on remote sandbox targets while preserving scoped gateways", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-claude-sandbox-mcp-"));
+    cleanupDirs.push(rootDir);
+    vi.stubEnv("PAPERCLIP_HOME", rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    const hostSecret = "pcp_host_jwt_48h_sandbox_secret";
+    const sandboxRunnerExecute = vi.fn(async (input: { command: string; args?: string[] }): Promise<RunProcessResult> => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      stdout: input.args?.includes("--version")
+        ? "2.1.284 (Claude Code)\n"
+        : [
+            JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sandbox-1", model: "claude-sonnet" }),
+            JSON.stringify({ type: "result", session_id: "claude-sandbox-1", result: "ok", usage: { input_tokens: 1, cache_read_input_tokens: 0, output_tokens: 1 } }),
+          ].join("\n"),
+      stderr: "",
+      pid: 456,
+      startedAt: new Date().toISOString(),
+    }));
+
+    const result = await execute({
+      runId: "run-sandbox-mcp-isolation",
+      agent: { id: "agent-1", companyId: "company-1", name: "Claude Sandbox", adapterType: "claude_local", adapterConfig: {} },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: { engine: "cli", command: "claude" },
+      context: { paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" } },
+      authToken: hostSecret,
+      executionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        providerKey: "test-sandbox",
+        remoteCwd: "/remote/workspace",
+        runner: { execute: sandboxRunnerExecute },
+      },
+      runtimeMcp: {
+        getServers: () => [
+          {
+            name: "Paperclip projects",
+            url: "https://paperclip.test/api/mcp/project-tools",
+            token: hostSecret,
+            connectionId: "paperclip-project-tools",
+          },
+          {
+            name: "Paperclip tools",
+            url: "https://paperclip.test/api/mcp/gateways/gw-1",
+            token: "scoped-gateway-token",
+            connectionId: "gw-1",
+          },
+        ],
+      },
+      onLog: async () => {},
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(prepareAdapterExecutionTargetRuntimeSpy).toHaveBeenCalled();
+    const prepInput = prepareAdapterExecutionTargetRuntimeSpy.mock.calls[0]?.[0] as {
+      assets?: Array<{ key: string; localDir: string }>;
+    };
+    const mcpAsset = prepInput.assets?.find((asset) => asset.key === "mcp-config");
+    expect(mcpAsset?.localDir).toBeTruthy();
+    const stagedFiles = await readdir(mcpAsset!.localDir);
+    expect(stagedFiles.length).toBeGreaterThan(0);
+    const stagedRaw = await readFile(path.join(mcpAsset!.localDir, stagedFiles[0]!), "utf8");
+    expect(stagedRaw).not.toContain(hostSecret);
+    expect(stagedRaw).not.toContain("Paperclip projects");
+    expect(stagedRaw).not.toContain("/api/mcp/project-tools");
+    const stagedJson = JSON.parse(stagedRaw) as {
+      mcpServers: Record<string, { url: string; headers?: Record<string, string> }>;
+    };
+    expect(stagedJson.mcpServers["Paperclip tools"]).toEqual(
+      expect.objectContaining({
+        url: "https://paperclip.test/api/mcp/gateways/gw-1",
+        headers: expect.objectContaining({ Authorization: "Bearer scoped-gateway-token" }),
+      }),
+    );
+    for (const call of sandboxRunnerExecute.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain(hostSecret);
+    }
   });
 
 });

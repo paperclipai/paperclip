@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "slug": "jira",
+  "name": "Jira",
+  "description": "Connect Jira's provider-hosted MCP server.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": true,
+  "branding": {
+    "logoUrl": "/brands/apps/jira.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.atlassian.com/*"
+  ],
+  "docsUrl": "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/",
+  "redirectConstraints": "https-or-loopback-http",
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "defaults": {
+        "serverUrl": "https://mcp.atlassian.com/v1/mcp/authv2",
+        "scopesHint": [
+          "read:me",
+          "read:account",
+          "offline_access",
+          "email",
+          "read:jira-work",
+          "write:jira-work",
+          "search:confluence",
+          "read:confluence-user",
+          "read:page:confluence",
+          "write:page:confluence",
+          "read:comment:confluence",
+          "write:comment:confluence",
+          "read:space:confluence",
+          "read:hierarchical-content:confluence",
+          "write:component:compass",
+          "read:component:compass",
+          "read:scorecard:compass",
+          "write:scorecard:compass",
+          "read:event:compass",
+          "read:metric:compass",
+          "read:all:twg",
+          "write:all:twg"
+        ]
+      },
+      "guidanceMd": "Connect Jira in the browser. An active Jira or Confluence site; tenant policy may require an administrator to approve the client.",
+      "riskTier": "S3",
+      "label": "Sign in with Jira",
+      "consoleLinks": {
+        "docs": "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/"
+      },
+      "warnings": [
+        "An active Jira or Confluence site; tenant policy may require an administrator to approve the client."
+      ]
+    }
+  ],
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://support.atlassian.com/atlassian-rovo-mcp-server/docs/getting-started-with-the-atlassian-remote-mcp-server/",
+    "read": [
+      "atlassianUserInfo",
+      "fetch",
+      "getAccessibleAtlassianResources",
+      "getCompassComponent",
+      "getCompassComponents",
+      "getCompassCustomFieldDefinitions",
+      "getConfluenceCommentChildren",
+      "getConfluencePage",
+      "getConfluencePageDescendants",
+      "getConfluencePageFooterComments",
+      "getConfluencePageInlineComments",
+      "getConfluenceSpaces",
+      "getContentFormatGuide",
+      "getIssueLinkTypes",
+      "getJiraIssue",
+      "getJiraIssueRemoteIssueLinks",
+      "getJiraIssueTypeMetaWithFields",
+      "getJiraProjectIssueTypesMetadata",
+      "getPagesInConfluenceSpace",
+      "getTeamworkGraphContext",
+      "getTeamworkGraphObject",
+      "getTransitionsForJiraIssue",
+      "getVisibleJiraProjects",
+      "lookupJiraAccountId",
+      "search",
+      "searchConfluenceUsingCql",
+      "searchJiraIssuesUsingJql"
+    ],
+    "write": [
+      "addCommentToJiraIssue",
+      "addTeamworkGraphContext",
+      "addWorklogToJiraIssue",
+      "createCompassComponent",
+      "createCompassComponentRelationship",
+      "createCompassCustomFieldDefinition",
+      "createConfluenceFooterComment",
+      "createConfluenceInlineComment",
+      "createConfluencePage",
+      "createIssueLink",
+      "createJiraIssue",
+      "editJiraIssue",
+      "transitionJiraIssue",
+      "updateConfluencePage"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "jira-default-v1",
+    "version": 1,
+    "label": "Jira agent workflow guidance",
+    "text": "When working with Jira via Atlassian MCP, start with `getAccessibleAtlassianResources` to obtain the target site's `cloudId`, and use `getVisibleJiraProjects` or `searchJiraIssuesUsingJql` to locate projects and issues. Before calling `createJiraIssue`, inspect the target project and issue-type metadata (`getVisibleJiraProjects`, `getJiraProjectIssueTypesMetadata`, `getJiraIssueTypeMetaWithFields`). Before calling `editJiraIssue` or `transitionJiraIssue`, fetch the existing issue (`getJiraIssue`) and valid transitions (`getTransitionsForJiraIssue`). Before retrying an uncertain create (`createJiraIssue`, `addCommentToJiraIssue`), search first to avoid duplicate issues or comments."
+  }
+}

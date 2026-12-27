@@ -155,18 +155,23 @@ export function isAcknowledgedLegacyUserStop(run: Pick<Run, "status" | "resultJs
     && receipt?.state === "acknowledged" && receipt.proof === "preparation_settled";
 }
 
-/** The same bounded Stop evidence for both task-page projections. */
-export function runStopPresentationJson(result: SQLWrapper) {
+/** The same bounded Stop evidence from already-extracted `cancellation` and `executionCancellation` fields. */
+export function runStopPresentationFieldsJson(cancellation: SQLWrapper, executionCancellation: SQLWrapper) {
   return sql<Record<string, unknown>>`jsonb_build_object(
     'cancellation', jsonb_build_object(
-      'source', left(${result}->'cancellation'->>'source', 32),
-      'expected', ${result}->'cancellation'->'expected',
-      'initiator', jsonb_build_object('type', left(${result}->'cancellation'->'initiator'->>'type', 32)),
-      'reason', left(${result}->'cancellation'->>'reason', 512),
-      'recordedAt', left(${result}->'cancellation'->>'recordedAt', 64)),
+      'source', left(${cancellation}->>'source', 32),
+      'expected', ${cancellation}->'expected',
+      'initiator', jsonb_build_object('type', left(${cancellation}->'initiator'->>'type', 32)),
+      'reason', left(${cancellation}->>'reason', 512),
+      'recordedAt', left(${cancellation}->>'recordedAt', 64)),
     'executionCancellation', jsonb_build_object(
-      'state', left(${result}->'executionCancellation'->>'state', 32),
-      'proof', left(${result}->'executionCancellation'->>'proof', 64)))`;
+      'state', left(${executionCancellation}->>'state', 32),
+      'proof', left(${executionCancellation}->>'proof', 64)))`;
+}
+
+/** The same bounded Stop evidence for both task-page projections. */
+export function runStopPresentationJson(result: SQLWrapper) {
+  return runStopPresentationFieldsJson(sql`${result}->'cancellation'`, sql`${result}->'executionCancellation'`);
 }
 
 /** When a user's Stop or interrupt took effect for message ordering. A native

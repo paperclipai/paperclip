@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "local-falcon",
   "name": "Local Falcon",
-  "description": "Connect Local Falcon's provider-hosted MCP server.",
+  "description": "Inspect local SEO grid scan reports, saved business locations, recurring campaigns, Falcon Guard monitoring, competitor and trend reports, and connected Google Business Profiles in Local Falcon.",
   "categories": [
     "analytics"
   ],
@@ -11,11 +11,138 @@
     "logoUrl": "/brands/apps/local-falcon.png"
   },
   "urlPatterns": [
-    "https://mcp.localfalcon.com/*"
+    "https://mcp.localfalcon.com/*",
+    "https://www.localfalcon.com/*",
+    "https://api.localfalcon.com/*"
   ],
-  "docsUrl": "https://docs.localfalcon.com/",
+  "docsUrl": "https://www.localfalcon.com/mcp",
   "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://www.localfalcon.com/mcp",
+    "read": [
+      "listLocalFalconScanReports",
+      "getLocalFalconReport",
+      "listAllLocalFalconLocations",
+      "listLocalFalconLocationGroups",
+      "listLocalFalconCampaignReports",
+      "getLocalFalconCampaignReport",
+      "listLocalFalconReviewsAnalysisReports",
+      "getLocalFalconReviewsAnalysisReport",
+      "listLocalFalconGuardReports",
+      "getLocalFalconGuardReport",
+      "listLocalFalconTrendReports",
+      "getLocalFalconTrendReport",
+      "listLocalFalconAutoScans",
+      "listLocalFalconLocationReports",
+      "getLocalFalconLocationReport",
+      "listLocalFalconKeywordReports",
+      "getLocalFalconKeywordReport",
+      "getLocalFalconCompetitorReports",
+      "getLocalFalconCompetitorReport",
+      "getLocalFalconGrid",
+      "viewLocalFalconAccountInformation",
+      "searchLocalFalconKnowledgeBase",
+      "getLocalFalconKnowledgeBaseArticle",
+      "listLocalFalconFeedback",
+      "getLocalFalconFeedback",
+      "getLocalFalconGbpProfile",
+      "getLocalFalconGbpGoogleUpdates",
+      "getLocalFalconGbpVerificationStatus",
+      "getLocalFalconGbpAttributes",
+      "listLocalFalconGbpServices",
+      "getLocalFalconGbpPerformanceMetrics",
+      "listLocalFalconGbpPosts",
+      "listLocalFalconGbpMedia",
+      "listLocalFalconGbpCustomerMedia",
+      "listLocalFalconGbpReviews",
+      "listLocalFalconGbpActionLinks",
+      "searchLocalFalconGbpCategories",
+      "searchLocalFalconGbpChains",
+      "getLocalFalconGbpAvailableAttributes",
+      "getLocalFalconGbpAvailableActionTypes"
+    ],
+    "write": [
+      "addLocationsToFalconGuard",
+      "saveLocalFalconBusinessLocationToAccount",
+      "submitLocalFalconFeedback"
+    ],
+    "destructive": [
+      "getLocalFalconGoogleBusinessLocations",
+      "runLocalFalconScan",
+      "createLocalFalconCampaign",
+      "updateLocalFalconCampaign",
+      "runLocalFalconCampaign",
+      "pauseLocalFalconCampaign",
+      "resumeLocalFalconCampaign",
+      "reactivateLocalFalconCampaign",
+      "pauseFalconGuardProtection",
+      "resumeFalconGuardProtection",
+      "removeFalconGuardProtection",
+      "getLocalFalconRankingAtCoordinate",
+      "getLocalFalconKeywordAtCoordinate",
+      "searchForLocalFalconBusinessLocation",
+      "manageLocalFalconGbpPosts",
+      "manageLocalFalconGbpMedia",
+      "manageLocalFalconGbpReviewReplies",
+      "manageLocalFalconGbpActionLinks",
+      "manageLocalFalconGbpServices",
+      "updateLocalFalconGbpProfile"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "local-falcon-default-v1",
+    "version": 1,
+    "text": "When using Local Falcon, check saved account locations and existing scan or campaign reports before starting new scans or external business searches so you avoid duplicate work and unnecessary credit spend. Confirm credit-consuming scan or campaign runs and any live Google Business Profile edits or public review replies before executing them. Never blindly retry a timed-out write, scan, or Google Business Profile mutation — inspect existing reports, campaigns, or profile state first to avoid duplicate credit charges or duplicate live posts."
+  },
   "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Use a Local Falcon API key",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect to Local Falcon's official hosted MCP server with your Local Falcon API key from API Credentials (includes all 63 local SEO, campaign, Falcon Guard, and Google Business Profile tools).",
+      "defaults": {
+        "serverUrl": "https://mcp.localfalcon.com/mcp",
+        "mcpSessionRequired": true
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Local Falcon API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Local Falcon API key",
+          "secret": true,
+          "helperMd": "Copy your API key from Local Falcon under API Credentials (https://www.localfalcon.com/api/credentials). Your API key acts across your Local Falcon account, credits, campaigns, and connected Google Business Profiles."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your API key from Local Falcon under API Credentials (https://www.localfalcon.com/api/credentials), then paste it here. Paperclip sends it as a Bearer token to https://mcp.localfalcon.com/mcp.",
+      "warnings": [
+        "Your Local Falcon API key reaches every saved location, campaign, credit balance, and connected Google Business Profile in your account.",
+        "Running scans or campaigns consumes account credits, and Google Business Profile management tools write or delete live on Google. Discovered read, write, and destructive actions start Allowed; switch any action to Ask first or Off on the Permissions screen, and newly added tools are quarantined on refresh until reviewed."
+      ],
+      "consoleLinks": {
+        "keys": "https://www.localfalcon.com/api/credentials",
+        "docs": "https://www.localfalcon.com/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read reports, run scans, and manage profiles",
+        "description": "Inspect account credits, saved locations, scan, campaign, trend, competitor, and Falcon Guard reports, run credit-based scans and campaigns, and manage connected Google Business Profiles."
+      }
+    },
     {
       "key": "mcp-oauth",
       "transport": "mcp_remote",

@@ -24,16 +24,17 @@ export interface DocumentAnnotationPopoverProps {
   newCommentDisabled?: boolean;
   agentMap?: ReadonlyMap<string, Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon">>>;
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
+  annotationLinkPathname?: string;
 }
 
 export function DocumentAnnotationPopover(props: DocumentAnnotationPopoverProps) {
-  const copyAnnotationLink = useCopyAnnotationLink();
+  const copyAnnotationLink = useCopyAnnotationLink(props.annotationLinkPathname);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const [composer, setComposer] = useState("");
   const [reply, setReply] = useState("");
   const target = useMemo(() => props.target, [props.target]);
-  const { createThread, addReply, updateStatus, mutationError } = useDocumentAnnotationMutations({
+  const { createThread, addReply, updateStatus, toggleReaction, mutationError } = useDocumentAnnotationMutations({
     target,
     baseRevisionId: props.baseRevisionId,
     baseRevisionNumber: props.baseRevisionNumber,
@@ -130,6 +131,9 @@ export function DocumentAnnotationPopover(props: DocumentAnnotationPopoverProps)
             onCopyLink={() => copyAnnotationLink(props.documentKey, props.thread!.id)}
             pendingReply={addReply.isPending}
             pendingStatus={updateStatus.isPending}
+            onToggleReaction={(commentId, reaction, present) =>
+              toggleReaction.mutate({ threadId: props.thread!.id, commentId, reaction, present })
+            }
             agentMap={props.agentMap}
             userProfileMap={props.userProfileMap}
           />

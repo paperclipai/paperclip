@@ -268,6 +268,7 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
 
   it("reschedules after the watchdog folds a completed source run", async () => {
     const f = await fixture();
+    await db.update(agents).set({ lastHeartbeatAt: now }).where(eq(agents.id, f.agent.id));
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Finished work",
       status: "done", assigneeAgentId: f.agent.id }).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
@@ -366,10 +367,12 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
     let firstAttemptSettled = false;
     const intercepted = vi.spyOn(db, "transaction").mockImplementation(async (work, config) => {
       const result = await transaction(work, config);
-      if (result === null && !firstAttemptSettled) {
+      const updatedRow = result && typeof result === "object" && "row" in result
+        ? (result as { row: unknown }).row
+        : result;
+      if (updatedRow === null && !firstAttemptSettled) {
         firstAttemptSettled = true;
         intercepted.mockRestore();
-
 
         await quiet();
         await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, oldRun.id));

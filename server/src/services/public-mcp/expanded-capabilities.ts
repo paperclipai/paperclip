@@ -4,7 +4,7 @@ import {
   updateIssueSchema, upsertIssueDocumentSchema, updateAgentSchema, upsertAgentInstructionsFileSchema,
   aiRuntimeConnectionBindingSchema, createProjectSchema, updateProjectSchema,
   companySkillCreateSchema, companySkillUpdateSchema, companySkillFileUpdateSchema,
-  createIssueWorkProductSchema, updateIssueWorkProductSchema,
+  createIssueWorkProductSchema, updateIssueWorkProductSchema, schemaBlockSchema, MAX_ISSUE_SCHEMA_BLOCKS,
 } from "@paperclipai/shared";
 import { McpApiError, company, task, requestId, pathId, object, pick, rows, taskFields, documentFields, type Capability } from "./contracts.js";
 
@@ -13,7 +13,7 @@ const project = { ...company, projectId: z.uuid() };
 const skill = { ...company, skillId: z.uuid() };
 const key = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 const filePath = z.string().min(1).max(512).refine(v => !v.startsWith("/") && !v.includes("\\") && v.split("/").every(p => p !== ".." && p !== "." && p !== ""), "Use a relative file path without traversal");
-const taskChanges = updateIssueSchema.pick({ title: true, description: true, assigneeAgentId: true, assigneeUserId: true, projectId: true, parentId: true, blockedByIssueIds: true, unblockDescriptor: true, status: true, priority: true }).extend({
+const taskChanges = updateIssueSchema.pick({ title: true, description: true, assigneeAgentId: true, assigneeUserId: true, projectId: true, parentId: true, blockedByIssueIds: true, unblockDescriptor: true, status: true, priority: true, kvLabels: true, resultSchemaRef: true, channel: true, schemaBlocks: true }).extend({
   title: z.string().trim().min(1).max(240).optional(), description: z.string().max(524288).nullable().optional(),
   assigneeAgentId: z.uuid().nullable().optional(), blockedByIssueIds: z.array(z.uuid()).max(100).optional(),
 }).strict();
@@ -53,6 +53,14 @@ function projectOutput(value: unknown) {
 const skillBase = (a: Record<string, unknown>) => `/companies/${pathId(a.companyId)}/skills`;
 const skillPath = (a: Record<string, unknown>) => `${skillBase(a)}/${pathId(a.skillId)}`;
 const nonempty = <T extends z.ZodObject>(schema: T) => schema.refine(v => Object.keys(v).length > 0, "Supply at least one change");
+const mcpFinishSchemaBlockItem = z.union([
+  schemaBlockSchema,
+  z.object({
+    schema: schemaBlockSchema.shape.schema,
+    version: schemaBlockSchema.shape.version,
+    dataJson: z.string().min(2).max(65536),
+  }).strict(),
+]);
 
 export const expandedMcpCapabilities: Capability[] = [
   {
@@ -63,9 +71,54 @@ export const expandedMcpCapabilities: Capability[] = [
   },
   {
     name: "paperclip_finish_task", write: true, destructive: true,
-    description: "Mark a task done as the connected person. This is not an agent run finalization or an approval decision. Review gates and existing execution controls still apply.",
-    schema: z.object({ ...task, requestId }).strict(),
-    run: async (p, a, api) => ({ task: pick(await api(p, "PATCH", `/issues/${pathId(a.taskId)}`, { status: "done" }), taskFields) }),
+    description: "Mark a task done as the connected person, optionally supplying a completion comment/summary and structured output or schemaBlocks. This is not an agent run finalization or an approval decision. Review gates and existing execution controls still apply.",
+    schema: z.object({
+      ...task,
+      requestId,
+      comment: updateIssueSchema.shape.comment,
+      summary: updateIssueSchema.shape.summary,
+      output: updateIssueSchema.shape.output,
+      schemaBlocks: z.array(mcpFinishSchemaBlockItem).max(MAX_ISSUE_SCHEMA_BLOCKS).optional(),
+    }).strict(),
+    run: async (p, a, api) => {
+      if (typeof a.comment === "string" && typeof a.summary === "string" && a.comment.trim() !== a.summary.trim()) {
+        throw new McpApiError(422, { code: "validation_error" });
+      }
+      const comment = typeof a.comment === "string" ? a.comment : typeof a.summary === "string" ? a.summary : undefined;
+      let schemaBlocks: unknown[] | undefined;
+      if (Array.isArray(a.schemaBlocks)) {
+        schemaBlocks = a.schemaBlocks.map((raw) => {
+          const entry = object(raw);
+          if (typeof entry.dataJson === "string") {
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(entry.dataJson);
+            } catch {
+              throw new McpApiError(422, { code: "schema_validation_failed" });
+            }
+            if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new McpApiError(422, { code: "schema_validation_failed" });
+            }
+            return { schema: entry.schema, version: entry.version, data: parsed };
+          }
+          return { schema: entry.schema, version: entry.version, data: entry.data };
+        });
+      }
+      return {
+        task: pick(
+          await api(p, "PATCH", `/issues/${pathId(a.taskId)}`, {
+            status: "done",
+            ...(comment !== undefined ? { comment } : {}),
+            ...(a.output !== undefined ? { output: a.output } : {}),
+            ...(schemaBlocks !== undefined ? { schemaBlocks } : {}),
+            ...(comment !== undefined && schemaBlocks !== undefined
+              ? { commentSchemaBlocks: schemaBlocks }
+              : {}),
+          }),
+          taskFields,
+        ),
+      };
+    },
   },
   {
     name: "paperclip_block_task", write: true, destructive: true,

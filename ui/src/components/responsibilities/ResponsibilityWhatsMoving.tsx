@@ -63,7 +63,7 @@ export function ResponsibilityWhatsMoving({ responsibility, agentsById, now, not
 
       <section aria-labelledby="moving-work-heading" className="flex flex-col gap-2">
         <h2 id="moving-work-heading" className="text-base font-semibold text-foreground">
-          The work <span className="text-sm font-normal tabular-nums text-muted-foreground">{work.items.length}</span>
+          The work <span className="count-badge text-sm font-normal tabular-nums text-muted-foreground">{work.items.length}</span>
         </h2>
         {work.items.length > 0 ? (
           <Card elevation="low" className="gap-0 overflow-hidden py-0">

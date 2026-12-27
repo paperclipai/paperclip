@@ -1,3 +1,4 @@
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
@@ -59,6 +60,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let oldPaperclipHome: string | undefined;
   let oldPaperclipApiUrl: string | undefined;
+  let cleanupHome: (() => void) | undefined;
   let paperclipHome: string | null = null;
   const capturedRuns: Array<{
     agentId: string;
@@ -73,7 +75,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     tempDb = await startEmbeddedPostgresTestDatabase("heartbeat-runtime-skills-");
     db = createDb(tempDb.connectionString);
     oldPaperclipHome = process.env.PAPERCLIP_HOME;
-    paperclipHome = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-skills-home-"));
+    ({ home: paperclipHome, cleanup: cleanupHome } = createIsolatedTestHome());
     process.env.PAPERCLIP_HOME = paperclipHome;
     // The server normalizes PAPERCLIP_API_URL into its own env at boot
     // (server/src/index.ts); heartbeat gateway delivery requires it, so pin
@@ -142,9 +144,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     else process.env.PAPERCLIP_HOME = oldPaperclipHome;
     if (oldPaperclipApiUrl === undefined) delete process.env.PAPERCLIP_API_URL;
     else process.env.PAPERCLIP_API_URL = oldPaperclipApiUrl;
-    if (paperclipHome) {
-      await fs.rm(paperclipHome, { recursive: true, force: true });
-    }
+    cleanupHome?.();
     await tempDb?.cleanup();
   });
 
@@ -162,21 +162,21 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     const imported = await skills.importFromSource(companyId, directory);
     const key = imported.imported[0]!.key;
     if (sourceType === "catalog") {
-      await db.update(companySkills).set({ sourceType }).where(eq(companySkills.key, key));
+      await db.update(companySkills).set({ sourceType, currentVersionId: null }).where(eq(companySkills.key, key));
       const result = await skillInstallationMaintenance(db).installations({ id: imported.imported[0]!.id, apply: true, writersStopped: true });
       expect(result.results[0]!.status).toBe("converted");
     }
-    const selected = { snapshotLatest: true, onlyKeys: new Set([key]) };
+    const selected = { onlyKeys: new Set([key]) };
     const [first] = await skills.listRuntimeSkillEntries(companyId, selected);
     expect(first!.versionId).toBeTruthy();
     expect(await fs.readFile(path.join(first!.source, 'references/marker.txt'), 'utf8')).toBe('v1\n');
 
     // A reference-only change must be discovered even when SKILL.md is unchanged.
     await fs.writeFile(path.join(directory, 'references/marker.txt'), 'v2\n');
-    if (sourceType === "local_path") await skills.importFromSource(companyId, directory);
+    const [beforeUpdate] = await skills.listRuntimeSkillEntries(companyId, selected);
+    expect(beforeUpdate!.versionId).toBe(first!.versionId);
+    if (sourceType === "local_path") await skills.refreshLocalSkills(companyId);
     else {
-      const [beforeUpdate] = await skills.listRuntimeSkillEntries(companyId, selected);
-      expect(beforeUpdate!.versionId).toBe(first!.versionId);
       const saved = (await skills.getVersion(companyId, imported.imported[0]!.id, first!.versionId!))!;
       await skills.createVersion(companyId, imported.imported[0]!.id, {}, null, {
         fileInventory: saved.fileInventory.map(file => file.path === "references/marker.txt" ? { ...file, content: "v2\n" } : file),
@@ -200,8 +200,8 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
     const secondAgentId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
     const skillKey = `company/${companyId}/runtime-coach`;
-    const skillDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-versioned-runtime-skill-"));
-    cleanupDirs.add(skillDir);
+    const skillDir = path.join(paperclipHome!, "runtime-coach", companyId);
+    await fs.mkdir(skillDir, { recursive: true });
 
     await db.insert(companies).values({
       id: companyId,
@@ -210,6 +210,8 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
       requireBoardApprovalForNewAgents: false,
       defaultResponsibleUserId: "responsible-user",
     });
+    const [project] = await db.insert(projects).values({ companyId, name: "Linked files" }).returning();
+    await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Workspace", cwd: skillDir, isPrimary: true });
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Runtime Coach\n\nVersion one.\n", "utf8");
     await db.insert(companySkills).values({
       id: skillId,
@@ -235,10 +237,7 @@ describeEmbeddedPostgres("heartbeat runtime skill version pins", () => {
       { type: "user", userId: "board" },
     );
     await fs.writeFile(path.join(skillDir, "SKILL.md"), "# Runtime Coach\n\nVersion two.\n", "utf8");
-    await db
-      .update(companySkills)
-      .set({ markdown: "# Runtime Coach\n\nVersion two.\n", updatedAt: new Date() })
-      .where(eq(companySkills.id, skillId));
+    await skills.refreshLocalSkills(companyId);
     const versionTwo = await skills.createVersion(
       companyId,
       skillId,

@@ -24,8 +24,6 @@ import { controllerOutageForExecution, validControllerOutageReceipt, type Contro
 import { runFollowupStopResumeFlow } from "./followup-stop-resume-flow.js";
 import { runFinalizationRecoveryFlow } from "./finalization-recovery-flow.js";
 import type { FinalizationCrashBinding } from "./finalization-crash-boundary.js";
-import { runCaseHandoffsFlow } from "./case-handoffs-flow.js";
-import { runCaseReceiptFlow } from "./case-receipt-flow.js";
 import { runTaskWorkspacesFlow } from "./task-workspaces-flow.js";
 import { runRepositoryVerificationFlow } from "./repository-verification-flow.js";
 import { runAutomaticRepositoryFlow } from "./automatic-repository-flow.js";
@@ -654,7 +652,7 @@ for (const execution of executions) {
       if (trace) { try { await trace.configureCompany(api, id); } finally { await saveTrace(); } }
     };
     const api = new RunnerApi(request);
-    const companyRunFlow = execution.suite.id === "task-titles" || execution.task.flow === "cursor_cloud_stop" || ["plan_task_guidance", "blocker_guidance", "continuation_accounting", "continuation", "context_integrity", "repository_skills", "agent_chat", "everyday_workflow", "first_task", "instruction_persistence", "pi_native", "pi_controls", "copilot_protection", "cursor_native", "native_active_stop", "native_provider_loss", "kimi_native_lifecycle", "public_mcp", "case_handoff"].includes(execution.task.flow);
+    const companyRunFlow = execution.suite.id === "task-titles" || execution.task.flow === "cursor_cloud_stop" || ["plan_task_guidance", "blocker_guidance", "continuation_accounting", "continuation", "context_integrity", "repository_skills", "agent_chat", "everyday_workflow", "first_task", "instruction_persistence", "pi_native", "pi_controls", "copilot_protection", "cursor_native", "native_active_stop", "native_provider_loss", "kimi_native_lifecycle", "public_mcp"].includes(execution.task.flow);
     const publicMcpUsage = execution.task.flow === "public_mcp" ? assistantUsage(execution.profile.provider === "claude" ? "anthropic" : "openai", execution.profile.model) : undefined;
     let publicMcpUserId = "";
     const consoleDiagnostics: Array<Record<string, unknown>> = [];
@@ -669,7 +667,6 @@ for (const execution of executions) {
     let reviewProvider: Awaited<ReturnType<typeof setupConnectionReview>> | undefined;
     let issue: IssueRecord | undefined;
     let taskChat: TaskChatEvidence | undefined;
-    let workflowCase: { id: string; identifier?: string } | undefined;
     let selectedRuns: RunRecord[] = [];
     let feedback = emptyFeedbackSummary();
     let runtimeLeases: EnvironmentLeaseRecord[] = [];
@@ -737,8 +734,6 @@ for (const execution of executions) {
         issuePrefix: fixtures?.company.issuePrefix,
         issueId: issue?.id,
         issueIdentifier: issue?.identifier,
-        caseId: execution.task.flow === "case_handoff" ? workflowCase?.id : undefined,
-        caseIdentifier: execution.task.flow === "case_handoff" ? workflowCase?.identifier : undefined,
       });
 
     const captureScreenshot = async (
@@ -1022,11 +1017,9 @@ for (const execution of executions) {
         await writeSanitizedJson(snapshotsDir, "chat-setup-credential.json", credential, secrets);
         if (!credential.recognized) throw new Error(`Setup-health credential prerequisite failed: ${credential.code}`);
       }
-      const nativeRolloutEnabled = execution.profile.provider !== "codex";
       const experimental = await api.patch<{
         enableNativeRunner: boolean;
       }>("/api/instance/settings/experimental", {
-        enableNativeRunner: nativeRolloutEnabled,
         ...(["warm_three_turn", "everyday_workflow"].includes(execution.task.flow)
           ? { enableIsolatedWorkspaces: true }
           : {}),
@@ -1035,7 +1028,7 @@ for (const execution of executions) {
           ? { enableRunnerPreviewIngress: true }
           : {}),
       });
-      expect(experimental.enableNativeRunner).toBe(nativeRolloutEnabled);
+      expect(experimental.enableNativeRunner).toBe(true);
 
       if (execution.suite.id === "extended-harnesses" && execution.profile.qualificationCandidate === "pi" && execution.task.id === "file-edit-validate") {
         piFileSeed = await seedPiFile(workspacePath, nonce);
@@ -1163,32 +1156,7 @@ for (const execution of executions) {
         secrets,
       );
 
-      if (execution.task.flow === "case_handoff") {
-        const receiptSmoke = execution.task.id === "receipt-smoke";
-        const runFlow = receiptSmoke ? runCaseReceiptFlow : runCaseHandoffsFlow;
-        const journey = await runFlow({ page, api, fixtures, execution, nonce, workspacePath,
-          deadlineAt: startedAtMs + deadlineMs - 30_000,
-          observe: (currentIssue, currentRuns, checks, currentCase) => {
-            issue = currentIssue as IssueRecord; selectedRuns = currentRuns as RunRecord[];
-            workflowCase = { id: currentCase.id, identifier: currentCase.identifier };
-            matcherResults = checks.map(check => ({ matcher: { kind: "json_path" as const,
-              path: `${receiptSmoke ? "caseReceipt" : "caseHandoffs"}.${check.id}`, expected: true }, passed: check.passed, detail: check.detail }));
-          }, capture: captureScreenshot, evidence: (name, data) => writeSanitizedJson(snapshotsDir, name, data, secrets),
-        });
-        issue = journey.issue as IssueRecord; selectedRuns = journey.runs as RunRecord[];
-        await writeSanitizedJson(snapshotsDir, "api-state.json", {
-          capturePhase: "completed",
-          issue: { id: issue.id, identifier: issue.identifier, status: issue.status,
-            assigneeAgentId: issue.assigneeAgentId, statusVersion: issue.statusVersion },
-          workflowCase,
-          runs: selectedRuns.map(candidate => ({ id: candidate.id, companyId: candidate.companyId,
-            agentId: candidate.agentId, status: candidate.status, runtimeMode: candidate.runtimeMode,
-            nativeIssueId: candidate.nativeIssueId, startedAt: candidate.startedAt,
-            finishedAt: candidate.finishedAt, errorCode: candidate.errorCode })),
-          matcherResults,
-        }, secrets);
-        await captureScreenshot("final-state", "Final visible task state", "final-state.png");
-      } else if (execution.task.flow === "followup_stop_resume") {
+      if (execution.task.flow === "followup_stop_resume") {
         const journey = await runFollowupStopResumeFlow({ page, api, fixtures, execution, nonce, workspacePath: workspacePath!, temporaryRoot,
           deadlineAt: startedAtMs + deadlineMs - 30_000,
           observe: (currentIssue, currentRuns, checks) => {

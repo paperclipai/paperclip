@@ -339,21 +339,29 @@ export function readCompletedAssistantMessageCandidate(input: {
   };
 }
 
-function readAcceptedSemanticSummary(resultJson: Record<string, unknown>) {
+function readAcceptedSemanticSummary(
+  resultJson: Record<string, unknown>,
+  allowYielded = false,
+) {
   const candidates = semanticResultCandidates(resultJson);
   for (const candidate of candidates) {
     if (candidate.schema !== "paperclip.run_result.v1") continue;
     // A yielded result is a control-plane liveness fact, not a final assistant
     // response. Its summary belongs in diagnostics/system state while the
     // durable interaction card remains the user-facing surface.
-    if (candidate.reportedWorkDisposition === "yielded") continue;
+    if (candidate.reportedWorkDisposition === "yielded" && !allowYielded) continue;
     const summary = readCommentText(candidate.summary);
     if (summary) return summary;
   }
   return null;
 }
 
-function semanticResultCandidates(resultJson: Record<string, unknown>) {
+export function isCommittedToolReceiptResult(result: unknown): boolean {
+  const disposition = record(result).disposition;
+  return disposition === "applied" || disposition === "duplicate";
+}
+
+export function semanticResultCandidates(resultJson: Record<string, unknown>) {
   return [
     record(resultJson.nativeResult),
     record(resultJson.acceptedResult),
@@ -489,6 +497,8 @@ export function resolveHeartbeatRunResponse(input: {
   resultJson: Record<string, unknown> | null | undefined;
   /** Server-owned conversation finalization, after normal governance checks. */
   conversationTurnFinished?: boolean;
+  /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
+  boardResponseTurnFinished?: boolean;
   existingComment?: { id: string; body?: string | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
@@ -537,7 +547,10 @@ export function resolveHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
-  const resolveCompletedUpstreamResponse = (allowCompatibility = true) => {
+  const resolveCompletedUpstreamResponse = (
+    allowCompatibility = true,
+    allowYieldedSemanticSummary = false,
+  ) => {
     if (
       explicitProviderFinal &&
       finalAgentText &&
@@ -585,7 +598,10 @@ export function resolveHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const semanticSummary = readAcceptedSemanticSummary(resultJson);
+    const semanticSummary = readAcceptedSemanticSummary(
+      resultJson,
+      allowYieldedSemanticSummary,
+    );
     if (semanticSummary) {
       return {
         text: semanticSummary,
@@ -656,7 +672,10 @@ export function resolveHeartbeatRunResponse(input: {
         }),
       };
     }
-    const upstream = resolveCompletedUpstreamResponse();
+    const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
     if (upstream) {
       return {
         ...upstream,
@@ -719,7 +738,11 @@ export function resolveHeartbeatRunResponse(input: {
   // still emit terminal-looking prose while the control plane is yielding for
   // an interaction; keep that prose in activity and let the durable
   // interaction own the visible waiting state.
-  if (hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished) {
+  if (
+    hasYieldedSemanticResult(resultJson) &&
+    !input.conversationTurnFinished &&
+    !input.boardResponseTurnFinished
+  ) {
     return {
       text: null,
       decision: decision("none", {
@@ -729,7 +752,10 @@ export function resolveHeartbeatRunResponse(input: {
     };
   }
 
-  const upstream = resolveCompletedUpstreamResponse();
+  const upstream = resolveCompletedUpstreamResponse(
+    true,
+    input.boardResponseTurnFinished === true,
+  );
   if (upstream) return upstream;
 
   const legacyText =
@@ -782,7 +808,7 @@ export function findHeartbeatRunCompletionComment<T extends { id: string; presen
       receiptRecord.operationId === "register_deliverable" &&
       typeof receiptResult.attachmentId === "string" &&
       receiptResult.commandId === `deliverable-prepared:${receiptResult.attachmentId}` &&
-      ["applied", "duplicate"].includes(String(receiptResult.disposition)) &&
+      isCommittedToolReceiptResult(receiptResult) &&
       Array.isArray(receiptResult.entityRefs)
     ) {
       // File preparation binds an attachment to a generated comment. That

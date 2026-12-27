@@ -7,9 +7,6 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
-// The legacy login-prompt markers. The Claude CLI prints these words when it
-// asks the user to log in. The detector matches them against any probe output
-// line, which includes the raw stdout and stderr. This scope is pre-existing.
 const CLAUDE_LOGIN_PROMPT_RE =
   /(?:not\s+logged\s+in|please\s+log\s+in|please\s+run\s+(?:`?claude\s+login`?|\/login)|login\s+required|requires\s+login|unauthorized|authentication\s+required|invalid\s+api\s+key[\s\S]{0,120}(?:\/login|claude\s+login|log\s+in))/i;
 
@@ -23,11 +20,11 @@ const URL_RE = /(https?:\/\/[^\s'"`<>()[\]{};,!?]+[^\s'"`<>()[\]{};,!.?:]+)/gi;
 const CLAUDE_TRANSIENT_UPSTREAM_RE =
   /(?:rate[-\s]?limit(?:ed)?|rate_limit_error|too\s+many\s+requests|\b429\b|overloaded(?:_error)?|server\s+overloaded|service\s+unavailable|\b503\b|\b529\b|high\s+demand|try\s+again\s+later|temporarily\s+unavailable|throttl(?:ed|ing)|throttlingexception|servicequotaexceededexception|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached)/i;
 const CLAUDE_PROVIDER_QUOTA_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage\b|claude\s+usage\s+limit\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|usage\s+limit\s+reached|usage\s+cap\s+reached|servicequotaexceededexception)/i;
 const CLAUDE_MODEL_NOT_FOUND_RE =
   /(?:\b404\b[\s\S]{0,120})?(?:model[\s_-]*(?:not[\s_-]*found|does not exist|unknown|invalid)|unknown[\s_-]*model)/i;
 const CLAUDE_EXTRA_USAGE_RESET_RE =
-  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:\w+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
+  /(?:you(?:'|’)ve\s+hit\s+your\s+(?:[\w-]+\s+)?limit|session\s+limit\s+(?:reached|exceeded)|out\s+of\s+extra\s+usage|extra\s+usage|usage\s+limit\s+reached|usage\s+cap\s+reached|5[-\s]?hour\s+limit\s+reached|weekly\s+limit\s+reached|claude\s+usage\s+limit\s+reached)[\s\S]{0,120}?\bresets?\s+(?:at\s+)?([^\n()]+?)(?:\s*\(([^)]+)\))?(?:[.!]|\n|$)/i;
 
 /**
  * Sum the per-model usage ledger from a Claude CLI result event. The result
@@ -75,6 +72,8 @@ export function createClaudeStreamParser() {
   let sessionId: string | null = null;
   let model = "";
   let finalResult: Record<string, unknown> | null = null;
+  let promptBlockedReason: string | null = null;
+  let sawToolUse = false;
   const assistantTexts: string[] = [];
   const messageUsage = new Map<string, UsageSummary>();
   let anonymousMessage = 0;
@@ -91,6 +90,14 @@ export function createClaudeStreamParser() {
       if (type === "system" && asString(event.subtype, "") === "init") {
         sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
         model = asString(event.model, model);
+        continue;
+      }
+
+      if (type === "system" && asString(event.subtype, "") === "informational") {
+        const outcome = parseObject(event.prompt_submit_outcome);
+        if (asString(outcome.kind, "") === "blocked_by_hook") {
+          promptBlockedReason = asString(outcome.reason, "").trim() || "blocked by hook";
+        }
         continue;
       }
 
@@ -118,6 +125,8 @@ export function createClaudeStreamParser() {
           if (asString(block.type, "") === "text") {
             const text = asString(block.text, "");
             if (text) assistantTexts.push(text);
+          } else if (asString(block.type, "") === "tool_use") {
+            sawToolUse = true;
           }
         }
         continue;
@@ -138,6 +147,8 @@ export function createClaudeStreamParser() {
         usageBasis: "per_run" as const,
         summary: assistantTexts.join("\n\n").trim(),
         resultJson: null as Record<string, unknown> | null,
+        promptBlockedReason,
+        sawToolUse,
       };
     }
 
@@ -162,6 +173,8 @@ export function createClaudeStreamParser() {
       usageBasis: "per_run" as const,
       summary,
       resultJson: finalResult,
+      promptBlockedReason,
+      sawToolUse,
     };
   };
 }
@@ -245,28 +258,36 @@ export function detectClaudeLoginRequired(input: {
   stderr: string;
 }): { requiresLogin: boolean; loginUrl: string | null } {
   const parsed = input.parsed ?? null;
-  const resultText = asString(parsed?.result, "").trim();
-
-  // The legacy login-prompt markers keep their broad scope. They match against
-  // every output line, which includes the parsed result, the parsed errors, and
-  // the raw stdout and stderr.
-  const promptLines = [resultText, ...extractClaudeErrorMessages(parsed ?? {}), input.stdout, input.stderr]
-    .join("\n")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const loginPrompt = promptLines.some((line) => CLAUDE_LOGIN_PROMPT_RE.test(line));
-
-  // The token-failure markers match only against the parsed terminal fields of
-  // a failed run. The raw stdout is untrusted, so a model that prints a token
-  // phrase, or a successful run that repeats one, does not flip the classifier.
-  const tokenFailure =
-    parsed !== null &&
-    claudeResultIndicatesAuthFailure(parsed) &&
-    CLAUDE_AUTH_TOKEN_FAILURE_RE.test(collectClaudeTerminalText(parsed));
+  const terminalFailed = parsed !== null && claudeResultIndicatesAuthFailure(parsed);
+  // A turn-budget stop can carry the model's last answer in result. Keep that
+  // prose out of both auth scans, while retaining explicit provider errors.
+  const terminalText = terminalFailed
+    ? collectClaudeTerminalText(isClaudeMaxTurnsResult(parsed) ? { ...parsed, result: "" } : parsed)
+    : "";
+  // Plain startup output and failed-run stderr can carry a CLI login prompt.
+  // JSON transcript records and diagnostics after success are not auth evidence.
+  const isPlainLine = (line: string) => {
+    try {
+      JSON.parse(line);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const stdoutLines = parsed === null
+    ? input.stdout.split(/\r?\n/).filter((line) => !line.trim().startsWith("{") && isPlainLine(line))
+    : [];
+  const stderrLines = parsed === null || terminalFailed
+    ? input.stderr.split(/\r?\n/).filter(isPlainLine)
+    : [];
+  const diagnosticText = [...stdoutLines, ...stderrLines].join("\n");
+  const loginPrompt = CLAUDE_LOGIN_PROMPT_RE.test([terminalText, diagnosticText].join("\n"));
+  const tokenFailure = terminalFailed && CLAUDE_AUTH_TOKEN_FAILURE_RE.test(terminalText);
+  const unauthorizedStatus = parsed !== null &&
+    (asNumber(parsed.api_error_status, 0) === 401 || asNumber(parsed.error_status, 0) === 401);
 
   return {
-    requiresLogin: loginPrompt || tokenFailure,
+    requiresLogin: loginPrompt || tokenFailure || unauthorizedStatus,
     loginUrl: extractClaudeLoginUrl([input.stdout, input.stderr].join("\n")),
   };
 }
@@ -376,6 +397,39 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
   return allMessages.some((msg) =>
     /could not process image/i.test(msg),
   );
+}
+
+const CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE =
+  /(?:\bprompt is too long\b|\binput is too long\b|\bcontext[_\s-]?length[_\s-]?exceeded\b|\bmaximum context length\b|\bcontext window(?: is)? (?:full|exceeded)\b|\bcompacting failed\b[^\n]*(?:too long|context|token|limit)|\bconversation(?: is)? too long\b)/i;
+
+export function isClaudeContextWindowExhaustedText(text: string | null | undefined): boolean {
+  return typeof text === "string" && CLAUDE_CONTEXT_WINDOW_EXHAUSTED_RE.test(text);
+}
+
+export function isClaudeContextWindowExhaustedError(parsed: Record<string, unknown>): boolean {
+  const resultText = asString(parsed.result, "").trim();
+  const allMessages = [resultText, ...extractClaudeErrorMessages(parsed)]
+    .map((msg) => msg.trim())
+    .filter(Boolean);
+
+  return allMessages.some((msg) => isClaudeContextWindowExhaustedText(msg));
+}
+
+export function claudeStreamHasToolUse(stdout: string): boolean {
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith("{")) continue;
+    const event = parseJson(line);
+    if (!event || asString(event.type, "") !== "assistant") continue;
+    const message = parseObject(event.message);
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const entry of content) {
+      if (typeof entry === "object" && entry !== null && !Array.isArray(entry) && asString((entry as Record<string, unknown>).type, "") === "tool_use") {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildClaudeTransientHaystack(input: {
@@ -557,7 +611,7 @@ export function isClaudeTransientUpstreamError(input: {
 }): boolean {
   const parsed = input.parsed ?? null;
   // Deterministic failures are handled by their own classifiers.
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed) || isClaudeContextWindowExhaustedError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({
@@ -580,7 +634,7 @@ export function isClaudeProviderQuotaError(input: {
   errorMessage?: string | null;
 }): boolean {
   const parsed = input.parsed ?? null;
-  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed))) {
+  if (parsed && (isClaudeMaxTurnsResult(parsed) || isClaudeUnknownSessionError(parsed) || isClaudePoisonedPreviousMessageIdError(parsed) || isClaudeImageProcessingError(parsed) || isClaudeContextWindowExhaustedError(parsed))) {
     return false;
   }
   const loginMeta = detectClaudeLoginRequired({

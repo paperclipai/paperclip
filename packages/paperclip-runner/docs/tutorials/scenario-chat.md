@@ -81,11 +81,11 @@ run simply does not hold `governance:approvals:request`. Open the turn's
 Open <http://127.0.0.1:4183/scenario-explorer/#/chat/ix-checkbox-01?replay=fake>.
 `replay=fake` plays the recorded three-turn conversation.
 
-Turn 2 opens a checkbox interaction. Turn 3 is the board answering it — and
+Turn 2 opens a checkbox interaction. Turn 3 is the user answering it — and
 that answer is performed by the control plane, not by a tool:
 
 ```
-⌘ Control plane recorded the board's answer and scheduled the continuation
+⌘ Control plane recorded the user’s answer and scheduled the continuation
   wake — no agent tool exists for this.
 ```
 

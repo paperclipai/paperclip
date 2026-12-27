@@ -2,7 +2,7 @@ import * as pullRequestMerge from "../github-pull-request-merge.js";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, agents, companies, companyMemberships, completionContracts, createDb, heartbeatRuns, issueThreadInteractions, issueWorkProducts, issues, statusDecisions } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { completionReviewStageEntry } from "../issue-execution-policy.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -81,7 +81,8 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.issueId, issueId));
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-    return { task: task!, decisions, wakes, reviewerId, reviewerAgentId, stageId, agentId, companyId, issueId };
+    const activities = await db.select().from(activityLog).where(eq(activityLog.entityId, issueId));
+    return { task: task!, decisions, wakes, activities, reviewerId, reviewerAgentId, stageId, agentId, companyId, issueId };
   }
 
   it("closes verified work on a task without a configured review stage", async () => {
@@ -115,6 +116,18 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     expect((r.task.executionPolicy as Record<string, unknown>).monitor ?? null).toBeNull();
     expect(r.decisions.map(row => [row.toStatus, row.reasonCode])).toEqual([["in_review", "execution_stage_review_required"]]);
     expect(r.wakes.filter(wake => wake.reason === "execution_review_requested")).toEqual([]);
+    const updatedActivity = r.activities.find(entry => entry.action === "issue.updated");
+    expect(updatedActivity?.details).toMatchObject({
+      source: "native_status_decision",
+      previousAssigneeAgentId: r.agentId,
+      assigneeAgentId: null,
+      previousAssigneeUserId: null,
+      assigneeUserId: r.reviewerId,
+      changes: {
+        assigneeAgentId: { from: r.agentId, to: null },
+        assigneeUserId: { from: null, to: r.reviewerId },
+      },
+    });
   });
 
   it("starts the configured review for a clean done claim whose evidence only the reviewer can accept", async () => {
@@ -137,6 +150,15 @@ describe.skipIf(!support.supported)("native completion with a configured review 
     expect(r.task.executionState).toMatchObject({ status: "pending", currentParticipant: { type: "agent", agentId: r.reviewerAgentId } });
     expect(r.wakes.filter(wake => wake.reason === "execution_review_requested"))
       .toEqual([expect.objectContaining({ agentId: r.reviewerAgentId, status: "queued" })]);
+    const updatedActivity = r.activities.find(entry => entry.action === "issue.updated");
+    expect(updatedActivity?.details).toMatchObject({
+      source: "native_status_decision",
+      previousAssigneeAgentId: r.agentId,
+      assigneeAgentId: r.reviewerAgentId,
+      changes: {
+        assigneeAgentId: { from: r.agentId, to: r.reviewerAgentId },
+      },
+    });
   });
 
   it("keeps the task open when the policy refuses Done for a live review cycle", async () => {

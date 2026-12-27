@@ -9,8 +9,8 @@ import { CONTROL_PLANE_CONFORMANCE_RESULT } from "../../vendor/paperclip-runner/
 const provider = vi.hoisted(() => ({ execute: vi.fn() }));
 const receiptLimitRead = vi.hoisted(() => ({ after: null as null | (() => Promise<unknown>) }));
 const sentry = vi.hoisted(() => ({ captureRunFailure: vi.fn((_event: { runId: string }) => true) }));
-vi.mock("../../sentry.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../sentry.js")>()), captureRunFailure: sentry.captureRunFailure,
+vi.mock("../../error-reporter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../error-reporter.js")>()), reportServerRunFailure: sentry.captureRunFailure,
 }));
 vi.mock("./native-tool-receipt-limit.js", async (importOriginal) => {
   const original = await importOriginal<typeof import("./native-tool-receipt-limit.js")>();
@@ -37,7 +37,8 @@ import { createReleaseIssueExecution } from "../../modules/wake-queue/applicatio
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { materializeNativeToolReceiptLimitContinuation } from "./native-provider-capacity-retry.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
-import { waitForPendingRunFailureReports } from "../run-failure-report.js";
+import { reportRunFailure, waitForPendingRunFailureReports } from "../run-failure-report.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../heartbeat/run-lifecycle.js";
 
 describe("native turn stopped at its tool receipt limit", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -58,7 +59,7 @@ describe("native turn stopped at its tool receipt limit", () => {
 
   let finalTurnId: string | null = null;
   async function stopAtReceiptLimit(runId: string, issueId: string, diagnosticCode: string, beforeFinalize?: () => Promise<unknown>,
-    diagnosticTurnId?: string) {
+    diagnosticTurnId?: string, options: { projectRunStatus?: boolean } = {}) {
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", nativeIssueId: issueId, error: null, errorCode: null }).where(eq(heartbeatRuns.id, runId)).returning();
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
@@ -96,7 +97,8 @@ describe("native turn stopped at its tool receipt limit", () => {
     const unexpected = async () => { throw new Error("Unexpected provider call"); };
     await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend: { descriptor: unexpected, openSession: unexpected } });
     await beforeFinalize?.();
-    for (let replay = 0; replay < 2; replay++) await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    for (let replay = 0; replay < 2; replay++) await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded",
+      projectRunStatus: options.projectRunStatus ?? true });
     expect(provider.execute).toHaveBeenCalledTimes(1);
     finalTurnId = native.turnId;
     return (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
@@ -142,6 +144,38 @@ describe("native turn stopped at its tool receipt limit", () => {
     expect(await scheduler.promoteDueScheduledRetries(retry!.scheduledRetryAt!)).toMatchObject({ promoted: 1, runIds: [retry!.id] });
     expect(await taskInterruptionPresentation(db, issue!)).toMatchObject({ state: "working", canRetry: false, userAction: null });
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, retry!.id))).toHaveLength(1);
+    await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retry!.id));
+  });
+
+  it("keeps the stop out of error reports when the adapter completion ends the run after finalization", async () => {
+    const issueId = randomUUID(), runId = randomUUID();
+    const predecessorId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Live completion task", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: "receipt-owner" });
+    // A recovery action restored the task after its previous run was interrupted.
+    await db.insert(heartbeatRuns).values({ id: predecessorId, companyId, agentId, status: "failed", errorCode: "native_session_interrupted",
+      runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(Date.now() - 30_000),
+      contextSnapshot: { issueId } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, responsibleUserId: "receipt-owner", retryOfRunId: predecessorId,
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_recovery_action_restored", retryOfRunId: predecessorId, recoveryActionId: randomUUID() } });
+    // The live heartbeat finalizes without projecting the run status, so the
+    // run is still running when the adapter completion writes its terminal.
+    const finalized = await stopAtReceiptLimit(runId, issueId, NATIVE_TOOL_RECEIPT_LIMIT_CODE, undefined, undefined, { projectRunStatus: false });
+    expect(finalized).toMatchObject({ status: "running", nativePhase: "committed" });
+    const [retry] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
+    expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: NATIVE_TOOL_RECEIPT_LIMIT_CODE });
+
+    const emitTerminalAgentTaskRun: HeartbeatLifecycleDependencies["emitTerminalAgentTaskRun"] = (run, previousStatus, failureReport) => {
+      if (previousStatus !== run.status) void reportRunFailure(db, run, failureReport);
+    };
+    const lifecycle = createHeartbeatLifecycle(db, {
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+      emitTerminalAgentTaskRun,
+    } as unknown as HeartbeatLifecycleDependencies);
+    const write = await lifecycle.setRunStatusIfRunning(runId, "cancelled", {
+      finishedAt: new Date(), error: "Native session cancelled", errorCode: "cancelled", exitCode: 1, signal: null,
+    }, { secretValues: [] });
+    expect(write.updated).toBe(true);
+    expect(await sentryReports(runId)).toHaveLength(0);
     await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retry!.id));
   });
 

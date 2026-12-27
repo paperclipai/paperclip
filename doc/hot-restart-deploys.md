@@ -137,6 +137,39 @@ look like a zero-loss restart.
 
 A healthy guarded deploy must compare the report against `/api/health` (`version` or `serverVersion`) and treat any `lostRunIds` entry as a continuity failure that needs recovery before marking deployment complete.
 
+### A restart during the start of a follow-up run
+
+In a sandbox environment without lease reuse, each run gets a new sandbox and
+restores its saved session there before the Runner starts. If a restart cuts this
+start, the same run starts again and gets its own sandbox back.
+
+- The run restores the session again when it holds the restart claim for its own
+  start, the backup is verified, and no Runner was launched in the sandbox. Each
+  Runner file there must equal the backup or be the first part of it. The old files
+  move aside and stay in the sandbox.
+- Files that differ from the backup can belong to a newer session. They stay in
+  place and the run log says so.
+- If the Runner state there names this run, the run keeps it and loads no backup.
+  Any other Runner state can be a copy that was cut off. Without a backup to compare
+  it with, the run ends and a new run continues the task.
+- The Runner folder is restored last, and an old Runner state moves aside first. A
+  restore that was cut off thus has no Runner state and never looks complete.
+- The run also restores the controller record of the saved session, as each ordinary
+  follow-up does. Without it, the Runner would start an empty session.
+- If the local disk has no verified backup, the run loads it from remote storage. The
+  load ends after 60 seconds without progress or 13 minutes in total. The server log
+  line `Native harness backup downloaded` has the size and the time of each step.
+- If the session cannot be restored, the run ends with
+  `runner_harness_state_mismatch` and a new run continues the task.
+
+A run that ends this way can leave its two start commands open. A later follow-up
+skips that run only when `native-never-opened-run.ts` proves that no Runner received
+the commands. If a part of the proof is missing or cannot be read, the follow-up is
+refused. If a new run in another session already replaced a refused run, the follow-up
+starts a fresh session with the full task context, because the original session does
+not know that work. The skipped state moves to `continuity-breaks/`. The session backup stays in
+its place, so a server stop during the move loses nothing.
+
 ### Recovering a deploy blocked by missing process metadata
 
 If the currently installed version already has a running local-agent heartbeat

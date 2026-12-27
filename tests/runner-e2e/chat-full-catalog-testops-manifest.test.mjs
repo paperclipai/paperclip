@@ -10,15 +10,15 @@ const bytes = readFileSync(new URL('./chat-full-catalog-testops-manifest.json', 
 const manifest = JSON.parse(bytes);
 const row = id => fullCatalogCases.find(value => value.key === id);
 
-test('the manifest joins all244 source YAML scenarios without importing a domain or fabricating a result', () => {
+test('the manifest joins all236 source YAML scenarios without importing a domain or fabricating a result', () => {
   const directory = new URL('./chat-scenarios/', import.meta.url);
   const scenarios = readdirSync(directory).filter(file => file.endsWith('.yaml') && file !== 'defaults.yaml').flatMap(file => {
     const parsed = parseDocument(readFileSync(new URL(file, directory), 'utf8'), { uniqueKeys: true });
     assert.deepEqual(parsed.errors, []);
     return parsed.toJS().scenarios;
   });
-  assert.equal(scenarios.length, 244);
-  assert.equal(fullCatalogCases.length, 244);
+  assert.equal(scenarios.length, 236);
+  assert.equal(fullCatalogCases.length, 236);
   assert.deepEqual(fullCatalogCases.map(value => value.key).sort(), scenarios.map(value => value.id).sort());
   for (const scenario of scenarios) {
     const actual = row(scenario.id);
@@ -55,7 +55,7 @@ test('source bounds retain legacy and pilot runs, native zero turn policy and or
   }
   assert.equal(row('access.sign-in').maximumRuns, 0);
   assert.equal(row('assistant-connections.use-scoped-client').maximumRuns, 0);
-  assert.equal(fullCatalogCases.filter(value => value.turnTimeoutMs === 0).length, 242);
+  assert.equal(fullCatalogCases.filter(value => value.turnTimeoutMs === 0).length, 234);
 });
 
 test('definition gaps and private prerequisites remain explicit instead of inferred runnable passes', () => {
@@ -81,8 +81,8 @@ test('source identities and descriptor provenance are stable, deeply frozen and 
   assert.equal(catalogTargetSha, manifest.targetSha);
   assert.equal(catalogManifestSha256, createHash('sha256').update(bytes).digest('hex'));
   assert.equal(fullCatalogPlanName, 'Chat feature catalog — OpenCode 1017 (candidate)');
-  assert.equal(new Set(fullCatalogCases.map(value => value.fullName)).size, 244);
-  assert.equal(manifest.source.scenarioFiles.length, 35);
+  assert.equal(new Set(fullCatalogCases.map(value => value.fullName)).size, 236);
+  assert.equal(manifest.source.scenarioFiles.length, 34);
   assert.equal(manifest.metadataSourceSha, 'de0941835cc8f0d01c982574ee258e110babdbeb');
   assert.throws(() => { fullCatalogCases[0].coverageGaps.push('changed'); }, TypeError);
   assert.throws(() => { fullCatalogCases[0].maximumRuns = 999; }, TypeError);
@@ -110,8 +110,8 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   const descriptorBytes = readFileSync(new URL(repair.candidateDescriptorSnapshot, import.meta.url));
   assert.equal(createHash('sha256').update(descriptorBytes).digest('hex'), repair.candidateDescriptorSha256);
   const declarations = JSON.parse(descriptorBytes);
-  assert.equal(declarations.length, 242);
-  assert.equal(new Set(declarations.map(value => value.scenarioId)).size, 242);
+  assert.equal(declarations.length, 234);
+  assert.equal(new Set(declarations.map(value => value.scenarioId)).size, 234);
   assert.deepEqual(repair.changedFields.map(value => [value.key, value.field]), [
   [
     "activity.work-timeline",
@@ -428,7 +428,7 @@ test('repair source metadata binds the corrected candidate and explicit changed 
     "tasks.share-private-task",
     "originalQuery"
   ],
-  // Retargeted removed-feature case: Agent Chat is always on (#19360), so the instance experiment is Cases.
+  // Retargeted removed-feature case: Agent Chat is always on (#19360), so the instance experiment is Status Cards.
   [
     "instance-operations.instance-settings",
     "originalQuery"
@@ -482,7 +482,7 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   }
   assert.deepEqual(repair.changedFields.filter(change => change.key === 'questions-and-approvals.multi-part-question' && change.field === 'originalQuery'), [{ key: 'questions-and-approvals.multi-part-question', field: 'originalQuery', previous: "Help me choose the details for the launch page before you build it.", current: "Walk me through the launch-page question form so I can choose the audience and tone and enter my own headline before you build anything." }]);
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.changedQueries, 1);
-  assert.equal(repair.runtimeConditions.multipart53QuestionClarification.unchangedOtherCatalogQueries, 243);
+  assert.equal(repair.runtimeConditions.multipart53QuestionClarification.unchangedOtherCatalogQueries, 235);
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.previousInventoryDigest, '0cf530c11449508e91b5ce664d9375fc8e76466fa908255a1af0ff55169d0220');
   assert.equal(repair.runtimeConditions.multipart53QuestionClarification.inventoryDigest, '814bb3633268cb0488563aed51fce2f987bd47650ddfb5a3302d0354292c2323');
   assert.equal(repair.descriptorChanges.length, 55);

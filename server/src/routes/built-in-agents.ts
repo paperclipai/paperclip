@@ -96,7 +96,7 @@ export function builtInAgentRoutes(db: Db) {
   async function assertCanControlBuiltInRoutine(req: Request, companyId: string) {
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board") {
-      throw forbidden("Only board operators can control built-in routines.");
+      throw forbidden("Only users can control built-in routines.");
     }
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
     const allowed = await access.canUser(companyId, req.actor.userId, "tasks:assign");

@@ -1,0 +1,92 @@
+{
+  "schemaVersion": 1,
+  "slug": "descript",
+  "name": "Descript",
+  "description": "Search Descript drives and projects, import audio and video media, prompt Underlord to edit compositions, and export or publish projects via Descript's official hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/descript.svg"
+  },
+  "urlPatterns": [
+    "https://api.descript.com/*",
+    "https://web.descript.com/*",
+    "https://www.descript.com/*"
+  ],
+  "docsUrl": "https://www.descript.com/api",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "descript-default-v1",
+    "version": 1,
+    "text": "When using Descript, search drives and inspect existing projects and folders before importing media or prompting Underlord. Poll asynchronous import, editing, and export jobs with wait_for_job until complete, confirm with the user before publishing web share links or editing shared compositions, and return clickable Descript project and publish URLs."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://www.descript.com/api",
+    "read": [
+      "get_project",
+      "list_folders",
+      "list_jobs",
+      "list_projects",
+      "search_drive",
+      "wait_for_job"
+    ],
+    "write": [
+      "cancel_job",
+      "export_timeline",
+      "export_transcript",
+      "file_upload_ui",
+      "import_drive_media",
+      "import_media",
+      "prompt_project_agent",
+      "publish_project"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Descript",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for Descript's official hosted MCP server to search drives, import media, run Underlord AI edits, and export or publish projects.",
+      "defaults": {
+        "serverUrl": "https://api.descript.com/v2/mcp",
+        "discoveryUrl": "https://api.descript.com/.well-known/oauth-protected-resource/v2/mcp",
+        "authorizationEndpoint": "https://web.descript.com/authorize",
+        "tokenEndpoint": "https://auth.descript.com/v1/oauth2/token",
+        "scopesHint": [
+          "openid",
+          "profile",
+          "offline_access",
+          "mcp:call_tool",
+          "mcp:full_access"
+        ]
+      },
+      "guidanceMd": "Sign in to Descript in your browser and select the Drive you want Paperclip to access. Paperclip registers automatically via OAuth 2.1 DCR with PKCE S256 against https://api.descript.com/v2/mcp.",
+      "warnings": [
+        "Prompting Underlord, importing media, and publishing projects can consume Descript transcription or AI minutes and create public web share links."
+      ],
+      "consoleLinks": {
+        "docs": "https://www.descript.com/api"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search Descript drives and projects, import media, prompt Underlord to edit compositions, and export or publish projects."
+      }
+    }
+  ]
+}

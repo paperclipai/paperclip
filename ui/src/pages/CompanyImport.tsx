@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
@@ -40,7 +41,6 @@ import {
 import { GithubIcon } from "../components/icons/github-icon";
 import { Field, adapterLabels } from "../components/agent-config-primitives";
 import { getAdapterLabel } from "../adapters/adapter-display-registry";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { defaultCreateValues } from "../components/agent-config-defaults";
 import { getUIAdapter, listUIAdapters } from "../adapters";
@@ -132,10 +132,10 @@ function ensureMarkdownPath(p: string): string {
 }
 
 const ACTION_COLORS: Record<string, string> = {
-  create: "text-emerald-500 border-emerald-500/30",
-  update: "text-amber-500 border-amber-500/30",
-  overwrite: "text-red-500 border-red-500/30",
-  replace: "text-red-500 border-red-500/30",
+  create: uiStyle("text-emerald-500 border-emerald-500/30", "text-success border-success/30"),
+  update: uiStyle("text-amber-500 border-amber-500/30", "text-warning border-warning/30"),
+  overwrite: uiStyle("text-red-500 border-red-500/30", "text-destructive border-destructive/30"),
+  replace: uiStyle("text-red-500 border-red-500/30", "text-destructive border-destructive/30"),
   skip: "text-muted-foreground border-border",
   none: "text-muted-foreground border-border",
 };
@@ -191,7 +191,7 @@ function renderImportFileExtra(node: FileTreeNode, checked: boolean, renameMap: 
   return (
     <span className="inline-flex items-center gap-1.5 shrink-0">
       {renamedTo && checked && (
-        <span className="text-(length:--text-nano) text-cyan-500 font-mono truncate max-w-(--sz-7rem)" title={renamedTo}>
+        <span className={`text-(length:--text-nano) ${uiStyle("text-cyan-500", "text-info")} font-mono truncate max-w-(--sz-7rem)`} title={renamedTo}>
           &rarr; {renamedTo}
         </span>
       )}
@@ -250,7 +250,7 @@ function ImportPreviewPane({
           <div className="min-w-0 flex items-center gap-2">
             <span className="truncate font-mono text-sm">{selectedFile}</span>
             {renamedTo && (
-              <span className="shrink-0 font-mono text-sm text-cyan-500">
+              <span className={uiStyle("shrink-0 font-mono text-sm text-cyan-500", "shrink-0 font-mono text-sm text-info")}>
                 &rarr; {renamedTo}
               </span>
             )}
@@ -479,7 +479,7 @@ function ConflictResolutionList({
                 className={cn(
                   "flex items-center gap-3 px-4 py-2.5 text-sm",
                   isSkipped && "opacity-40",
-                  isConfirmed && !isSkipped && "bg-emerald-500/5",
+                  isConfirmed && !isSkipped && uiStyle("bg-emerald-500/5", "bg-success-surface"),
                 )}
               >
                 {/* Skip button on the left */}
@@ -501,8 +501,8 @@ function ConflictResolutionList({
                   isSkipped
                     ? "text-muted-foreground border-border"
                     : isConfirmed
-                      ? "text-emerald-500 border-emerald-500/30"
-                      : "text-amber-500 border-amber-500/30",
+                      ? uiStyle("text-emerald-500 border-emerald-500/30", "text-success border-success/30")
+                      : uiStyle("text-amber-500 border-amber-500/30", "text-warning border-warning/30"),
                 )}>
                   {item.kind}
                 </Badge>
@@ -518,12 +518,12 @@ function ConflictResolutionList({
                   <>
                     <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground" />
                     {isConfirmed ? (
-                      <span className="min-w-0 flex-1 font-mono text-xs text-emerald-500">
+                      <span className={uiStyle("min-w-0 flex-1 font-mono text-xs text-emerald-500", "min-w-0 flex-1 font-mono text-xs text-success")}>
                         {currentName}
                       </span>
                     ) : (
                       <input
-                        className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 font-mono text-xs outline-none focus:border-foreground"
+                        className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border bg-transparent px-2 py-1 font-mono text-xs outline-none focus:border-foreground", "field-outline bg-transparent px-2 py-1 font-mono text-xs")}`}
                         value={currentName}
                         onChange={(e) => onRename(item.slug, e.target.value)}
                       />
@@ -538,7 +538,7 @@ function ConflictResolutionList({
                     className={cn(
                       "ml-auto shrink-0 rounded-md border px-2.5 py-1 text-xs transition-colors inline-flex items-center gap-1.5",
                       isConfirmed
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                        ? uiStyle("border-emerald-500/30 bg-emerald-500/10 text-emerald-500", "border-success/30 bg-success-surface text-success")
                         : "border-border text-muted-foreground hover:bg-accent/50",
                     )}
                     onClick={() => onToggleConfirm(item.slug)}
@@ -665,7 +665,6 @@ function AdapterPickerList({
   onToggleExpand: (slug: string) => void;
   onChangeConfig: (slug: string, patch: Partial<CreateConfigValues>) => void;
 }) {
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   if (agents.length === 0) return null;
 
@@ -683,7 +682,7 @@ function AdapterPickerList({
             const selectedType =
               adapterOverrides[agent.slug] ?? agent.fallbackAdapterType ?? agent.adapterChoice;
             const isExpanded = expandedSlugs.has(agent.slug);
-            const allowed = !cloud || harnessPolicy.isCloudHarnessAllowed(selectedType,
+            const allowed = harnessPolicy.isCloudHarnessAllowed(selectedType,
               configValues[agent.slug]?.adapterSchemaValues ?? (selectedType === agent.adapterChoice ? agent.adapterConfig : {}));
             const vals = configValues[agent.slug] ?? importAdapterValues(
               selectedType, selectedType === agent.adapterChoice ? agent.adapterConfig : undefined,
@@ -696,7 +695,7 @@ function AdapterPickerList({
                 <div className="flex items-center gap-3 px-4 py-2.5 text-sm">
                   <Badge variant="outline" className={cn(
                     "text-(length:--text-nano) uppercase tracking-wide",
-                    "text-blue-500 border-blue-500/30",
+                    uiStyle("text-blue-500 border-blue-500/30", "text-info border-info/30"),
                   )}>
                     agent
                   </Badge>
@@ -705,7 +704,7 @@ function AdapterPickerList({
                   </span>
                   <ArrowRight className="h-3 w-3 shrink-0 text-muted-foreground" />
                   <select
-                    className="min-w-0 flex-1 rounded-md border border-border bg-transparent px-2 py-1 text-xs outline-none focus:border-foreground"
+                    className={`min-w-0 flex-1 rounded-md border ${uiStyle("border-border bg-transparent px-2 py-1 text-xs outline-none focus:border-foreground", "field-outline bg-transparent px-2 py-1 text-xs")}`}
                     value={allowed ? selectedType : ""}
                     onChange={(e) => onChangeAdapter(agent.slug, e.target.value)}
                   >
@@ -735,8 +734,8 @@ function AdapterPickerList({
                   </button>
                 </div>
                 {agent.fallbackAdapterType && (
-                  <div className="mx-4 mb-2.5 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2">
-                    <p className="text-xs text-amber-500">
+                  <div className={`mx-4 mb-2.5 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-3 py-2`}>
+                    <p className={uiStyle("text-xs text-amber-500", "text-xs text-warning")}>
                       source adapter {agent.adapterChoice === "openai_dot" ? "OpenAI Dot" : agent.adapterChoice === "muse" ? "Muse — Personal agent" : agent.adapterType} is not installed here — this agent
                       will use {adapterLabels[selectedType] ?? getAdapterLabel(selectedType)}
                     </p>
@@ -1114,17 +1113,16 @@ export function CompanyImport() {
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
   const runnerInstalled = availableAdapterTypes?.has("paperclip_runner") === true;
-  const nativeRunnerAvailable = runnerInstalled && experimentalSettings?.enableNativeRunner === true;
+  const nativeRunnerAvailable = runnerInstalled;
   const dotAvailable = runnerInstalled && experimentalSettings?.enableOpenAiDot === true;
   const museAvailable = nativeRunnerAvailable && experimentalSettings?.enableMuse === true;
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const importAdapterOptions = useMemo(
     () => IMPORT_ADAPTER_OPTIONS.filter((option) =>
-      (!cloud || harnessPolicy.isCloudHarnessAllowed(option.value)) && (option.value === "paperclip_runner" ? nativeRunnerAvailable
+      harnessPolicy.isCloudHarnessAllowed(option.value) && (option.value === "paperclip_runner" ? nativeRunnerAvailable
         : option.value === "openai_dot" ? dotAvailable : option.value === "muse" ? museAvailable : true),
     ),
-    [cloud, harnessPolicy, nativeRunnerAvailable, dotAvailable, museAvailable],
+    [harnessPolicy, nativeRunnerAvailable, dotAvailable, museAvailable],
   );
 
   const localZipHelpText =
@@ -1603,7 +1601,7 @@ export function CompanyImport() {
   function handleAdapterChange(slug: string, adapterType: string) {
     resetMutationState();
     const source = adapterAgents.find(agent => agent.slug === slug);
-    const resetCloudProfile = cloud && source && !harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig);
+    const resetCloudProfile = Boolean(source && !harnessPolicy.isCloudHarnessAllowed(source.adapterType, source.adapterConfig));
     setAdapterOverrides((prev) => ({ ...prev, [slug]: adapterType }));
     setAdapterConfigEditedSlugs(prev => {
       const next = new Set(prev);
@@ -1719,7 +1717,7 @@ export function CompanyImport() {
         // else any installed adapter, else null so the manifest adapter stands
         // and the server's unknown-adapter rejection is the backstop.
         const selectableTypes = [...availableAdapterTypes].filter((type) =>
-          (!cloud || harnessPolicy.isCloudHarnessAllowed(type)) && (type !== "paperclip_runner" || nativeRunnerAvailable),
+          harnessPolicy.isCloudHarnessAllowed(type) && (type !== "paperclip_runner" || nativeRunnerAvailable),
         );
         fallbackAdapterType = selectableTypes.includes(ceoAdapterType)
           ? ceoAdapterType
@@ -1737,7 +1735,7 @@ export function CompanyImport() {
         fallbackAdapterType,
       };
     });
-  }, [importPreview, availableAdapterTypes, ceoAdapterType, runnerInstalled, nativeRunnerAvailable, dotAvailable, museAvailable, cloud, harnessPolicy]);
+  }, [importPreview, availableAdapterTypes, ceoAdapterType, runnerInstalled, nativeRunnerAvailable, dotAvailable, museAvailable, harnessPolicy]);
 
   /** The adapter type an imported agent will actually use: an explicit user pick, else the availability fallback, else the manifest adapter. */
   function effectiveAdapterType(agent: AdapterPickerItem): string {
@@ -1746,7 +1744,7 @@ export function CompanyImport() {
 
   const selectedImportAgentSlugs = new Set(importPreview?.manifest.agents
     .filter(agent => checkedFiles.has(agent.path) && !skippedSlugs.has(agent.slug)).map(agent => agent.slug));
-  const hasUnavailableCloudHarness = cloud && adapterAgents.some(agent => selectedImportAgentSlugs.has(agent.slug) && !harnessPolicy.isCloudHarnessAllowed(
+  const hasUnavailableCloudHarness = adapterAgents.some(agent => selectedImportAgentSlugs.has(agent.slug) && !harnessPolicy.isCloudHarnessAllowed(
     effectiveAdapterType(agent), adapterConfigValues[agent.slug]?.adapterSchemaValues
       ?? (effectiveAdapterType(agent) === agent.adapterChoice ? agent.adapterConfig : {}),
   ));
@@ -1822,7 +1820,7 @@ export function CompanyImport() {
       }
       overrides[agent.slug] = override;
     }
-    if (cloud && adapterAgents.some(agent => selectedImportAgentSlugs.has(agent.slug) && !harnessPolicy.isCloudHarnessAllowed(
+    if (adapterAgents.some(agent => selectedImportAgentSlugs.has(agent.slug) && !harnessPolicy.isCloudHarnessAllowed(
       overrides[agent.slug]?.adapterType ?? agent.adapterType,
       overrides[agent.slug]?.adapterConfig ?? agent.adapterConfig,
     ))) throw new Error("Choose an available Cloud harness for each imported agent.");
@@ -1923,9 +1921,9 @@ export function CompanyImport() {
         )}
 
         {result.warnings.length > 0 && (
-          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+          <div className={`rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}>
             {result.warnings.map((w) => (
-              <div key={w} className="text-xs text-amber-500">{w}</div>
+              <div key={w} className={uiStyle("text-xs text-amber-500", "text-xs text-warning")}>{w}</div>
             ))}
           </div>
         )}
@@ -1952,14 +1950,14 @@ export function CompanyImport() {
                     <Badge variant="outline" className={cn(
                       "text-(length:--text-nano) uppercase tracking-wide",
                       item.kind === "agent"
-                        ? "text-blue-500 border-blue-500/30"
+                        ? uiStyle("text-blue-500 border-blue-500/30", "text-info border-info/30")
                         : "text-purple-500 border-purple-500/30",
                     )}>
                       {item.kind}
                     </Badge>
                     <span className="min-w-0 flex-1 truncate">{item.name}</span>
                     {isActivated ? (
-                      <span className="shrink-0 text-xs text-emerald-500">activated</span>
+                      <span className={uiStyle("shrink-0 text-xs text-emerald-500", "shrink-0 text-xs text-success")}>activated</span>
                     ) : failure ? (
                       <span className="shrink-0 text-xs text-destructive">failed: {failure}</span>
                     ) : (
@@ -2108,7 +2106,7 @@ export function CompanyImport() {
             hint="Repo tree path or blob URL to COMPANY.md (e.g. github.com/owner/repo/tree/main/company)."
           >
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
               type="text"
               value={importUrl}
               placeholder="https://github.com/owner/repo/tree/main/company"
@@ -2123,7 +2121,8 @@ export function CompanyImport() {
 
         <Field label="Target" hint="Import into this organization or create a new one.">
           <select
-            className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+            className={uiStyle("w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "w-full rounded-md border field-outline bg-transparent px-2.5 py-1.5 text-sm")}
+            aria-label={uiRefresh ? "Target" : undefined}
             value={targetMode}
             disabled={importMutation.isPending}
             onChange={(e) => {
@@ -2144,7 +2143,7 @@ export function CompanyImport() {
             hint="Optional override. Leave blank to use the package name."
           >
             <input
-              className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+              className={`w-full rounded-md border ${uiStyle("border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "field-outline bg-transparent px-2.5 py-1.5 text-sm")}`}
               type="text"
               value={newCompanyName}
               onChange={(e) => {
@@ -2158,10 +2157,11 @@ export function CompanyImport() {
 
         <Field
           label="Collision strategy"
-          hint="Board imports can rename, skip, or replace matching organization content."
+          hint="Imports started by users can rename, skip, or replace matching organization content."
         >
           <select
-            className="w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none"
+            className={uiStyle("w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "w-full rounded-md border field-outline bg-transparent px-2.5 py-1.5 text-sm")}
+            aria-label={uiRefresh ? "Collision strategy" : undefined}
             value={collisionStrategy}
             disabled={importMutation.isPending}
             onChange={(e) => {
@@ -2235,7 +2235,7 @@ export function CompanyImport() {
                 {selectedCount} / {totalFiles} file{totalFiles === 1 ? "" : "s"} selected
               </span>
               {conflicts.length > 0 && (
-                <span className="text-amber-500">
+                <span className={uiStyle("text-amber-500", "text-warning")}>
                   {conflicts.length} conflict{conflicts.length === 1 ? "" : "s"}
                 </span>
               )}
@@ -2318,9 +2318,9 @@ export function CompanyImport() {
 
           {/* Warnings */}
           {importPreview.warnings.length > 0 && (
-            <div className="mx-5 mt-3 rounded-md border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+            <div className={`mx-5 mt-3 rounded-md border ${uiStyle("border-amber-500/30 bg-amber-500/5", "border-warning/30 bg-warning-surface")} px-4 py-3`}>
               {importPreview.warnings.map((w) => (
-                <div key={w} className="text-xs text-amber-500">{w}</div>
+                <div key={w} className={uiStyle("text-xs text-amber-500", "text-xs text-warning")}>{w}</div>
               ))}
             </div>
           )}

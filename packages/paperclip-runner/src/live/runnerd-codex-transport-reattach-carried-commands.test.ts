@@ -17,6 +17,7 @@ async function reattachWithCarriedCommands(carried: Carried) {
   const controlPlaneStatePath = join(stateDirectory, "control-plane", "control-plane-state.json");
   const server = createServer();
   let authority: DurablePrpControlPlane | null = null;
+  const authorities = new Set<DurablePrpControlPlane>();
   server.on("upgrade", (request, socket, head) => {
     if (!authority) {
       socket.destroy();
@@ -29,6 +30,7 @@ async function reattachWithCarriedCommands(carried: Carried) {
   if (!address || typeof address === "string") throw new Error("Expected a reattachment test listener");
   const registration = vi.fn(async (next: DurablePrpControlPlane) => {
     authority = next;
+    authorities.add(next);
     return {
       connectUrl: `ws://127.0.0.1:${address.port}/runner`,
       release: async () => {
@@ -61,6 +63,7 @@ async function reattachWithCarriedCommands(carried: Carried) {
   first.transport.setServerRequestHandler(lateTool);
   let adopted: ReturnType<typeof createCapabilityRunnerdCodexTransport> | null = null;
   let runnerPid: number | null = null;
+  let pendingAccountingEvents = 0;
   try {
     const opened = (await first.transport.request("thread/start", {
       cwd: tmpdir(),
@@ -126,8 +129,14 @@ async function reattachWithCarriedCommands(carried: Carried) {
     const redispatched = vi.fn(async () => ({ success: true, contentItems: [] }));
     adopted = createCapabilityRunnerdCodexTransport({
       ...options,
+      ...(carried === "event-backlog" ? { closeGraceMs: 1 } : {}),
       onAccountingEvent: async () => {
-        if (carried === "event-backlog") await new Promise(resolveWait => setTimeout(resolveWait, 100));
+        pendingAccountingEvents += 1;
+        try {
+          if (carried === "event-backlog") await new Promise(resolveWait => setTimeout(resolveWait, 100));
+        } finally {
+          pendingAccountingEvents -= 1;
+        }
       },
       resumeDynamicTools: toolCall ? [taskTool] : [],
       resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
@@ -164,11 +173,16 @@ async function reattachWithCarriedCommands(carried: Carried) {
   } finally {
     await adopted?.transport.close().catch(() => undefined);
     await first.transport.close().catch(() => undefined);
+    authority = null;
     if (runnerPid) {
       try { process.kill(-runnerPid, "SIGKILL"); } catch { /* already exited */ }
+      await vi.waitFor(() => expect(() => process.kill(runnerPid!, 0)).toThrow(), { timeout: 5_000 });
     }
+    for (const core of authorities) await core.stop();
     server.closeAllConnections();
     if (server.listening) await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+    for (const core of authorities) await core.drainPendingConnectionProcessing();
+    expect(pendingAccountingEvents, "state cleanup must wait for admitted event writes").toBe(0);
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }

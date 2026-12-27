@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { waitForWarmAttachmentReadiness } from "./warm-attachment-readiness.js";
+import { createStateChangeWaiterSet, waitForRunnerCommand } from "./runnerd-codex-transport.js";
 
 afterEach(() => vi.useRealTimers());
 
@@ -63,4 +64,61 @@ it("confirms readiness near the deadline after one unsettled observation", async
   }).then(() => "ready", error => String(error));
   await vi.advanceTimersByTimeAsync(5_000);
   expect(await result).toBe("ready");
+});
+
+it("wakes waitForRunnerCommand before the 10ms timer expires on state change or transport failure and cleans up timed-out waiters", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(0);
+  const waiters = createStateChangeWaiterSet();
+
+  // State change wakes waitForRunnerCommand at t=0 without advancing timers.
+  let status: "pending" | "completed" = "pending";
+  const completed = waitForRunnerCommand({
+    type: "session.snapshot",
+    deadline: 5_000,
+    abortOnClose: false,
+    isClosed: () => false,
+    throwIfFailed: () => {},
+    command: () => ({ status }),
+    runnerHasExited: async () => false,
+    failureCode: () => "provider_transport_failed",
+    waitStep: (maxMs) => waiters.wait(maxMs),
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(waiters.size).toBe(1);
+  status = "completed";
+  waiters.notify();
+  await completed;
+  expect(Date.now()).toBe(0);
+  expect(waiters.size).toBe(0);
+
+  // Transport failure also wakes waitForRunnerCommand immediately at t=0.
+  let transportError: Error | null = null;
+  const failed = waitForRunnerCommand({
+    type: "run.attach",
+    deadline: 5_000,
+    abortOnClose: false,
+    isClosed: () => false,
+    throwIfFailed: () => { if (transportError) throw transportError; },
+    command: () => ({ status: "pending" }),
+    runnerHasExited: async () => false,
+    failureCode: () => "provider_transport_failed",
+    waitStep: (maxMs) => waiters.wait(maxMs),
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(waiters.size).toBe(1);
+  transportError = new Error("transport_failed_immediately");
+  waiters.notify();
+  await expect(failed).rejects.toThrow("transport_failed_immediately");
+  expect(Date.now()).toBe(0);
+  expect(waiters.size).toBe(0);
+
+  // Timed-out waiter removes itself cleanly from the set.
+  const timedOut = waiters.wait(10);
+  expect(waiters.size).toBe(1);
+  await vi.advanceTimersByTimeAsync(10);
+  await timedOut;
+  expect(waiters.size).toBe(0);
 });

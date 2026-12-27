@@ -1,3 +1,5 @@
+import { ToolbarSearch } from "@/components/ToolbarSearch";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, ScrollText } from "lucide-react";
@@ -27,6 +29,7 @@ import { AgentSelect } from "@/components/AgentMultiSelect";
 import { ToolsPageHeader, LoadingState, RelativeTime } from "./shared";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { googleAccessRetrySummary } from "../../features/connections/googleAccessRemoval";
+import { auditTransportLabel } from "@/lib/connection-transport-label";
 
 const PAGE_SIZE = 50;
 const ALL = "__all";
@@ -286,7 +289,7 @@ function ActivityRow({
                 <DetailFact label="Reason code" value={reasonCode} mono />
                 <DetailFact label="Actor type" value={event.actorType ?? "—"} />
                 {runId ? <DetailFact label="Run ID" value={runId} mono /> : null}
-                {transport ? <DetailFact label="Transport" value={transport} mono /> : null}
+                {transport ? <DetailFact label="Type" value={auditTransportLabel(transport)} /> : null}
                 {requestMethod && endpoint ? <DetailFact label="HTTP request" value={`${requestMethod} ${endpoint}`} mono /> : null}
                 {mcpMethod ? <DetailFact label="MCP method" value={mcpMethod} mono /> : null}
                 {requestId ? <DetailFact label="Request ID" value={requestId} mono /> : null}
@@ -452,12 +455,16 @@ export function AuditTab({ companyId }: { companyId: string }) {
             ))}
           </SelectContent>
         </Select>
-        <Input
-          placeholder="Search activity…"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          className="max-w-xs"
-        />
+        {uiRefresh ? (
+          <ToolbarSearch query={searchInput} onQueryChange={setSearchInput} label="Search activity" placeholder="Search activity…" />
+        ) : (
+          <Input
+            placeholder="Search activity…"
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+            className="max-w-xs"
+          />
+        )}
         {hasActiveFilters ? (
           <Button variant="ghost" size="sm" onClick={clearFilters}>
             Clear filters

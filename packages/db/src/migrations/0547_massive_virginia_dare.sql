@@ -1,0 +1,1 @@
+ALTER TABLE "tool_connections" ADD COLUMN "credential_destinations" jsonb;

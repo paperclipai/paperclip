@@ -18,8 +18,8 @@ for (const [name, overrides, ref, allowed] of [
   ["unmerged source", {}, "b".repeat(40), false],
   ["moving ref", {}, "master", false],
 ]) {
-  test(`typecheck cache restore and save: ${name}`, () => {
-    for (const field of ["if", "save-if"]) {
+  test(`typecheck cache save: ${name}`, () => {
+    for (const field of ["save-if"]) {
       const expr = cache.match(new RegExp(`^ +${field}: \\$\\{\\{ (.+) \\}\\}$`, "m"))?.[1];
       assert.ok(expr);
       assert.equal(runInNewContext(expr, { github: { ...github, ...overrides }, inputs: { ref } }), allowed);
@@ -27,6 +27,7 @@ for (const [name, overrides, ref, allowed] of [
   });
 }
 test("cache excludes workspace code and executable installs, and preserves full checks", () => {
+  assert.doesNotMatch(cache, /^ +if:/m);
   assert.match(cache, /uses: Swatinem\/rust-cache@[a-f0-9]{40}/);
   // The target path feeds the entry's version hash; a checkout-relative path
   // hashes differently on the fleet (/home/runner/_work) and on GitHub-hosted

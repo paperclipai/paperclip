@@ -129,10 +129,18 @@ describe("membership helpers", () => {
   });
 
   it("answers company-section membership independently of the parent page", () => {
-    const sectionHidden = new Set(parseHiddenSettingsList("company.secrets.vaults").hidden);
+    const sectionHidden = new Set(parseHiddenSettingsList("company.secrets.vaults,company.connections.fastResponses").hidden);
     expect(hidesCompanySection(sectionHidden, "company.secrets.vaults")).toBe(true);
+    expect(hidesCompanySection(sectionHidden, "company.connections.fastResponses")).toBe(true);
     expect(hidesCompanySection(sectionHidden, "company.secrets.proposals")).toBe(false);
     expect(hidesCompanyPage(sectionHidden, "company.secrets")).toBe(false);
+  });
+
+  it("includes enableFastResponses in experimental keys and hides it via wildcard", () => {
+    expect(HIDEABLE_SETTING_KEYS).toContain("instance.experimental.enableFastResponses");
+    const parsed = parseHiddenSettingsList("instance.experimental.*");
+    expect(parsed.unknown).toEqual([]);
+    expect(hidesExperimentalSetting(new Set(parsed.hidden), "enableFastResponses")).toBe(true);
   });
 
   it("keeps every company section key parseable and prefixed by its page", () => {

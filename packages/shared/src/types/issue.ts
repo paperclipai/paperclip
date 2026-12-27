@@ -1,5 +1,6 @@
 import type { ChatProvider } from "./chat-channels.js";
 import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
+import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
 import type { ProposeResponsibilityBarPayload, ProposeResponsibilityBarResult } from "../responsibility-bars.js";
 import type { ProposeAutomationPayload, ProposeAutomationResult } from "../responsibility-automation.js";
 import type { ProposeDashboardChangesPayload, ProposeDashboardChangesResult } from "../responsibility-dashboard.js";
@@ -8,6 +9,7 @@ import type { ExecutionProjection, ExecutionBlocker, TaskInterruptionPresentatio
 import type {
   IssueCommentAuthorType,
   IssueCommentMetadataRowType,
+  MinichatContextKind,
   IssueCommentPresentationKind,
   IssueCommentPresentationTone,
   IssueCommentPresentationDensity,
@@ -31,6 +33,7 @@ import type {
   IssueRecoveryActionOwnerType,
   IssueBlockerStallRelation,
   IssueRecoveryActionStatus,
+  IssueScope,
   IssueWorkMode,
   IssueThreadInteractionContinuationPolicy,
   IssueThreadInteractionCanonicalResolverPolicy,
@@ -47,6 +50,7 @@ import type { Goal } from "./goal.js";
 import type { Project, ProjectWorkspace } from "./project.js";
 import type { ExecutionWorkspace, IssueExecutionWorkspaceSettings } from "./workspace-runtime.js";
 import type { IssueWorkProduct } from "./work-product.js";
+import type { SchemaBlock } from "../headless/schemas.js";
 import type {
   LowTrustReviewPresetPolicy,
   SourceTrustMetadata,
@@ -56,13 +60,43 @@ import type {
 export type { IssueWorkMode };
 
 export type IssueVisibility = "open" | "private";
+export interface IssuePrivacyLowTrustAssignee {
+  id: string;
+  name: string;
+}
+export interface IssuePrivacyDescendantLowTrustAssignee {
+  issueId: string;
+  identifier: string | null;
+  agentId: string;
+  agentName: string;
+}
+export interface IssuePrivacyReferencedPrivateIssue {
+  id: string;
+  identifier: string | null;
+  title: string;
+}
+export interface IssuePrivacyLinkedRestrictedDatabase {
+  id: string;
+  path: string;
+  name: string;
+  hasLowTrustWriters: boolean;
+}
 /** Management hints for this task; never includes protected project/parent identity. */
 export interface IssuePrivacyConstraints {
   publicBlockedBy: "parent" | "project" | null;
   leavesPersonalProject: boolean;
+  assignedLowTrustAgent?: IssuePrivacyLowTrustAssignee | null;
+  descendantLowTrustAssignees?: IssuePrivacyDescendantLowTrustAssignee[];
+  /** Unique low-trust agent names across the entire private subtree that sharing would auto-unassign (omits unreadable task identities). */
+  shareDescendantLowTrustAgentNames?: string[];
+  privateSubtaskCount?: number;
+  referencedPrivateIssues?: IssuePrivacyReferencedPrivateIssue[];
+  linkedRestrictedDatabases?: IssuePrivacyLinkedRestrictedDatabase[];
 }
-export type IssueAccessGrantSubjectType = "user" | "agent";
-export type IssueAccessGrantSource = "explicit" | "assignment" | "project" | "owner";
+export const ISSUE_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type IssueAccessGrantSubjectType = (typeof ISSUE_ACCESS_SUBJECT_TYPES)[number];
+export const ISSUE_ACCESS_GRANT_SOURCES = ["explicit", "assignment", "project", "owner", "team"] as const;
+export type IssueAccessGrantSource = (typeof ISSUE_ACCESS_GRANT_SOURCES)[number];
 export type IssueAccessGrantAgentVisibility = "discoverable" | "private";
 
 export interface IssueAccessGrant {
@@ -132,6 +166,8 @@ export interface IssueLabel {
   id: string;
   companyId: string;
   name: string;
+  labelKey?: string | null;
+  labelValue?: string | null;
   color: string;
   createdAt: Date;
   updatedAt: Date;
@@ -838,6 +874,8 @@ export interface IssueReviewRequest {
 export interface IssueExecutionState {
   status: IssueExecutionStateStatus;
   currentStageId: string | null;
+  /** Unique token minted each time a stage enters pending (or changes active participant). */
+  currentStageAttemptId?: string | null;
   currentStageIndex: number | null;
   currentStageType: IssueExecutionStageType | null;
   currentParticipant: IssueExecutionStagePrincipal | null;
@@ -913,6 +951,11 @@ export type IssueSummary = Pick<
   parentId?: string | null;
   /** Viewer participates under the Mine rule, regardless of inbox archive state. Navigation only. */
   isParticipantForMe?: boolean;
+  /**
+   * Viewer participates, opened the task, or started the manual routine run
+   * that created it. Gates Recents without adding the task to Mine. Navigation only.
+   */
+  isRecentEligibleForMe?: boolean;
   isArchivedForMe?: boolean;
   isUnreadForMe?: boolean;
   subtaskCount?: number;
@@ -940,6 +983,9 @@ export interface Issue {
   id: string;
   companyId: string;
   projectId: string | null;
+  channelId?: string | null;
+  /** Resolved from channels when channelId is present and accessible to the caller. */
+  channelPath?: string | null;
   projectWorkspaceId: string | null;
   goalId: string | null;
   parentId: string | null;
@@ -957,6 +1003,7 @@ export interface Issue {
   description: string | null;
   descriptionTruncated?: boolean;
   status: IssueStatus;
+  scope?: IssueScope;
   workMode: IssueWorkMode;
   priority: IssuePriority;
   reviewPolicy: IssueReviewPolicy | null;
@@ -968,7 +1015,18 @@ export interface Issue {
   executionLockedAt: Date | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  createdByProfile?: string | null;
   responsibleUserId: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
+  resultSchemaRef?: string | null;
+  claimEpoch?: number;
+  claimHolderAgentId?: string | null;
+  claimHolderUserId?: string | null;
+  claimHolderProfile?: string | null;
+  claimLeasedAt?: Date | string | null;
+  claimLeaseExpiresAt?: Date | string | null;
+  claimAttemptCount?: number;
   issueNumber: number | null;
   identifier: string | null;
   originKind?: IssueOriginKind;
@@ -1065,6 +1123,7 @@ export type CompactIssue = Pick<
   | "description"
   | "displayStatus"
   | "status"
+  | "scope"
   | "workMode"
   | "priority"
   | "reviewPolicy"
@@ -1140,6 +1199,8 @@ export interface IssueComment {
   /** Server-generated receipt provenance; not writable by comment callers. */
   origin?: "comment" | "fast_response";
   fastResponseRequestId?: string | null;
+  /** Server-derived source comment that triggered this fast-response receipt, if any. */
+  fastResponseSourceCommentId?: string | null;
   authorAgentId: string | null;
   authorUserId: string | null;
   /** Responsible user attribution. Legacy and plugin-provided comment values may omit it. */
@@ -1156,8 +1217,19 @@ export interface IssueComment {
   deletedByAgentId?: string | null;
   deletedByUserId?: string | null;
   deletedByRunId?: string | null;
+  undoneAt?: Date | null;
+  undoneRunId?: string | null;
+  actorProfile?: string | null;
+  kvLabels?: Record<string, string>;
+  schemaBlocks?: SchemaBlock[];
   sourceTrust?: SourceTrustMetadata | null;
   followUpRequested?: boolean;
+  /**
+   * Server-derived and read-only: the user's message asked the assignee's
+   * native command (Google Antigravity's `/swarm`), as recorded by the server
+   * when it accepted the request. Never taken from comment text or metadata.
+   */
+  nativeCommand?: "swarm";
   createdAt: Date;
   updatedAt: Date;
 }
@@ -1267,8 +1339,26 @@ export interface IssueCommentMetadataSection {
   rows: IssueCommentMetadataRow[];
 }
 
+export interface MinichatContextParam {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+export interface MinichatPageContextPayload {
+  kind: MinichatContextKind;
+  kindLabel: string;
+  entityTitle: string;
+  entityId?: string;
+  pageUrl: string;
+  params: MinichatContextParam[];
+}
+
 export interface IssueCommentMetadata {
   version: 1;
+  onboardingWelcomeAgentId?: string;
+  /** Informational UI navigation context attached from Minichat; untrusted, never grants authority. */
+  pageContext?: MinichatPageContextPayload;
   chatMessage?: {
     sourceTaskId: string;
     sourceTaskIdentifier: string;
@@ -1427,7 +1517,7 @@ export interface PaperclipQuestionSetQuestion {
   initialText?: string;
   options?: PaperclipQuestionSetOption[];
   customAnswer?: {
-    enabled: true;
+    enabled: boolean;
     label?: string;
     placeholder?: string;
   };
@@ -1468,6 +1558,8 @@ export interface AskUserQuestionsAnswer {
 }
 
 export interface AskUserQuestionsResult {
+  /** Public search evidence for the owner of an onboarding chat. */
+  workLookup?: { sources: string | null; name: string; domain: string };
   version: 1;
   outcome?: "skipped" | "withdrawn" | "issue_closed" | "addressee_deleted";
   reason?: string | null;
@@ -1644,6 +1736,7 @@ export interface ConnectionIntentResult {
 }
 
 export interface RequestConfirmationPayload {
+  projectGitAuthorization?: { version: 1; projectId: string };
   qualityReview?: QualityReviewBinding;
   version: 1;
   prompt: string;
@@ -1711,6 +1804,20 @@ export interface RequestItemVerdictsPayload {
   target?: RequestConfirmationTarget | null;
 }
 
+export interface RequestDecisionViewPayload {
+  version: 1;
+  prompt: string;
+  html: string;
+  data?: Record<string, unknown> | null;
+  media?: Record<string, string> | null;
+  submitLabel?: string | null;
+  cancelLabel?: string | null;
+  requireDraft?: boolean;
+  defaultHeight?: number | null;
+  supersedeOnUserComment?: boolean;
+  target?: RequestConfirmationTarget | null;
+}
+
 export interface RequestConfirmationResult {
   version: 1;
   outcome:
@@ -1763,6 +1870,26 @@ export interface RequestItemVerdictsResult {
   complete: boolean;
   items: RequestItemVerdictsResultItem[];
   commentId?: string | null;
+  staleTarget?: RequestConfirmationTarget | null;
+}
+
+export interface RequestDecisionViewResult {
+  version: 1;
+  outcome:
+    | "submitted"
+    | "cancelled"
+    | "superseded_by_comment"
+    | "superseded_by_newer_request"
+    | "stale_target"
+    | "skipped"
+    | "withdrawn"
+    | "issue_closed"
+    | "addressee_deleted";
+  value?: unknown;
+  summary?: string | null;
+  reason?: string | null;
+  commentId?: string | null;
+  supersededByInteractionId?: string | null;
   staleTarget?: RequestConfirmationTarget | null;
 }
 
@@ -1832,6 +1959,12 @@ export interface RequestItemVerdictsInteraction extends IssueThreadInteractionBa
   result?: RequestItemVerdictsResult | null;
 }
 
+export interface RequestDecisionViewInteraction extends IssueThreadInteractionBase {
+  kind: "request_decision_view";
+  payload: RequestDecisionViewPayload;
+  result?: RequestDecisionViewResult | null;
+}
+
 export interface ConnectionIntentInteraction extends IssueThreadInteractionBase {
   kind: "connection_intent";
   payload: ConnectionIntentPayload;
@@ -1843,6 +1976,13 @@ export interface SuggestRoutineInteraction extends IssueThreadInteractionBase {
   kind: "suggest_routine";
   payload: SuggestRoutinePayload;
   result?: SuggestRoutineResult | null;
+}
+
+/** Offer recommending a ready-made routine template from the catalog; see `types/routine-templates.ts`. */
+export interface RecommendRoutineTemplateInteraction extends IssueThreadInteractionBase {
+  kind: "recommend_routine_template";
+  payload: RecommendRoutineTemplatePayload;
+  result?: RecommendRoutineTemplateResult | null;
 }
 
 /** A bar an agent proposes in a responsibility's bar conversation; see `responsibility-bars.ts`. */
@@ -1872,8 +2012,10 @@ export type IssueThreadInteraction =
   | RequestConfirmationInteraction
   | RequestCheckboxConfirmationInteraction
   | RequestItemVerdictsInteraction
+  | RequestDecisionViewInteraction
   | ConnectionIntentInteraction
   | SuggestRoutineInteraction
+  | RecommendRoutineTemplateInteraction
   | ProposeResponsibilityBarInteraction
   | ProposeAutomationInteraction
   | ProposeDashboardChangesInteraction;
@@ -1884,8 +2026,10 @@ export type IssueThreadInteractionPayload =
   | RequestConfirmationPayload
   | RequestCheckboxConfirmationPayload
   | RequestItemVerdictsPayload
+  | RequestDecisionViewPayload
   | ConnectionIntentPayload
   | SuggestRoutinePayload
+  | RecommendRoutineTemplatePayload
   | ProposeResponsibilityBarPayload
   | ProposeAutomationPayload
   | ProposeDashboardChangesPayload;
@@ -1896,8 +2040,10 @@ export type IssueThreadInteractionResult =
   | RequestConfirmationResult
   | RequestCheckboxConfirmationResult
   | RequestItemVerdictsResult
+  | RequestDecisionViewResult
   | ConnectionIntentResult
   | SuggestRoutineResult
+  | RecommendRoutineTemplateResult
   | ProposeResponsibilityBarResult
   | ProposeAutomationResult
   | ProposeDashboardChangesResult;
@@ -1923,6 +2069,15 @@ export interface IssueAttachment {
   contentPath: string;
   openPath?: string;
   downloadPath?: string;
+}
+
+export interface UndoIssueMessageResult {
+  commentId: string;
+  undoneAt: Date;
+  body: string | null;
+  attachments: IssueAttachment[];
+  nativeCommand?: "swarm";
+  undoneReplyIds: string[];
 }
 
 /** Bounded cold-open window; the complete chronological feed stays paginated. */

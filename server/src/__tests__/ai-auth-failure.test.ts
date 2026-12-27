@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { aiBindingForAuthRecovery, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "../services/ai-auth-failure.js";
+import {
+  aiBindingForAuthRecovery,
+  isAiAuthenticationActionRequired,
+  isAiAuthenticationBlocked,
+  isAiAuthenticationRepairable,
+  isProviderAccessActionRequired,
+} from "../services/ai-auth-failure.js";
+import { classifyContinuationFailure } from "../services/recovery/service.js";
 import { classifyRunLiveness } from "../services/run-liveness.js";
 
 const missingClaudeKey = {
@@ -35,10 +42,20 @@ describe("personal AI credential preflight recovery", () => {
   });
 
   it("does not offer model sign-in for sandbox authentication", () => {
-    expect(isAiAuthenticationRepairable({ resultJson: { providerFailure: {
-      schema: "paperclip.provider-failure.v1", provider: "sandbox", phase: "startup",
-      category: "authentication", message: "Sandbox credentials rejected", retryability: "requires_action",
-    } } })).toBe(false);
+    const sandboxFailure = {
+      schema: "paperclip.provider-failure.v1",
+      provider: "sandbox",
+      phase: "startup",
+      category: "authentication",
+      message: "Sandbox credentials rejected",
+      retryability: "requires_action",
+    };
+    for (const errorCode of [undefined, "authentication_required", "adapter_auth_missing", "provider_invalid_credentials"]) {
+      const run = { errorCode, resultJson: { providerFailure: sandboxFailure } };
+      expect(isAiAuthenticationRepairable(run)).toBe(false);
+      expect(isAiAuthenticationActionRequired(run)).toBe(false);
+      expect(isProviderAccessActionRequired(run)).toBe(true);
+    }
   });
 
   it.each(["user_secret_missing", "secret_inactive"])("offers Claude setup for %s without adopting another provider", errorCode => {
@@ -79,5 +96,34 @@ describe("personal AI credential preflight recovery", () => {
       livenessState: "blocked", nextAction: "Complete the connection request to continue this task",
     });
     expect(classifyRunLiveness({ ...input, ...failure([]), authenticationRepairRequested: true }).livenessState).toBe("failed");
+  });
+
+  it.each(["authentication", "permission"] as const)("marks uncarded %s provider failures non-retryable in continuation recovery", category => {
+    const uncardedRun = {
+      errorCode: "adapter_failed",
+      livenessState: "failed",
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "anthropic",
+          phase: "turn",
+          category,
+          message: "Not logged in · Please run /login",
+          retryability: "requires_action",
+        },
+      },
+    };
+    expect(classifyContinuationFailure(uncardedRun as never)).toMatchObject({
+      kind: "non_retryable",
+      maxAttempts: 0,
+    });
+  });
+
+  it("marks legacy auth error codes non-retryable even when no connection card blocked liveness", () => {
+    expect(classifyContinuationFailure({
+      errorCode: "claude_auth_required",
+      livenessState: "failed",
+      resultJson: null,
+    } as never)).toMatchObject({ kind: "non_retryable", maxAttempts: 0 });
   });
 });

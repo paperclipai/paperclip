@@ -153,11 +153,14 @@ describe("selected remote daemon target", () => {
     expect(select).toHaveBeenCalledExactlyOnceWith("linux", "arm64");
   });
   it.each([
-    ["Linux\naarch64\n", { exitCode: 1 }], ["Linux\naarch64\n", { timedOut: true }],
-    ["Linux\nriscv64\n", {}], ["FreeBSD\nx86_64\n", {}], ["", {}],
-  ])("fails a missing, failed or unsupported platform probe (%s)", async (stdout, overrides) => {
+    ["Linux\naarch64\n", { exitCode: 1 }, "runner_remote_platform_probe_failed"],
+    ["Linux\naarch64\n", { timedOut: true }, "runner_remote_platform_probe_failed"],
+    ["Linux\nriscv64\n", {}, "runner_remote_artifact_platform_mismatch"],
+    ["FreeBSD\nx86_64\n", {}, "runner_remote_artifact_platform_mismatch"],
+    ["", {}, "runner_remote_artifact_platform_mismatch"],
+  ])("fails a missing, failed or unsupported platform probe (%s)", async (stdout, overrides, expected) => {
     const select = vi.spyOn(runner, "defaultCapabilityRunnerdBinaryAsync");
-    await expect(resolveRemotePaperclipRunnerBinary({ runner: remote(stdout as string, overrides), remoteCwd: "/workspace" })).rejects.toThrow("runner_remote_artifact_platform_mismatch");
+    await expect(resolveRemotePaperclipRunnerBinary({ runner: remote(stdout as string, overrides), remoteCwd: "/workspace" })).rejects.toThrow(expected);
     expect(select).not.toHaveBeenCalled();
   });
 });

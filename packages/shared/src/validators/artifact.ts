@@ -11,6 +11,7 @@ export const companyArtifactMediaKindSchema = z.enum(["image", "video", "text", 
 export const companyArtifactGroupBySchema = z.enum(["none", "task", "parent_task"]);
 
 export const companyArtifactsQuerySchema = z.object({
+  view: z.enum(["full", "picker"]).optional().default("full"),
   kind: z.enum(["image", "video", "text", "document", "file", "all"]).optional().default("all"),
   projectId: z.string().guid().optional(),
   /** Only artifacts attributed to this agent (the `createdByAgent` on each result). */
@@ -79,6 +80,25 @@ export const companyArtifactsResponseSchema = z.object({
   artifacts: z.array(companyArtifactSchema),
   groups: z.array(companyArtifactGroupSchema).optional(),
   selectedGroup: companyArtifactGroupSchema.nullable().optional(),
+  nextCursor: z.string().nullable(),
+});
+
+export const companyArtifactPickerItemSchema = z.object({
+  id: z.string().min(1),
+  source: companyArtifactSourceSchema,
+  mediaKind: companyArtifactMediaKindSchema,
+  title: z.string(),
+  issue: z.object({
+    id: z.string().guid(),
+    identifier: z.string(),
+    title: z.string(),
+  }),
+  updatedAt: z.string().datetime(),
+  href: z.string().min(1),
+});
+
+export const companyArtifactsPickerResponseSchema = z.object({
+  items: z.array(companyArtifactPickerItemSchema),
   nextCursor: z.string().nullable(),
 });
 

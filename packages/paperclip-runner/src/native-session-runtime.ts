@@ -12,6 +12,7 @@ import type {
 } from "./contracts/native-execution.js";
 import { readProviderFailure } from "./contracts/provider-failure.generated.js";
 import {
+  boundFoundryModelEnvelopeForPrpCommand,
   buildNativeModelEnvelope,
   parseNativeExecutionInput,
 } from "./contracts/native-execution.js";
@@ -24,9 +25,12 @@ import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_SIDE_EFFECT_PENDING,
   PROVIDER_STATE_INCOMPATIBLE,
+  causeChainMatches,
+  isEnvironmentTaskRunnerRevisionMismatch,
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
+  NativeFinalizationMissingError,
   NativeProviderRecoveryDeadlineError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
@@ -395,6 +399,7 @@ export interface ExecuteNativeSessionOptions {
   onSessionQuarantined?: (reason: string) => Promise<void> | void;
   existingSession?: NativeSession;
   persistedSession?: PersistedNativeSession | null;
+  replaceAfterConfirmedProviderStateLoss?: boolean;
   keepSessionOpen?: boolean;
   /** Apply a structured session-goal control instead of starting an ordinary turn. */
   sessionGoalControl?: NativeSessionGoalControl | null;
@@ -1234,7 +1239,7 @@ async function consumeTurn(
   supersededTerminal?: (event: PrpEvent, signal: AbortSignal) => Promise<boolean>,
   providerTurnWaitOptions?: ProviderTurnWaitOptions,
   resumedProviderTurnWait?: PrpEvent,
-  checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number) => Promise<unknown>,
+  checkpointProviderTurn?: (signal: AbortSignal, sourceSeq: number, startedTurnId?: string) => Promise<unknown>,
 ) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const providerTurnWait = createProviderTurnWait({
@@ -1445,7 +1450,7 @@ async function consumeTurn(
       if (providerTurnWait.ending !== null && semanticResultProposal === null && governedResult === null &&
           inputTimers.size === 0 && await resumeInterruptedTurn?.(terminal, appendAbort.signal)) return null;
       await settlePendingDeltas();
-      return { event: terminal, eventCount, highestContiguousSourceSeq, governedResult };
+      return { event: terminal, eventCount, highestContiguousSourceSeq, governedResult, providerTurnWaitEnded: true };
     };
     let pendingRead: Promise<IteratorResult<PrpEvent>> | null = null;
     let forcedEndTaken = false;
@@ -1519,7 +1524,7 @@ async function consumeTurn(
       }
       providerTurnWait.observe(event);
       if (event.eventType === "turn.started" && payload.origin === "provider") {
-        await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq);
+        await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq, event.turnId);
         appendAbort.signal.throwIfAborted();
       }
       const eventGoal = goalFromEvent(event);
@@ -2119,6 +2124,18 @@ function checkpointCursor(cursor: string | null | undefined): number {
  */
 const GOVERNED_WAIT_PROVIDER_WORK_PROOF_TIMEOUT_MS = 30_000;
 
+function runnerProvedSavedStateGone(
+  checkpoint: PersistedNativeSession,
+  recovery: NativeSessionRecoveryResult,
+  restartInterruption: boolean,
+): boolean {
+  return recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE &&
+    recovery.resumeStateUnavailable === true &&
+    !restartInterruption &&
+    checkpoint.activeTurnId === null &&
+    Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length === 0;
+}
+
 async function governedWaitFollowUpMayStartFresh(input: {
   input: NativeExecutionInput;
   checkpoint: PersistedNativeSession;
@@ -2131,14 +2148,10 @@ async function governedWaitFollowUpMayStartFresh(input: {
   if (
     checkpoint.providerRecoveryPolicy !== "allow_replacement_after_governed_wait" ||
     ("homeMode" in input.input && input.input.homeMode === "preconfigured") ||
-    recovery.failureClass !== PROVIDER_STATE_INCOMPATIBLE ||
-    recovery.resumeStateUnavailable !== true ||
-    input.restartInterruption ||
+    !runnerProvedSavedStateGone(checkpoint, recovery, input.restartInterruption) ||
     checkpoint.identity.runId !== input.input.binding.runId ||
     !(checkpoint.cursor === null || checkpoint.cursor === "0") ||
-    checkpoint.activeTurnId !== null ||
     !Array.isArray(checkpoint.terminalTurns) || checkpoint.terminalTurns.length > 0 ||
-    !Array.isArray(checkpoint.pendingRuntimeRequests) || checkpoint.pendingRuntimeRequests.length > 0 ||
     checkpoint.semanticResult !== null ||
     checkpoint.terminal !== null ||
     checkpoint.governedWait !== undefined ||
@@ -2242,10 +2255,11 @@ async function replayCheckpointedTurnTerminal(input: {
   sourceInstanceId: string;
   priorTerminalTurnIds: readonly string[];
   expectedTurnId?: string | null;
-}): Promise<{ terminal: PrpEvent; hasPriorResultProposal: boolean } | null> {
+}): Promise<{ terminal: PrpEvent; hasPriorResultProposal: boolean; providerTurnWaitEnded: boolean } | null> {
   let afterSourceSeq = 0;
   const terminals: PrpEvent[] = [];
   const latestResultProposalByTurn = new Map<string, number>();
+  let latestProviderTurnWaitEndedSeq = 0;
   const priorTerminalTurnIds = new Set(input.priorTerminalTurnIds);
   while (true) {
     const replay = await input.controlPlane.replayEvents({
@@ -2270,6 +2284,8 @@ async function replayCheckpointedTurnTerminal(input: {
             terminal,
             hasPriorResultProposal:
               proposalSequence > 0 && proposalSequence < terminal.sourceSeq,
+            providerTurnWaitEnded:
+              latestProviderTurnWaitEndedSeq > terminal.sourceSeq,
           };
     }
     for (const event of replay.events) {
@@ -2280,6 +2296,16 @@ async function replayCheckpointedTurnTerminal(input: {
             latestResultProposalByTurn.get(event.turnId) ?? 0,
             event.sourceSeq,
           ),
+        );
+      }
+      if (
+        event.eventType === "item.completed" &&
+        event.payload.kind === "interrupt_acknowledgement" &&
+        event.payload.status === "provider_turn_wait_ended"
+      ) {
+        latestProviderTurnWaitEndedSeq = Math.max(
+          latestProviderTurnWaitEndedSeq,
+          event.sourceSeq,
         );
       }
       if (
@@ -2760,15 +2786,37 @@ export async function executeNativeSession(
             reason: "driver does not support recovery",
           };
     if (!recovery.recovered || !recovery.session) {
+      // Server-owned listener-close errors come from @paperclipai/server across the package boundary.
+      const listenerClosed = causeChainMatches(
+        recovery.cause,
+        (entry) => entry instanceof Error && entry.name === "LocalRuntimeApiListenerClosedError",
+      );
+      if (options.startup?.signal?.aborted || listenerClosed) {
+        throw recovery.cause instanceof Error
+          ? recovery.cause
+          : new Error(`native_session_recovery_failed: ${recovery.reason ?? "unknown"}`, { cause: recovery.cause });
+      }
+      const recoveryErrorOptions =
+        recovery.cause !== undefined ? { cause: recovery.cause } : undefined;
+      if (isEnvironmentTaskRunnerRevisionMismatch(recovery.cause)) {
+        const failure = new Error(
+          `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
+        );
+        if (recovery.runnerExitConfirmed === true) {
+          Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
+        }
+        throw failure;
+      }
       // A deterministic refusal left the saved state unchanged and repeats on
       // every retry. A replacement would archive that state and, with a pending
       // side-effecting call, could repeat or lose the external action. Stop here
       // for an operator regardless of the checkpoint's replacement policy.
       if (recovery.failureClass === PROVIDER_SIDE_EFFECT_PENDING) {
-        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown");
+        throw new NativeProviderSideEffectPendingError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       if (recovery.failureClass === PROVIDER_ATTACH_REFUSED) {
-        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+        throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
       }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
@@ -2778,12 +2826,17 @@ export async function executeNativeSession(
         controlPlane: options.controlPlane,
         timeoutMs: recoveryTimeoutMs,
       });
-      if (!replacementAllowed && !governedWaitFollowUpLostState) {
+      const confirmedStateLoss = !replacementAllowed && !governedWaitFollowUpLostState &&
+        options.replaceAfterConfirmedProviderStateLoss === true &&
+        !("homeMode" in input && input.homeMode === "preconfigured") &&
+        runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption));
+      if (!replacementAllowed && !governedWaitFollowUpLostState && !confirmedStateLoss) {
         if (recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE) {
-          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown");
+          throw new NativeProviderStateIncompatibleError(recovery.reason ?? "unknown", recoveryErrorOptions);
         }
         const failure = new Error(
           `native_session_recovery_failed: ${recovery.reason ?? "unknown"}`,
+          recoveryErrorOptions,
         );
         if (recovery.runnerExitConfirmed === true) {
           Object.defineProperty(failure, "runnerExitConfirmed", { value: true, enumerable: false });
@@ -2791,7 +2844,7 @@ export async function executeNativeSession(
         throw failure;
       }
       continuityBreak = {
-        reason: governedWaitFollowUpLostState
+        reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
           : recovery.reason ?? "provider session is no longer recoverable",
         previousDriverSessionId: providerRecoveryCheckpoint.sessionId,
@@ -2966,17 +3019,39 @@ export async function executeNativeSession(
     await options.onSession?.(session);
     const checkpointTimeoutMs =
       options.checkpointTimeoutMs ?? DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS;
+    let recordedDispositionRecoveryTurnId: string | null = null;
+    const inheritedDispositionTurnId =
+      persistedSession?.dispositionRecoveryRunId === input.binding.runId
+        ? (persistedSession.dispositionRecoveryTurnId ?? null)
+        : null;
     const persistCheckpoint = (
       snapshot: PersistedNativeSession,
       externalSignal?: AbortSignal,
-    ) =>
-      persistCheckpointWithin({
-        snapshot: governedWait ? { ...snapshot, governedWait } : snapshot,
+    ) => {
+      const {
+        dispositionRecoveryTurnId: _staleDispositionTurnId,
+        dispositionRecoveryRunId: _staleDispositionRunId,
+        ...baseSnapshot
+      } = snapshot;
+      const activeDispositionTurnId =
+        recordedDispositionRecoveryTurnId ?? inheritedDispositionTurnId;
+      return persistCheckpointWithin({
+        snapshot: {
+          ...baseSnapshot,
+          ...(governedWait ? { governedWait } : {}),
+          ...(activeDispositionTurnId
+            ? {
+                dispositionRecoveryTurnId: activeDispositionTurnId,
+                dispositionRecoveryRunId: input.binding.runId,
+              }
+            : {}),
+        },
         controlPlane: options.controlPlane,
         onCheckpoint: options.onCheckpoint,
         timeoutMs: checkpointTimeoutMs,
         externalSignal,
       });
+    };
     // Cursor reconciliation is provisional until both provider recovery and
     // durable run admission succeed. Persist it only after those boundaries;
     // the execution-owned finally below quarantines the recovered session if
@@ -2984,13 +3059,19 @@ export async function executeNativeSession(
     if (reconciledRecoveryCheckpoint !== null) {
       await persistCheckpoint(reconciledRecoveryCheckpoint);
     }
-    const checkpoint = async (signal?: AbortSignal, sourceSeq?: number) => {
+    const checkpoint = async (signal?: AbortSignal, sourceSeq?: number, options?: { clearAwaitingProviderTurn?: boolean }) => {
       const snapshot = await session.snapshot(signal ? { signal, ...(sourceSeq === undefined ? {} : { sourceSeq }) } : undefined);
       signal?.throwIfAborted();
+      if (options?.clearAwaitingProviderTurn && snapshot.awaitingProviderTurn) {
+        const { awaitingProviderTurn: _cleared, ...cleared } = snapshot;
+        await persistCheckpoint(cleared, signal);
+        return cleared;
+      }
       await persistCheckpoint(snapshot, signal);
       return snapshot;
     };
-    const recoveredSnapshot = await session.snapshot();
+    const liveRecovery = recovered && persistedSession ? await session.recoverySnapshot?.(persistedSession) : undefined;
+    const recoveredSnapshot = liveRecovery?.checkpoint ?? await session.snapshot();
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
@@ -3041,11 +3122,13 @@ export async function executeNativeSession(
     };
     let restartContinuationStarted = false;
     let ownTurnId: string | null = null;
+    let providerStartedTurnId: string | null = null;
     let borrowedContinuationTurnId: string | null = null;
     let restartContinuationTurnId: string | null = null;
     let settleStartupDecision: () => void = () => undefined;
     const startupDecision = new Promise<void>(resolve => { settleStartupDecision = resolve; });
     let continuationDispositionRequested = false;
+    let dispositionRecoveryAttempted = false;
     // The consumer may already be running when a continuation starts, and the
     // continuation can complete before its start checkpoint settles. A
     // terminal waits for this setup so it neither misses the borrowed turn nor
@@ -3081,9 +3164,11 @@ export async function executeNativeSession(
           snapshot.dispositionOnlyRecoveryConsumed !== false ||
           !snapshot.terminalTurns?.some(terminal => terminal.turnId === borrowedContinuationTurnId)) return false;
       continuationDispositionRequested = true;
+      dispositionRecoveryAttempted = true;
       await persistCheckpoint(snapshot, signal);
       signal.throwIfAborted();
-      await session.startTurn(continuationDispositionTurn());
+      const dispositionTurn = await session.startTurn(continuationDispositionTurn());
+      recordedDispositionRecoveryTurnId = dispositionTurn.turnId;
       await checkpoint(signal);
       return true;
     };
@@ -3102,7 +3187,7 @@ export async function executeNativeSession(
     const resumeInterruptedTurn = async (event: PrpEvent, signal: AbortSignal) => {
       if (await requestContinuationDisposition(event, signal)) return true;
       const restoredAtStartup = recovered && options.resumeInterruptedTurn === true &&
-        event.turnId === persistedSession?.activeTurnId;
+        (event.turnId === persistedSession?.activeTurnId || event.turnId === providerStartedTurnId);
       // The task turn this execution started is its own, whether the session
       // was opened fresh or resumed from a warm or recovered checkpoint.
       const restoredInThisExecution = ownTurnId !== null && event.turnId === ownTurnId;
@@ -3176,11 +3261,17 @@ export async function executeNativeSession(
         }
       }
     }
-    let consumed = {
-      event: null as PrpEvent | null,
+    let consumed: {
+      event: PrpEvent | null;
+      eventCount: number;
+      highestContiguousSourceSeq: number;
+      governedResult: PrpStructuredRunResult | null;
+      providerTurnWaitEnded?: boolean;
+    } = {
+      event: null,
       eventCount: 0,
       highestContiguousSourceSeq: 0,
-      governedResult: null as PrpStructuredRunResult | null,
+      governedResult: null,
     };
     const completionSnapshot =
       recoveredSnapshot.semanticResult && recoveredSnapshot.terminal
@@ -3193,7 +3284,8 @@ export async function executeNativeSession(
             terminal: completionSnapshot.terminal,
             turnId:
               completionSnapshot.activeTurnId ??
-              completedSemanticResultTurnId(completionSnapshot),
+              completedSemanticResultTurnId(completionSnapshot) ??
+              (completionSnapshot === liveRecovery?.checkpoint ? liveRecovery.settledResultTurnId : null),
           }
         : null;
     if (!completed) {
@@ -3203,12 +3295,28 @@ export async function executeNativeSession(
       // cleared. Falling back to the older control-plane checkpoint here
       // resurrects that terminal turn and waits forever for an event that was
       // already consumed.
+      const awaitedTurnId = persistedSession?.terminalTurns?.at(-1)?.turnId ?? null;
+      const awaitedReplay = recovered && recoveredSnapshot.awaitingProviderTurn === true && !recoveredActiveTurnId &&
+          !recoveredSnapshot.semanticResult && !governedWait && awaitedTurnId !== null
+        ? await replayCheckpointedTurnTerminal({
+            controlPlane: options.controlPlane,
+            runId: input.binding.runId,
+            sourceInstanceId: options.runnerInstanceId,
+            priorTerminalTurnIds: [],
+            expectedTurnId: awaitedTurnId,
+          })
+        : null;
+      const providerTurnWaitStillActive = Boolean(
+        awaitedReplay !== null &&
+        awaitsProviderTurn(awaitedReplay.terminal) &&
+        !awaitedReplay.providerTurnWaitEnded,
+      );
       const dispositionRecoveryWasSubmitted = Boolean(
         recovered &&
         persistedSession?.dispositionOnlyRecoveryConsumed &&
         !recoveredSnapshot.semanticResult &&
         !recoveredActiveTurnId &&
-        recoveredSnapshot.awaitingProviderTurn !== true,
+        !providerTurnWaitStillActive,
       );
       const dispositionRecoveryTurnId =
         persistedSession?.dispositionOnlyRecoveryTurnId ??
@@ -3257,18 +3365,9 @@ export async function executeNativeSession(
         replayedDisposition !== null || dispositionFallback !== null;
       const recoveryTerminal =
         replayedDisposition?.terminal ?? dispositionFallback;
-      const awaitedTurnId = persistedSession?.terminalTurns?.at(-1)?.turnId ?? null;
-      const awaitedTerminal = recovered && recoveredSnapshot.awaitingProviderTurn === true && !recoveredActiveTurnId &&
-          !recoveredSnapshot.semanticResult && !governedWait && !checkpointedDispositionTerminal && awaitedTurnId !== null
-        ? (await replayCheckpointedTurnTerminal({
-            controlPlane: options.controlPlane,
-            runId: input.binding.runId,
-            sourceInstanceId: options.runnerInstanceId,
-            priorTerminalTurnIds: [],
-            expectedTurnId: awaitedTurnId,
-          }))?.terminal ?? null
-        : null;
-      const resumedProviderTurnWait = awaitedTerminal !== null && awaitsProviderTurn(awaitedTerminal) ? awaitedTerminal : undefined;
+      const resumedProviderTurnWait = !checkpointedDispositionTerminal && providerTurnWaitStillActive
+        ? awaitedReplay!.terminal
+        : undefined;
       const consumptionAbort = new AbortController();
       const consuming =
         (governedTerminal || governedWait?.settlement) && governedWait
@@ -3308,7 +3407,10 @@ export async function executeNativeSession(
               supersededByRestartContinuation,
               options.providerTurnWait,
               resumedProviderTurnWait,
-              checkpoint,
+              (signal, sourceSeq, startedTurnId) => {
+                providerStartedTurnId = startedTurnId ?? providerStartedTurnId;
+                return checkpoint(signal, sourceSeq);
+              },
             )
           : Promise.resolve({
               event: recoveryTerminal,
@@ -3399,10 +3501,12 @@ export async function executeNativeSession(
                 })
               : false;
           if (dispositionOnlyRecovery && !effectFreeInitialAcpxTurn) {
+            dispositionRecoveryAttempted = true;
             modelEnvelope = buildNativeModelEnvelope(input);
             // Source references cannot resolve after replacing the task prompt.
             modelEnvelope.completionContract = structuredClone(input.completionContract.contract);
             if ("requestedSkills" in modelEnvelope) modelEnvelope.requestedSkills = [];
+            if ("foundryTurnInput" in modelEnvelope) delete modelEnvelope.foundryTurnInput;
             modelEnvelope.task.prompt = [
               "Paperclip semantic-result recovery for a prior completed provider turn.",
               "The prior turn already performed the work and its user-facing final answer is recorded.",
@@ -3422,9 +3526,21 @@ export async function executeNativeSession(
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
+              if ("foundryTurnInput" in modelEnvelope && modelEnvelope.foundryTurnInput) {
+                modelEnvelope.foundryTurnInput = {
+                  fresh: `${modelEnvelope.foundryTurnInput.fresh}\n\n${supplemental}`,
+                  resumed: `${modelEnvelope.foundryTurnInput.resumed}\n\n${supplemental}`,
+                };
+              }
             } else if (supplemental && "events" in modelEnvelope) {
               modelEnvelope.events = `${modelEnvelope.events}\n\n${supplemental}`;
             }
+          }
+          if (input.provider.kind === "azure_foundry") {
+            modelEnvelope = boundFoundryModelEnvelopeForPrpCommand(
+              modelEnvelope,
+              input.completionContract.contract.criteria,
+            );
           }
           // A recovered session is shared provider state: prove ownership with
           // the fenced checkpoint right before the submit. A new session's
@@ -3444,6 +3560,9 @@ export async function executeNativeSession(
           // Only a turn carrying this run's task work can be continued after a
           // mid-run runnerd restore. A disposition-only recovery turn cannot.
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) ownTurnId = startedTaskTurn.turnId;
+          if (dispositionOnlyRecovery && !effectFreeInitialAcpxTurn) {
+            recordedDispositionRecoveryTurnId = startedTaskTurn.turnId;
+          }
           await checkpoint();
         }
         settleStartupDecision();
@@ -3558,11 +3677,43 @@ export async function executeNativeSession(
           // Do not publish the resolved result to the retryable phase until its
           // checkpoint has settled. A timed-out checkpoint therefore cannot be
           // skipped by a second attempt.
-          await checkpoint(signal);
+          await checkpoint(signal, undefined, { clearAwaitingProviderTurn: consumed.providerTurnWaitEnded === true });
           signal.throwIfAborted();
           completed = settledCompletion;
         }
         if (settledCompletion === null) {
+          const terminalEvent = consumed.event;
+          if (
+            terminalEvent?.eventType === "turn.completed" &&
+            terminalEvent.payload?.error == null
+          ) {
+            const priorDispositionTurnId =
+              persistedSession?.dispositionOnlyRecoveryTurnId ??
+              recoveredSnapshot.dispositionOnlyRecoveryTurnId ??
+              null;
+            const persistedDispositionMatches =
+              Boolean(inheritedDispositionTurnId) &&
+              (priorDispositionTurnId === null ||
+                inheritedDispositionTurnId === priorDispositionTurnId);
+            const diagnosticTerminalTurns = recoveredSnapshot.terminalTurns?.length
+              ? recoveredSnapshot.terminalTurns
+              : persistedSession?.terminalTurns;
+            const priorDispositionAttempted =
+              persistedDispositionMatches ||
+              (!restartContinuationStarted &&
+                !(persistedSession && nativeRestartContinuationInFlight(persistedSession)) &&
+                (recoveredSnapshot.dispositionOnlyRecoveryConsumed === true ||
+                  persistedSession?.dispositionOnlyRecoveryConsumed === true) &&
+                !isBorrowedRestartContinuationTurn(
+                  diagnosticTerminalTurns,
+                  priorDispositionTurnId,
+                ));
+            throw new NativeFinalizationMissingError({
+              terminalEventType: terminalEvent.eventType,
+              dispositionRecoveryAttempted:
+                dispositionRecoveryAttempted || priorDispositionAttempted,
+            });
+          }
           throw new Error(
             "native_finalization_missing: session returned no semantic result",
           );
@@ -3907,4 +4058,19 @@ function completedSemanticResultTurnId(
     }
   }
   return null;
+}
+
+function isBorrowedRestartContinuationTurn(
+  terminalTurns: readonly { turnId: string; fingerprint: string }[] | undefined,
+  turnId: string | null,
+): boolean {
+  if (!terminalTurns?.length || !turnId) return false;
+  const index = terminalTurns.findIndex((terminal) => terminal.turnId === turnId);
+  if (index <= 0) return false;
+  try {
+    const previous = JSON.parse(terminalTurns[index - 1]!.fingerprint);
+    return isNativeRestartInterruption(previous?.error);
+  } catch {
+    return false;
+  }
 }

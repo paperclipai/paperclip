@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "abstractapi",
+  "name": "Abstract API",
+  "description": "Verify email deliverability, sender identity, domain WHOIS age, risk status, and data breach exposure with the Abstract API Email Reputation API.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/abstractapi.png"
+  },
+  "urlPatterns": [
+    "https://app.abstractapi.com/*",
+    "https://www.abstractapi.com/*",
+    "https://emailreputation.abstractapi.com/*"
+  ],
+  "docsUrl": "https://docs.abstractapi.com/email-reputation",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.abstractapi.com/email-reputation",
+    "read": [
+      "abstractapi_email_report",
+      "abstractapi_deliverability",
+      "abstractapi_email_domain",
+      "abstractapi_email_risk",
+      "abstractapi_email_sender"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "abstractapi-default-v1",
+    "version": 1,
+    "text": "Use Abstract API to perform read-only email reputation, deliverability, domain WHOIS, sender, and breach risk lookups. This connector is read-only and never modifies external records. Send only the specific email address required for the task and never transmit credentials or unrelated personal data. When a request fails or hits a rate or quota limit, report the error clearly to the operator rather than retrying aggressively."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Abstract API",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Abstract API Email Reputation with an API key from your Abstract API dashboard.",
+      "defaults": {
+        "serverUrl": "https://emailreputation.abstractapi.com/v1"
+      },
+      "guidanceMd": "Open your Abstract API dashboard, select the Email Reputation (Email Intelligence) API, and copy its API key. Paperclip stores the key in its encrypted vault and issues read-only requests against `https://emailreputation.abstractapi.com/v1`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Abstract API Email Reputation key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Abstract API Email Reputation key",
+          "secret": true,
+          "helperMd": "Copy the Email Reputation API key from https://app.abstractapi.com/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://app.abstractapi.com/dashboard",
+        "docs": "https://docs.abstractapi.com/email-reputation"
+      }
+    }
+  ]
+}

@@ -54,6 +54,7 @@ describe("MCP outbound failure provenance", () => {
     [405, "endpoint_not_found"], [429, "rate_limited"], [503, "remote_unavailable"],
   ])("classifies a remote HTTP %i response as %s across health-check wrapping", (status, reason) => {
     const original = mcpDiscoveryHttpFailure(new Response(null, { status }), `Remote app returned HTTP ${status}`);
+    expect(original.details).toEqual({ code: "mcp_remote_http_error", status });
     expect(mcpConnectionFailureReason(original)).toBe(reason);
     const wrapped = retainMcpConnectionFailure(original, new HttpError(502, original.message));
     expect(isExpectedMcpConnectionFailure(wrapped)).toBe(true);

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "slug": "world-bank",
+  "name": "World Bank",
+  "description": "Query World Bank macroeconomic, GDP, population, and country development indicators via the public Indicators v2 API.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/world-bank.svg"
+  },
+  "urlPatterns": [
+    "https://api.worldbank.org/*",
+    "https://data.worldbank.org/*"
+  ],
+  "docsUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation",
+    "read": [
+      "world_bank_list_countries",
+      "world_bank_get_country",
+      "world_bank_list_indicators",
+      "world_bank_get_indicator_data"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "world-bank-default-v1",
+    "version": 1,
+    "text": "Use World Bank as a read-only macroeconomic and country data source: pass ISO-2 or ISO-3 country codes and exact World Bank indicator codes (such as NY.GDP.MKTP.CD or SP.POP.TOTL), narrow queries with date ranges or recent-value limits before paginating, and cite the indicator code, country, year, and lastUpdated timestamp in summaries."
+  },
+  "methods": [
+    {
+      "key": "world-bank-public",
+      "label": "Connect World Bank",
+      "transport": "rest_api",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect directly to the public World Bank Indicators v2 REST API with no API key required.",
+      "defaults": {
+        "serverUrl": "https://api.worldbank.org/v2"
+      },
+      "guidanceMd": "The World Bank Open Data Indicators v2 API is publicly accessible with no API key or account credentials required.",
+      "riskTier": "S1",
+      "consoleLinks": {
+        "docs": "https://datahelpdesk.worldbank.org/knowledgebase/articles/889392-about-the-indicators-api-documentation"
+      }
+    }
+  ]
+}

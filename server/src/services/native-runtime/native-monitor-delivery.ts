@@ -3,6 +3,7 @@ import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql 
 import { alias } from "drizzle-orm/pg-core";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
+import { nativeEffectiveRunTerminalStateSql } from "./native-accepted-outcome.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -21,13 +22,13 @@ export async function readNativePreservedMonitorWait(
       issue.executionRunId !== null || issue.checkoutRunId !== null) return null;
   const nextCheckAt = scheduledIssueMonitorWait(issue, binding.agentId);
   if (!nextCheckAt) return null;
-  const source = await readCompletedNativeMonitorResult(db, binding);
+  const source = await readCompletedNativeMonitorResult(db, binding, true);
   return source?.hasReceipt ? { agentId: binding.agentId, nextCheckAt, resultId: source.resultId } : null;
 }
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
 
-async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding) {
+async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, allowPendingSuccessProjection = false) {
   const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
     select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
       then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
@@ -44,7 +45,17 @@ async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding)
     eq(nativeRunResults.schemaStatus, "accepted"),
   )).where(and(eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.nativeIssueId, binding.issueId),
-    eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "succeeded"), isNotNull(heartbeatRuns.finishedAt),
+    eq(heartbeatRuns.runtimeMode, "native"),
+    allowPendingSuccessProjection
+      ? or(
+          eq(heartbeatRuns.status, "succeeded"),
+          and(
+            eq(heartbeatRuns.status, "failed"),
+            eq(nativeEffectiveRunTerminalStateSql(nativeRunResults.resultJson), "succeeded"),
+          ),
+        )
+      : eq(heartbeatRuns.status, "succeeded"),
+    isNotNull(heartbeatRuns.finishedAt),
     ...["cancellation", "nativeCancellation", "executionCancellation", "startupCancellation"].map(key =>
       sql`coalesce(${heartbeatRuns.resultJson}->${key}, 'null'::jsonb) = 'null'::jsonb`),
   )).limit(1);

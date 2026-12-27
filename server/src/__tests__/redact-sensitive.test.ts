@@ -226,6 +226,41 @@ describe("redactSensitive", () => {
     expect(json).not.toContain("null");
     expect(json).not.toContain("[1,2,3]");
   });
+
+  it("redacts secret-shaped object keys so accidental tokens in env var names never leak into 4xx logs", () => {
+    const githubPat = ["github", "pat", "11ABCDEF0123456789", "secretTokenValue99"].join("_");
+    const ghpToken = ["ghp", "0123456789abcdef0123456789abcdef"].join("_");
+    const openaiKey = ["sk", "proj", "secretApiKey1234567890abcdef"].join("-");
+    const out = redactSensitive({
+      adapterConfig: {
+        env: {
+          [githubPat]: { type: "plain", value: "x" },
+          [ghpToken]: { type: "plain", value: "y" },
+          [openaiKey]: { type: "plain", value: "z" },
+          NODE_ENV: { type: "plain", value: "production" },
+        },
+      },
+    });
+    const serialized = JSON.stringify(out);
+    expect(serialized).not.toContain(githubPat);
+    expect(serialized).not.toContain(ghpToken);
+    expect(serialized).not.toContain(openaiKey);
+    expect(serialized).toContain("NODE_ENV");
+  });
+
+  it("handles thousands of distinct credential-shaped object keys in linear time without leaking them", () => {
+    const env: Record<string, unknown> = { "[REDACTED]": "existing", "[REDACTED]_2": "existing2" };
+    const prefix = ["xoxb", "1234567890"].join("-");
+    for (let index = 0; index < 4_000; index += 1) {
+      env[`${prefix}-${String(index).padStart(6, "0")}abcdef`] = "secret";
+    }
+    const startedAt = performance.now();
+    const out = redactSensitive({ env }) as { env: Record<string, unknown> };
+    const elapsedMs = performance.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(Object.keys(out.env)).toHaveLength(4_002);
+    expect(JSON.stringify(out)).not.toContain(prefix);
+  });
 });
 
 describe("stripSecretBearingUrlParts", () => {
@@ -265,11 +300,90 @@ describe("stripSecretBearingUrlParts", () => {
   });
 });
 
+describe("flattened credential paths", () => {
+  it("redacts an api_key connector setup body whose credential fields are dotted config paths", () => {
+    const out = redactSensitive({
+      galleryKey: "tailscale",
+      connectionMethodKey: "oauth_client",
+      credentialValues: {
+        "credentials.oauthClientId": "client-id-canary",
+        "credentials.oauthClientSecret": "client-secret-canary",
+      },
+      configValues: { tailnet: "-", agentTag: "tag:paperclip-agent" },
+    }) as Record<string, unknown>;
+
+    expect(out.galleryKey).toBe("tailscale");
+    expect(out.connectionMethodKey).toBe("oauth_client");
+    expect(out.configValues).toEqual({ tailnet: "-", agentTag: "tag:paperclip-agent" });
+    expect(out.credentialValues).toBe("[REDACTED]");
+    expect(JSON.stringify(out)).not.toContain("canary");
+  });
+
+  it("redacts dotted credential paths that appear outside a known envelope", () => {
+    const out = redactSensitive({
+      "credentials.oauthClientId": "client-id-canary",
+      "credentials.oauthClientSecret": "client-secret-canary",
+      "credentials.authorization": "authorization-canary",
+      "headers.X-Api-Key": "header-canary",
+      "config.tailnet": "-",
+      settings: { "credentials.token": "nested-token-canary", tailnet: "-" },
+    }) as Record<string, unknown>;
+
+    expect(out).toEqual({
+      "credentials.oauthClientId": "[REDACTED]",
+      "credentials.oauthClientSecret": "[REDACTED]",
+      "credentials.authorization": "[REDACTED]",
+      "headers.X-Api-Key": "[REDACTED]",
+      "config.tailnet": "-",
+      settings: { "credentials.token": "[REDACTED]", tailnet: "-" },
+    });
+    expect(JSON.stringify(out)).not.toContain("canary");
+  });
+
+  it("collects dotted-path credential values for provider echo scrubbing", () => {
+    const values = collectSensitiveStringValues({
+      "credentials.oauthClientSecret": "client-secret-canary",
+      "config.tailnet": "-",
+    });
+    expect(values).toContain("client-secret-canary");
+    expect(values).not.toContain("-");
+  });
+
+  it("redacts OAuth client secret leaves outside an envelope", () => {
+    const out = redactSensitive({
+      oauthClientId: "client-id",
+      oauthClientSecret: "client-secret-canary",
+      oauth_client_secret: "snake-secret-canary",
+    }) as Record<string, unknown>;
+
+    expect(out.oauthClientId).toBe("client-id");
+    expect(out.oauthClientSecret).toBe("[REDACTED]");
+    expect(out.oauth_client_secret).toBe("[REDACTED]");
+  });
+});
+
 it("redacts Grok routine URL and key in setup failure logs", () => {
   const payload = { webhookUrl: "https://bot.example/routine/url-canary", webhookKey: "key-canary" };
   expect(JSON.stringify(redactSensitive(payload))).not.toContain("canary");
   expect(collectSensitiveStringValues(payload)).toContain(payload.webhookUrl);
   expect(collectSensitiveStringValues(payload)).toContain(payload.webhookKey);
+});
+
+it("redacts hosted Google redirect URLs and browser codes unconditionally", () => {
+  const payload = {
+    browserCode: "http://127.0.0.1:41234/?state=state-canary&code=code-canary",
+    redirectUrl: "http://127.0.0.1:41234/?state=state-canary-2&code=code-canary-2",
+    redirect_url: "http://127.0.0.1:41234/?state=state-canary-3&code=code-canary-3",
+  };
+  const redacted = redactSensitive(payload) as Record<string, unknown>;
+  expect(redacted).toEqual({
+    browserCode: "[REDACTED]",
+    redirectUrl: "[REDACTED]",
+    redirect_url: "[REDACTED]",
+  });
+  expect(JSON.stringify(redacted)).not.toContain("canary");
+  expect(collectSensitiveStringValues(payload)).toContain(payload.browserCode);
+  expect(collectSensitiveStringValues(payload)).toContain(payload.redirectUrl);
 });
 
 describe("invitation bearer URL paths", () => {

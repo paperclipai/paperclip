@@ -15,7 +15,7 @@ import { blockingCopilotPeer, directoryFixture, filePrototype, fixture, gate, ha
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const original = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...original, open: vi.fn(original.open), rm: vi.fn(original.rm), mkdir: vi.fn(original.mkdir), chmod: vi.fn(original.chmod), rename: vi.fn(original.rename) };
+  return { ...original, open: vi.fn(original.open), rm: vi.fn(original.rm), mkdir: vi.fn(original.mkdir), chmod: vi.fn(original.chmod), rename: vi.fn(original.rename), writeFile: vi.fn(original.writeFile) };
 });
 
 useNativeStoreFixtures();
@@ -64,11 +64,11 @@ describe("native ACPX execution closure", () => {
     }
     expect(() => parseNativeAcpxDistributionEntries({ entries: [entry] }, "b".repeat(64))).toThrow("manifest digest mismatch");
   });
-  it("admits the largest pinned Linux Antigravity server but not a file over the per-file bound", () => {
+  it("admits the largest pinned Linux Antigravity binary but not a file over the per-file bound", () => {
     const sizes = Object.values(antigravityDistributions.platforms as Record<string, { entries?: Array<{ size: number }> }>)
       .flatMap(platform => platform.entries ?? []).map(entry => entry.size);
-    const largest = { path: "agy_acp_server.par", sha256: "a".repeat(64), size: Math.max(...sizes), executable: true };
-    expect(largest.size).toBeGreaterThan(384 * 1024 * 1024);
+    const largest = { path: "agy", sha256: "a".repeat(64), size: Math.max(...sizes), executable: true };
+    expect(largest.size).toBeGreaterThan(256 * 1024 * 1024);
     expect(parseNativeAcpxDistributionEntries({ entries: [largest] }, hash(JSON.stringify([largest])))).toHaveLength(1);
     const oversized = [{ ...largest, size: 768 * 1024 * 1024 + 1 }];
     expect(() => parseNativeAcpxDistributionEntries({ entries: oversized }, hash(JSON.stringify(oversized)))).toThrow("file metadata is invalid");
@@ -708,4 +708,80 @@ describe("native ACPX execution closure", () => {
       await Promise.all(fences.map(server => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))));
     }
   }, 15_000);
+
+  it("verifies multi-chunk double-buffered streaming through held descriptors", async () => {
+    const mib = 1024 * 1024;
+    const { declaration, entries } = await manyFileFixture([5 * mib + 11, 5 * mib + 23, 5 * mib + 37]);
+    const created = await createNativeAcpxDistributionSnapshot(declaration, entries);
+    try {
+      for (const entry of entries) {
+        const target = join(created.distributionRoot, entry.path);
+        const info = await stat(target);
+        expect(info.mode & 0o777).toBe(entry.executable ? 0o500 : 0o400);
+        expect(hash(await readFile(target))).toBe(entry.sha256);
+      }
+    } finally {
+      await created.commandDirectory.close();
+      await created.snapshot.close();
+    }
+  });
+
+  it("waits for delayed sibling launch writes to settle before cleaning up privateRoot on failure", async () => {
+    const declaration = await fixture();
+    const entries = await readNativeAcpxDistributionEntries(declaration);
+    // Prime the verified store so the second launch only exercises createNativeLaunch.
+    const primed = await createNativeAcpxDistributionSnapshot(declaration, entries);
+    await primed.commandDirectory.close();
+    await primed.snapshot.close();
+
+    const originalWriteFile = vi.mocked(writeFile).getMockImplementation()!;
+    const originalRm = vi.mocked(rm).getMockImplementation()!;
+    let markSiblingStarted!: () => void;
+    const siblingStarted = new Promise<void>(resolve => { markSiblingStarted = resolve; });
+    let releaseSibling!: () => void;
+    const siblingGate = new Promise<void>(resolve => { releaseSibling = resolve; });
+    const cleanupEvents: string[] = [];
+    let siblingFinished = false;
+    let failedPrivateRoot: string | undefined;
+
+    vi.mocked(writeFile).mockImplementation(async (targetPath, data, options) => {
+      const target = String(targetPath);
+      if (target.endsWith("/.paperclip-native-entry.cjs")) {
+        throw new Error("simulated bootstrap write failure");
+      }
+      if (target.endsWith("/manifest.json")) {
+        failedPrivateRoot = dirname(target);
+        markSiblingStarted();
+        await siblingGate;
+        const result = await originalWriteFile(targetPath, data, options);
+        siblingFinished = true;
+        cleanupEvents.push("sibling-settled");
+        return result;
+      }
+      return originalWriteFile(targetPath, data, options);
+    });
+    vi.mocked(rm).mockImplementation(async (targetPath, options) => {
+      const target = String(targetPath);
+      if (failedPrivateRoot !== undefined && target === failedPrivateRoot) {
+        cleanupEvents.push(siblingFinished ? "rm-after-sibling" : "rm-before-sibling");
+      }
+      return originalRm(targetPath, options);
+    });
+
+    try {
+      const launchPromise = createNativeAcpxDistributionSnapshot(declaration, entries);
+      await siblingStarted;
+      // Flush microtasks to prove cleanup has NOT started while the sibling write is still in flight.
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(cleanupEvents).toEqual([]);
+      releaseSibling();
+      await expect(launchPromise).rejects.toThrow("simulated bootstrap write failure");
+      expect(cleanupEvents).toEqual(["sibling-settled", "rm-after-sibling"]);
+      expect(failedPrivateRoot).toBeDefined();
+      await expect(stat(failedPrivateRoot!)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      vi.mocked(writeFile).mockImplementation(originalWriteFile);
+      vi.mocked(rm).mockImplementation(originalRm);
+    }
+  });
 });

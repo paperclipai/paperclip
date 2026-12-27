@@ -37,8 +37,9 @@ export interface NativeBackendFactoryOptions extends Omit<
     >;
   }) => CodexAppServerTransport;
   acpxRuntimeDirectory?: string;
+  harnessStateDirectory?: string;
   acpxEnvironment?: NodeJS.ProcessEnv;
-  acpxManagedCodexCredentialSourcePath?: string;
+  acpxManagedCredentialSourcePath?: string;
   acpxDynamicToolHandler?: AcpxNativeSessionBackendOptions["dynamicToolHandler"];
   opencodeRuntimeDirectory?: string;
   opencodeEnvironment?: NodeJS.ProcessEnv;
@@ -89,6 +90,7 @@ export function createNativeSessionBackend(
     return createOpenCodeNativeSessionBackend(input, {
       completionFeedback: options.completionFeedback,
       runtimeDirectory: options.opencodeRuntimeDirectory,
+      ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
       environment: options.opencodeEnvironment,
       command: options.opencodeCommand,
       runnerInstanceId: options.runnerInstanceId,
@@ -103,11 +105,12 @@ export function createNativeSessionBackend(
     }
     return createAcpxNativeSessionBackend(input, {
       runtimeDirectory: options.acpxRuntimeDirectory,
+      ...(options.harnessStateDirectory === undefined ? {} : { harnessStateDirectory: options.harnessStateDirectory }),
       environment: options.acpxEnvironment,
-      ...(input.provider.agent === "codex"
+      ...(input.provider.agent === "codex" || input.provider.agent === "grok"
         ? {
-            managedCodexCredentialSourcePath:
-              options.acpxManagedCodexCredentialSourcePath,
+            managedCredentialSourcePath:
+              options.acpxManagedCredentialSourcePath,
           }
         : {}),
       dynamicTools: options.dynamicTools,

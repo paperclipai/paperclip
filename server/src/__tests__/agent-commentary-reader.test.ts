@@ -217,4 +217,31 @@ describe("agent commentary browsing", () => {
     await request(app).get(`${url}/${privateId}`).expect(404);
   });
 
+  it("uses a single window-count query for non-empty and offset=0 empty pages, falling back to count() only when offset > 0 is empty", async () => {
+    const selectSpy = vi.spyOn(db, "select");
+    try {
+      // 1. Non-empty page: 1 query, accurate total, no leaked `total` field on items
+      selectSpy.mockClear();
+      const nonEmpty = await reader.list(companyId, query({ limit: 1, offset: 0 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+      expect(nonEmpty).toMatchObject({ total: 3, limit: 1, offset: 0 });
+      expect(nonEmpty.items).toHaveLength(1);
+      expect(nonEmpty.items[0]).not.toHaveProperty("total");
+
+      // 2. Empty page at offset = 0: 1 query, total = 0
+      selectSpy.mockClear();
+      const emptyFirstPage = await reader.list(companyId, query({ q: "definitely_no_match", offset: 0 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(1);
+      expect(emptyFirstPage).toMatchObject({ items: [], total: 0, offset: 0 });
+
+      // 3. Out-of-range offset > 0: falls back to count() (2 queries) and preserves exact total
+      selectSpy.mockClear();
+      const outOfRange = await reader.list(companyId, query({ limit: 10, offset: 50 }), sql`true`);
+      expect(selectSpy).toHaveBeenCalledTimes(2);
+      expect(outOfRange).toMatchObject({ items: [], total: 3, limit: 10, offset: 50 });
+    } finally {
+      selectSpy.mockRestore();
+    }
+  });
+
 });

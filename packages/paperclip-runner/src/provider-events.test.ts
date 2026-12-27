@@ -3,14 +3,17 @@ import { describe, expect, it } from "vitest";
 import { RUNNERD_CANONICAL_ITEM } from "./drivers/codex/codex-driver-values.js";
 import {
   CODEX_THREAD_ITEM_CLASSIFICATION,
+  type CodexSubagentMetadata,
   claudePlanProposalEvent,
   PROVIDER_EVENT_FAMILIES,
   canonicalProviderEventsFromAcpxRuntimeEvent,
   canonicalProviderEventsFromCodex,
+  canonicalProviderEventsFromCodexDescendant,
   canonicalProviderEventsFromOpenCodePart,
   acpxToolDetailFromRuntimeEvent,
   boundedAcpMeta,
   createAcpxToolEventNormalizer,
+  createAcpxToolBoundaryMessageNormalizer,
   createGrokMessageNormalizer,
   providerFamilyCapabilities,
 } from "./provider-events.js";
@@ -1173,7 +1176,7 @@ describe("provider-neutral events", () => {
     });
   });
 
-  it("recovers an interrupted OpenCode function label and error from its structured call id", () => {
+  it.each([true, false])("preserves explicit OpenCode interruption metadata (%s) and the provider message", (interrupted) => {
     const event = canonicalProviderEventsFromOpenCodePart({
       id: "prt_interrupted",
       type: "tool",
@@ -1183,14 +1186,14 @@ describe("provider-neutral events", () => {
         status: "error",
         input: {},
         error: "Tool execution aborted",
-        metadata: { interrupted: true },
+        metadata: { interrupted },
       },
     })[0]!;
     expect(event).toMatchObject({
       eventType: "tool.execution.completed",
       payload: {
         name: "todowrite",
-        status: "failed",
+        status: interrupted ? "interrupted" : "failed",
         output: "Tool execution aborted",
         outputBytes: 22,
       },
@@ -1213,6 +1216,268 @@ describe("provider-neutral events", () => {
     expect(event.payload).toMatchObject({
       name: "unknown",
       output: "Unavailable",
+    });
+  });
+
+  it("maps OpenCode builtin task tool calls to paperclip.delegation.v1 with populated children", () => {
+    const started = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      callID: "call_task_1",
+      state: {
+        status: "pending",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+      },
+    })[0]!;
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "prt_2863b253a001BUxxbyqCUnew8t",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_2863b253a001BUxxbyqCUnew8t",
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            role: "general",
+            model: null,
+            status: "running",
+            summary: "Read alpha.txt secret",
+            activitySummary: null,
+            prompt: "Read alpha.txt and report its secret code word and line count.",
+            result: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(started))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const running = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        title: "Inspecting alpha.txt",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+      },
+    })[0]!;
+    expect(running).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        status: "running",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            summary: "Read alpha.txt secret",
+            activitySummary: "Inspecting alpha.txt",
+            result: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(running))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const completed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_2863b253a001BUxxbyqCUnew8t",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "completed",
+        title: "Read alpha.txt secret",
+        input: {
+          description: "Read alpha.txt secret",
+          prompt: "Read alpha.txt and report its secret code word and line count.",
+          subagent_type: "general",
+        },
+        output: '<task id="ses_d79c4d84dffeOX7AmMxHSRgsWx" state="completed">\n<task_result>\n1. Secret code word: `COBALT-FALCON-42` (line 3)\n2. Line count: 5 lines\n</task_result>\n</task>',
+      },
+    })[0]!;
+    expect(completed).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_2863b253a001BUxxbyqCUnew8t",
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: "prt_2863b253a001BUxxbyqCUnew8t",
+            role: "general",
+            status: "completed",
+            summary: "Read alpha.txt secret",
+            activitySummary: null,
+            result: "1. Secret code word: `COBALT-FALCON-42` (line 3)\n2. Line count: 5 lines",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(completed))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+  });
+
+  it("maps OpenCode task failure, interruption, and subtask parts to delegation.completed with child details", () => {
+    const failed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_fail",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "error",
+        error: "Subagent timed out",
+        input: { description: "Audit logs", subagent_type: "explore" },
+      },
+    })[0]!;
+    expect(failed).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        status: "failed",
+        children: [
+          {
+            childId: "prt_task_fail",
+            role: "explore",
+            status: "failed",
+            summary: "Audit logs",
+            result: "Subagent timed out",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(failed))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const interrupted = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_abort",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "error",
+        error: "Tool execution aborted",
+        metadata: { interrupted: true },
+        input: { description: "Interrupted helper" },
+      },
+    })[0]!;
+    expect(interrupted).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        status: "interrupted",
+        children: [{ childId: "prt_task_abort", status: "interrupted" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(interrupted))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const subtask = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_subtask_1",
+      type: "subtask",
+      agent: "explore",
+      description: "Scan repository",
+      prompt: "Find all routes",
+      state: { status: "running" },
+    })[0]!;
+    expect(subtask).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "prt_subtask_1",
+        status: "running",
+        children: [
+          {
+            childId: "prt_subtask_1",
+            role: "explore",
+            summary: "Scan repository",
+            prompt: "Find all routes",
+            status: "running",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(subtask))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+  });
+
+  it("extracts OpenCode delegation child.model from metadata/input objects as well as strings", () => {
+    const fromMetadataObject = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_obj",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase", subagent_type: "explore" },
+        metadata: {
+          sessionId: "ses_child_1",
+          model: { providerID: "opencode", modelID: "big-pickle" },
+        },
+      },
+    })[0]!;
+    expect(fromMetadataObject.payload).toMatchObject({
+      children: [{ childId: "prt_task_model_obj", model: "opencode/big-pickle" }],
+    });
+    expect(validatePrpEvent(envelope(fromMetadataObject))).toEqual({ ok: true, event: expect.any(Object), issues: [] });
+
+    const fromModelIdOnly = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_id_only",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase" },
+        metadata: { model: { modelID: "big-pickle" } },
+      },
+    })[0]!;
+    expect(fromModelIdOnly.payload).toMatchObject({
+      children: [{ model: "big-pickle" }],
+    });
+
+    const fromAlreadyPrefixed = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_model_prefixed",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "running",
+        input: { description: "Inspect codebase" },
+        metadata: { model: { providerID: "opencode", modelID: "opencode/big-pickle" } },
+      },
+    })[0]!;
+    expect(fromAlreadyPrefixed.payload).toMatchObject({
+      children: [{ model: "opencode/big-pickle" }],
+    });
+
+    const fromInputObject = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_input_model_obj",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "pending",
+        input: {
+          description: "Inspect codebase",
+          model: { providerID: "anthropic", modelID: "claude-sonnet-4" },
+        },
+      },
+    })[0]!;
+    expect(fromInputObject.payload).toMatchObject({
+      children: [{ model: "anthropic/claude-sonnet-4" }],
+    });
+
+    const fromInputString = canonicalProviderEventsFromOpenCodePart({
+      id: "prt_task_input_model_str",
+      type: "tool",
+      tool: "task",
+      state: {
+        status: "pending",
+        input: {
+          description: "Inspect codebase",
+          model: "openrouter/deepseek/deepseek-v4",
+        },
+      },
+    })[0]!;
+    expect(fromInputString.payload).toMatchObject({
+      children: [{ model: "openrouter/deepseek/deepseek-v4" }],
     });
   });
 
@@ -1251,6 +1516,12 @@ describe("Grok output message boundaries", () => {
     expect(normalize({ type: "text_delta", messageId: "native-id", text: " there" }).messageId).toBe("native-id");
     const reasoning = { type: "text_delta", tag: "agent_thought_chunk", text: "private" };
     expect(normalize(reasoning)).toBe(reasoning);
+  });
+  it("separates Antigravity commentary from post-tool answers with an antigravity prefix", () => {
+    const normalize = createAcpxToolBoundaryMessageNormalizer("antigravity");
+    expect(normalize({ type: "text_delta", text: "Checking records" }).messageId).toBe("antigravity-output-0");
+    normalize({ type: "tool_call", toolCallId: "t1", status: "in_progress" });
+    expect(normalize({ type: "text_delta", text: "Updated." }).messageId).toBe("antigravity-output-1");
   });
 });
 
@@ -1307,5 +1578,584 @@ describe("edit file changes", () => {
       fileChanges: [{ path: "price.js", operation: "modify", additions: 1, deletions: 1, diff: "@@ -3,2 +3,2 @@\n a\n-b\n+c\n" }],
     });
     expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
+  });
+
+  it("populates Codex subAgentActivity delegation children, deduplicates start/complete pairs, and preserves model/role/result", () => {
+    const childThreadId = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const codexSubagents = new Map<string, CodexSubagentMetadata>();
+    const startedEvents = canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        reasoningEffort: "high",
+        id: "call_915faec45a92475796e56cae0f145d36",
+        kind: "started",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+    const startedItemCompleted = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        reasoningEffort: "high",
+        id: "call_915faec45a92475796e56cae0f145d36",
+        kind: "started",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+    const completedItemStarted = canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        reasoningEffort: null,
+        id: "subagent-completed-01a28640-cdd4-75d1-8a3c-047dca6c696f",
+        kind: "completed",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+    const completedEvents = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        reasoningEffort: null,
+        id: "subagent-completed-01a28640-cdd4-75d1-8a3c-047dca6c696f",
+        kind: "completed",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+
+    expect(startedEvents).toHaveLength(1);
+    const [started] = startedEvents;
+    expect(startedItemCompleted).toEqual([]);
+    expect(completedItemStarted).toEqual([]);
+    expect(completedEvents).toHaveLength(1);
+    const [completed] = completedEvents;
+
+    expect(started).toMatchObject({
+      eventType: "delegation.started",
+      itemId: childThreadId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childThreadId,
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: childThreadId,
+            role: "read_alpha",
+            model: "gpt-5.6-sol",
+            status: "running",
+            summary: "read_alpha",
+            activitySummary: null,
+          },
+        ],
+      },
+    });
+    expect(completed).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: childThreadId,
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: childThreadId,
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: childThreadId,
+            role: "read_alpha",
+            model: "gpt-5.6-sol",
+            status: "completed",
+            summary: "read_alpha",
+            activitySummary: null,
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(started!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(completed!)).ok).toBe(true);
+  });
+
+  it("maps Codex descendant thread tools, reasoning/commentary progress, and final answers into nested events", () => {
+    const childThreadId = "01a28640-cd7f-7762-82b1-0092c1a26169";
+    const codexSubagents = new Map<string, CodexSubagentMetadata>();
+    canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: "gpt-5.6-sol",
+        id: "call_alpha",
+        kind: "started",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+
+    const [cmdStarted] = canonicalProviderEventsFromCodexDescendant("item/started", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "cmd-1",
+        type: "commandExecution",
+        command: "cat alpha.txt",
+        status: "inProgress",
+      },
+    }, { codexSubagents });
+    const [cmdProgressed] = canonicalProviderEventsFromCodexDescendant("item/commandExecution/outputDelta", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      itemId: "cmd-1",
+      delta: "COBALT-",
+    }, { codexSubagents });
+    const [mcpProgressed] = canonicalProviderEventsFromCodexDescendant("item/mcpToolCall/progress", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      itemId: "mcp-1",
+      message: "Fetching docs",
+    }, { codexSubagents });
+    const [cmdCompleted] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "cmd-1",
+        type: "commandExecution",
+        command: "cat alpha.txt",
+        status: "completed",
+        exitCode: 0,
+        aggregatedOutput: "COBALT-FALCON-42",
+      },
+    }, { codexSubagents });
+    const [fileCompleted] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "patch-1",
+        type: "fileChange",
+        status: "completed",
+        changes: [{ path: "notes.txt", kind: "update", diff: "+ok" }],
+      },
+    }, { codexSubagents });
+    const [mcpCompleted] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "mcp-1",
+        type: "mcpToolCall",
+        server: "docs",
+        tool: "lookup",
+        status: "completed",
+      },
+    }, { codexSubagents });
+    const [reasoningDelta] = canonicalProviderEventsFromCodexDescendant("item/reasoning/summaryTextDelta", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      itemId: "rs-1",
+      delta: "Inspecting alpha.txt",
+    }, { codexSubagents });
+    const [reasoningDone] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "rs-1",
+        type: "reasoning",
+        summary: ["Inspecting alpha.txt for token"],
+      },
+    }, { codexSubagents });
+    const [commentary] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "msg-1",
+        type: "agentMessage",
+        phase: "commentary",
+        text: "Found the token in alpha.txt",
+      },
+    }, { codexSubagents });
+    const [finalAnswer] = canonicalProviderEventsFromCodexDescendant("item/completed", {
+      threadId: childThreadId,
+      turnId: "child-turn-1",
+      item: {
+        id: "msg-2",
+        type: "agentMessage",
+        phase: "final_answer",
+        text: "alpha.txt: COBALT-FALCON-42",
+      },
+    }, { codexSubagents });
+    const [subagentCompleted] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        model: null,
+        id: "subagent-completed-1",
+        kind: "completed",
+        agentThreadId: childThreadId,
+        agentPath: "/root/read_alpha",
+      },
+    }, { codexSubagents });
+
+    expect(cmdStarted).toMatchObject({
+      eventType: "tool.execution.started",
+      itemId: "cmd-1",
+      payload: { executionId: "cmd-1", parentItemId: childThreadId },
+    });
+    expect(cmdProgressed).toMatchObject({
+      eventType: "tool.execution.progressed",
+      itemId: "cmd-1",
+      payload: { executionId: "cmd-1", parentItemId: childThreadId, progress: "COBALT-" },
+    });
+    expect(mcpProgressed).toMatchObject({
+      eventType: "tool.execution.progressed",
+      itemId: "mcp-1",
+      payload: { executionId: "mcp-1", parentItemId: childThreadId, progress: "Fetching docs" },
+    });
+    expect(cmdCompleted).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "cmd-1",
+      payload: { executionId: "cmd-1", parentItemId: childThreadId, exitCode: 0 },
+    });
+    expect(fileCompleted).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "patch-1",
+      payload: { executionId: "patch-1", name: "apply_patch", parentItemId: childThreadId },
+    });
+    expect(mcpCompleted).toMatchObject({
+      eventType: "tool.execution.completed",
+      itemId: "mcp-1",
+      payload: { executionId: "mcp-1", transport: "mcp", parentItemId: childThreadId },
+    });
+    expect(reasoningDelta).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        status: "running",
+        children: [{ childId: childThreadId, role: "read_alpha", model: "gpt-5.6-sol", activitySummary: "Inspecting alpha.txt" }],
+      },
+    });
+    expect(reasoningDone).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        status: "running",
+        children: [{ childId: childThreadId, role: "read_alpha", model: "gpt-5.6-sol", activitySummary: "Inspecting alpha.txt for token" }],
+      },
+    });
+    expect(commentary).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        status: "running",
+        children: [{ childId: childThreadId, role: "read_alpha", model: "gpt-5.6-sol", activitySummary: "Found the token in alpha.txt" }],
+      },
+    });
+    expect(finalAnswer).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        status: "completed",
+        children: [{
+          childId: childThreadId,
+          role: "read_alpha",
+          model: "gpt-5.6-sol",
+          status: "completed",
+          result: "alpha.txt: COBALT-FALCON-42",
+        }],
+      },
+    });
+    expect(subagentCompleted).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        status: "completed",
+        children: [{
+          childId: childThreadId,
+          role: "read_alpha",
+          model: "gpt-5.6-sol",
+          status: "completed",
+          result: "alpha.txt: COBALT-FALCON-42",
+        }],
+      },
+    });
+    for (const event of [cmdStarted, cmdProgressed, mcpProgressed, cmdCompleted, fileCompleted, mcpCompleted, reasoningDelta, reasoningDone, commentary, finalAnswer, subagentCompleted]) {
+      expect(validatePrpEvent(envelope(event!)).ok).toBe(true);
+    }
+
+    // Follow-up sendInput on the completed child preserves role/model but clears prior result/progress
+    const [followupSent] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-2",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_send_2",
+        tool: "sendInput",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: [childThreadId],
+        agentsStates: {},
+      },
+    }, { codexSubagents });
+    expect(followupSent).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: childThreadId,
+      payload: {
+        delegationId: childThreadId,
+        action: "message",
+        status: "running",
+        children: [{
+          childId: childThreadId,
+          role: "read_alpha",
+          model: "gpt-5.6-sol",
+          status: "running",
+          activitySummary: null,
+        }],
+      },
+    });
+    expect(
+      (followupSent!.payload.children as Array<Record<string, unknown>>)[0],
+    ).not.toHaveProperty("result");
+    expect(validatePrpEvent(envelope(followupSent!)).ok).toBe(true);
+  });
+
+  it("populates Codex collabAgentToolCall children keyed by childId and keeps running children running", () => {
+    const spawnEvents = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_spawn_1",
+        tool: "spawnAgent",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: ["child-1", "child-2"],
+        prompt: "Inspect alpha.txt and beta.txt",
+        model: "gpt-5.6-sol",
+        agentsStates: {
+          "child-1": { role: "read_alpha", message: "Reading alpha.txt" },
+          "child-2": { nickname: "read_beta", status: "completed", message: "Found AMBER-OTTER-89" },
+        },
+      },
+    });
+    expect(spawnEvents).toHaveLength(2);
+    // child-1 has no explicit state status on a completed spawnAgent call -> stays running
+    expect(spawnEvents[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "child-1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-1",
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: "child-1",
+            role: "read_alpha",
+            model: "gpt-5.6-sol",
+            status: "running",
+            summary: "Inspect alpha.txt and beta.txt",
+            activitySummary: "Reading alpha.txt",
+            prompt: "Inspect alpha.txt and beta.txt",
+          },
+        ],
+      },
+    });
+    expect(spawnEvents[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-2",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-2",
+        action: "spawn",
+        status: "completed",
+        children: [
+          {
+            childId: "child-2",
+            role: "read_beta",
+            model: "gpt-5.6-sol",
+            status: "completed",
+            summary: "Inspect alpha.txt and beta.txt",
+            activitySummary: "Found AMBER-OTTER-89",
+            prompt: "Inspect alpha.txt and beta.txt",
+          },
+        ],
+      },
+    });
+    expect(validatePrpEvent(envelope(spawnEvents[0]!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(spawnEvents[1]!)).ok).toBe(true);
+
+    // Follow-up non-empty wait reuses the same child-based delegationId so it coalesces onto the same card
+    const [waitWithChild] = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_2",
+        tool: "wait",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: ["child-1"],
+        agentsStates: {
+          "child-1": { role: "read_alpha", status: "completed", message: "Done" },
+        },
+      },
+    });
+    expect(waitWithChild).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "child-1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "child-1",
+        action: "wait",
+        status: "completed",
+        children: [{ childId: "child-1", status: "completed", activitySummary: "Done" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(waitWithChild!)).ok).toBe(true);
+
+    const waitStarted = canonicalProviderEventsFromCodex("item/started", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_1",
+        tool: "wait",
+        status: "inProgress",
+        senderThreadId: "root-thread",
+        receiverThreadIds: [],
+        prompt: null,
+        model: null,
+        agentsStates: {},
+      },
+    });
+    const waitCompleted = canonicalProviderEventsFromCodex("item/completed", {
+      threadId: "root-thread",
+      turnId: "turn-1",
+      item: {
+        type: "collabAgentToolCall",
+        id: "call_wait_1",
+        tool: "wait",
+        status: "completed",
+        senderThreadId: "root-thread",
+        receiverThreadIds: [],
+        prompt: null,
+        model: null,
+        agentsStates: {},
+      },
+    });
+    expect(waitStarted).toEqual([]);
+    expect(waitCompleted).toEqual([]);
+  });
+
+  it("emits one paperclip.delegation.v1 event per entry when paperclipSubagents is populated", () => {
+    const mapped = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call",
+        toolCallId: "call_multi",
+        status: "in_progress",
+        paperclipSubagents: [
+          {
+            delegationId: "call_multi:1",
+            role: "worker-1",
+            description: "Task 1",
+            prompt: "Do task 1",
+            model: "gemini-3-pro",
+            progress: null,
+            async: true,
+            state: "running",
+            result: null,
+          },
+          {
+            delegationId: "call_multi:2",
+            role: "worker-2",
+            description: "Task 2",
+            prompt: "Do task 2",
+            model: "gemini-3-pro",
+            progress: null,
+            async: true,
+            state: "running",
+            result: null,
+          },
+        ],
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(mapped).toHaveLength(2);
+    expect(mapped[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_multi:1",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_multi:1",
+        children: [{ childId: "call_multi:1", role: "worker-1", status: "running" }],
+      },
+    });
+    expect(mapped[1]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_multi:2",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_multi:2",
+        children: [{ childId: "call_multi:2", role: "worker-2", status: "running" }],
+      },
+    });
+    expect(validatePrpEvent(envelope(mapped[0]!)).ok).toBe(true);
+    expect(validatePrpEvent(envelope(mapped[1]!)).ok).toBe(true);
+  });
+
+  it("suppresses tool.execution events when paperclipSuppressToolExecution is set while preserving settled delegations", () => {
+    const events = canonicalProviderEventsFromAcpxRuntimeEvent(
+      {
+        type: "tool_call",
+        tag: "tool_call_update",
+        toolCallId: "call-wait-1",
+        title: "multi-wait (wait_all)",
+        status: "completed",
+        paperclipSuppressToolExecution: true,
+        paperclipSettledSubagents: [
+          {
+            toolCallId: "call-spawn-1",
+            subagent: {
+              role: "explore",
+              description: "Read alpha",
+              prompt: "Read alpha.txt",
+              model: "grok-4.7",
+              progress: null,
+              state: "completed",
+              result: "ALPHA_SECRET_42",
+              async: true,
+            },
+          },
+        ],
+      },
+      "fallback",
+      "turn-1",
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call-spawn-1",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call-spawn-1", model: "grok-4.7", result: "ALPHA_SECRET_42" }],
+      },
+    });
   });
 });

@@ -30,9 +30,14 @@ describe("task notification details", () => {
 
   it("supports older activity without change receipts and rejects unknown enum values", () => {
     expect(activityToastDetails("issue.updated", { status: "blocked", assigneeAgentId: null, title: "New name" }))
-      .toEqual({ status: "blocked", assignment: "unassigned", titleChanged: true });
+      .toEqual({ status: "blocked", assignment: "unassigned" });
     expect(activityToastDetails("issue.updated", { status: "private text", priority: "private text", executionRunId: "run-private-id" })).toEqual({});
     expect(activityToastDetails("issue.updated", { status: "done", changes: {} })).toEqual({});
     expect(activityToastDetails("issue.updated", null)).toEqual({});
+  });
+
+  it("does not announce title changes", () => {
+    expect(activityToastDetails("issue.updated", { changes: { title: { from: "Old", to: "New" } } })).toEqual({});
+    expect(activityToastDetails("issue.updated", { title: "New name" })).toEqual({});
   });
 });

@@ -75,8 +75,8 @@ export async function materializeAntigravityProviderPack({ outputRoot, platform 
   }
   const profile = profiles.profiles.antigravity;
   if (result?.version !== profile.agentServerVersion || !/^[a-f0-9]{64}$/.test(result.closureSha256 ?? "")
-    || result.closureSha256 === result.vendorClosureSha256 || !result.patchVersion) {
-    throw new Error("Antigravity provider pack requires this release's patched runtime closure");
+    || (result.patchVersion && result.closureSha256 === result.vendorClosureSha256)) {
+    throw new Error("Antigravity provider pack requires this release's pinned runtime closure");
   }
   return { version: result.version, profileDigest: profile.commandDigest, closureDigest: `sha256:${result.closureSha256}` };
 }

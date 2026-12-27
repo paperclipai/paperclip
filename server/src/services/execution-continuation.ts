@@ -11,7 +11,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -22,6 +21,90 @@ import { readTaskRetryIntent } from "./task-retry.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
+const MAX_CONTINUATION_RECOVERY_OUTCOMES = 8;
+const MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES = 32 * 1024;
+const MAX_COMPACT_RECONSTRUCTION_BYTES = 8 * 1024;
+
+type RecoveryOutcomeEntry = NonNullable<ExecutionContinuationEnvelope["recoveryOutcomes"]>[number];
+
+function compactOversizedRecoveryOutcome(entry: RecoveryOutcomeEntry): RecoveryOutcomeEntry {
+  const decision = object(entry.decision);
+  const serialized = JSON.stringify(entry.decision);
+  const compact: Record<string, unknown> = {};
+  for (const key of [
+    "runId",
+    "actorId",
+    "recordedAt",
+    "actionOutcome",
+    "providerStopped",
+    "providerStopProof",
+    "controllerStopped",
+    "controllerAuthorityDigest",
+  ]) {
+    const value = decision[key];
+    if (
+      typeof value === "boolean" ||
+      (typeof value === "string" && value.length <= 256) ||
+      (typeof value === "number" && Number.isSafeInteger(value))
+    ) {
+      compact[key] = value;
+    }
+  }
+  if (
+    decision.workspaceReconstruction !== undefined &&
+    Buffer.byteLength(JSON.stringify(decision.workspaceReconstruction), "utf8") <= MAX_COMPACT_RECONSTRUCTION_BYTES
+  ) {
+    compact.workspaceReconstruction = decision.workspaceReconstruction;
+  }
+  compact.outcomeEvidenceOmitted = true;
+  compact.decisionSha256 = `sha256:${createHash("sha256").update(serialized).digest("hex")}`;
+  return { recoveryActionId: entry.recoveryActionId, decision: compact };
+}
+
+function selectBoundedRecoveryOutcomes(
+  reconciliations: Array<{ id: string; evidence: Record<string, unknown> }>,
+  priorityRunIds: Set<string>,
+): RecoveryOutcomeEntry[] {
+  const entries: RecoveryOutcomeEntry[] = reconciliations
+    .filter((row) => row.evidence.executionReconciliation)
+    .map((row) => ({
+      recoveryActionId: row.id,
+      decision: row.evidence.executionReconciliation,
+    }));
+  if (entries.length === 0) return [];
+
+  const priorityIndices: number[] = [];
+  const otherIndices: number[] = [];
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const runId = string(object(entries[index]!.decision).runId);
+    if (runId && priorityRunIds.has(runId)) {
+      priorityIndices.push(index);
+    } else {
+      otherIndices.push(index);
+    }
+  }
+
+  const selected = new Map<number, RecoveryOutcomeEntry>();
+  let totalBytes = 2;
+  for (const index of [...priorityIndices, ...otherIndices]) {
+    if (selected.size >= MAX_CONTINUATION_RECOVERY_OUTCOMES) break;
+    let candidate = entries[index]!;
+    let candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+    if (candidateBytes + 2 > MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
+      candidate = compactOversizedRecoveryOutcome(candidate);
+      candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+    }
+    const separatorBytes = selected.size > 0 ? 1 : 0;
+    if (totalBytes + separatorBytes + candidateBytes <= MAX_CONTINUATION_RECOVERY_OUTCOMES_BYTES) {
+      selected.set(index, candidate);
+      totalBytes += separatorBytes + candidateBytes;
+    }
+  }
+
+  return [...selected.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, entry]) => entry);
+}
 
 const savedRecordOperations = new Set([
   "PUT /api/issues/{id}/documents/{key}",
@@ -350,9 +433,15 @@ export async function buildExecutionContinuation(input: {
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
   const messages = rows.map((row) => {
-    const safe = input.exposeLowTrustRaw
-      ? row
-      : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safe = row;
+    const rawPageContext =
+      !row.deletedAt &&
+      row.metadata &&
+      typeof row.metadata === "object" &&
+      "pageContext" in row.metadata &&
+      row.metadata.pageContext
+        ? row.metadata.pageContext
+        : null;
     return {
       id: row.id,
       authorType:
@@ -365,6 +454,14 @@ export async function buildExecutionContinuation(input: {
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
       sourceTrust: row.sourceTrust,
+      ...(rawPageContext
+        ? {
+            pageContext: {
+              ...rawPageContext,
+              trust: "untrusted_ui_context" as const,
+            },
+          }
+        : {}),
     };
   });
   const previousRun = input.previousContextRunId
@@ -402,7 +499,9 @@ export async function buildExecutionContinuation(input: {
                   prior.authorId === message.authorId &&
                   (prior.createdByRunId ?? null) === message.createdByRunId &&
                   JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust),
+                    JSON.stringify(message.sourceTrust) &&
+                  JSON.stringify(prior.pageContext ?? null) ===
+                    JSON.stringify(message.pageContext ?? null),
               ),
           ),
         }
@@ -460,6 +559,11 @@ export async function buildExecutionContinuation(input: {
         eq(issueRecoveryActions.sourceIssueId, issueId),
         eq(issueRecoveryActions.status, "resolved"),
       ),
+    )
+    .orderBy(
+      asc(sql`coalesce(${issueRecoveryActions.resolvedAt}, ${issueRecoveryActions.createdAt})`),
+      asc(issueRecoveryActions.createdAt),
+      asc(issueRecoveryActions.id),
     );
   const lastTerminal = priorRuns.findLast((run) =>
     ["succeeded", "failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
@@ -570,15 +674,13 @@ export async function buildExecutionContinuation(input: {
   const retriedCandidate = await requeuedWakeReason(db, { companyId, issueId, runId: input.runId, context: input.context });
   const retriedReason = retriedCandidate && retriedCandidate !== triggerReason && !retryWakeReasons.has(retriedCandidate)
     ? retriedCandidate : null;
+  const priorityRecoveryRunIds = new Set(
+    [sourceRunId, interruptedRunId, explicitUserSource].filter((id): id is string => Boolean(id)),
+  );
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
-    recoveryOutcomes: reconciliations
-      .filter((row) => row.evidence.executionReconciliation)
-      .map((row) => ({
-        recoveryActionId: row.id,
-        decision: row.evidence.executionReconciliation,
-      })),
+    recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
     version: 1,
     companyId,
     issueId,

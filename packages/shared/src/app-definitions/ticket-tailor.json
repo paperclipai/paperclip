@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "slug": "ticket-tailor",
   "name": "Ticket Tailor",
-  "description": "Connect Ticket Tailor's provider-hosted MCP server.",
+  "description": "Manage Ticket Tailor events, ticket types, orders, issued tickets, and check-ins via Ticket Tailor's hosted MCP server.",
   "categories": [
     "commerce"
   ],
@@ -12,31 +12,117 @@
     "darkLogoUrl": "/brands/apps/ticket-tailor-dark.svg"
   },
   "urlPatterns": [
-    "https://mcp.tickettailor.ai/*"
+    "https://mcp.tickettailor.ai/*",
+    "https://app.tickettailor.com/*",
+    "https://*.tickettailor.com/*"
   ],
   "docsUrl": "https://developers.tickettailor.com/docs/mcp/authentication/",
   "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "ticket-tailor-default-v1",
+    "version": 1,
+    "summary": "Guide agents on inspecting Ticket Tailor events, ticket types, orders, and handling retries safely.",
+    "text": "Use Ticket Tailor to inspect and manage box-office events, event series, ticket types, orders, issued tickets, and vouchers.\n\n- Start with read tools (`overview_get`, `event_series_get`, `events_get`, `orders_get`) before making any changes so you have the exact IDs (`ev_...`, `es_...`, `or_...`).\n- Avoid exposing attendee personal data (emails, phone numbers, addresses) in public summaries unless explicitly requested.\n- If a write or update call fails or times out, re-read the affected event or order before retrying to avoid duplicate mutations."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-12",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "check_ins_get",
+      "checkout_form_elements_get",
+      "checkout_forms_get",
+      "discounts_get",
+      "event_occurrences_get",
+      "event_series_get",
+      "events_get",
+      "holds_get",
+      "issued_memberships_get",
+      "issued_tickets_get",
+      "membership_photo_share_get",
+      "membership_types_get",
+      "orders_get",
+      "overrides_get",
+      "overview_get",
+      "ping_get",
+      "products_get",
+      "store_list",
+      "voucher_codes_get",
+      "vouchers_get",
+      "waitlist_signups_get"
+    ],
+    "write": [
+      "bundle_create",
+      "check_in_create",
+      "discount_create",
+      "event_management",
+      "event_series_duplicate",
+      "hold_create",
+      "issued_membership_create",
+      "issued_membership_redemption_create",
+      "issued_ticket_create",
+      "membership_type_create",
+      "override_create",
+      "product_create",
+      "voucher_create"
+    ],
+    "destructive": [
+      "bundle_delete",
+      "bundle_update",
+      "checkout_form_element_update",
+      "discount_delete",
+      "discount_update",
+      "event_occurrence_delete",
+      "event_occurrence_update",
+      "event_series_delete",
+      "event_series_status_change",
+      "event_series_update",
+      "hold_delete",
+      "hold_update",
+      "issued_membership_update",
+      "issued_membership_void",
+      "issued_ticket_void",
+      "membership_type_delete",
+      "membership_type_update",
+      "order_confirm_payment",
+      "order_update",
+      "override_update",
+      "product_delete",
+      "product_update",
+      "store_update",
+      "ticket_group_delete",
+      "ticket_group_update",
+      "ticket_type_delete",
+      "ticket_type_update",
+      "voucher_code_void",
+      "voucher_delete",
+      "voucher_update",
+      "waitlist_signup_delete"
+    ]
+  },
   "methods": [
     {
       "key": "mcp-oauth",
       "transport": "mcp_remote",
       "auth": "oauth",
+      "oauthClientRegistration": "dcr",
       "ownershipModes": [
         "dcr"
       ],
-      "whenToUse": "Use browser sign-in for the provider-hosted MCP server.",
+      "whenToUse": "Sign in with your Ticket Tailor account to connect the hosted MCP server.",
       "defaults": {
-        "serverUrl": "https://mcp.tickettailor.ai/mcp"
+        "serverUrl": "https://mcp.tickettailor.ai/mcp",
+        "scopesHint": [
+          "mcp.access"
+        ]
       },
-      "guidanceMd": "Connect Ticket Tailor in the browser. A Ticket Tailor account; the provider may request an API key during its hosted authorization prompt.",
+      "guidanceMd": "Connect Ticket Tailor in your browser via OAuth 2.0. Ticket Tailor's hosted authorization prompt asks for a Ticket Tailor API key, which you can generate in your [Ticket Tailor API settings](https://app.tickettailor.com/api).",
       "riskTier": "S3",
       "label": "Sign in with Ticket Tailor",
       "consoleLinks": {
-        "docs": "https://developers.tickettailor.com/docs/mcp/authentication/"
-      },
-      "warnings": [
-        "A Ticket Tailor account; the provider may request an API key during its hosted authorization prompt."
-      ]
+        "docs": "https://developers.tickettailor.com/docs/mcp/authentication/",
+        "keys": "https://app.tickettailor.com/api"
+      }
     }
   ]
 }

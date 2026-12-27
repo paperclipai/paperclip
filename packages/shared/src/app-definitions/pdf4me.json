@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "pdf4me",
+  "name": "PDF4me",
+  "description": "Inspect PDF metadata, extract text by expression, and convert, compress, or merge PDF documents via the PDF4me v2 REST API.",
+  "categories": [
+    "productivity",
+    "content"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/pdf4me.png"
+  },
+  "urlPatterns": [
+    "https://pdf4me.com/*",
+    "https://dev.pdf4me.com/*",
+    "https://api.pdf4me.com/*"
+  ],
+  "docsUrl": "https://dev.pdf4me.com/apiv2/",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect PDF4me",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect your PDF4me account using an API key (Authorization: Basic <api_key>).",
+      "defaults": {
+        "serverUrl": "https://api.pdf4me.com/api/v2"
+      },
+      "guidanceMd": "Open the PDF4me Developer Portal under API Keys & Apps, copy your API key, and paste it below. Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Basic <api_key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "PDF4me API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your PDF4me API Key",
+          "secret": true,
+          "helperMd": "Copy your API key from the PDF4me Developer Portal under API Keys & Apps. The key stays encrypted in the Paperclip vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Basic "
+      },
+      "consoleLinks": {
+        "keys": "https://dev.pdf4me.com/dashboard/",
+        "docs": "https://dev.pdf4me.com/apiv2/"
+      }
+    }
+  ],
+  "agentInstructions": {
+    "id": "pdf4me-default-v1",
+    "version": 1,
+    "text": "Pass clean base64 document contents and plain filenames without path separators when calling PDF4me. Inspect PDF metadata or text before running conversion, compression, or merge operations that consume account credits. If a call fails with 401/403, report that the API key is invalid; if a write fails with pdf4me_outcome_unknown or times out, verify whether the operation already consumed credits before retrying."
+  }
+}

@@ -1,10 +1,12 @@
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { executionWorkspaces, heartbeatRunEvents, issues, issueWorkProducts, workspaceRuntimeServices } from "@paperclipai/db";
 import type { IssueWorkProduct } from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unprocessable } from "../errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
@@ -106,6 +108,7 @@ export async function refreshPullRequestWorkProductMetadata(
   return await Promise.all(products.map(async (product) => {
     if (product.type !== "pull_request") return product;
     const metadata = product.metadata ?? {};
+    if (metadata.state === "merged") return product;
     const repo = typeof metadata.repo === "string" ? metadata.repo
       : typeof metadata.repository === "string" ? metadata.repository : null;
     const number = nonNegativeInteger(metadata.number);
@@ -207,6 +210,101 @@ export function reconcileRuntimeServiceWorkProducts(
   });
 }
 
+type WorkProductWithRuntimeServiceRow = {
+  product: IssueWorkProductRow;
+  runtimeService: {
+    id: string;
+    url: string | null;
+    status: string;
+    healthStatus: string;
+  } | null;
+};
+
+function reconcileJoinedWorkProductRows(
+  rows: WorkProductWithRuntimeServiceRow[],
+): IssueWorkProduct[] {
+  if (rows.length === 0) return [];
+  const products = rows.map((row) => toIssueWorkProduct(row.product));
+  const hasRuntimeServiceProduct = products.some(
+    (product) => product.type === "runtime_service" && Boolean(product.runtimeServiceId),
+  );
+  if (!hasRuntimeServiceProduct) return products;
+  const liveRuntimeServices = rows
+    .map((row) => row.runtimeService)
+    .filter(
+      (service): service is NonNullable<WorkProductWithRuntimeServiceRow["runtimeService"]> =>
+        Boolean(service?.id),
+    );
+  return reconcileRuntimeServiceWorkProducts(products, liveRuntimeServices);
+}
+
+const workProductWithRuntimeServiceSelect = {
+  product: issueWorkProducts,
+  runtimeService: {
+    id: workspaceRuntimeServices.id,
+    url: workspaceRuntimeServices.url,
+    status: workspaceRuntimeServices.status,
+    healthStatus: workspaceRuntimeServices.healthStatus,
+  },
+};
+
+function runtimeServiceJoinCondition() {
+  return and(
+    eq(issueWorkProducts.type, "runtime_service"),
+    eq(workspaceRuntimeServices.id, issueWorkProducts.runtimeServiceId),
+    eq(workspaceRuntimeServices.companyId, issueWorkProducts.companyId),
+  );
+}
+
+const listPullRequestsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(issueWorkProducts)
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      sql`${issueWorkProducts.issueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+      eq(issueWorkProducts.type, "pull_request"),
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_prs_for_issues"),
+);
+
+const listWorkProductsForIssuesStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      sql`${issueWorkProducts.issueId} = any(${sql.placeholder("issueIds")}::uuid[])`,
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issues"),
+);
+
+const listWorkProductsForIssueWithCompanyStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(and(
+      eq(issueWorkProducts.companyId, sql.placeholder("companyId")),
+      eq(issueWorkProducts.issueId, sql.placeholder("issueId")),
+    ))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issue_company"),
+);
+
+const listWorkProductsForIssueStatement = preparedStatement((db: Db) =>
+  db
+    .select(workProductWithRuntimeServiceSelect)
+    .from(issueWorkProducts)
+    .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+    .where(eq(issueWorkProducts.issueId, sql.placeholder("issueId")))
+    .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt))
+    .prepare("issue_work_products_list_for_issue"),
+);
+
 export function workProductService(
   db: Db,
   opts: {
@@ -217,27 +315,69 @@ export function workProductService(
   const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const resolveCommitDetails = opts.resolveCommitDetails ?? createGitHubCommitDiffDetailsResolver(db);
   return {
-    listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
-      const rows = await db
-        .select()
-        .from(issueWorkProducts)
-        .where(eq(issueWorkProducts.issueId, issueId))
-        .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
-      const products = rows.map(toIssueWorkProduct);
-      const runtimeServiceIds = products
-        .map((product) => (product.type === "runtime_service" ? product.runtimeServiceId : null))
-        .filter((value): value is string => Boolean(value));
-      const reconciled = runtimeServiceIds.length === 0
-        ? products
-        : reconcileRuntimeServiceWorkProducts(products, await db
-            .select({
-              id: workspaceRuntimeServices.id,
-              url: workspaceRuntimeServices.url,
-              status: workspaceRuntimeServices.status,
-              healthStatus: workspaceRuntimeServices.healthStatus,
-            })
-            .from(workspaceRuntimeServices)
-            .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)])));
+    listPullRequestsForIssues: async (companyId: string, issueIds: string[]) => {
+      const byIssue = new Map<string, IssueWorkProduct[]>(issueIds.map((id) => [id, []]));
+      if (byIssue.size === 0) return byIssue;
+      const rows = supportsPreparedStatements(db)
+        ? await listPullRequestsForIssuesStatement(db).execute({ companyId, issueIds })
+        : await db
+          .select()
+          .from(issueWorkProducts)
+          .where(and(
+            eq(issueWorkProducts.companyId, companyId),
+            inArray(issueWorkProducts.issueId, issueIds),
+            eq(issueWorkProducts.type, "pull_request"),
+          ))
+          .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
+      for (const row of rows) {
+        byIssue.get(row.issueId)?.push(toIssueWorkProduct(row));
+      }
+      return byIssue;
+    },
+
+    listForIssues: async (companyId: string, issueIds: readonly string[]) => {
+      const uniqueIds = [...new Set(issueIds)];
+      const byIssue = new Map<string, IssueWorkProduct[]>(uniqueIds.map((id) => [id, []]));
+      if (uniqueIds.length === 0) return byIssue;
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        supportsPreparedStatements(db)
+          ? listWorkProductsForIssuesStatement(db).execute({ companyId, issueIds: uniqueIds })
+          : db
+            .select(workProductWithRuntimeServiceSelect)
+            .from(issueWorkProducts)
+            .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+            .where(and(
+              eq(issueWorkProducts.companyId, companyId),
+              inArray(issueWorkProducts.issueId, uniqueIds),
+            ))
+            .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
+      for (const product of reconciled) {
+        byIssue.get(product.issueId)?.push(product);
+      }
+      return byIssue;
+    },
+
+    listForIssue: async (
+      issueId: string,
+      options: { refreshPullRequests?: boolean; companyId?: string } = {},
+    ) => {
+      // The select is read-only, so a dropped or timed-out pooled connection
+      // can replay it. The pull-request refresh is not replayed.
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        supportsPreparedStatements(db)
+          ? (options.companyId
+            ? listWorkProductsForIssueWithCompanyStatement(db).execute({ companyId: options.companyId, issueId })
+            : listWorkProductsForIssueStatement(db).execute({ issueId }))
+          : db
+            .select(workProductWithRuntimeServiceSelect)
+            .from(issueWorkProducts)
+            .leftJoin(workspaceRuntimeServices, runtimeServiceJoinCondition())
+            .where(options.companyId
+              ? and(eq(issueWorkProducts.companyId, options.companyId), eq(issueWorkProducts.issueId, issueId))
+              : eq(issueWorkProducts.issueId, issueId))
+            .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt)));
+      const reconciled = reconcileJoinedWorkProductRows(rows);
       return options.refreshPullRequests
         ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;
@@ -324,7 +464,7 @@ export function workProductService(
               return null;
             });
           emitArtifactCreatedAfterCommit({ companyId, type: created.type, provider: created.provider, creationFlow: "direct",
-            task, runOwnerUserId: null });
+            taskId: issueId, task, runOwnerUserId: null });
         }
         return created;
       });

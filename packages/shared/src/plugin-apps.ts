@@ -37,7 +37,7 @@ export function isPluginAppSlug(slug: unknown): boolean {
 
 /** The catalog entry the host serves for one app a plugin declares. */
 export function pluginAppDefinition(pluginKey: string, app: AppDefinition): AppDefinition {
-  const { plugin: _plugin, aiConnectionRouter: _router, experimentalFeatureKey: _feature, ...declared } = app;
+  const { plugin: _plugin, aiConnectionRouter: _router, aiProvider: _aiProvider, experimentalFeatureKey: _feature, ...declared } = app;
   return {
     ...structuredClone(declared),
     slug: pluginAppSlug(pluginKey, app.slug),

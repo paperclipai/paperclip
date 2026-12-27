@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createTailscaleNetworkManager, tailscaleNetworks } from "./network.js";
+import { logger } from "../../../middleware/logger.js";
+import { createTailscaleNetworkManager, parseTailscaleMtu, tailscaleNetworks } from "./network.js";
 
 function deferred() {
   let resolve!: () => void;
@@ -22,6 +23,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const socket = process.argv.find(arg => arg.startsWith('--socket=')).slice('--socket='.length);
 fs.writeFileSync(path.join(path.dirname(socket), 'pid'), String(process.pid), { mode: 0o600 });
+fs.writeFileSync(path.join(path.dirname(socket), 'mtu'), process.env.TS_DEBUG_MTU ?? '', { mode: 0o600 });
 process.on('SIGTERM', () => process.exit(0));
 setInterval(() => {}, 1000);
 `, { mode: 0o700 });
@@ -287,5 +289,46 @@ if (args[1] === 'up') {
     await assertion;
     const calls = (await fs.readFile(path.join(dir, "calls"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(calls.filter(args => args[1] === "up")).toHaveLength(1);
+  });
+
+  it("forwards validated PAPERCLIP_TAILSCALE_MTU to tailscaled as TS_DEBUG_MTU", async () => {
+    vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "1200");
+    const socket = await manager.connect({ identity: "mtu-configured", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(socket), "mtu"), "utf8")).toBe("1200");
+  });
+
+  it("leaves TS_DEBUG_MTU unset or inherited when PAPERCLIP_TAILSCALE_MTU is unset", async () => {
+    vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "");
+    vi.stubEnv("TS_DEBUG_MTU", "");
+    const unsetSocket = await manager.connect({ identity: "mtu-unset", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(unsetSocket), "mtu"), "utf8")).toBe("");
+
+    vi.stubEnv("TS_DEBUG_MTU", "1240");
+    const inheritedSocket = await manager.connect({ identity: "mtu-inherited", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(inheritedSocket), "mtu"), "utf8")).toBe("1240");
+  });
+
+  it("fails closed and logs a safe operator error when PAPERCLIP_TAILSCALE_MTU is invalid", async () => {
+    expect(parseTailscaleMtu(undefined)).toBeUndefined();
+    expect(parseTailscaleMtu("  ")).toBeUndefined();
+    expect(parseTailscaleMtu("576")).toBe(576);
+    expect(parseTailscaleMtu("1200")).toBe(1200);
+    expect(parseTailscaleMtu("1500")).toBe(1500);
+    for (const invalid of ["0", "575", "1501", "1200.5", "-1200", "abc", "1200px"]) {
+      expect(() => parseTailscaleMtu(invalid)).toThrow("Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500");
+    }
+    const logError = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "invalid");
+      await expect(manager.connect({ identity: "mtu-invalid", credential: "tskey-auth-fixture", persist: async () => undefined }))
+        .rejects.toThrow("Tailscale could not connect");
+      expect(logError).toHaveBeenCalledWith(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: 576, max: 1500 },
+        "Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500",
+      );
+      await expect(fs.stat(path.join(dir, "calls"))).rejects.toThrow();
+    } finally {
+      logError.mockRestore();
+    }
   });
 });

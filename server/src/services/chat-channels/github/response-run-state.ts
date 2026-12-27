@@ -2,6 +2,8 @@ import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { chatMessageLinks, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { HttpError } from "../../../errors.js";
 import { chatRunSourceMessageId, chatRunSourceMessageIds } from "../run-origin.js";
+import { continuesAutomaticallySql } from "../../continuation-cause.js";
+import { canonicalExecutionUuid } from "../../execution-identity.js";
 
 /** Run statuses after which a run publishes nothing more for its request. */
 export const FINISHED_RUN_STATUSES = ["succeeded", "failed", "interrupted", "timed_out", "cancelled"] as const;
@@ -19,11 +21,13 @@ export const responseRunColumns = {
   issueId: heartbeatRuns.issueId,
   status: heartbeatRuns.status,
   updatedAt: heartbeatRuns.updatedAt,
+  continuesAutomatically: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
   // Terminal execution can precede native presentation commit. Until its
   // durable decision exists, missing output is undecided rather than failure.
   nativePresentationPending: sql<boolean>`coalesce(
     ${heartbeatRuns.status} = 'succeeded'
     and ${heartbeatRuns.runtimeMode} = 'native'
+    and ${heartbeatRuns.resultJson} #>> '{responsePublication,state}' is distinct from 'failed'
     and (${heartbeatRuns.nativePhase} is distinct from 'committed'
       or ${heartbeatRuns.resultJson}->'presentationDecision'->>'schema' is distinct from 'paperclip.run_presentation_decision.v1'
       or coalesce(${heartbeatRuns.resultJson}->'presentationDecision'->>'commentAction', '') not in ('none', 'create', 'reuse')),
@@ -31,6 +35,7 @@ export const responseRunColumns = {
   )`,
   // Project only the server-committed no-publication decision, never the
   // potentially large native result or model-authored summary.
+  responsePublicationFailed: sql<boolean>`coalesce(${heartbeatRuns.resultJson} #>> '{responsePublication,state}' = 'failed', false)`,
   passiveResponseWait: sql<boolean>`coalesce(
     ${heartbeatRuns.status} = 'succeeded'
     and ${heartbeatRuns.runtimeMode} = 'native'
@@ -51,7 +56,9 @@ export const responseRunColumns = {
     'issueId', ${heartbeatRuns.contextSnapshot}->'issueId',
     'taskId', ${heartbeatRuns.contextSnapshot}->'taskId',
     'wakeCommentId', ${heartbeatRuns.contextSnapshot}->'wakeCommentId',
-    'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds'
+    'wakeCommentIds', ${heartbeatRuns.contextSnapshot}->'wakeCommentIds',
+    'executionContinuation', jsonb_build_object('objectiveSource',
+      ${heartbeatRuns.contextSnapshot}#>'{executionContinuation,objectiveSource}')
   )`,
 };
 
@@ -63,7 +70,8 @@ type RunRow = Omit<Awaited<ReturnType<typeof readRunRows>>[number], "ordinal">;
 type ResponseRun = Omit<RunRow, "wokeForRequest" | "requestRunId">;
 export type GitHubResponseRunState = { latestRun: ResponseRun | undefined; ownsLatestRequest: boolean;
   /** The latest finished run that woke for this request, which can differ from the latest run. */
-  finishedRequestRun: ResponseRun | null };
+  finishedRequestRun: ResponseRun | null;
+  latestContinuesRequestRun: boolean };
 /** The state of one request of a batch, or the 403 that its single read throws. */
 export type GitHubResponseRunRead = GitHubResponseRunState | { forbidden: HttpError };
 
@@ -89,9 +97,33 @@ const latestRunId = (of: Of) => sql`(select latest.id from (
 const requestLink = (of: Of, match: (commentId: SQL) => SQL) => sql<boolean>`exists (select 1 from ${chatMessageLinks} l
   where l.company_id = ${of.companyId}::uuid and l.endpoint_id = ${of.endpointId}::uuid
     and l.delivery_id = ${of.deliveryId}::uuid and l.direction = 'inbound' and (${match(sql`l.comment_id`)}))`;
-/** Whether a run with this context snapshot woke for the comment. */
+/** Whether a run with this context snapshot woke for the comment: by a wake
+ * comment, or as its continuation objective. A follow-up that arrives after
+ * another request's run was queued reaches that run only as its objective. */
 const wokeFor = (snapshot: SQL, commentId: SQL) => sql`${commentId}::text = ${snapshot}->>'wakeCommentId'
-  or coalesce(${snapshot}->'wakeCommentIds', '[]'::jsonb) ? ${commentId}::text`;
+  or coalesce(${snapshot}->'wakeCommentIds', '[]'::jsonb) ? ${commentId}::text
+  or (${snapshot}#>>'{executionContinuation,objectiveSource,kind}' = 'comment'
+    and ${snapshot}#>>'{executionContinuation,objectiveSource,id}' = ${commentId}::text)`;
+
+/** The comment a run took as its continuation objective, from a full or
+ * projected context snapshot. */
+export function runObjectiveCommentId(snapshot: Record<string, unknown> | null | undefined): string | null {
+  const continuation = snapshot?.executionContinuation;
+  const source = continuation && typeof continuation === "object"
+    ? (continuation as { objectiveSource?: unknown }).objectiveSource : undefined;
+  if (!source || typeof source !== "object") return null;
+  const { kind, id } = source as { kind?: unknown; id?: unknown };
+  return kind === "comment" && typeof id === "string" && id ? id : null;
+}
+
+/** Whether the run reached the comment only as its continuation objective,
+ * not by a wake comment. Such a request can be on another thread of the task
+ * than the run's reply. */
+export function runReachedOnlyAsObjective(snapshot: Record<string, unknown> | null | undefined, commentId: string | null) {
+  if (!commentId || runObjectiveCommentId(snapshot) !== commentId) return false;
+  const wakeIds = [snapshot?.wakeCommentId, ...(Array.isArray(snapshot?.wakeCommentIds) ? snapshot.wakeCommentIds : [])];
+  return !wakeIds.includes(commentId);
+}
 /** Whether the run woke for one of the request's inbound comments. */
 const wokeForRequest = (of: Of) => requestLink(of, commentId => wokeFor(sql`${heartbeatRuns.contextSnapshot}`, commentId));
 
@@ -138,14 +170,43 @@ async function readRunRows(db: Db, inputs: Array<GitHubResponseRunInput & { issu
       sql`${heartbeatRuns.companyId} = ${column("company_id")}`));
 }
 
+const NO_RUN: GitHubResponseRunState = { latestRun: undefined, ownsLatestRequest: false, finishedRequestRun: null,
+  latestContinuesRequestRun: false };
+
 function ownership(input: GitHubResponseRunInput, row: RunRow | undefined, originMessageId: string | null,
-  finished: Map<string, ResponseRun>): GitHubResponseRunState {
-  if (!row) return { latestRun: undefined, ownsLatestRequest: false, finishedRequestRun: null };
+  finished: Map<string, ResponseRun>, continuations: Set<string>): GitHubResponseRunState {
+  if (!row) return NO_RUN;
   const { wokeForRequest: requestRunIsLatest, requestRunId, ...latestRun } = row;
   const ownsLatestRequest = requestRunIsLatest ||
     (!!input.sourceMessageId && originMessageId === input.sourceMessageId);
   return { latestRun, ownsLatestRequest,
-    finishedRequestRun: !requestRunId ? null : requestRunId === latestRun.id ? latestRun : finished.get(requestRunId) ?? null };
+    finishedRequestRun: !requestRunId ? null : requestRunId === latestRun.id ? latestRun : finished.get(requestRunId) ?? null,
+    latestContinuesRequestRun: !!requestRunId && continuations.has(`${latestRun.id}:${requestRunId}`) };
+}
+
+const continuedRunId = (run: SQL) => sql`coalesce(${canonicalExecutionUuid(sql`${run}.context_snapshot->>'previousRunId'`)},
+  ${run}.retry_of_run_id, ${canonicalExecutionUuid(sql`${run}.context_snapshot->>'retryOfRunId'`)})`;
+
+async function readContinuations(db: Db, rows: RunRow[]) {
+  const pairs = [...new Map(rows.filter(row => row.continuesAutomatically && row.requestRunId && row.requestRunId !== row.id)
+    .map(row => [`${row.id}:${row.requestRunId}`, row])).values()];
+  const found = new Set<string>();
+  if (!pairs.length) return found;
+  const result = await db.execute<{ latest_id: string; request_id: string }>(sql`with recursive
+    pairs(company_id, latest_id, request_id) as (select * from unnest(
+      ${sql.param(pairs.map(row => row.companyId))}::uuid[], ${sql.param(pairs.map(row => row.id))}::uuid[],
+      ${sql.param(pairs.map(row => row.requestRunId))}::uuid[])),
+    chain(company_id, latest_id, request_id, run_id, depth) as (
+      select p.company_id, p.latest_id, p.request_id, ${continuedRunId(sql`r`)}, 1
+        from pairs p join ${heartbeatRuns} r on r.id = p.latest_id and r.company_id = p.company_id
+      union all
+      select c.company_id, c.latest_id, c.request_id, ${continuedRunId(sql`r`)}, c.depth + 1
+        from chain c join ${heartbeatRuns} r on r.id = c.run_id and r.company_id = c.company_id
+        where c.run_id <> c.request_id and c.depth < 20)
+    select distinct latest_id, request_id from chain where run_id = request_id`);
+  for (const row of result)
+    found.add(`${row.latest_id}:${row.request_id}`);
+  return found;
 }
 
 /** The response columns of the earlier finished runs of the rows, in one statement. */
@@ -160,14 +221,15 @@ async function readFinishedRuns(db: Db, rows: RunRow[]) {
 /** Shared request ownership and presentation state for delivery and recovery. */
 export async function readGitHubResponseRun(db: Db, input: GitHubResponseRunInput): Promise<GitHubResponseRunState> {
   const { issueId } = input;
-  if (!issueId) return { latestRun: undefined, ownsLatestRequest: false, finishedRequestRun: null };
+  if (!issueId) return NO_RUN;
   const of = { ...input, issueId };
   const [row] = await db.select({ ...responseRunColumns, wokeForRequest: wokeForRequest(of),
     requestRunId: finishedRequestRunId(of) }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id} = ${latestRunId(of)}`));
   const originMessageId = row?.activeIdentityContextId ? await chatRunSourceMessageId(db, row,
     { allowLegacyWakeComment: true, provider: "github" }) : null;
-  return ownership(input, row, originMessageId, await readFinishedRuns(db, row ? [row] : []));
+  const rows = row ? [row] : [];
+  return ownership(input, row, originMessageId, await readFinishedRuns(db, rows), await readContinuations(db, rows));
 }
 
 /** `readGitHubResponseRun` for a page of requests: one latest-run read for the
@@ -183,11 +245,12 @@ export async function readGitHubResponseRuns(db: Db, inputs: GitHubResponseRunIn
   const runs = [...new Map([...found.values()].filter(row => row.activeIdentityContextId).map(row => [row.id, row])).values()];
   const checked = await chatRunSourceMessageIds(db, runs, { allowLegacyWakeComment: true, provider: "github" });
   const finished = await readFinishedRuns(db, [...found.values()]);
+  const continuations = await readContinuations(db, [...found.values()]);
   const origins = new Map(runs.map((run, index) => [run.id, checked[index]!]));
   return inputs.map((input, index) => {
     const row = found.get(index);
     const origin = row ? origins.get(row.id) : undefined;
     if (origin && "forbidden" in origin) return { forbidden: origin.forbidden };
-    return ownership(input, row, origin?.messageId ?? null, finished);
+    return ownership(input, row, origin?.messageId ?? null, finished, continuations);
   });
 }

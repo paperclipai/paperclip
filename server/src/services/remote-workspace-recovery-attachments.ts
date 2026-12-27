@@ -1,7 +1,7 @@
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { hasRemoteRecoveryAttachment, removeRemoteRecoveryAttachment, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
+import { hasRemoteRecoveryAttachment, isRemoteRecoveryAttachmentRefusal, removeRemoteRecoveryAttachment, type RemoteWorkspaceTarget } from "./remote-workspace-transport.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { LEGACY_WORKSPACE_RECOVERY_MIGRATION } from "./legacy-workspace-recovery-migration.js";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -15,6 +15,7 @@ import { assertExecutionWorkspaceRecordAccess } from "./task-workspace-access.js
 import { getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
 /** A source whose recovery receipt cannot be verified is skipped, never fatal.
@@ -125,14 +126,26 @@ export async function attachPreservedRemoteWorkspaceSnapshots(input: {
         throw new Error("remote_workspace_recovery_attachment_invalid");
     } else {
       const staging = await mkdtemp(path.join(parent, ".preparing-"));
+      let objectMissing = false;
       try {
         const archivePath = path.join(staging, "archive.pcws");
-        await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath });
-        await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(staging, "files"), expectedManifestDigest: saved.manifestDigest });
-        await rm(archivePath);
-        await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
-        await rename(staging, destination);
+        // Storage reports a saved object it no longer holds as 404. No Retry
+        // can bring it back, so failing here failed every later run the same
+        // way. Skip the source like any other unverifiable one; its saved
+        // records stay as they are.
+        objectMissing = await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: archivePath })
+          .then(() => false, (error: unknown) => { if (error instanceof HttpError && error.status === 404) return true; throw error; });
+        if (!objectMissing) {
+          await restoreRemoteWorkspaceArchive({ archivePath, targetDir: path.join(staging, "files"), expectedManifestDigest: saved.manifestDigest });
+          await rm(archivePath);
+          await writeFile(path.join(staging, "provenance.json"), provenance, { flag: "wx", mode: 0o600 });
+          await rename(staging, destination);
+        }
       } finally { await removeTaskDirectoryTree(staging); }
+      if (objectMissing) {
+        skipUnverifiedRecoverySource(input, source.id, "receipt_snapshot_object_missing");
+        continue;
+      }
     }
     attachedVersions.add(version);
     result.push({ operationId, path: destination, sourceRunId: source.id });
@@ -301,7 +314,17 @@ export async function retainRemoteRecoveryAttachments(input: {
       await input.assertOwned?.();
       const location = { target: input.target, remoteCwd: input.remoteRoot, operationId: item.operationId, provenance };
       if (input.retiredOperationIds.has(item.operationId)) {
-        await removeRemoteRecoveryAttachment(location);
+        // Removing a retired copy only reduces save size; it is never shown
+        // again. When the sandbox refuses (its proof changed, the path is not a
+        // plain directory, a file cannot be deleted), its files stay in place
+        // and the run continues. Failing here failed every later preparation
+        // that restored the same save.
+        await removeRemoteRecoveryAttachment(location).catch((error: unknown) => {
+          if (!isRemoteRecoveryAttachmentRefusal(error)) throw error;
+          logger.warn({ companyId: input.workspace.companyId, workspaceId: input.workspace.id, runId: input.runId,
+            operationId: item.operationId, code: "remote_workspace_retired_copy_kept", cause: error.message },
+          "A retired recovered copy was left in the workspace because the sandbox refused to remove it");
+        });
         input.recoveredFiles.push({ operationId: item.operationId, sourceRunId: item.sourceRunId, path: item.path, provenance, retired: true });
         continue;
       }

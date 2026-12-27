@@ -50,8 +50,17 @@ const scriptPath = fileURLToPath(import.meta.url);
 const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
 // The modules of the fix. The baseline process loads their pre-fix source;
 // every other module is the current tree in both processes.
-const modules = ["server/src/services/issues.ts", "server/src/services/recovery/issue-graph-liveness.ts",
-  "server/src/services/attention.ts", "server/src/services/budgets.ts"];
+const modules = [
+  "server/src/services/issues.ts",
+  "server/src/services/recovery/issue-graph-liveness.ts",
+  "server/src/services/attention.ts",
+  "server/src/services/attention-source-lanes.ts",
+  "server/src/services/attention-source-eligibility.ts",
+  "server/src/services/attention-receipts.ts",
+  "server/src/services/decision-history.ts",
+  "server/src/routes/attention.ts",
+  "server/src/services/budgets.ts",
+];
 // Functions of the attention read path, reported from the CPU profile with the
 // time spent in them and everything they call.
 const profiledFunctions = ["listIssueReviewAttentionMap", "classifyIssueGraphLiveness", "classifyIssueReviewPaths",
@@ -144,7 +153,12 @@ async function runArm() {
     return body;
   };
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-  const requests = { summary: "/attention/summary", taskList: "/issues" };
+  const requests = {
+    summary: "/attention/summary",
+    feed: "/attention?all=true&view=mine",
+    history: "/attention/history?limit=100&scope=mine",
+    taskList: "/issues",
+  };
   const results: Record<string, unknown> = {};
   try {
     for (const [name, route] of Object.entries(requests)) {
@@ -187,6 +201,8 @@ async function runArm() {
     // What both versions must agree on.
     const summary = JSON.parse((await get(requests.summary)).toString("utf8"));
     const feed = JSON.parse((await get("/attention?all=true")).toString("utf8"));
+    const feedMine = JSON.parse((await get(requests.feed)).toString("utf8"));
+    const historyMine = JSON.parse((await get(requests.history)).toString("utf8"));
     const taskIndex = JSON.parse((await get("/attention/tasks")).toString("utf8"));
     const taskList = JSON.parse((await get(requests.taskList)).toString("utf8")) as Array<{ status: string; reviewAttention?: { state: string } }>;
     const reviewRows = await db.select().from(issues)
@@ -197,9 +213,11 @@ async function runArm() {
     console.log(`RESULT ${JSON.stringify({
       results,
       shape: { totalCount: summary.totalCount, countsBySourceKind: summary.countsBySourceKind, feedItems: feed.items.length,
+        feedMineItems: feedMine.items.length, historyMineItems: historyMine.items.length,
         taskListRows: taskList.length, taskListReviews: taskList.filter(row => row.status === "in_review").length,
         reviewAttentionStates: states },
       digests: { summary: digest({ ...summary, generatedAt: null }), feed: digest({ ...feed, generatedAt: null }),
+        feedMine: digest({ ...feedMine, generatedAt: null }), historyMine: digest(historyMine),
         taskIndex: digest({ ...taskIndex, generatedAt: null }), taskList: digest(taskList),
         reviewAttention: digest(reviewAttention) },
     })}`);
@@ -222,10 +240,16 @@ async function main() {
       baselineDir = await fs.mkdtemp(path.join(root, "server/scripts/.review-attention-baseline-"));
       const redirects: Record<string, string> = {};
       for (const file of modules) {
+        let rawSource: string;
+        try {
+          rawSource = git("show", `${baselineRevision}:${file}`);
+        } catch {
+          continue;
+        }
         // Relative imports of a pre-fix module resolve to the current tree;
         // the hook below sends the ones that name a module of the fix to its
         // pre-fix copy.
-        const source = git("show", `${baselineRevision}:${file}`).replace(/from "(\.{1,2}\/[^"]+)"/g,
+        const source = rawSource.replace(/from "(\.{1,2}\/[^"]+)"/g,
           (_match, specifier: string) => `from ${JSON.stringify(fileURLToPath(new URL(specifier, pathToFileURL(path.join(root, file)))))}`);
         const copy = path.join(baselineDir, file.replaceAll("/", "__"));
         await fs.writeFile(copy, source);

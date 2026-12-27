@@ -66,6 +66,11 @@ export async function dispatchToolCallback<T>(runId: string, callId: string, exe
   }
 }
 
+/** True while this process is actively executing the callback. */
+export function toolCallbackRunningInThisProcess(runId: string, callId: string): boolean {
+  return runningDispatches.has(callbackKey(runId, callId));
+}
+
 /** True while this process runs the callback, or after it saw it fail. */
 export function toolCallbackOwnedByThisProcess(runId: string, callId: string): boolean {
   const key = callbackKey(runId, callId);

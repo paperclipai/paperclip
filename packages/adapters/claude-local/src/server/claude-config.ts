@@ -17,6 +17,7 @@ import {
   type AdapterExecutionTargetShellOptions,
 } from "@paperclipai/adapter-utils/execution-target";
 import { resolvePaperclipInstanceRootForAdapter } from "@paperclipai/adapter-utils/server-utils";
+import { findWithinFolder, readFileWithinFolder, writeFileWithinFolder } from "@paperclipai/adapter-utils/folder-files";
 import { shellQuote } from "@paperclipai/adapter-utils/ssh";
 import { classifyThrownErrorClass, logSandboxProbeDiagnostic } from "./probe-diagnostics.js";
 
@@ -350,8 +351,12 @@ export async function overrideRemoteClaudeLocalPermissionMode(input: {
   defaultMode: RemoteClaudePermissionDefaultMode;
   options: AdapterExecutionTargetShellOptions;
 }): Promise<RemoteClaudeLocalPermissionOverride | null> {
-  const localPath = path.join(input.workspaceLocalDir, ".claude", "settings.local.json");
-  const original = await fs.readFile(localPath, "utf8").catch(() => null);
+  const readLocal = async () => {
+    const { relative } = await findWithinFolder(input.workspaceLocalDir, ".claude/settings.local.json", "inside");
+    const { bytes, mode } = await readFileWithinFolder(input.workspaceLocalDir, relative);
+    return { relative, contents: bytes.toString("utf8"), mode: mode & 0o777 };
+  };
+  const original = await readLocal().then(({ contents }) => contents, () => null);
   const originalLocal = parseClaudeLocalSettings(original);
   if (original === null || !originalLocal) return null;
   const originalMode = originalLocal.permissions.defaultMode;
@@ -393,9 +398,11 @@ export async function overrideRemoteClaudeLocalPermissionMode(input: {
       }
     },
     afterRestore: async () => {
-      const current = parseClaudeLocalSettings(await fs.readFile(localPath, "utf8").catch(() => null));
-      if (current?.permissions.defaultMode !== input.defaultMode) return;
-      await fs.writeFile(localPath, withClaudeLocalDefaultMode(current, originalMode)).catch(async () => {
+      const local = await readLocal().catch(() => null);
+      const current = parseClaudeLocalSettings(local?.contents ?? null);
+      if (!local || current?.permissions.defaultMode !== input.defaultMode) return;
+      const restored = Buffer.from(withClaudeLocalDefaultMode(current, originalMode));
+      await writeFileWithinFolder(input.workspaceLocalDir, local.relative, restored, local.mode).catch(async () => {
         await input.options.onLog?.("stderr", "[paperclip] Could not restore the host Claude workspace settings after the sandbox run.\n");
       });
     },

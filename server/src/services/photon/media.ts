@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import sharp from "sharp";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 
 const require = createRequire(import.meta.url);
 const MAX_PIXELS = 50_000_000;
@@ -63,11 +63,40 @@ export function validateHeifDimensions(body: Buffer): void {
       at += size;
     }
   };
-  if (!body.length || body.length > MAX_ATTACHMENT_BYTES)
+  if (!body.length || body.length > MAX_BUFFERED_ATTACHMENT_BYTES)
     throw new Error("HEIF exceeds the attachment byte limit");
   visit(0, body.length, 0);
   if (!branded || !dimensions)
     throw new Error("HEIF dimensions could not be verified");
+}
+
+type PhotonRasterFormat = "jpeg" | "png" | "webp" | "gif";
+
+/** The raster formats accepted from Photon, keyed by declared content type. */
+const PHOTON_RASTER_FORMATS: Record<string, PhotonRasterFormat> = {
+  "image/jpeg": "jpeg",
+  "image/jpg": "jpeg",
+  "image/png": "png",
+  "image/webp": "webp",
+  "image/gif": "gif",
+};
+
+/** File signatures of the allowed raster formats, compared byte for byte. */
+const RASTER_SIGNATURES: ReadonlyArray<{ format: PhotonRasterFormat; parts: ReadonlyArray<{ offset: number; bytes: Buffer }> }> = [
+  { format: "jpeg", parts: [{ offset: 0, bytes: Buffer.from([0xff, 0xd8, 0xff]) }] },
+  { format: "png", parts: [{ offset: 0, bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) }] },
+  { format: "webp", parts: [{ offset: 0, bytes: Buffer.from("RIFF", "latin1") }, { offset: 8, bytes: Buffer.from("WEBP", "latin1") }] },
+  { format: "gif", parts: [{ offset: 0, bytes: Buffer.from("GIF87a", "latin1") }] },
+  { format: "gif", parts: [{ offset: 0, bytes: Buffer.from("GIF89a", "latin1") }] },
+];
+
+/** Identify an allowed raster format from its file signature, without decoding. */
+export function detectPhotonRasterFormat(body: Buffer): PhotonRasterFormat | null {
+  for (const { format, parts } of RASTER_SIGNATURES) {
+    if (parts.every(({ offset, bytes }) => body.length >= offset + bytes.length
+      && body.subarray(offset, offset + bytes.length).equals(bytes))) return format;
+  }
+  return null;
 }
 
 export async function validatePhotonImage(
@@ -76,25 +105,24 @@ export async function validatePhotonImage(
 ): Promise<void> {
   if (!contentType.startsWith("image/")) return;
   if (HEIF_CONTENT_TYPES.has(contentType)) return validateHeifDimensions(body);
+  const declared = PHOTON_RASTER_FORMATS[contentType];
+  if (!declared) throw new Error("Image content type is not an allowed raster format");
+  // Check the signature before any decoder runs, so only the allowed raster
+  // decoders ever see the bytes.
+  if (detectPhotonRasterFormat(body) !== declared)
+    throw new Error("Image bytes do not match the declared content type");
   const metadata = await sharp(body, {
     limitInputPixels: MAX_PIXELS,
     failOn: "error",
   }).metadata();
+  if (metadata.format !== declared)
+    throw new Error("Image bytes do not match the declared content type");
   if (
     !metadata.width ||
     !metadata.height ||
     metadata.width * metadata.height * (metadata.pages ?? 1) > MAX_PIXELS
   )
     throw new Error("Decoded image exceeds the pixel limit");
-  const formats: Record<string, string[]> = {
-    "image/jpeg": ["jpeg"],
-    "image/jpg": ["jpeg"],
-    "image/png": ["png"],
-    "image/webp": ["webp"],
-    "image/gif": ["gif"],
-  };
-  if (!formats[contentType]?.includes(metadata.format ?? ""))
-    throw new Error("Image bytes do not match the declared content type");
 }
 
 /** Isolate the native converter with a deadline and bounded input/output.
@@ -118,7 +146,7 @@ export async function photonHeifPreview(body: Buffer): Promise<Buffer> {
     }, 10_000);
     child.stdout.on("data", (chunk: Buffer) => {
       length += chunk.length;
-      if (length > MAX_ATTACHMENT_BYTES) {
+      if (length > MAX_BUFFERED_ATTACHMENT_BYTES) {
         child.kill("SIGKILL");
         reject(new Error("HEIF preview exceeds the attachment byte limit"));
       } else chunks.push(chunk);

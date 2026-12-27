@@ -9,6 +9,7 @@ use crate::provider_bridge::{AuthorizedTool, ToolResult};
 pub enum ProviderKind {
     ClaudeManaged,
     AwsAgentcore,
+    AzureFoundry,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -57,6 +58,29 @@ pub struct AwsAgentCoreProviderConfig {
     pub max_iterations: u32,
     pub max_output_tokens: u32,
     pub timeout_seconds: u32,
+    pub instructions: String,
+    #[serde(default)]
+    pub runtime_context: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AzureFoundryProviderConfig {
+    pub profile_id: String,
+    pub connection_id: String,
+    pub project_endpoint: String,
+    pub agent_name: String,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    pub protocol: String,
+    #[serde(default)]
+    pub foundry_portal_url: Option<String>,
+    #[serde(default)]
+    pub enable_paperclip_mcp: bool,
+    pub max_estimated_session_cost_usd: f64,
+    #[serde(default)]
+    pub company_context_instructions: String,
+    #[serde(default)]
     pub instructions: String,
     #[serde(default)]
     pub runtime_context: Option<Value>,
