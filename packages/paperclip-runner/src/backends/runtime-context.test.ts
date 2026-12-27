@@ -119,6 +119,15 @@ describe("native runtime context files", () => {
     );
   });
 
+  it("lets a chat reply skip the report only when the turn allows a direct reply", () => {
+    const base = runtimeInput("/bundle", "AGENTS.md");
+    const direct = nativeTaskConstraints({ ...base, directReply: true } as NativeExecutionInput).join("\n");
+    expect(direct).toContain("without calling paperclip_finish or paperclip_block");
+    expect(direct).toContain("In all other cases");
+    expect(direct).toContain("Obtain one accepted result from paperclip_finish or paperclip_block before writing");
+    expect(nativeTaskConstraints(base).join("\n")).not.toContain("without calling paperclip_finish");
+  });
+
   it("allows on-demand skill discovery via search_skills and load_skill when runtimeContext is present", () => {
     const withRuntime = nativeTaskConstraints(runtimeInput("/bundle", "AGENTS.md")).join("\n");
     expect(withRuntime).not.toContain("Use only the assigned skills and provider-native tools.");

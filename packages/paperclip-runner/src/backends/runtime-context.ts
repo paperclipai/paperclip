@@ -108,7 +108,10 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
 export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
   // Keep the discovery/ordering rule in each turn. The completion tools own
   // reporting, rejection feedback, approval handling and final-response details.
-  const finalResponseConstraint =
+  const directReplyConstraint = "directReply" in input && input.directReply
+    ? "This turn answers a chat message. If the answer changed nothing and leaves nothing pending, write the complete final response and end the turn without calling paperclip_finish or paperclip_block. Paperclip records that response as this turn's result. This replaces every general instruction to report before the final response. In all other cases, for example when you changed files or records, delegated work, saved a document, failed a requested action, are blocked, or wait for a person or event, follow the next rule. "
+    : "";
+  const finalResponseConstraint = directReplyConstraint +
     "Obtain one accepted result from paperclip_finish or paperclip_block before writing the complete user-facing final response. Follow that tool's reporting and final-response instructions. If blocked, explain why work cannot continue, name the owner and give the unblock action.";
   const answeredQuestions = Array.isArray(input.interactionResponses)
     ? input.interactionResponses.flatMap((response, responseIndex) => {
