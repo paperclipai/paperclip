@@ -700,38 +700,9 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await recordContinuationDeliveryAttempt(db, action); continue; }
-        // The task read above raced with user edits: recheck under the task
-        // lock so parking it (or reassigning/closing it) since cannot restart
-        // work the person just moved out of the way.
-        const admit = await db.transaction(async (tx) => {
-          const [currentTask] = await tx
-            .select()
-            .from(issues)
-            .where(and(eq(issues.companyId, action.companyId), eq(issues.id, task.id)))
-            .for("update");
-          if (
-            currentTask &&
-            currentTask.assigneeAgentId === action.returnOwnerAgentId &&
-            !["done", "cancelled", "backlog"].includes(currentTask.status)
-          ) return true;
-          const [updated] = await tx
-            .update(issueRecoveryActions)
-            .set({
-              evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb`,
-            })
-            .where(pendingDecision)
-            .returning({ id: issueRecoveryActions.id });
-          if (updated)
-            await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
-              companyId: action.companyId, primaryId: action.id, delivery: "invalidated",
-            });
-          return false;
-        }).catch(async error => { await slot.release(); throw error; });
-        if (!admit) {
-          releasePace?.();
-          await slot.release();
-          continue;
-        }
+        // The candidate page read raced with person edits; the wake's own
+        // issue-locked admission rechecks assignee and status before creating
+        // the run, and retires a pending delivery whose task moved.
         const [sourceRun] = await db.select({ contextSnapshot: recoveryRunContextColumn }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
         const run = await wake(action.returnOwnerAgentId, {

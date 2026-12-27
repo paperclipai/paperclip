@@ -52,14 +52,19 @@ export function continuationAgentWait(evidence: Record<string, unknown>, now = n
 /**
  * Defers a pending continuation whose wake was refused. The first refusal only
  * records the attempt, so the next pass retries right away; every further
- * refusal applies the shared agent-wait backoff. Without a retry deadline a
- * wake that keeps refusing (for example against a daily run cap) burns a
- * skipped wakeup request on every pass until the reason clears on its own.
+ * refusal applies the shared agent-wait backoff. The backoff keys on a prior
+ * refusal (`continuationDeliveryRefusedAt`), not on any earlier attempt: a
+ * brake hold or an erroring pass also records `continuationDeliveryAttemptedAt`
+ * without refusing a wake, and must not make the first real refusal wait.
+ * Without a retry deadline a wake that keeps refusing (for example against a
+ * daily run cap) burns a skipped wakeup request on every pass until the reason
+ * clears on its own.
  */
 export function deferRefusedContinuationDelivery(db: Db,
   action: PendingAction & Pick<typeof issueRecoveryActions.$inferSelect, "evidence">, now = new Date()) {
-  const fields: Record<string, unknown> = { continuationDeliveryAttemptedAt: now.toISOString() };
-  if (action.evidence.continuationDeliveryAttemptedAt) {
+  const fields: Record<string, unknown> = { continuationDeliveryAttemptedAt: now.toISOString(),
+    continuationDeliveryRefusedAt: now.toISOString() };
+  if (action.evidence.continuationDeliveryRefusedAt) {
     const { waits, retryAt } = continuationAgentWait(action.evidence, now);
     fields.continuationDeliveryRetryAt = retryAt.toISOString();
     fields.continuationDeliveryAgentWaits = waits;
@@ -102,6 +107,6 @@ export async function readmitAgentContinuations(tx: Db, input: { companyId: stri
   if (!any) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
   await tx.update(issueRecoveryActions)
-    .set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt' - 'continuationDeliveryAgentWaits'` })
+    .set({ evidence: sql`${issueRecoveryActions.evidence} - 'continuationDeliveryRetryAt' - 'continuationDeliveryAgentWaits' - 'continuationDeliveryRefusedAt'` })
     .where(waiting);
 }

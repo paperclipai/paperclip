@@ -5216,9 +5216,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               enrichedContextSnapshot.source !== "execution.reconciled" ||
               enrichedContextSnapshot.forceFreshSession !== true ||
               payload?.issueId !== issue.id ||
-              payload?.recoveryActionId !== actionId ||
-              issue.assigneeAgentId !== agentId ||
-              ["done", "cancelled"].includes(issue.status)
+              payload?.recoveryActionId !== actionId
             )
               return { kind: "skipped" as const };
 
@@ -5259,6 +5257,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )
             )
               return { kind: "skipped" as const };
+
+            // A person may have parked, reassigned, or closed the task since
+            // the delivery pass read it. Under the issue lock, retire the
+            // pending continuation instead of restarting work they just moved
+            // out of the way.
+            if (
+              action.evidence.continuationDelivery === "pending" &&
+              (issue.assigneeAgentId !== agentId ||
+                ["done", "cancelled", "backlog"].includes(issue.status))
+            ) {
+              await tx
+                .update(issueRecoveryActions)
+                .set({
+                  evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
+                    { continuationDelivery: "invalidated", continuationInvalidatedReason: "task_moved" })}::jsonb`,
+                })
+                .where(
+                  and(
+                    eq(issueRecoveryActions.companyId, issue.companyId),
+                    eq(issueRecoveryActions.id, action.id),
+                  ),
+                );
+              await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
+                companyId: issue.companyId, primaryId: action.id, delivery: "invalidated",
+              });
+              return { kind: "skipped" as const };
+            }
 
             const [existingWake] = await tx
               .select()
