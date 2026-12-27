@@ -150,10 +150,10 @@ export async function setup(
   };
 }
 export async function send(page: Page, value: unknown) {
-  await page
-    .getByTestId("task-chat-composer-input")
-    .last()
-    .locator('[contenteditable="true"],textarea')
+  const composer = page.getByTestId("task-chat-composer-input").last();
+  await composer.locator('[contenteditable="true"],textarea').first().focus();
+  await composer
+    .locator('[contenteditable="true"]')
     .first()
     .fill(
       typeof value === "string"
