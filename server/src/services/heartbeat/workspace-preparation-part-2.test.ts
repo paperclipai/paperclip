@@ -868,6 +868,179 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(realize).toHaveBeenCalledTimes(4);
   });
 
+  it("detaches a projectless fresh or default plugin task directory across environments of the same plugin on reassignment and environment switch", async () => {
+    const { input, issue, envOrchestrator } = await fixture();
+    const [task] = await db.update(issues).set({
+      projectId: null,
+      projectWorkspaceId: null,
+      executionWorkspaceSettings: { mode: "isolated_workspace" },
+      executionWorkspacePreference: "reuse_existing",
+    }).where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = task;
+    input.task.context = { issueId: task.id };
+    input.agent.adapterType = "paperclip_runner";
+
+    const env1 = { ...input.environment.localEnvironment, driver: "plugin" as const,
+      config: { pluginKey: "test.computer", driverKey: "tasks" } };
+    const env2 = { ...env1, id: randomUUID(), config: { pluginKey: "test.computer", driverKey: "unikraft-tasks" } };
+    const env3 = { ...env1, id: randomUUID(), config: { pluginKey: "test.computer", driverKey: "daytona-tasks" } };
+    const otherPluginEnv = { ...env1, id: randomUUID(), config: { pluginKey: "other.plugin", driverKey: "tasks" } };
+
+    // Seed a bound fresh plugin task directory owned by Agent A on env1.
+    const freshId = randomUUID();
+    const freshOwner = { agentId: input.agent.id, environmentId: env1.id, pluginKey: "test.computer", driverKey: "tasks" };
+    const [freshWs] = await db.insert(executionWorkspaces).values({
+      id: freshId,
+      companyId: task.companyId,
+      sourceIssueId: task.id,
+      mode: "isolated_workspace",
+      strategyType: "project_primary",
+      name: "Fresh task workspace",
+      status: "active",
+      providerType: "adapter_managed",
+      cwd: `/workspaces/${freshId}`,
+      metadata: {
+        runnerTaskWorkspaceOwner: freshOwner,
+        runnerTaskFreshWorkspace: {
+          attemptId: freshId,
+          sourceRunId: input.run.id,
+          previousWorkspaceId: null,
+          recoverySnapshots: [],
+        },
+      },
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: freshId }).where(eq(issues.id, task.id));
+
+    const [agentB] = await db.insert(agents).values({
+      companyId: task.companyId, name: "Agent B", adapterType: "paperclip_runner", status: "active",
+    }).returning();
+    const [runB] = await db.insert(heartbeatRuns).values({
+      companyId: task.companyId, agentId: agentB.id, invocationSource: "assignment", status: "running",
+    }).returning();
+
+    const stopped = new Error("Reached plugin acquisition");
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+
+    const makeAgentBInput = async (overrides?: {
+      wasIssueAssignee?: boolean;
+      env?: typeof env2;
+      workspaceSelection?: HeartbeatWorkspacePreparationInput["task"]["workspaceSelection"];
+      nativeRecoveryExecutionWorkspaceId?: string | null;
+      workspace?: ReturnType<typeof toExecutionWorkspace>;
+    }): Promise<HeartbeatWorkspacePreparationInput> => {
+      const ws = overrides?.workspace ?? toExecutionWorkspace(freshWs);
+      const env = overrides?.env ?? env2;
+      await reuse(input, ws);
+      const currentIssue = await readIssue(task.id);
+      return {
+        ...input,
+        agent: agentB,
+        run: runB,
+        task: {
+          ...input.task,
+          issueRef: currentIssue,
+          wasIssueAssignee: overrides?.wasIssueAssignee ?? true,
+          workspaceSelection: overrides?.workspaceSelection ?? null,
+        },
+        environment: {
+          ...input.environment,
+          selectedEnvironmentId: env.id,
+          selectedEnvironmentForConfig: env,
+        },
+        reuse: {
+          ...input.reuse,
+          nativeRecoveryExecutionWorkspaceId: overrides?.nativeRecoveryExecutionWorkspaceId ?? null,
+        },
+      };
+    };
+
+    // Safety: explicit selection, immutable recovery, different plugin, and malformed fresh metadata still fail closed.
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      workspaceSelection: { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: freshId } },
+    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      nativeRecoveryExecutionWorkspaceId: freshId,
+    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      env: otherPluginEnv,
+    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      workspace: {
+        ...toExecutionWorkspace(freshWs),
+        metadata: {
+          runnerTaskWorkspaceOwner: freshOwner,
+          runnerTaskFreshWorkspace: { attemptId: randomUUID(), sourceRunId: input.run.id, previousWorkspaceId: null, recoverySnapshots: [] },
+        },
+      },
+    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    expect(acquire).not.toHaveBeenCalled();
+
+    // Reviewer case on env2: Agent B gets a separate workspace; Agent A's workspace remains active and bound to the issue.
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({ wasIssueAssignee: false }))).rejects.toBe(stopped);
+    expect((await readIssue(task.id)).executionWorkspaceId).toBe(freshId);
+    expect((await input.services.executionWorkspacesSvc.getStoredById(task.companyId, freshId))?.status).toBe("active");
+
+    // Reassignment case on env2: detaches Agent A's fresh task directory, marks it idle, and binds a new workspace for Agent B.
+    await db.update(issues).set({ assigneeAgentId: agentB.id }).where(eq(issues.id, task.id));
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({ wasIssueAssignee: true }))).rejects.toBe(stopped);
+    const agentBWorkspaceId = (await readIssue(task.id)).executionWorkspaceId!;
+    expect(agentBWorkspaceId).not.toBe(freshId);
+    const agentBWorkspace = (await input.services.executionWorkspacesSvc.getStoredById(task.companyId, agentBWorkspaceId))!;
+    expect(agentBWorkspace.metadata?.runnerTaskWorkspaceOwner).toEqual({
+      agentId: agentB.id, environmentId: env2.id, pluginKey: "test.computer", driverKey: "unikraft-tasks",
+    });
+    expect(await input.services.executionWorkspacesSvc.getStoredById(task.companyId, freshId)).toMatchObject({
+      status: "idle",
+      metadata: { runnerTaskWorkspaceOwner: freshOwner },
+    });
+
+    // Follow-up run for Agent B on env2 reuses Agent B's newly bound workspace cleanly.
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      wasIssueAssignee: true,
+      workspace: agentBWorkspace,
+    }))).rejects.toBe(stopped);
+    expect((await readIssue(task.id)).executionWorkspaceId).toBe(agentBWorkspaceId);
+
+    // Same-agent environment switch (env2 -> env3) from a fresh plugin task directory also detaches cleanly.
+    const freshBId = randomUUID();
+    const freshBOwner = { agentId: agentB.id, environmentId: env2.id, pluginKey: "test.computer", driverKey: "unikraft-tasks" };
+    const [freshBWs] = await db.insert(executionWorkspaces).values({
+      id: freshBId,
+      companyId: task.companyId,
+      sourceIssueId: task.id,
+      mode: "isolated_workspace",
+      strategyType: "project_primary",
+      name: "Fresh task workspace",
+      status: "active",
+      providerType: "adapter_managed",
+      cwd: `/workspaces/${freshBId}`,
+      metadata: {
+        runnerTaskWorkspaceOwner: freshBOwner,
+        runnerTaskFreshWorkspace: {
+          attemptId: freshBId,
+          sourceRunId: runB.id,
+          previousWorkspaceId: agentBWorkspaceId,
+          recoverySnapshots: [],
+        },
+      },
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: freshBId }).where(eq(issues.id, task.id));
+    await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
+      wasIssueAssignee: true,
+      env: env3,
+      workspace: toExecutionWorkspace(freshBWs),
+    }))).rejects.toBe(stopped);
+    const env3WorkspaceId = (await readIssue(task.id)).executionWorkspaceId!;
+    expect(env3WorkspaceId).not.toBe(freshBId);
+    expect((await input.services.executionWorkspacesSvc.getStoredById(task.companyId, env3WorkspaceId))?.metadata?.runnerTaskWorkspaceOwner).toEqual({
+      agentId: agentB.id, environmentId: env3.id, pluginKey: "test.computer", driverKey: "daytona-tasks",
+    });
+    expect(await input.services.executionWorkspacesSvc.getStoredById(task.companyId, freshBId)).toMatchObject({
+      status: "idle",
+      metadata: { runnerTaskWorkspaceOwner: freshBOwner },
+    });
+  });
+
   it.each(["services", "fresh"] as const)("rejects unsupported %s before plugin workspace preparation or acquisition", async mode => {
     const { input, envOrchestrator } = await fixture();
     input.agent.adapterType = "paperclip_runner";
