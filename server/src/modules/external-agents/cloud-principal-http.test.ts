@@ -51,8 +51,7 @@ function fixture(ownerPresent = true) {
       instanceId: "instance",
       environment: "test",
       baseUrl: "https://cloud.example.test",
-      signPrivateKey: "private-unit-namespace-a",
-      sealPrivateKey: "private-unit-namespace-b",
+      credentialGeneration: "gen-unit-namespace-a",
     };
   const principal: McpPrincipal = {
     grant: {
@@ -410,7 +409,7 @@ describe("Dot private principal HTTP+real crypto UNIT; controlled OAuth/identity
       expect(f.authenticate).toHaveBeenCalledTimes(1);
     },
   );
-  it.each(["claimId", "instanceId", "signPrivateKey"] as const)(
+  it.each(["claimId", "instanceId", "credentialGeneration"] as const)(
     "fences %s rotation during actual helper await",
     async (field) => {
       const f = fixture();

@@ -214,4 +214,30 @@ describe("useMobileNavVisibility with a bottom-anchored task thread", () => {
     scrollThread(400);
     expect(visible).toBe(true);
   });
+
+  it("hides and restores an overlaid dock without resizing the scroller or shifting scrollTop", () => {
+    const dock = main.querySelector<HTMLElement>('[data-testid="task-chat-composer-dock"]')!;
+    dock.style.position = "absolute";
+    main.style.paddingBottom = "0px";
+
+    act(() => root.render(<Host />));
+    scrollThread(0);
+    expect(visible).toBe(true);
+
+    const initialClientHeight = thread.clientHeight;
+    // With an overlaid dock and invariant padding, scrolling past topZone (24)
+    // + hideDistance (32) hides the chrome without waiting for a layout growth
+    // buffer or mutating scroller geometry.
+    scrollThread(60);
+    expect(visible).toBe(false);
+    expect(thread.clientHeight).toBe(initialClientHeight);
+    expect(fromBottom()).toBe(60);
+
+    // Scrolling back toward the latest message reveals the chrome with zero
+    // change to clientHeight or scroll position.
+    scrollThread(40);
+    expect(visible).toBe(true);
+    expect(thread.clientHeight).toBe(initialClientHeight);
+    expect(fromBottom()).toBe(40);
+  });
 });

@@ -37,7 +37,7 @@ export function createFailedRetryNotices(db: Db, options: Options) {
     )).innerJoin(chatConversations, and(
       eq(chatConversations.companyId, chatActions.companyId), eq(chatConversations.id, chatActions.conversationId),
     )).where(and(
-      eq(chatActions.kind, "failed_run_retry"), isNull(agentWakeupRequests.runId),
+      sql`${chatActions.kind} = 'failed_run_retry'`, isNull(agentWakeupRequests.runId),
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.issueId ? sql`${chatActions.payload}->>'issueId' = ${scope.issueId}` : undefined,
       sql`${payloadIssueId} is not null`,

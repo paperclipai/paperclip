@@ -1,5 +1,5 @@
 import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-mcp/upload-cleanup.js";
-import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { assertAgentBatchEditInteraction, assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -9,7 +9,6 @@ import { finishedIdleWake } from "./idle-work-proof.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyIssueAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notifications.js";
@@ -52,7 +51,8 @@ import {
   evaluateAssigneeProjectStorageCompatibility,
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
-import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { type AuthorizationActor, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, issueReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH } from "./trust-preset-resolver.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -74,6 +74,7 @@ import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedState
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
+import { isDatabaseTransaction } from "./membership-read-cache.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
@@ -87,7 +88,6 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
@@ -133,6 +133,7 @@ import {
   type SQL,
 } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -149,6 +150,7 @@ import {
   approvals,
   assets,
   channels,
+  agentApiKeys,
   companies,
   companyMemberships,
   documentRevisions,
@@ -237,6 +239,8 @@ import {
   normalizeLabelNameToKvKey,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
+import { isAgentPositivelyLowTrust, teamContainsStandardTrustAgents } from "./low-trust-privacy.js";
 import { isForeignKeyViolation, isUniqueViolation } from "../db-errors.js";
 import { logger } from "../middleware/logger.js";
 import { parseObject } from "../adapters/utils.js";
@@ -340,9 +344,8 @@ import {
   visibleIssueCondition,
 } from "./issue-visibility.js";
 export { parseScopeFilter };
-import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
-import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
 import {
+  logActivitiesBatch,
   logActivity,
   persistActivity,
   publishActivity,
@@ -357,6 +360,7 @@ import {
   type IssueReviewAttentionInput,
   type ListReviewAttentionOptions,
 } from "./issue-review-attention.js";
+import { reviewCoverageInteractionCondition } from "./issue-question-context.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
 
 const ALL_ISSUE_STATUSES = [
@@ -4290,7 +4294,27 @@ function lowTrustBoundaryIssueCondition(
   const clauses: SQL[] = [];
   const issueIds = [...new Set(boundary.issueIds ?? [])];
   const projectIds = [...new Set(boundary.projectIds ?? [])];
-  if (issueIds.length > 0) clauses.push(inArray(issues.id, issueIds));
+  if (issueIds.length > 0) {
+    clauses.push(sql<boolean>`
+      ${issues.id} IN (
+        WITH RECURSIVE descendants(id, depth) AS (
+          SELECT ${issues.id}, 0
+          FROM ${issues}
+          WHERE ${issues.companyId} = ${companyId}
+            AND ${issues.id} = ANY(${sql.param(issueIds)}::uuid[])
+          UNION ALL
+          SELECT child.id, descendants.depth + 1
+          FROM issues child
+          JOIN descendants
+            ON COALESCE(child.privacy_parent_issue_id, child.parent_id) = descendants.id
+          WHERE child.company_id = ${companyId}
+            AND (child.visibility = 'private' OR child.privacy_root_issue_id IS NOT NULL)
+            AND descendants.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+        )
+        SELECT id FROM descendants
+      )
+    `);
+  }
   if (projectIds.length > 0)
     clauses.push(inArray(issues.projectId, projectIds));
   if (boundary.rootIssueId) {
@@ -4760,6 +4784,121 @@ export async function ensureAssignmentIssueAccessGrant(
     },
   });
   return grant;
+}
+
+async function ensureAssignmentIssueAccessGrantsBatch(
+  tx: any,
+  companyId: string,
+  entries: ReadonlyArray<{
+    issue: Pick<
+      typeof issues.$inferSelect,
+      "id" | "companyId" | "visibility" | "assigneeAgentId" | "assigneeUserId"
+    >;
+    previous: Pick<
+      typeof issues.$inferSelect,
+      "visibility" | "assigneeAgentId" | "assigneeUserId"
+    > | null;
+  }>,
+  actor: { agentId?: string | null; userId?: string | null; responsibleUserId?: string | null },
+  postCommitPublications?: ActivityPublication[],
+) {
+  const candidates: Array<{
+    issueId: string;
+    subjectType: "agent" | "user";
+    subjectId: string;
+    lockKey: string;
+  }> = [];
+  const seenLockKeys = new Set<string>();
+  for (const { issue, previous } of entries) {
+    if (issue.visibility !== "private") continue;
+    const subject = issue.assigneeAgentId
+      ? { subjectType: "agent" as const, subjectId: issue.assigneeAgentId }
+      : issue.assigneeUserId
+        ? { subjectType: "user" as const, subjectId: issue.assigneeUserId }
+        : null;
+    if (!subject) continue;
+    if (
+      previous &&
+      previous.visibility === "private" &&
+      previous.assigneeAgentId === issue.assigneeAgentId &&
+      previous.assigneeUserId === issue.assigneeUserId
+    ) {
+      continue;
+    }
+    const lockKey = `issue-access-grant:${issue.id}:${subject.subjectType}:${subject.subjectId}`;
+    if (seenLockKeys.has(lockKey)) continue;
+    seenLockKeys.add(lockKey);
+    candidates.push({
+      issueId: issue.id,
+      subjectType: subject.subjectType,
+      subjectId: subject.subjectId,
+      lockKey,
+    });
+  }
+  if (candidates.length === 0) return [];
+
+  const sortedLockKeys = candidates.map((c) => c.lockKey).sort();
+  await tx.execute(sql`
+    select pg_advisory_xact_lock(hashtextextended(lock_key, 0))
+    from unnest(${sql.param(sortedLockKeys)}::text[]) as lock_key
+  `);
+
+  const issueIds = [...new Set(candidates.map((c) => c.issueId))];
+  const existingGrants = await tx
+    .select({
+      issueId: issueAccessGrants.issueId,
+      subjectType: issueAccessGrants.subjectType,
+      subjectId: issueAccessGrants.subjectId,
+    })
+    .from(issueAccessGrants)
+    .where(and(inUuidArray(issueAccessGrants.issueId, issueIds), isNull(issueAccessGrants.revokedAt)));
+  const existingKeys = new Set(
+    existingGrants.map(
+      (g: { issueId: string; subjectType: string; subjectId: string }) =>
+        `${g.issueId}:${g.subjectType}:${g.subjectId}`,
+    ),
+  );
+
+  const missing = candidates.filter(
+    (c) => !existingKeys.has(`${c.issueId}:${c.subjectType}:${c.subjectId}`),
+  );
+  if (missing.length === 0) return [];
+
+  const inserted: Array<typeof issueAccessGrants.$inferSelect> = await tx
+    .insert(issueAccessGrants)
+    .values(
+      missing.map((c) => ({
+        issueId: c.issueId,
+        subjectType: c.subjectType,
+        subjectId: c.subjectId,
+        source: "assignment" as const,
+        grantedByUserId: actor.userId ?? null,
+        grantedByAgentId: actor.agentId ?? null,
+      })),
+    )
+    .returning();
+
+  await logActivitiesBatch(
+    tx as Db,
+    inserted.map((grant) => ({
+      companyId,
+      actorType: actor.agentId ? ("agent" as const) : actor.userId ? ("user" as const) : ("system" as const),
+      actorId: actor.agentId ?? actor.userId ?? "issue_service",
+      agentId: actor.agentId ?? null,
+      responsibleUserIdOverride: actor.responsibleUserId,
+      action: "issue_access_grant.created",
+      entityType: "issue_access_grant",
+      entityId: grant.id,
+      details: {
+        issueId: grant.issueId,
+        subjectType: grant.subjectType,
+        subjectId: grant.subjectId,
+        source: grant.source,
+      },
+    })),
+    postCommitPublications,
+  );
+  return inserted;
 }
 
 async function ensurePreviousResponsibleUserAccessGrant(
@@ -5742,6 +5881,7 @@ async function readIssueBlockerAttentionBatch(
                     eq(issueThreadInteractions.companyId, companyId),
                     sql`${issueThreadInteractions.status} = 'pending'`,
                     inArray(issueThreadInteractions.issueId, chunk),
+                    reviewCoverageInteractionCondition(),
                   ),
                 )),
             );
@@ -7329,6 +7469,7 @@ async function listIssueBlockedInboxAttentionMap(
                 ...BLOCKED_INBOX_PENDING_INTERACTION_STATUSES,
               ]),
               inArray(issueThreadInteractions.issueId, graphIssueIds),
+              reviewCoverageInteractionCondition(),
             ),
           ),
     graphIssueIds.length === 0
@@ -8359,7 +8500,12 @@ const issueParentIdStatement = preparedStatement((db: Db) =>
     .prepare("issue_parent_id_by_id"),
 );
 
-export function issueService(db: Db) {
+export interface IssueServiceOptions {
+  /** Optional lifecycle hook invoked after checkout adoption locks are acquired and before updating the issue row. */
+  onBeforeAdoptUnownedCheckoutUpdate?: () => Promise<void> | void;
+}
+
+export function issueService(db: Db, options?: IssueServiceOptions) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
 
@@ -9298,7 +9444,6 @@ export function issueService(db: Db) {
       }
 
       const now = new Date();
-      await notifyStatusCardIssueChange(tx, lockedIssue.companyId);
       const adopted = await tx
         .update(issues)
         .set({
@@ -9370,7 +9515,8 @@ export function issueService(db: Db) {
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
 
-      await notifyStatusCardIssueChange(tx, actorRun.companyId);
+      await options?.onBeforeAdoptUnownedCheckoutUpdate?.();
+
       const now = new Date();
       const adopted = await tx
         .update(issues)
@@ -10192,7 +10338,7 @@ export function issueService(db: Db) {
           AND e.company_id = c.company_id
         WHERE c.company_id = "issues"."company_id"
           AND c.issue_id = "issues"."id"
-          AND (e.provider = 'slack' OR (e.provider = 'speko' AND e.id::text = "issues"."origin_id"))
+          AND (e.provider IN ('slack', 'microsoft-teams') OR (e.provider = 'speko' AND e.id::text = "issues"."origin_id"))
           AND e.assigned_agent_id = "issues"."assignee_agent_id"
           AND e.status IN ('active', 'verifying')
           AND c.state IN ('active', 'waiting')
@@ -10323,7 +10469,12 @@ export function issueService(db: Db) {
       overlappedLabelsPromise?.catch(() => {});
       overlappedWave3Promise?.catch(() => {});
 
-      const pageRows = await timePhase("query", async () => pageQuery);
+      // The page query is a pure read, so a transient connection failure (for
+      // example a TCP connect timeout to every database address) can replay it.
+      // A transaction handle cannot recover its connection, so it does not.
+      const readPage = async () => pageQuery;
+      const pageRows = await timePhase("query", () =>
+        isDatabaseTransaction(db) ? readPage() : retryIdempotentDatabaseOperation(readPage));
       if (pageIds) {
         const position = new Map(pageIds.map((id, index) => [id, index]));
         pageRows.sort((a, b) => position.get(a.id)! - position.get(b.id)!);
@@ -11519,7 +11670,10 @@ export function issueService(db: Db) {
 
     getWakeableParentAfterChildCompletion: async (
       parentIssueId: string,
-      completedChildResult?: { issueId: string; summary: string | null } | null,
+      completedChildResult?: {
+        issueId: string;
+        summary: string | null;
+      } | null,
     ) => {
       const parent = await db
         .select({
@@ -11538,6 +11692,12 @@ export function issueService(db: Db) {
         return null;
       }
 
+      const parentAssigneeReadCondition = await issueReadSqlCondition(db, {
+        type: "agent",
+        agentId: parent.assigneeAgentId,
+        companyId: parent.companyId,
+      });
+
       const children = await db
         .select({
           id: issues.id,
@@ -11555,10 +11715,17 @@ export function issueService(db: Db) {
           and(
             eq(issues.companyId, parent.companyId),
             eq(issues.parentId, parentIssueId),
+            parentAssigneeReadCondition,
           ),
         )
         .orderBy(asc(issues.issueNumber), asc(issues.createdAt));
       if (children.length === 0) return null;
+      if (
+        completedChildResult?.issueId &&
+        !children.some((child) => child.id === completedChildResult.issueId)
+      ) {
+        return null;
+      }
       if (
         !children.every(
           (child) => child.status === "done" || child.status === "cancelled",
@@ -11567,9 +11734,8 @@ export function issueService(db: Db) {
         return null;
       }
 
-      const childIdsForSummaries = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => child.id);
+      const summarizedChildren = children.slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
+      const childIdsForSummaries = summarizedChildren.map((child) => child.id);
       const commentRows =
         childIdsForSummaries.length > 0
           ? await db
@@ -11594,17 +11760,27 @@ export function issueService(db: Db) {
           latestCommentByIssueId.set(comment.issueId, comment.body);
         }
       }
-      const childIssueSummaries: ChildIssueCompletionSummary[] = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => ({
-          ...child,
-          summary: truncateInlineSummary(
-            child.id === completedChildResult?.issueId
-              ? (completedChildResult.summary ??
-                  latestCommentByIssueId.get(child.id))
-              : latestCommentByIssueId.get(child.id),
-          ),
-        }));
+
+      const childIssueSummaries: ChildIssueCompletionSummary[] = summarizedChildren.map((child) => {
+        const latestComment = latestCommentByIssueId.get(child.id);
+        const usesCompletedResult =
+          child.id === completedChildResult?.issueId && completedChildResult.summary != null;
+        const rawSummary = usesCompletedResult
+          ? completedChildResult.summary
+          : latestComment;
+        return {
+          id: child.id,
+          identifier: child.identifier,
+          title: child.title,
+          status: child.status,
+          displayStatus: child.displayStatus,
+          priority: child.priority,
+          assigneeAgentId: child.assigneeAgentId,
+          assigneeUserId: child.assigneeUserId,
+          updatedAt: child.updatedAt,
+          summary: truncateInlineSummary(rawSummary),
+        };
+      });
 
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
@@ -12853,11 +13029,15 @@ export function issueService(db: Db) {
         }
 
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
-          if (!responsibleUserId) {
-            throw unprocessable("Private tasks require a responsible user");
-          }
-          // A private welcome chat belongs to its participants before any project exists.
-          if (!(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          // Private welcome chats and external chat-channel tasks without an
+          // explicit project stay unbound rather than hijacking a user's personal project.
+          if (
+            !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+            issueData.originKind !== "chat_channel"
+          ) {
+            if (!responsibleUserId) {
+              throw unprocessable("Private tasks require a responsible user");
+            }
             const personalProject = await ensurePersonalPrivateProject(tx, companyId, responsibleUserId);
             issueData.projectId = personalProject.id;
           }
@@ -12900,6 +13080,16 @@ export function issueService(db: Db) {
           originKind: issueData.originKind ?? "manual",
           isExplicitBoardHandoff: trustedBoardHandoff,
         });
+        if (typeof issueData.goalId === "string" && issueData.goalId.trim().length > 0) {
+          const [ownedGoal] = await tx
+            .select({ id: goals.id })
+            .from(goals)
+            .where(and(eq(goals.id, issueData.goalId), eq(goals.companyId, companyId)))
+            .limit(1);
+          if (!ownedGoal) {
+            throw unprocessable("Goal must belong to this company");
+          }
+        }
         const values = {
           ...issueData,
           scope: derivedScope,
@@ -12960,8 +13150,7 @@ export function issueService(db: Db) {
         await notifyDeferredExecutionEligibility(tx, { companyId: values.companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
         values.id ??= randomUUID();
-        await notifyStatusCardIssueChange(tx, companyId);
-        await notifyIssueAttentionRetentionWork(tx, { companyId, issueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
+        await notifyIssueAttentionRetentionWork(tx, { companyId, newIssueId: values.id, parentId: values.parentId, originKind: values.originKind, originId: values.originId });
         if (values.originKind === "routine_execution") await notifyRoutineExecutionStatus(tx, values.id, companyId);
         const [issue] = await tx.insert(issues).values(values).returning();
         emitTaskCreatedAfterCommit(issue);
@@ -12974,6 +13163,24 @@ export function issueService(db: Db) {
             source: "explicit",
             grantedByAgentId: issueData.createdByAgentId,
           }).onConflictDoNothing();
+          // Auto-grant a low-trust agent's single active team on newly created private tasks
+          // when the team has zero standard-trust agents so human reviewers and peer low-trust
+          // teammates immediately see the task (even in open projects).
+          if (await isAgentPositivelyLowTrust(tx, companyId, issueData.createdByAgentId)) {
+            const activeTeamIds = await getActorTeamIds(tx, companyId, "agent", issueData.createdByAgentId);
+            if (activeTeamIds.length === 1) {
+              const teamId = activeTeamIds[0]!;
+              if (!(await teamContainsStandardTrustAgents(tx, companyId, [teamId]))) {
+                await tx.insert(issueAccessGrants).values({
+                  issueId: issue.id,
+                  subjectType: "team",
+                  subjectId: teamId,
+                  source: "team",
+                  grantedByAgentId: issueData.createdByAgentId,
+                }).onConflictDoNothing();
+              }
+            }
+          }
         }
         await ensureAssignmentIssueAccessGrant(tx, issue, null, {
           agentId: issueData.createdByAgentId ?? null,
@@ -13276,7 +13483,6 @@ export function issueService(db: Db) {
           }
         }
 
-        await notifyStatusCardIssueChange(tx, companyId);
         await insertRowsInChunks(tx, issues, issueRows);
         await insertRowsInChunks(tx, issueLabels, labelRows);
       });
@@ -13297,7 +13503,6 @@ export function issueService(db: Db) {
       await db.transaction(async (tx) => {
         for (const row of rows) await assertAgentInteraction(tx, { companyId: row.companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined,
           operation: "mention", issueId: row.issueId, texts: [row.body], lock: true });
-        for (const companyId of new Set(rows.map(row => row.companyId))) await notifyStatusCardIssueChange(tx, companyId);
         const commentRows = rows.map((row) => {
           const createdAt = row.createdAt ? new Date(row.createdAt) : null;
           return {
@@ -13409,6 +13614,7 @@ export function issueService(db: Db) {
         actorAgentId?: string | null;
         actorRunId?: string | null;
         actorRunStopId?: string | null;
+        actorAuthSource?: string | null;
         actorUserId?: string | null;
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
@@ -13519,6 +13725,7 @@ export function issueService(db: Db) {
         actorAgentId,
         actorRunId,
         actorRunStopId,
+        actorAuthSource,
         actorUserId,
         workflowControlledAssignment,
         expectedPersonalProjectResponsibleUserId,
@@ -14018,7 +14225,7 @@ export function issueService(db: Db) {
           // Recheck under a run lock: a request admitted before Stop must not
           // commit a late Done after cancellation revoked its credentials.
           const actorRun = await assertAgentRunWriteAllowed(tx, receiptExisting.companyId, {
-            agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId,
+            agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId, source: actorAuthSource,
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
         }
@@ -14055,6 +14262,17 @@ export function issueService(db: Db) {
               : existing.projectId,
           ),
         ]);
+
+        if (typeof issueData.goalId === "string" && issueData.goalId.trim().length > 0) {
+          const [ownedGoal] = await tx
+            .select({ id: goals.id })
+            .from(goals)
+            .where(and(eq(goals.id, issueData.goalId), eq(goals.companyId, existing.companyId)))
+            .limit(1);
+          if (!ownedGoal) {
+            throw unprocessable("Goal must belong to this company");
+          }
+        }
 
         patch.goalId = resolveNextIssueGoalId({
           currentProjectId: existing.projectId,
@@ -14140,7 +14358,6 @@ export function issueService(db: Db) {
                 (blockedByIssueIds !== undefined || issueData.unblockDescriptor !== undefined)))) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
         }
-        await notifyStatusCardIssueChange(tx, receiptExisting.companyId);
         if (patch.status !== undefined || patch.completedAt !== undefined || patch.cancelledAt !== undefined) {
           await notifyNativeHarnessBackupExpiration(tx, { companyId: receiptExisting.companyId, issueId: id });
         }
@@ -14155,6 +14372,21 @@ export function issueService(db: Db) {
         await notifyIssueAttentionRetentionWork(tx, { companyId: receiptExisting.companyId, issueId: id, parentId: patch.parentId, originKind: patch.originKind, originId: patch.originId });
         if (patch.status !== undefined || patch.hiddenAt !== undefined) {
           await notifyMergeConfirmationWork(tx, { companyId: receiptExisting.companyId, issueId: id });
+          const prevTerminal = receiptExisting.status === "done" || receiptExisting.status === "cancelled";
+          const nextStatus = typeof patch.status === "string" ? patch.status : receiptExisting.status;
+          const nextTerminal = nextStatus === "done" || nextStatus === "cancelled";
+          if (prevTerminal !== nextTerminal || patch.hiddenAt !== undefined) {
+            const mentionedObjects = await tx.selectDistinct({ objectId: externalObjectMentions.objectId })
+              .from(externalObjectMentions)
+              .where(and(
+                eq(externalObjectMentions.companyId, receiptExisting.companyId),
+                eq(externalObjectMentions.sourceIssueId, id),
+                isNotNull(externalObjectMentions.objectId),
+              ));
+            for (const mention of mentionedObjects) {
+              await notifyExternalObjectRefresh(tx, receiptExisting.companyId, mention.objectId!);
+            }
+          }
         }
         if (patch.status !== undefined || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined
           || patch.hiddenAt !== undefined || patch.conversationAgentId !== undefined || patch.parentId !== undefined
@@ -14314,9 +14546,8 @@ export function issueService(db: Db) {
             }
           }
           if (updated.status === "done" || updated.status === "cancelled") {
-            await finalizeSummarySlotsForTerminalIssue(tx, updated);
             // Every terminal transition funnels through here, including direct
-            // service callers (tree control, recovery, status cards)
+            // service callers (tree control, recovery)
             // that never touch the HTTP routes. Governed cards expire; ordinary
             // historical questions remain answerable after completion.
             // Dynamic import breaks the module
@@ -14392,16 +14623,6 @@ export function issueService(db: Db) {
                 },
               });
             }
-          }
-          // A status-card generation task that goes done/cancelled/blocked stops
-          // making progress; release the card's generation claim so the board tile
-          // stops spinning and offers "Run now" again (blocked = stuck on a human).
-          if (
-            updated.status === "done" ||
-            updated.status === "cancelled" ||
-            updated.status === "blocked"
-          ) {
-            await finalizeStatusCardsForStalledGeneration(tx, updated);
           }
         }
         if (nextLabelIds !== undefined) {
@@ -14685,7 +14906,6 @@ export function issueService(db: Db) {
         if (settings?.environmentId !== environmentId) continue;
 
         await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, companyId);
           await tx
           .update(issues)
           .set({
@@ -14737,7 +14957,6 @@ export function issueService(db: Db) {
               ));
             for (const mention of mentionedObjects) await notifyExternalObjectRefresh(tx, owner.companyId, mention.objectId!);
             await notifyApprovalWork(tx, owner.companyId);
-            await notifyStatusCardIssueChange(tx, owner.companyId);
           }
           await notifyDecisionTargetIssueRemoval(tx, id);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
@@ -14920,7 +15139,6 @@ export function issueService(db: Db) {
             })
           : undefined;
         await Promise.all([
-          notifyStatusCardIssueChange(tx, companyId),
           notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
           notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
           notifyRunDispatch(tx, { companyId, issueId: id }),
@@ -15024,7 +15242,6 @@ export function issueService(db: Db) {
         checkoutRunId
       ) {
         const adopted = await db.transaction(async tx => {
-          await notifyStatusCardIssueChange(tx, companyId);
           return tx
           .update(issues)
           .set({
@@ -15110,7 +15327,6 @@ export function issueService(db: Db) {
             if (await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
               { companyId, runId: staleExecutionRunId, issueId: id })) return null;
             await Promise.all([
-              notifyStatusCardIssueChange(tx, companyId),
               notifyIssueAttentionRetentionWork(tx, { companyId, issueId: id }),
               notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors),
               notifyRunDispatch(tx, { companyId }),
@@ -15450,7 +15666,6 @@ export function issueService(db: Db) {
           patch.assigneeAgentId = null;
         }
 
-        await notifyStatusCardIssueChange(tx, existing.companyId);
         await notifyIssueAttentionRetentionWork(tx, { companyId: existing.companyId, issueId: id });
         await notifyTerminalWorkspaceWork(tx, `issue:${id}`);
         if (existing.checkoutRunId || existing.executionRunId || options.clearAssignee) {
@@ -15620,7 +15835,6 @@ export function issueService(db: Db) {
             ),
           );
       }
-      await notifyStatusCardIssueChange(tx, label.companyId);
       return tx.delete(labels).where(eq(labels.id, id)).returning().then(rows => rows[0] ?? null);
     }),
 
@@ -15859,7 +16073,6 @@ export function issueService(db: Db) {
         if (!source) return null;
         await assertAgentInteraction(tx as unknown as Db, { ...source, actorAgentId, operation: "comment", lock: true });
         await notifyExternalConversationSettlement(tx, source);
-        await notifyStatusCardIssueChange(tx, source.companyId);
         const [comment] = await tx
           .delete(issueComments)
           .where(eq(issueComments.id, commentId))
@@ -15902,7 +16115,6 @@ export function issueService(db: Db) {
           ...source, actorAgentId: actor.actorType === "agent" ? actor.agentId : null, operation: "comment", lock: true,
         });
         await notifyExternalConversationSettlement(tx, source);
-        await notifyStatusCardIssueChange(tx, source.companyId);
         await notifyChatInboundWakeNotices(tx, source);
         const now = new Date();
         const [comment] = await tx
@@ -15947,6 +16159,46 @@ export function issueService(db: Db) {
       });
     },
 
+    tombstoneUndoneMessage: async (
+      input: {
+        companyId: string;
+        issueId: string;
+        messageId: string;
+        replyIds: string[];
+        joinedRunId: string | null;
+        undoneAt: Date;
+        userId: string;
+        runId?: string | null;
+      },
+      tx: DbTransaction,
+    ) => {
+      const { companyId, issueId, messageId, joinedRunId, undoneAt } = input;
+      await notifyExternalConversationSettlement(tx, { companyId, issueId });
+      await notifyChatInboundWakeNotices(tx, { companyId, issueId });
+      await tx.update(issueComments).set({
+        body: DELETED_ISSUE_COMMENT_BODY,
+        presentation: null,
+        metadata: null,
+        kvLabels: {},
+        schemaBlocks: [],
+        deletedAt: undoneAt,
+        deletedByType: "user",
+        deletedByAgentId: null,
+        deletedByUserId: input.userId,
+        deletedByRunId: input.runId ?? null,
+        undoneAt,
+        undoneRunId: sql`case when ${issueComments.id} = ${messageId}::uuid then ${joinedRunId}::uuid end`,
+        updatedAt: undoneAt,
+      }).where(and(
+        eq(issueComments.companyId, companyId),
+        eq(issueComments.issueId, issueId),
+        inUuidArray(issueComments.id, [messageId, ...input.replyIds]),
+        isNull(issueComments.deletedAt),
+      ));
+      await tx.update(issues).set({ updatedAt: undoneAt })
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId)));
+    },
+
     addComment: async function addComment(
       issueId: string,
       body: string,
@@ -15972,6 +16224,8 @@ export function issueService(db: Db) {
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
+        /** Optional check invoked inside the comment transaction right after locking the issue row FOR UPDATE. */
+        beforeLockedWrite?: (tx: Db) => Promise<void>;
       },
       dbOrTx: any = db,
     ): Promise<IssueComment> {
@@ -16029,9 +16283,13 @@ export function issueService(db: Db) {
         })
         .from(issues)
         .where(eq(issues.id, issueId));
-      // Caller-owned transactions (including chat and review comments) must
-      // serialize with question creation before inserting the human comment.
-      const issue = await (actor.userId || (actor.runId && dbOrTx !== db) ? issueQuery.for("update") : issueQuery)
+      // Caller-owned transactions (including chat, review, and locked low-trust comments) must
+      // serialize against concurrent mutations before inserting the comment.
+      const issue = await (
+        actor.userId || options?.beforeLockedWrite || (actor.runId && dbOrTx !== db)
+          ? issueQuery.for("update")
+          : issueQuery
+      )
         .then((rows: Array<{
           companyId: string;
           projectId: string | null;
@@ -16040,6 +16298,9 @@ export function issueService(db: Db) {
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
+      if (options?.beforeLockedWrite) {
+        await options.beforeLockedWrite(dbOrTx as unknown as Db);
+      }
 
       await assertAgentInteraction(dbOrTx, {
         companyId: issue.companyId, actorAgentId: actor.agentId, operation: "comment",
@@ -16299,7 +16560,6 @@ export function issueService(db: Db) {
               currentUserRedactionOptions.enabled,
             );
           }
-          await notifyStatusCardIssueChange(dbOrTx, issue.companyId);
           comment =
             shouldUpgradeExternalAuthorization ||
             shouldUpgradeAttachmentAuthorization
@@ -16331,26 +16591,6 @@ export function issueService(db: Db) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
-        const resolvedSourceTrust =
-          options?.sourceTrust !== undefined
-            ? options.sourceTrust
-            : actor.agentId
-              ? await resolveActorSourceTrustForIssue({
-                  db: dbOrTx,
-                  issue: {
-                    id: issueId,
-                    companyId: issue.companyId,
-                    projectId: issue.projectId,
-                    executionPolicy: issue.executionPolicy,
-                  },
-                  actor: {
-                    actorType: "agent",
-                    actorId: actor.agentId,
-                    agentId: actor.agentId,
-                    runId: createdByRunId,
-                  },
-                })
-              : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
           companyId: issue.companyId,
           issueId,
@@ -16365,7 +16605,7 @@ export function issueService(db: Db) {
           metadata,
           ...(options?.kvLabels !== undefined ? { kvLabels: options.kvLabels } : {}),
           ...(options?.schemaBlocks !== undefined ? { schemaBlocks: options.schemaBlocks } : {}),
-          sourceTrust: resolvedSourceTrust ?? null,
+          sourceTrust: null,
           createdAt: validCreatedAt ?? currentInsertTimestamp!,
           ...(currentInsertTimestamp
             ? { updatedAt: currentInsertTimestamp }
@@ -17254,6 +17494,7 @@ export function issueService(db: Db) {
     getAncestors: async (issueId: string, known?: { parentId: string | null }) => {
       const raw: Array<{
         id: string;
+        companyId: string;
         identifier: string | null;
         title: string;
         description: string | null;
@@ -17271,6 +17512,7 @@ export function issueService(db: Db) {
       if (firstParentId && firstParentId !== issueId) {
         const chain = await db.execute<{
           id: string;
+          company_id: string;
           identifier: string | null;
           title: string;
           description: string | null;
@@ -17281,26 +17523,27 @@ export function issueService(db: Db) {
           goal_id: string | null;
         }>(sql`
           with recursive chain as (
-            select i.id, i.identifier, i.title, i.description, i.status, i.priority,
+            select i.id, i.company_id, i.identifier, i.title, i.description, i.status, i.priority,
               i.assignee_agent_id, i.project_id, i.goal_id, i.parent_id,
               1 as depth, array[${issueId}::uuid, i.id] as path
             from ${issues} i
             where i.id = ${firstParentId}::uuid
             union all
-            select p.id, p.identifier, p.title, p.description, p.status, p.priority,
+            select p.id, p.company_id, p.identifier, p.title, p.description, p.status, p.priority,
               p.assignee_agent_id, p.project_id, p.goal_id, p.parent_id,
               chain.depth + 1, chain.path || p.id
             from chain
             join ${issues} p on p.id = chain.parent_id
             where chain.depth < 50 and not (p.id = any(chain.path))
           )
-          select id, identifier, title, description, status, priority, assignee_agent_id, project_id, goal_id
+          select id, company_id, identifier, title, description, status, priority, assignee_agent_id, project_id, goal_id
           from chain
           order by depth
         `);
         for (const parent of chain) {
           raw.push({
             id: parent.id,
+            companyId: parent.company_id,
             identifier: parent.identifier ?? null,
             title: parent.title,
             description: parent.description ?? null,
@@ -17436,6 +17679,7 @@ export function issueService(db: Db) {
         const rows = await db
           .select({
             id: goals.id,
+            companyId: goals.companyId,
             title: goals.title,
             description: goals.description,
             level: goals.level,
@@ -17443,13 +17687,13 @@ export function issueService(db: Db) {
           })
           .from(goals)
           .where(inArray(goals.id, goalIds));
-        for (const r of rows) goalMap.set(r.id, r);
+        for (const r of rows) goalMap.set(`${r.companyId}:${r.id}`, r);
       }
 
-      return raw.map((a) => ({
+      return raw.map(({ companyId: ancestorCompanyId, ...a }) => ({
         ...a,
         project: a.projectId ? (projectMap.get(a.projectId) ?? null) : null,
-        goal: a.goalId ? (goalMap.get(a.goalId) ?? null) : null,
+        goal: a.goalId ? (goalMap.get(`${ancestorCompanyId}:${a.goalId}`) ?? null) : null,
       }));
     },
 
@@ -17497,6 +17741,7 @@ export function issueService(db: Db) {
                   select row_to_json(g) as goal_row, 0 as prio
                   from ${goals} g
                   where g.id = ${issue.goalId}::uuid
+                    and g.company_id = ${issue.companyId}::uuid
                   union all
                   select row_to_json(g) as goal_row, 1 as prio
                   from (
@@ -17544,6 +17789,7 @@ export function issueService(db: Db) {
         name: string;
         description: string | null;
         visibility: string;
+        owner_team_id: string | null;
         privacy_owner_user_id: string | null;
         personal_owner_user_id: string | null;
         status: string;
@@ -17608,7 +17854,7 @@ export function issueService(db: Db) {
         proj_goals as (
           select pg.goal_id as id, g.title
           from ${projectGoals} pg
-          inner join ${goals} g on g.id = pg.goal_id
+          inner join ${goals} g on g.id = pg.goal_id and g.company_id = ${issue.companyId}::uuid
           where pg.project_id = ${issue.projectId}::uuid
         ),
         proj_workspaces as (
@@ -17640,11 +17886,13 @@ export function issueService(db: Db) {
               select row_to_json(g) as goal_row, 1 as prio
               from ${goals} g
               where g.id = ${issue.goalId}::uuid
+                and g.company_id = ${issue.companyId}::uuid
               union all
             ` : sql``}
             select row_to_json(g) as goal_row, 2 as prio
             from ${goals} g
             where g.id = coalesce((select goal_id from proj), (select id from proj_goals limit 1))
+              and g.company_id = ${issue.companyId}::uuid
           ) candidates
           order by prio asc
           limit 1
@@ -17722,6 +17970,7 @@ export function issueService(db: Db) {
           name: proj.name,
           description: proj.description ?? null,
           visibility: proj.visibility,
+          ownerTeamId: proj.owner_team_id ?? null,
           privacyOwnerUserId: proj.privacy_owner_user_id ?? null,
           personalOwnerUserId: proj.personal_owner_user_id ?? null,
           status: proj.status,
@@ -17979,6 +18228,395 @@ export function issueService(db: Db) {
     assertReassignmentStorageCompatible: (
       input: Parameters<typeof assertTaskReassignmentStorageCompatible>[1],
     ) => assertTaskReassignmentStorageCompatible(db, input),
+
+    assignUnassignedBoardIssuesToProject: async (
+      input: {
+        companyId: string;
+        projectId: string;
+        issueIds: readonly string[];
+        actor: {
+          actorType: "user" | "agent";
+          actorId: string;
+          userId?: string | null;
+          agentId?: string | null;
+          runId?: string | null;
+          runStopId?: string | null;
+          authSource?: string | null;
+          agentApiKeyId?: string | null;
+        };
+        activitySource?: string;
+      },
+      dbOrTx: any = db,
+      postCommitActivityPublications?: ActivityPublication[],
+    ): Promise<Array<{ id: string; identifier: string | null; projectId: string | null; goalId: string | null }>> => {
+      const sortedIds = [...new Set(input.issueIds)].sort();
+      if (sortedIds.length === 0) return [];
+
+      const ownedActivityPublications: ActivityPublication[] = [];
+      const activityPublications = postCommitActivityPublications ?? ownedActivityPublications;
+
+      const runBatch = async (tx: any) => {
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${input.companyId}`}, 0))`,
+        );
+
+        const [projectRow, defaultCompanyGoal, experimental, lockedRows] = await Promise.all([
+          tx
+            .select({
+              id: projects.id,
+              visibility: projects.visibility,
+              goalId: projects.goalId,
+              executionWorkspacePolicy: projects.executionWorkspacePolicy,
+            })
+            .from(projects)
+            .where(and(eq(projects.id, input.projectId), eq(projects.companyId, input.companyId)))
+            .then(
+              (
+                rows: Array<{
+                  id: string;
+                  visibility: string;
+                  goalId: string | null;
+                  executionWorkspacePolicy: unknown;
+                }>,
+              ) => rows[0] ?? null,
+            ),
+          getDefaultCompanyGoal(tx, input.companyId),
+          instanceSettings.getExperimental({ db: tx }),
+          tx
+            .select()
+            .from(issues)
+            .where(and(eq(issues.companyId, input.companyId), inUuidArray(issues.id, sortedIds)))
+            .orderBy(asc(issues.id))
+            .for("no key update") as Promise<Array<typeof issues.$inferSelect>>,
+        ]);
+
+        if (!projectRow) {
+          throw notFound("Project not found");
+        }
+
+        // Skip any task already assigned to a project under the row lock (for example by a
+        // concurrent attach) before any privacy, workspace, goal, row-write, or activity logic.
+        const eligibleRows = lockedRows.filter(
+          (row) => row.scope === "board" && row.projectId === null && !row.conversationAgentId,
+        );
+        if (eligibleRows.length === 0) return [];
+
+        const actorAgentId = input.actor.agentId ?? null;
+        const actorUserId = input.actor.userId ?? null;
+        const actorRunId = input.actor.runId ?? null;
+
+        if (actorAgentId && actorRunId) {
+          const actorRun = await assertAgentRunWriteAllowed(tx, input.companyId, {
+            agentId: actorAgentId,
+            runId: actorRunId,
+            stopId: input.actor.runStopId,
+            source: input.actor.authSource,
+          });
+          for (const row of eligibleRows) {
+            assertHandedOffRunTaskOwnership(actorRun, row);
+          }
+        }
+
+        await assertAgentBatchEditInteraction(tx as unknown as Db, {
+          companyId: input.companyId,
+          actorAgentId,
+          issues: eligibleRows,
+          lock: true,
+        });
+
+        await notifyChatInboundWakeNotices(tx, { companyId: input.companyId });
+
+        const workspacePatches = await executionWorkspaceService(
+          tx as unknown as Db,
+        ).reconcileProjectWorkspacesForProjectMoveBatch(
+          {
+            companyId: input.companyId,
+            tasks: eligibleRows,
+            nextProjectId: input.projectId,
+            nextProjectExecutionWorkspacePolicy: projectRow.executionWorkspacePolicy,
+            isolatedWorkspacesEnabled: experimental.enableIsolatedWorkspaces,
+            enableIsolatedWorkspacesByDefault: experimental.enableIsolatedWorkspacesByDefault,
+          },
+          tx,
+        );
+
+        const isPrivateDestination = projectRow.visibility === "private";
+        const previousById = new Map(eligibleRows.map((row) => [row.id, row]));
+
+        const updatePayloads = eligibleRows.map((row) => {
+          const nextGoalId = resolveNextIssueGoalId({
+            currentProjectId: null,
+            currentGoalId: row.goalId,
+            currentProjectGoalId: null,
+            projectId: input.projectId,
+            goalId: undefined,
+            projectGoalId: projectRow.goalId,
+            defaultGoalId: defaultCompanyGoal?.id ?? null,
+          });
+          const nextVisibility = isPrivateDestination ? "private" : row.visibility;
+          const nextPrivacyRootIssueId = isPrivateDestination
+            ? (row.privacyRootIssueId ?? row.id)
+            : row.privacyRootIssueId;
+          const wsPatch = workspacePatches.get(row.id);
+
+          return {
+            id: row.id,
+            goal_id: nextGoalId,
+            visibility: nextVisibility,
+            privacy_root_issue_id: nextPrivacyRootIssueId,
+            project_workspace_id: wsPatch ? wsPatch.projectWorkspaceId : row.projectWorkspaceId,
+            workspace_selection: wsPatch ? wsPatch.workspaceSelection : row.workspaceSelection,
+            execution_workspace_settings: wsPatch
+              ? wsPatch.executionWorkspaceSettings
+              : row.executionWorkspaceSettings,
+            workspace_binding_revision: wsPatch
+              ? wsPatch.workspaceBindingRevision
+              : row.workspaceBindingRevision,
+          };
+        });
+
+        const updatedRows = (await tx.execute(sql`
+          update issues as i
+          set
+            project_id = ${input.projectId}::uuid,
+            goal_id = v.goal_id,
+            visibility = v.visibility,
+            privacy_root_issue_id = v.privacy_root_issue_id,
+            project_workspace_id = v.project_workspace_id,
+            workspace_selection = v.workspace_selection,
+            execution_workspace_settings = v.execution_workspace_settings,
+            workspace_binding_revision = v.workspace_binding_revision,
+            updated_at = now()
+          from jsonb_to_recordset(${JSON.stringify(updatePayloads)}::text::jsonb) as v(
+            id uuid,
+            goal_id uuid,
+            visibility text,
+            privacy_root_issue_id uuid,
+            project_workspace_id uuid,
+            workspace_selection jsonb,
+            execution_workspace_settings jsonb,
+            workspace_binding_revision integer
+          )
+          where i.company_id = ${input.companyId}::uuid
+            and i.id = v.id
+          returning
+            i.id,
+            i.company_id as "companyId",
+            i.identifier,
+            i.project_id as "projectId",
+            i.goal_id as "goalId",
+            i.visibility,
+            i.privacy_root_issue_id as "privacyRootIssueId",
+            i.assignee_agent_id as "assigneeAgentId",
+            i.assignee_user_id as "assigneeUserId",
+            i.responsible_user_id as "responsibleUserId",
+            i.created_by_user_id as "createdByUserId"
+        `)) as unknown as Array<{
+          id: string;
+          companyId: string;
+          identifier: string | null;
+          projectId: string | null;
+          goalId: string | null;
+          visibility: string;
+          privacyRootIssueId: string | null;
+          assigneeAgentId: string | null;
+          assigneeUserId: string | null;
+          responsibleUserId: string | null;
+          createdByUserId: string | null;
+        }>;
+
+        if (updatedRows.length === 0) return [];
+
+        let fallbackRunResponsibleUserId: string | null = null;
+        let fallbackApiKeyResponsibleUserId: string | null = null;
+        let fallbackCompanyResponsibleUserId: string | null = null;
+        if (input.actor.actorType !== "user") {
+          const [runRow, apiKeyRow, companyRow] = await Promise.all([
+            actorRunId
+              ? tx
+                  .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
+                  .from(heartbeatRuns)
+                  .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, actorRunId)))
+                  .limit(1)
+                  .then((rows: Array<{ responsibleUserId: string | null }>) => rows[0] ?? null)
+              : Promise.resolve(null),
+            input.actor.agentApiKeyId
+              ? tx
+                  .select({ responsibleUserId: agentApiKeys.responsibleUserId })
+                  .from(agentApiKeys)
+                  .where(
+                    and(
+                      eq(agentApiKeys.companyId, input.companyId),
+                      eq(agentApiKeys.id, input.actor.agentApiKeyId),
+                      ...(actorAgentId ? [eq(agentApiKeys.agentId, actorAgentId)] : []),
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows: Array<{ responsibleUserId: string | null }>) => rows[0] ?? null)
+              : Promise.resolve(null),
+            tx
+              .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
+              .from(companies)
+              .where(eq(companies.id, input.companyId))
+              .limit(1)
+              .then((rows: Array<{ defaultResponsibleUserId: string | null }>) => rows[0] ?? null),
+          ]);
+          fallbackRunResponsibleUserId = runRow?.responsibleUserId ?? null;
+          fallbackApiKeyResponsibleUserId = apiKeyRow?.responsibleUserId ?? null;
+          fallbackCompanyResponsibleUserId = companyRow?.defaultResponsibleUserId ?? null;
+        }
+        const resolveRowResponsibleUserId = (row: {
+          responsibleUserId: string | null;
+          createdByUserId: string | null;
+        }) =>
+          input.actor.actorType === "user"
+            ? input.actor.actorId
+            : (fallbackRunResponsibleUserId ??
+              row.responsibleUserId ??
+              row.createdByUserId ??
+              fallbackApiKeyResponsibleUserId ??
+              fallbackCompanyResponsibleUserId ??
+              null);
+
+        if (isPrivateDestination) {
+          const privateSeeds = updatedRows
+            .filter((row) => row.visibility === "private")
+            .map((row) => ({
+              id: row.id,
+              root_id: row.privacyRootIssueId ?? row.id,
+            }));
+          const protectedDescendants =
+            privateSeeds.length > 0
+              ? ((await tx.execute(sql`
+                  with recursive seeds as (
+                    select s.id, s.root_id
+                    from jsonb_to_recordset(${JSON.stringify(privateSeeds)}::text::jsonb) as s(
+                      id uuid,
+                      root_id uuid
+                    )
+                  ),
+                  descendants as (
+                    select i.id, i.parent_id, i.privacy_parent_issue_id, s.root_id, true as is_seed
+                    from issues i
+                    inner join seeds s on s.id = i.id
+                    where i.company_id = ${input.companyId}::uuid
+                    union
+                    select i.id, i.parent_id, i.privacy_parent_issue_id, d.root_id, false as is_seed
+                    from issues i
+                    inner join descendants d
+                      on i.parent_id = d.id or i.privacy_parent_issue_id = d.id
+                    where i.company_id = ${input.companyId}::uuid
+                  ),
+                  distinct_descendants as (
+                    select distinct on (id) id, root_id
+                    from descendants
+                    where not is_seed
+                    order by id, root_id
+                  )
+                  update issues as i
+                  set
+                    visibility = 'private',
+                    privacy_root_issue_id = d.root_id,
+                    privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id),
+                    updated_at = now()
+                  from distinct_descendants d
+                  where i.company_id = ${input.companyId}::uuid
+                    and i.id = d.id
+                  returning
+                    i.id,
+                    i.company_id as "companyId",
+                    i.visibility,
+                    i.assignee_agent_id as "assigneeAgentId",
+                    i.assignee_user_id as "assigneeUserId"
+                `)) as unknown as Array<{
+                  id: string;
+                  companyId: string;
+                  visibility: string;
+                  assigneeAgentId: string | null;
+                  assigneeUserId: string | null;
+                }>)
+              : [];
+
+          const grantEntries = [
+            ...updatedRows.map((row) => ({
+              issue: row,
+              previous: previousById.get(row.id) ?? null,
+            })),
+            ...protectedDescendants.map((descendant) => ({
+              issue: descendant,
+              previous: null,
+            })),
+          ];
+          await ensureAssignmentIssueAccessGrantsBatch(
+            tx,
+            input.companyId,
+            grantEntries,
+            {
+              agentId: actorAgentId,
+              userId: actorUserId,
+              responsibleUserId:
+                input.actor.actorType === "user"
+                  ? input.actor.actorId
+                  : (fallbackRunResponsibleUserId ??
+                    fallbackApiKeyResponsibleUserId ??
+                    fallbackCompanyResponsibleUserId ??
+                    null),
+            },
+            activityPublications,
+          );
+        }
+
+        await notifyIssueAttentionRetentionWork(tx, {
+          companyId: input.companyId,
+          issueIds: updatedRows.map((row) => row.id),
+        });
+
+        await logActivitiesBatch(
+          tx as Db,
+          updatedRows.map((updated) => {
+            const previous = previousById.get(updated.id)!;
+            return {
+              companyId: input.companyId,
+              actorType: input.actor.actorType,
+              actorId: input.actor.actorId,
+              agentId: actorAgentId,
+              runId: actorRunId,
+              agentApiKeyId: input.actor.agentApiKeyId ?? null,
+              responsibleUserIdOverride: resolveRowResponsibleUserId(updated),
+              action: "issue.updated",
+              entityType: "issue",
+              entityId: updated.id,
+              details: {
+                projectId: updated.projectId,
+                ...(updated.goalId !== previous.goalId ? { goalId: updated.goalId } : {}),
+                identifier: updated.identifier,
+                ...(input.activitySource ? { source: input.activitySource } : {}),
+                _previous: {
+                  projectId: previous.projectId,
+                  ...(updated.goalId !== previous.goalId ? { goalId: previous.goalId } : {}),
+                },
+              },
+            };
+          }),
+          activityPublications,
+        );
+
+        return updatedRows.map((row) => ({
+          id: row.id,
+          identifier: row.identifier,
+          projectId: row.projectId,
+          goalId: row.goalId,
+        }));
+      };
+
+      const result = await (dbOrTx === db ? db.transaction(runBatch) : runBatch(dbOrTx));
+      if (dbOrTx === db && !postCommitActivityPublications) {
+        for (const publication of ownedActivityPublications) {
+          publishActivity(publication);
+        }
+      }
+      return result;
+    },
   };
 
   type IssueUpdateResult = NonNullable<Awaited<ReturnType<typeof service.update>>>;

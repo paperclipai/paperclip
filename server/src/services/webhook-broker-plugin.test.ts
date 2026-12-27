@@ -17,7 +17,7 @@ import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sd
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "./bundled-plugins.js";
 import { distributionBundleDigest } from "./distribution-plugin-catalog.js";
 import { MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
-import { PaperclipCloudConnectorError } from "./paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "./oauth-broker-types.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
   createWebhookBrokerConnectorFromPlugin,

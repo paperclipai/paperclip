@@ -71,6 +71,9 @@ export const GENERATED_ACPX_SIDECAR_PROVIDER_POLICY_FIELDS = [
 
 export const GENERATED_ACPX_BACKGROUND_TASKS_MAX_LIVE = 9007199254740991;
 
+export const GENERATED_ACPX_STEERING_AGENTS: readonly string[] = ["claude", "pi"];
+export const GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS: readonly string[] = ["pi"];
+
 export const GENERATED_ANTIGRAVITY_SWARM_PROVIDER_MODE = "swarm";
 export const GENERATED_ANTIGRAVITY_SWARM_ENVELOPE_SCHEMA = "paperclip.native-model-envelope.v3";
 export const GENERATED_ANTIGRAVITY_SWARM_REQUEST_FIELD = "swarmRequest";

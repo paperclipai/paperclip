@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useExecutionPolicy } from "./useExecutionPolicy";
 
 const capture = vi.hoisted(() => vi.fn());
-vi.mock("../lib/sentry", () => ({ captureBrowserException: capture }));
+vi.mock("../lib/browser-error-reporter", () => ({ reportBrowserException: capture }));
 
 function Policy({ value }: { value: unknown }) {
   const result = useExecutionPolicy(value);

@@ -8,6 +8,7 @@ import type {
   CreateRecordColumnDto,
   CreateRecordDatabaseDto,
   CreateRecordViewDto,
+  ExportRecordDatabaseDto,
   IssueLinkedRecordSummary,
   LinkRecordIssueDto,
   ListCompanyRecordsQueryDto,
@@ -42,7 +43,7 @@ import type {
   UpsertCompanyRecordResponse,
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
-import { ApiError, api, type RequestOptions } from "./client";
+import { ApiError, api, requestResponse, type RequestOptions } from "./client";
 import { describeError } from "./errors";
 
 export interface ListRecordDatabasesParams {
@@ -63,6 +64,29 @@ export interface AddRecordColumnResponse {
 export interface UpdateRecordColumnResponse {
   column: RecordColumn;
   database: RecordDatabaseDetail;
+}
+
+export interface ExportRecordDatabaseResponse {
+  blob: Blob;
+  filename: string;
+  recordCount: number | null;
+  skippedAttachments: number;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (!header) return null;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;\r\n]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      // fall through to ascii filename
+    }
+  }
+  const quotedMatch = /filename\s*=\s*"([^"]+)"/i.exec(header);
+  if (quotedMatch?.[1]) return quotedMatch[1];
+  const bareMatch = /filename\s*=\s*([^;\s]+)/i.exec(header);
+  return bareMatch?.[1] ?? null;
 }
 
 function buildQueryString(
@@ -140,6 +164,38 @@ export const recordsApi = {
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}`,
       body,
     ),
+
+  exportDatabase: async (
+    companyId: string,
+    dbRef: string,
+    body: ExportRecordDatabaseDto,
+    options?: Pick<RequestOptions, "signal">,
+  ): Promise<ExportRecordDatabaseResponse> => {
+    const res = await requestResponse(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/export`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: options?.signal,
+      },
+    );
+    const blob = await res.blob();
+    const fallbackExt =
+      body.format === "csv" ? "csv" : body.format === "json" ? "json" : "zip";
+    const filename =
+      parseContentDispositionFilename(res.headers.get("Content-Disposition")) ??
+      `database.${fallbackExt}`;
+    const rawCount = res.headers.get("X-Export-Record-Count");
+    const rawSkipped = res.headers.get("X-Export-Skipped-Attachments");
+    const parsedCount = rawCount !== null ? Number(rawCount) : Number.NaN;
+    const parsedSkipped = rawSkipped !== null ? Number(rawSkipped) : 0;
+    return {
+      blob,
+      filename,
+      recordCount: Number.isFinite(parsedCount) ? parsedCount : null,
+      skippedAttachments: Number.isFinite(parsedSkipped) ? parsedSkipped : 0,
+    };
+  },
 
   addColumn: (companyId: string, dbRef: string, body: CreateRecordColumnDto) =>
     api.post<AddRecordColumnResponse>(
@@ -242,12 +298,6 @@ export const recordsApi = {
     api.post<UpsertCompanyRecordResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/${encodeURIComponent(dbRef)}/records/upsert`,
       body,
-    ),
-
-  promoteRecord: (companyId: string, recordId: string, expectedGeneration: number) =>
-    api.post<CompanyRecordDetail>(
-      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/promote`,
-      { expectedGeneration },
     ),
 
   getRecordByRef: (
@@ -623,12 +673,6 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
-  const promoteRecordMutation = useMutation({
-    mutationFn: () => recordsApi.promoteRecord(companyId, record!.id, record!.generation),
-    onSuccess: syncUpdatedRecord,
-    onError: handleMutationError,
-  });
-
   const reloadConflict = async () => {
     setError(null);
     setConflictError(false);
@@ -650,8 +694,7 @@ export function useRecordDetailMutations({
     putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
-    removeAttachmentMutation.isPending ||
-    promoteRecordMutation.isPending;
+    removeAttachmentMutation.isPending;
 
   return {
     pending,
@@ -682,7 +725,6 @@ export function useRecordDetailMutations({
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
     saveDocumentBody: (body: string, changeSummary: string | null) =>
       putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
-    promoteRecord: () => promoteRecordMutation.mutate(),
     restoreDocumentRevision: (revisionId: string) =>
       restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
     toggleArchive: (archived: boolean) =>

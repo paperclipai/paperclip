@@ -117,7 +117,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     // Personal assistant connections are always on; only agent connections keep experimental gates.
     if (!agentConnection) return true;
     const experimental = await (queryDb === db ? settings : instanceSettingsService(queryDb)).getExperimental();
-    return museAgentConnection ? experimental.enableMuse && experimental.enableNativeRunner : experimental.enableOpenAiDot || (experimental.enableGrokBot && experimental.enableNativeRunner);
+    return museAgentConnection ? experimental.enableMuse : experimental.enableOpenAiDot || experimental.enableGrokBot;
   };
   async function assertEnabled(queryDb: Db = db) {
     if (!await isEnabled(queryDb)) throw new PublicMcpDisabledError();
@@ -596,20 +596,29 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           redirect.searchParams.set("code", code); return redirect.toString();
         }));
       }
+      const sourceHash = hashMcpSecret(config.resource + ":" + source);
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
         const now = new Date();
         await tx.delete(mcpOauthRequests).where(lt(mcpOauthRequests.expiresAt, now));
-        const [counts] = await tx.select({ total: sql<number>`count(*)::int`,
+        const [storedClient] = await tx.select({ registrationSourceHash: mcpOauthClients.registrationSourceHash })
+          .from(mcpOauthClients).where(eq(mcpOauthClients.id, client.id));
+        const registrantSourceHash = storedClient?.registrationSourceHash ?? (client.id.startsWith("https://") ? sourceHash : null);
+        const [counts] = await tx.select({
+          total: sql<number>`count(*)::int`,
           client: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.clientId} = ${client.id}))::int`,
-        }).from(mcpOauthRequests).where(isNull(mcpOauthRequests.decidedAt));
-        if (!counts || counts.total >= 1000 || counts.client >= 10) {
+          caller: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.sourceHash} = ${sourceHash}))::int`,
+          ...(registrantSourceHash ? { registrant: sql<number>`(count(*) FILTER (WHERE ${mcpOauthClients.registrationSourceHash} = ${registrantSourceHash}))::int` } : {}),
+        }).from(mcpOauthRequests)
+          .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthRequests.clientId))
+          .where(isNull(mcpOauthRequests.decidedAt));
+        if (!counts || counts.total >= 1000 || counts.client >= 10 || counts.caller >= 10 || (registrantSourceHash !== null && (counts.registrant ?? 0) >= 10)) {
           throw new McpOAuthError("temporarily_unavailable", "Too many pending connection requests. Retry later.", 429);
         }
         await retainMetadataClient(tx as unknown as Db, client, source);
         await tx.insert(mcpOauthRequests).values({
           id, clientId: client.id, redirectUri: p.redirect_uri, resource: p.resource, scopes,
-          requestedCompanyId: p.company_id ?? null,
+          requestedCompanyId: p.company_id ?? null, sourceHash,
           state: p.state ?? null, challenge: p.code_challenge, expiresAt: new Date(now.getTime() + 10 * minute),
         });
       });
@@ -673,7 +682,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         if (!access.user || !membership || membership.membershipRole === "viewer" || !company || company.status === "archived") throw invalidGrant();
         return { providerKind: binding.providerKind, authorizingPerson: access.user.name,
           company: { id: company.id, name: company.name }, agent: { id: agent.id, name: agent.name },
-          permissions: binding.providerKind === "grok_bot" ? "Work as this agent: find and create permitted tasks, claim admitted work sessions, report progress, ask questions, save documents and deliverables, and submit completion for normal review. Execution requires a current task-bound session. No board account or other-company access. Grok plugins are account-wide; linking this Bot does not isolate credentials from other Bots on your Grok account. Grok retains its own connected apps. Usage and spending are not reported." : "Start and accept work as this agent, coordinate permitted tasks and people, read assigned skills, and use assigned app tools. Reading assigned task attachment contents sends those contents to OpenAI and requires the agent’s separate attachment setting. Workspace files and sandboxed commands require the agent’s separate workspace setting. No board account or other-company access.",
+          permissions: binding.providerKind === "grok_bot" ? "Work as this agent. While idle, it can look up permitted tasks, documents, agents and projects, create and assign tasks, comment and edit tasks directly. Managed work, progress, deliverables and completion require a current task-bound session. No board account or other-company access. Grok plugins are account-wide; linking this Bot does not isolate credentials from other Bots on your Grok account. Grok retains its own connected apps. Usage and spending are not reported." : "Start and accept work as this agent, coordinate permitted tasks and people, read assigned skills, and use assigned app tools. Reading assigned task attachment contents sends those contents to OpenAI and requires the agent’s separate attachment setting. Workspace files and sandboxed commands require the agent’s separate workspace setting. No board account or other-company access.",
           accessDuration: request.scopes.includes("offline_access")
             ? "Ongoing until revoked. This connection does not expire from inactivity."
             : binding.providerKind === "grok_bot"

@@ -16,12 +16,11 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "build:preview": "vite build --config vite.preview.config.mjs",
     "storybook": "storybook dev -p 6006 -c storybook/.storybook",
     "build-storybook": "storybook build -c storybook/.storybook -o storybook-static",
     "preview": "vite preview",
     "typecheck": "node ../scripts/storybook-catalog.mjs && node ../scripts/run-tsc.mjs -b",
-    "clean": "rm -rf dist dist-preview storybook-static tsconfig.tsbuildinfo",
+    "clean": "rm -rf dist storybook-static tsconfig.tsbuildinfo",
     "prepack": "rm -f package.dev.json && cp package.json package.dev.json && node ../scripts/generate-ui-package-json.mjs",
     "postpack": "if [ -f package.dev.json ]; then mv package.dev.json package.json; fi"
   },
@@ -85,13 +84,7 @@
   },
   "devDependencies": {
     "@lexical/rich-text": "0.48.0",
-    "@opentelemetry/api": "1.9.1",
-    "@opentelemetry/instrumentation-fetch": "0.221.0",
-    "@opentelemetry/otlp-transformer": "0.221.0",
-    "@opentelemetry/resources": "2.10.0",
-    "@opentelemetry/sdk-trace-web": "2.10.0",
     "@paperclipai/plugin-sdk": "workspace:*",
-    "@sentry/browser": "10.71.0",
     "@storybook/addon-a11y": "11.0.7",
     "@storybook/addon-docs": "11.0.7",
     "@storybook/react-vite": "11.0.7",
@@ -106,8 +99,7 @@
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
     "vite": "^8.4.4",
-    "vitest": "^5.0.3",
-    "web-vitals": "6.2.3"
+    "vitest": "^5.0.3"
   },
   "engines": {
     "node": ">=24.11.0"

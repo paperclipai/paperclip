@@ -1919,6 +1919,29 @@ describePostgres("heartbeat recovery module ownership", () => {
     await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
   });
 
+  it("rearms interrupted bootstrap retries with the restart dispatch mode", async () => {
+    const run = await seedRun();
+    const nextAttemptAt = new Date(Date.now() + 60_000);
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: run.issueId, status: "failed" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id,
+      companyId: run.companyId,
+      issueId: run.issueId!,
+      phase: "retryable_failure",
+      recoveryState: "bootstrap_incomplete",
+      failureCode: "agent_directory_busy",
+      nextAttemptAt,
+    });
+    const deps = callbacks(db);
+    const result = await createHeartbeatRecovery(db, deps).recoverNativeRunsAfterRestart();
+    expect(result.scheduledRetryRunIds).toEqual([run.id]);
+    expect(deps.scheduleNativeSessionResumeDispatch).toHaveBeenCalledWith(run.id, nextAttemptAt, "restart");
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    await Promise.all([...deps.activeRunExecutionPromises]);
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+  });
+
   it("schedules deferred remote retries without repeating unchanged transition events", async () => {
     const run = await seedRun();
     const deps = callbacks(db), retryAt = new Date(Date.now() + 30_000);

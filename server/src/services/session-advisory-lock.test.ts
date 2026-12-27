@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createDb, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
+import { createDb, hasDirectDedicatedConnection, signalDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import {
+  isDedicatedLockConnectionPooled,
   isTransactionPooledDb,
   withSingleAdvisoryLock,
 } from "./session-advisory-lock.js";
@@ -455,6 +456,78 @@ describePostgres("session advisory locks on direct Postgres", () => {
     } finally {
       (pooledDb.$client.options as { host: typeof originalHost }).host = originalHost;
       await pooledDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("uses session-level pg_advisory_lock outside any transaction when directConnectionUrl is configured alongside a -pooler primary URL", async () => {
+    const pooledWithDirectDb = createDb(database.connectionString, {
+      maxConnections: 2,
+      directConnectionUrl: database.connectionString,
+    });
+    const originalHost = pooledWithDirectDb.$client.options.host;
+    (pooledWithDirectDb.$client.options as { host: string[] }).host = [
+      "ep-test-pooler.us-east-2.aws.neon.tech",
+    ];
+    const key = `direct-url-over-pooler:${randomUUID()}`;
+    let entered!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+
+    try {
+      expect(isTransactionPooledDb(pooledWithDirectDb)).toBe(true);
+      expect(hasDirectDedicatedConnection(pooledWithDirectDb)).toBe(true);
+      expect(isDedicatedLockConnectionPooled(pooledWithDirectDb)).toBe(false);
+
+      const work = withSingleAdvisoryLock(pooledWithDirectDb, key, {}, async ({ assertHeld }) => {
+        entered();
+        await pending;
+        expect(await assertHeld()).toBe(true);
+        return "direct-over-pooler-ok";
+      });
+
+      await started;
+      try {
+        const holders = await inspectAdvisoryLockHolder(key);
+        expect(holders).toHaveLength(1);
+        expect(holders[0]!.state).toBe("idle");
+        expect(holders[0]!.backend_xid).toBeNull();
+        expect(holders[0]!.backend_xmin).toBeNull();
+
+        const busy = await withSingleAdvisoryLock(
+          pooledWithDirectDb,
+          key,
+          { tryOnly: true, onBusy: () => "busy" as const },
+          async () => "unexpected" as const,
+        );
+        expect(busy).toBe("busy");
+      } finally {
+        release();
+      }
+      expect(await work).toBe("direct-over-pooler-ok");
+      expect(await inspectAdvisoryLockHolder(key)).toHaveLength(0);
+    } finally {
+      (pooledWithDirectDb.$client.options as { host: typeof originalHost }).host = originalHost;
+      await pooledWithDirectDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("ignores a pooled directConnectionUrl and keeps the transaction-scoped fallback", async () => {
+    const pooledUrl = "postgresql://runtime:fixture@ep-test-pooler.us-east-2.aws.neon.tech/tenant";
+    const dbWithPooledDirect = createDb(database.connectionString, {
+      maxConnections: 1,
+      directConnectionUrl: pooledUrl,
+    });
+    const originalHost = dbWithPooledDirect.$client.options.host;
+    (dbWithPooledDirect.$client.options as { host: string[] }).host = [
+      "ep-test-pooler.us-east-2.aws.neon.tech",
+    ];
+    try {
+      expect(hasDirectDedicatedConnection(dbWithPooledDirect)).toBe(false);
+      expect(isDedicatedLockConnectionPooled(dbWithPooledDirect)).toBe(true);
+    } finally {
+      (dbWithPooledDirect.$client.options as { host: typeof originalHost }).host = originalHost;
+      await dbWithPooledDirect.$client.end({ timeout: 1 });
     }
   });
 });

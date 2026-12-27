@@ -190,35 +190,19 @@ describe("secretSensitiveRouteFamily", () => {
   });
 });
 
-describe("secret-sensitive Sentry capture", () => {
-  const BACKEND_DSN_ENV = "SENTRY_DSN_BACKEND";
-  const originalBackendDsn = process.env[BACKEND_DSN_ENV];
-
-  afterEach(() => {
-    if (originalBackendDsn === undefined) delete process.env[BACKEND_DSN_ENV];
-    else process.env[BACKEND_DSN_ENV] = originalBackendDsn;
-    vi.doUnmock("@sentry/node");
-    vi.doUnmock("../peer-version-check.js");
+describe("secret-sensitive error reporter handoff", () => {
+  afterEach(async () => {
+    const { registerServerErrorReporter } = await import("../error-reporter.js");
+    registerServerErrorReporter(null);
   });
 
   it("reports where the request failed without its private values", async () => {
-    // `@sentry/node` is optional and not installed in CI; open the gate with a fake.
-    process.env[BACKEND_DSN_ENV] = "https://fixture@example.com/1";
-    const captureException = vi.fn((_error: unknown, _hint?: unknown) => "event-id");
-    vi.doMock("@sentry/node", () => ({
-      getClient: () => ({ on: vi.fn() }),
-      init: vi.fn(),
-      captureException,
-      close: vi.fn(async () => true),
-      httpIntegration: vi.fn((options: unknown) => ({ name: "Http", ...(options as object) })),
-      onUnhandledRejectionIntegration: vi.fn((options: unknown) => ({ name: "OnUnhandledRejection", ...(options as object) })),
-    }));
-    vi.doMock("../peer-version-check.js", () => ({ checkExactPeerVersions: () => ({ ok: true }) }));
-    vi.resetModules();
-    const { sentryReady } = await import("../sentry.js");
+    const { registerServerErrorReporter } = await import("../error-reporter.js");
     const { errorHandler } = await import("../middleware/error-handler.js");
     const { HttpError: FreshHttpError } = await import("../errors.js");
-    await sentryReady;
+    const captureException = vi.fn();
+    registerServerErrorReporter({ captureException });
+
     const app = express();
     app.use(express.json());
     app.put("/api/companies/:companyId/observability", () => {
@@ -243,26 +227,27 @@ describe("secret-sensitive Sentry capture", () => {
     expect(setupRes.status).toBe(503);
     expect(setupRes.body).toEqual({ error: "Internal server error" });
     expect(captureException).toHaveBeenCalledTimes(2);
-    const [reported, hint] = captureException.mock.calls[0] as [Error, { tags: Record<string, string>; contexts: Record<string, Record<string, unknown>>; fingerprint: string[] }];
+    const [reported] = captureException.mock.calls[0] as [SecretSensitiveRequestError];
+    expect(reported).toBeInstanceOf(SecretSensitiveRequestError);
     expect(reported).toMatchObject({ name: "Error", message: "Secret-sensitive request failed" });
-    expect(hint.fingerprint).toEqual(["{{ default }}"]);
-    expect(hint.tags).toEqual({
-      secret_route_family: "agent_observability",
-      http_method: "PUT",
-      http_status: "500",
-      error_kind: "type_error",
-      errno_code: "ECONNREFUSED",
-      db_error_code: "23505",
-    });
-    expect(hint.contexts.secret_sensitive_request).toMatchObject({
+    expect(reported.diagnostics).toMatchObject({
       routeFamily: "agent_observability",
+      method: "PUT",
+      status: 500,
+      errorKind: "type_error",
+      errnoCode: "ECONNREFUSED",
+      databaseErrorCode: "23505",
       routePattern: "/api/companies/:companyId/observability",
     });
-    const frames = hint.contexts.secret_sensitive_request!.originFrames as string[];
-    expect(frames.some((frame) => frame.includes("secret-sensitive-request-error.test.ts"))).toBe(true);
-    expect(captureException.mock.calls[1]![1]).toMatchObject({
-      tags: { secret_route_family: "chat_endpoint_setup", http_method: "POST", http_status: "503", error_kind: "http_error" },
-      contexts: { secret_sensitive_request: { routePattern: "/api/chat-endpoints/:id/setup" } },
+    expect(reported.diagnostics.originFrames.some((frame) => frame.includes("secret-sensitive-request-error.test.ts"))).toBe(true);
+    const [secondReported] = captureException.mock.calls[1] as [SecretSensitiveRequestError];
+    expect(secondReported).toBeInstanceOf(SecretSensitiveRequestError);
+    expect(secondReported.diagnostics).toMatchObject({
+      routeFamily: "chat_endpoint_setup",
+      method: "POST",
+      status: 503,
+      errorKind: "http_error",
+      routePattern: "/api/chat-endpoints/:id/setup",
     });
     expect(JSON.stringify(captureException.mock.calls)).not.toContain("canary-api-key");
     expect(String(reported.stack)).not.toContain("canary-api-key");

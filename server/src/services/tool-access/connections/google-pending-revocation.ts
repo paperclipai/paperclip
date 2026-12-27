@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull, lte, ne, sql, type SQL } from "drizzle-orm";
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import {
   companies,
   companySecrets,
@@ -12,12 +13,12 @@ import {
 import type { ManagedGoogleRevocationOutcome } from "@paperclipai/shared";
 import { isGoogleWorkspaceConnectionConfig, isGoogleWorkspaceSourceTemplateKey } from "@paperclipai/shared";
 import { badRequest } from "../../../errors.js";
+import { inUuidArray } from "../../../database-id-filter.js";
 import { logger } from "../../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../../secrets/local-encrypted-provider.js";
 import { logActivity } from "../../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
-import { isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
-import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
+import { isPaperclipCloudConnectorStrategy, LEGACY_OAUTH_BROKER_ID, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import * as remoteHttpFetch from "../../remote-http-fetch.js";
 import { managedConnectorConsentSubject, managedConnectorProfile } from "../oauth/client-settings.js";
 import { oauthConfig } from "../oauth/metadata.js";
@@ -294,40 +295,94 @@ export async function dropQueuedGoogleRevocation(db: Db, companyId: string, id: 
     .where(and(eq(googlePendingRevocations.id, id), eq(googlePendingRevocations.companyId, companyId)));
 }
 
-export async function queueCompanyGoogleRevocations(tx: Db, companyId: string, reason: GoogleRevocationReason, now = new Date()) {
+export interface RemovedInstanceRevocationScope {
+  /** When set, restrict cleanup to this company (used for company-scoped third-party broker plugins). */
+  companyId?: string;
+  /** When set, restrict revocation and content cleanup to grants owned by these broker IDs. */
+  brokerIds?: readonly string[];
+}
+
+/**
+ * Queue pending Google token revocations for a company inside an open transaction.
+ *
+ * Callers MUST acquire `withAccountHomeSecretMutationLock(undefined, companyId)`
+ * before opening `tx` so this helper's `FOR SHARE` locks on `connection_grants`
+ * and `company_secrets` plus its `google_pending_revocations` upsert serialize
+ * cleanly with `deleteCompany`, OAuth reconnects, and token refreshes instead of
+ * deadlocking on `company_secrets` vs `google_pending_revocations`.
+ */
+export async function queueCompanyGoogleRevocations(
+  tx: Db,
+  companyId: string,
+  reason: GoogleRevocationReason,
+  now = new Date(),
+  options: { brokerIds?: readonly string[] } = {},
+) {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.googlePendingRevocation);
   const connections = await tx.select().from(toolConnections)
-    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.authKind, "oauth")));
-  const queued: Array<{ secretId: string; version: number }> = [];
-  const seen = new Set<string>();
+    .where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.authKind, "oauth")))
+    .orderBy(asc(toolConnections.id));
+  const targetsByConnectionId = new Map<string, {
+    connection: typeof toolConnections.$inferSelect;
+    target: GoogleConnectionRevocationTarget;
+    oauth: Record<string, unknown>;
+  }>();
   for (const connection of connections) {
     const target = await resolveGoogleConnectionRevocationTarget(tx, connection);
     if (!target) continue;
     if (reason === "instance_removed" && target.mode !== "managed") continue;
-    const oauth = oauthConfig(connection);
-    const grants = await tx.select().from(connectionGrants)
-      .where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.connectionId, connection.id)));
-    for (const grant of grants) {
-      const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
-      if (!tokenRef) continue;
-      const secretId = tokenRef.secretId;
-      const subject = resolveGoogleGrantRevocationSubject(grant, oauth, companyId, target.mode);
-      if (!subject) continue;
-      const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
-        .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId), isNull(companySecrets.deletedAt), ne(companySecrets.status, "deleted")));
-      if (!secret) continue;
-      const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
-      if (seen.has(`${secretId}:${version}`)) continue;
-      seen.add(`${secretId}:${version}`);
-      const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
-      const brokerId = target.mode === "managed"
-        ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
-        : undefined;
-      const id = await insertFromSecret(tx, {
-        companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
-        secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
-      });
-      if (id && !queued.some((entry) => entry.secretId === secretId)) queued.push({ secretId, version: secret.latestVersion });
+    targetsByConnectionId.set(connection.id, { connection, target, oauth: oauthConfig(connection) });
+  }
+  const queued: Array<{ secretId: string; version: number }> = [];
+  if (targetsByConnectionId.size === 0) return queued;
+  const seen = new Set<string>();
+  // Lock matching grant rows FOR SHARE in deterministic id order before reading
+  // broker bindings and secret versions. Reconnect (cloud-callback) and token
+  // refresh (grant-refresh) take FOR UPDATE on the grant row before rotating the
+  // refresh secret and updating providerTenant.oauth.brokerId, so holding FOR
+  // SHARE on the grant (and then FOR SHARE on company_secrets) prevents cleanup
+  // for a removed broker from capturing or deleting a token rotated for another
+  // broker between those reads.
+  const grants = await tx.select().from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, companyId),
+      inUuidArray(connectionGrants.connectionId, [...targetsByConnectionId.keys()]),
+    ))
+    .orderBy(asc(connectionGrants.id))
+    .for("share");
+  for (const grant of grants) {
+    const entry = targetsByConnectionId.get(grant.connectionId);
+    if (!entry) continue;
+    const { connection, target, oauth } = entry;
+    const rawBrokerId = grant.providerTenant?.oauth?.brokerId;
+    const brokerId = target.mode === "managed"
+      ? (typeof rawBrokerId === "string" && rawBrokerId.length > 0 ? rawBrokerId : LEGACY_OAUTH_BROKER_ID)
+      : undefined;
+    if (
+      reason === "instance_removed"
+      && options.brokerIds
+      && (!brokerId || !options.brokerIds.includes(brokerId))
+    ) {
+      continue;
+    }
+    const tokenRef = selectGoogleGrantRevocationSecretRef(grant, target.mode);
+    if (!tokenRef) continue;
+    const secretId = tokenRef.secretId;
+    const subject = resolveGoogleGrantRevocationSubject(grant, oauth, companyId, target.mode);
+    if (!subject) continue;
+    const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion }).from(companySecrets)
+      .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId), isNull(companySecrets.deletedAt), ne(companySecrets.status, "deleted")))
+      .for("share");
+    if (!secret) continue;
+    const version = typeof tokenRef.versionSelector === "number" ? tokenRef.versionSelector : secret.latestVersion;
+    if (seen.has(`${secretId}:${version}`)) continue;
+    seen.add(`${secretId}:${version}`);
+    const id = await insertFromSecret(tx, {
+      companyId, connectionId: connection.id, grantId: grant.id, subject, profile: target.profile,
+      secretId, version, reason, ...(brokerId ? { brokerId } : {}), nextAttemptAt: now, now,
+    });
+    if (id && !queued.some((queuedEntry) => queuedEntry.secretId === secretId)) {
+      queued.push({ secretId, version: secret.latestVersion });
     }
   }
   return queued;
@@ -586,32 +641,131 @@ export function createGooglePendingRevocation(db: Db, deps: {
   return { drain, nextDeadline };
 }
 
-export async function revokeGoogleAccessForRemovedInstance(db: Db, removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>) {
-  const queued = await db.transaction(async (tx) => {
-    const owners = await tx.selectDistinct({ companyId: toolConnections.companyId }).from(toolConnections)
-      .where(eq(toolConnections.authKind, "oauth"));
-    const all: Array<{ companyId: string; secretId: string; version: number }> = [];
-    for (const { companyId } of owners) {
-      for (const entry of await queueCompanyGoogleRevocations(tx as unknown as Db, companyId, "instance_removed")) all.push({ companyId, ...entry });
-    }
-    const connections = await tx.select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
-      .from(toolConnections)
-      .where(eq(toolConnections.authKind, "oauth"));
-    for (const connection of connections) {
-      if (!isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy)) continue;
-      await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
-    }
-    return all;
-  });
+export interface RemovedInstanceRevocationResult {
+  queued: number;
+  failedSecretDeletions: number;
+}
+
+export async function revokeGoogleAccessForRemovedInstanceDetailed(
+  db: Db,
+  removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
+  scope: RemovedInstanceRevocationScope = {},
+): Promise<RemovedInstanceRevocationResult> {
+  const companyIds = scope.companyId
+    ? [scope.companyId]
+    : (
+        await db
+          .selectDistinct({ companyId: toolConnections.companyId })
+          .from(toolConnections)
+          .where(eq(toolConnections.authKind, "oauth"))
+          .orderBy(asc(toolConnections.companyId))
+      ).map((row) => row.companyId);
+
+  const queued: Array<{ companyId: string; secretId: string; version: number }> = [];
+  for (const companyId of companyIds) {
+    // Acquire the per-company secret-mutation lock before opening the
+    // transaction so broker cleanup serializes with `deleteCompany` (and OAuth
+    // reconnect/refresh), preventing a `company_secrets` FOR SHARE vs
+    // `google_pending_revocations` insert deadlock (40P01).
+    const companyQueued = await withAccountHomeSecretMutationLock(undefined, companyId, () =>
+      db.transaction(async (tx) => {
+        const connections = await tx
+          .select({ id: toolConnections.id, companyId: toolConnections.companyId, config: toolConnections.config })
+          .from(toolConnections)
+          .where(and(eq(toolConnections.authKind, "oauth"), eq(toolConnections.companyId, companyId)))
+          .orderBy(asc(toolConnections.id));
+        if (connections.length === 0) return [];
+
+        const entries = await queueCompanyGoogleRevocations(
+          tx as unknown as Db,
+          companyId,
+          "instance_removed",
+          new Date(),
+          { brokerIds: scope.brokerIds },
+        );
+        const managedConnections = connections.filter((connection) =>
+          isPaperclipCloudConnectorStrategy(oauthConfig(connection).strategy),
+        );
+        const grantsByConnection = new Map<
+          string,
+          Array<{
+            status: string;
+            providerTenant: (typeof connectionGrants.$inferSelect)["providerTenant"];
+          }>
+        >();
+        if (scope.brokerIds && managedConnections.length > 0) {
+          const connectionIds = managedConnections.map((connection) => connection.id);
+          const grantRows = await tx
+            .select({
+              companyId: connectionGrants.companyId,
+              connectionId: connectionGrants.connectionId,
+              status: connectionGrants.status,
+              providerTenant: connectionGrants.providerTenant,
+            })
+            .from(connectionGrants)
+            .where(
+              and(
+                eq(connectionGrants.companyId, companyId),
+                inUuidArray(connectionGrants.connectionId, connectionIds),
+              ),
+            )
+            .orderBy(asc(connectionGrants.id))
+            .for("share");
+          for (const row of grantRows) {
+            const key = `${row.companyId}:${row.connectionId}`;
+            let list = grantsByConnection.get(key);
+            if (!list) {
+              list = [];
+              grantsByConnection.set(key, list);
+            }
+            list.push({ status: row.status, providerTenant: row.providerTenant });
+          }
+        }
+        for (const connection of managedConnections) {
+          if (scope.brokerIds) {
+            const grants = grantsByConnection.get(`${connection.companyId}:${connection.id}`) ?? [];
+            const grantBrokerId = (grant: { providerTenant?: { oauth?: { brokerId?: unknown } | null } | null }) => {
+              const raw = grant.providerTenant?.oauth?.brokerId;
+              return typeof raw === "string" && raw.length > 0 ? raw : LEGACY_OAUTH_BROKER_ID;
+            };
+            const hasActiveOtherBrokerGrant = grants.some(
+              (grant) => grant.status === "active" && !scope.brokerIds!.includes(grantBrokerId(grant)),
+            );
+            const hasMatchingBrokerGrant = grants.some(
+              (grant) => scope.brokerIds!.includes(grantBrokerId(grant)),
+            );
+            const allowGrantlessManagedCleanup = grants.length === 0 && scope.brokerIds.includes(LEGACY_OAUTH_BROKER_ID);
+            if (hasActiveOtherBrokerGrant || (!hasMatchingBrokerGrant && !allowGrantlessManagedCleanup)) {
+              continue;
+            }
+          }
+          await deleteGoogleContentWhenAccessEnds(tx as unknown as Db, connection, "instance_removed");
+        }
+        return entries.map((entry) => ({ companyId, ...entry }));
+      }),
+    );
+    queued.push(...companyQueued);
+  }
+  let failedSecretDeletions = 0;
   for (const { companyId, secretId, version } of queued) {
     try {
       await removeSecret(secretId, version);
     } catch (error) {
+      failedSecretDeletions += 1;
       logger.warn(
         { companyId, errorName: error instanceof Error ? error.name : typeof error },
         "Could not delete a Google refresh token after Paperclip Cloud removed this instance",
       );
     }
   }
-  return queued.length;
+  return { queued: queued.length, failedSecretDeletions };
+}
+
+export async function revokeGoogleAccessForRemovedInstance(
+  db: Db,
+  removeSecret: (secretId: string, expectedVersion: number) => Promise<unknown>,
+  scope: RemovedInstanceRevocationScope = {},
+) {
+  const result = await revokeGoogleAccessForRemovedInstanceDetailed(db, removeSecret, scope);
+  return result.queued;
 }

@@ -37,6 +37,7 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/isolated-remote-workspace-source.ts": 2,
   "server/src/services/isolated-repository-rehome.ts": 1,
   "server/src/services/persisted-workspace-source.ts": 3,
+  "server/src/services/remote-workspace-capture-deadline.ts": 1,
   "server/src/services/remote-workspace-files.ts": 1,
   "server/src/services/remote-workspace-migration-git.ts": 2,
   "server/src/services/remote-workspace-readonly-inventory.ts": 1,
@@ -45,9 +46,8 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/repository-object-cache.ts": 4,
   "server/src/services/sandbox-cache-reclaim.ts": 1,
   "server/src/services/skill-source-git-snapshot.ts": 1,
-  "server/src/services/workspace-compaction.ts": 1,
 };
-const MOVED_COMPLETELY = ["git-workspace-restoration.ts", "heartbeat/workspaces.ts", "managed-repository-checkout.ts", "nested-clone-migration.ts", "nested-repository-worktrees.ts"].map((file) => `server/src/services/${file}`);
+const MOVED_COMPLETELY = ["git-workspace-restoration.ts", "heartbeat/workspaces.ts", "managed-repository-checkout.ts", "nested-clone-migration.ts", "nested-repository-worktrees.ts", "workspace-compaction.ts"].map((file) => `server/src/services/${file}`);
 
 const listFolders = (folder: string) => readdirSync(path.join(repository, folder), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map(({ name }) => `${folder}/${name}/src`);
 const roots = ["server/src", "packages/adapter-utils/src", "packages/paperclip-runner/src", ...listFolders("packages/adapters"), ...listFolders("packages/plugins"), ...listFolders("packages/plugins/sandbox-providers")];

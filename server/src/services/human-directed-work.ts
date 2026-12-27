@@ -57,7 +57,15 @@ export async function withHumanDirectedWork(
             -- assignment wakes are system-attributed; plugin human comments are
             -- automation wakes. External connector receipts are excluded below.
             OR (NOT (w.payload ? '_paperclipWakeContext')
-              AND w.source = 'assignment' AND w.reason = 'issue_assigned'))
+              AND w.source = 'assignment' AND w.reason = 'issue_assigned')
+            -- A board member's own Retry of this task (task-retry.ts). Its
+            -- intent names the authenticated board actor. Automatic retries
+            -- name an initiator, and an agent's Retry grant acts as board_key.
+            OR (w.source = 'on_demand' AND w.trigger_detail = 'manual' AND w.reason = 'task_retry'
+              AND w.payload->'taskRetry'->>'schema' = 'paperclip.task-retry.v1'
+              AND w.payload->'taskRetry'->>'actorId' = w.requested_by_actor_id
+              AND NOT (w.payload->'taskRetry' ? 'initiatedBy')
+              AND w.payload->'taskRetry'->>'actorSource' IN ('session', 'local_implicit', 'cloud_tenant')))
           AND coalesce(w.payload->>'issueId', w.payload->>'taskId',
             w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId') = t.id::text
           -- Connector sender attribution can also use a user id. Its durable

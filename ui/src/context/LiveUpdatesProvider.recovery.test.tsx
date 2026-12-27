@@ -577,6 +577,29 @@ describe("LiveUpdatesProvider connection recovery", () => {
     expect(activeRead).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["focused", "unfocused"])("loads the saved answer when a run ends on a %s task view", async focus => {
+    vi.stubGlobal("WebSocket", Socket);
+    vi.spyOn(document, "hasFocus").mockReturnValue(focus === "focused");
+    routeSelection.pathname = "/DEMO/issues/DEMO-1";
+    client.setQueryData(queryKeys.issues.detail("DEMO-1"), { id: "issue-1", companyId: "company-1", identifier: "DEMO-1", assigneeAgentId: "agent-1" });
+    const commentsRead = vi.fn<() => Promise<string[]>>().mockResolvedValue(["question"]);
+    function Comments() {
+      const { data } = useQuery({ queryKey: [...queryKeys.issues.comments("DEMO-1"), "recent"], queryFn: commentsRead, staleTime: 30_000 });
+      return <span>{data?.join(" ")}</span>;
+    }
+    await act(async () => root.render(<QueryClientProvider client={client}><LiveUpdatesProvider><Comments /></LiveUpdatesProvider></QueryClientProvider>));
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    const socket = Socket.instances[0];
+    await act(async () => socket.onopen?.());
+    await act(async () => vi.advanceTimersByTimeAsync(301));
+    commentsRead.mockResolvedValue(["question", "answer"]);
+    await act(async () => socket.onmessage?.({ data: JSON.stringify({ id: 1, companyId: "company-1",
+      type: "heartbeat.run.status", createdAt: "2020-01-01T00:00:00Z",
+      payload: { issueId: "issue-1", agentId: "agent-1", runId: "run-1", status: "succeeded" } }) }));
+    await act(async () => vi.advanceTimersByTimeAsync(301));
+    expect(container.textContent).toContain("question answer");
+  });
+
   it("does not queue a duplicate live-runs fetch on mount when the websocket is already connected and a read is in flight", async () => {
     vi.stubGlobal("WebSocket", Socket);
     let resolveInFlight!: (value: unknown) => void;

@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 1492, height: 760 }, colorScheme: "dark", serviceWorkers: "block" });
 
-test("Desktop Tasks keeps its heading while the title and status move into the bar", async ({ page, request }) => {
+test("Desktop Tasks reveals a separate compact status and title as the full heading scrolls behind the bar", async ({ page, request }) => {
   const company = await (await request.post("/api/companies", { data: { name: "Paperclip" } })).json();
   try {
     const title = "Develop a responsibility (interview + skill/record/routine design)";
@@ -42,42 +42,81 @@ test("Desktop Tasks keeps its heading while the title and status move into the b
     await expect(page.locator("main")).toHaveAttribute("data-task-transition", "open");
     expect(await back.evaluate(typography)).toEqual(before);
     await page.evaluate(() => Promise.all(document.querySelector("main")!.getAnimations().map(animation => animation.finished)));
-    const scroll = async (top: number) => scroller.evaluate((el, value) => { el.scrollTop = value; }, top);
-    const fullWidth = await expanded.evaluate(el => {
-      const style = getComputedStyle(el);
-      return el.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    });
-    const scale = () => compact.evaluate(el => new DOMMatrix(getComputedStyle(el).transform).a);
+    const scroll = async (top: number) => scroller.evaluate(async (el, value) => {
+      // Allow the thread to restore its reading anchor after panel or viewport resizes.
+      const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      await nextFrame();
+      await nextFrame();
+      el.scrollTop = value;
+      await nextFrame();
+    }, top);
+    const expandedStatus = page.getByTestId("issue-detail-header").getByRole("button", { name: /Change status/ });
+    const bounds = (el: Element) => {
+      const { top, left, bottom, right, width, height } = el.getBoundingClientRect();
+      return { top, left, bottom, right, width, height };
+    };
+    const full = await expanded.evaluate(bounds);
+    const edge = (await scroller.evaluate(bounds)).top;
+    const mid = Math.round(full.top + full.height / 2 - edge);
     await scroll(1);
+    await expect(compact).toBeHidden();
+    await expect(expandedStatus).toBeVisible();
+    expect((await expandedStatus.evaluate(bounds)).right).toBeLessThan(full.left);
+    await scroll(mid);
     await expect(compact).toBeVisible();
-    expect(Math.abs(await compact.evaluate(el => el.getBoundingClientRect().width) - fullWidth)).toBeLessThan(2);
-    await scroll(40);
-    await expect.poll(scale).toBeLessThan(1.4);
-    expect(await scale()).toBeGreaterThan(1);
-    const inFlight = await status.evaluate(el => el.getBoundingClientRect().y);
+    const clipped = await expanded.evaluate(bounds);
+    expect(clipped.top).toBeCloseTo(full.top - mid, 0);
+    expect(clipped.width).toBe(full.width);
+    expect(clipped.top).toBeLessThan(edge);
+    expect(clipped.bottom).toBeGreaterThan(edge);
+    const pair = bar.locator('[data-slot="task-compact-heading"]');
+    const opacity = () => pair.evaluate(el => Number(getComputedStyle(el).opacity));
+    expect(await opacity()).toBeGreaterThan(0);
+    expect(await opacity()).toBeLessThan(1);
+    const entering = await compact.evaluate(bounds);
+    expect((await pair.locator("button").evaluate(bounds)).right).toBeLessThan(entering.left);
+    await expect(bar.getByText(issue.identifier, { exact: true })).toBeHidden();
     await scroll(250);
-    await expect(compact).toHaveCSS("transform", "none");
+    await expect(pair).toHaveCSS("transform", "none");
+    await expect(pair).toHaveCSS("opacity", "1");
     await expect(status).toBeVisible();
-    expect(await status.evaluate(el => el.getBoundingClientRect().y)).toBeLessThan(inFlight);
+    const settled = await compact.evaluate(bounds);
+    expect(settled.width).toBeCloseTo(entering.width, 1);
+    expect(settled.top).toBeLessThan(entering.top);
     await expect(bar.getByText(issue.identifier, { exact: true })).toBeVisible();
     await expect(compact).toHaveText(title);
     await expect(expanded).toBeHidden();
     await status.click();
     await expect(page.getByRole("button", { name: /^Done\b/ })).toBeVisible();
     await page.keyboard.press("Escape");
+    const threadWidth = () => scroller.evaluate(el => el.clientWidth);
+    const initialWidth = await threadWidth();
     await bar.getByRole("button", { name: "Show properties" }).click();
+    await expect.poll(threadWidth).toBeLessThan(initialWidth);
     await expect(compact).toBeVisible();
     await bar.getByRole("button", { name: "Hide properties" }).click();
+    await expect.poll(threadWidth).toBe(initialWidth);
+    await scroll(0);
+    await expect(compact).toBeHidden();
+    await page.setViewportSize({ width: 850, height: 760 });
+    await expect.poll(async () => (await expanded.evaluate(bounds)).height).toBeGreaterThan(full.height);
+    await scroll(mid);
+    await expect(expanded).toBeVisible();
+    await expect(compact).toBeHidden();
+    await scroll(250);
+    await expect(compact).toBeVisible();
+    await expect(compact).toHaveAttribute("title", title);
+    await page.setViewportSize({ width: 1492, height: 760 });
     await page.emulateMedia({ reducedMotion: "reduce" });
     await scroll(0);
     await expect(expanded).toBeVisible();
     await expect(compact).toBeHidden();
-    await scroll(25);
+    await scroll(mid + 2);
     await expect(compact).toBeVisible();
-    await expect(compact).toHaveCSS("transform", "none");
+    await expect(pair).toHaveCSS("transform", "none");
     await scroll(250);
     await expect(compact).toBeVisible();
-    await expect(compact).toHaveCSS("transform", "none");
+    await expect(pair).toHaveCSS("transform", "none");
     await scroll(0);
     await expanded.click();
     await expect(page.getByTestId("issue-detail-header").locator("textarea")).toBeFocused();
@@ -85,6 +124,10 @@ test("Desktop Tasks keeps its heading while the title and status move into the b
     await back.click();
     await expect(page).toHaveURL(list);
     await expect(heading).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator("[data-inbox-issue-link]").filter({ hasText: title }).first().click();
+    await expect(page.getByRole("heading", { level: 1 }).filter({ hasText: issue.identifier })).toBeVisible();
+    await expect(bar).toHaveCount(0);
   } finally {
     await request.patch(`/api/companies/${company.id}`, { data: { status: "archived" } });
   }

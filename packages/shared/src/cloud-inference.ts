@@ -5,7 +5,6 @@ const CLOUD_TRIAL_AUTH_METHODS = ["subscription", "api_key"] as const;
 
 export const CLOUD_TRIAL_EXHAUSTED_ERROR_CODE = "cloud_trial_exhausted" as const;
 export const CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE = "cloud_trial_work_requires_model" as const;
-export const CLOUD_TRIAL_DEFAULT_MODEL = "openrouter/openai/gpt-6-luna" as const;
 export const CLOUD_TRIAL_DEFAULT_LIMIT_USD_CENTS = 100 as const;
 
 export const ONBOARDING_FLOW_FLAG_KEY = "onboarding-flow" as const;
@@ -28,10 +27,12 @@ export type CloudTrialGateReason = (typeof CLOUD_TRIAL_GATE_REASONS)[number];
 /**
  * Canonical starter-trial model normalizer used across onboarding seed, UI,
  * and server proxy/key-store so every layer agrees on the `openrouter/` prefix.
+ * Returns `null` when no trial model was supplied by the active trial plugin
+ * or deployment configuration (fail-closed; no hardcoded model default).
  */
-export function resolveCloudTrialModel(raw?: string | null): string {
+export function resolveCloudTrialModel(raw?: string | null): string | null {
   const trimmed = raw?.trim();
-  if (!trimmed) return CLOUD_TRIAL_DEFAULT_MODEL;
+  if (!trimmed) return null;
   return trimmed.startsWith("openrouter/") ? trimmed : `openrouter/${trimmed}`;
 }
 
@@ -61,6 +62,15 @@ export interface CloudTrialHeldIssueSummary {
   heldAt: string;
 }
 
+export interface TrialMigrationModelOption {
+  provider: string;
+  model: string;
+  adapterType?: string;
+  runnerProvider?: string;
+  acpxAgent?: string;
+  label?: string;
+}
+
 export interface CloudTrialInferenceStatus {
   enabled: boolean;
   /** Assigned onboarding experiment variant ("baseline", "free_inference_1", or future variants). */
@@ -79,7 +89,9 @@ export interface CloudTrialInferenceStatus {
   limitUsdCents: number;
   spentUsdCents: number;
   remainingUsdCents: number;
-  defaultModel: string;
+  defaultModel: string | null;
+  /** Optional plugin-supplied migration target model options per AI provider. */
+  migrationTargetModels?: TrialMigrationModelOption[];
   /** Whether the requesting user has permission to migrate all trial agents in this company. */
   canMigrate: boolean;
   /** Non-terminated agents in this company currently configured to use Cloud starter inference. */
@@ -190,67 +202,96 @@ export function parseCloudTrialMigrationTargetsEnv(
 }
 
 /**
+ * Converts plugin-supplied `migrationTargetModels` into per-provider
+ * `CloudTrialMigrationTargetOverrides` recognized by
+ * `defaultMigrationTargetForProvider`. First valid entry per provider wins.
+ */
+export function migrationTargetOverridesFromOptions(
+  options?: readonly TrialMigrationModelOption[] | null,
+): CloudTrialMigrationTargetOverrides {
+  if (!options || options.length === 0) return {};
+  const knownProviders = new Set<string>(AI_PROVIDERS);
+  const result: CloudTrialMigrationTargetOverrides = {};
+  for (const option of options) {
+    const provider = option.provider?.trim();
+    const model = option.model?.trim();
+    if (!provider || !model || !knownProviders.has(provider)) continue;
+    const aiProvider = provider as AiProvider;
+    if (result[aiProvider]) continue;
+    const adapterType = option.adapterType?.trim();
+    const runnerProvider = option.runnerProvider?.trim();
+    const acpxAgent = option.acpxAgent?.trim();
+    result[aiProvider] = {
+      model,
+      ...(adapterType ? { adapterType } : {}),
+      ...(runnerProvider ? { runnerProvider } : {}),
+      ...(acpxAgent ? { acpxAgent } : {}),
+    };
+  }
+  return result;
+}
+
+function defaultMigrationHarnessForProvider(
+  provider: AiProvider,
+): Omit<CloudTrialMigrationTarget, "model"> {
+  switch (provider) {
+    case "openai":
+      return {
+        adapterType: "paperclip_runner",
+        runnerProvider: "codex",
+      };
+    case "anthropic":
+      return {
+        adapterType: "paperclip_runner",
+        runnerProvider: "claude",
+      };
+    case "google":
+      return {
+        adapterType: "paperclip_runner",
+        runnerProvider: "acpx",
+        acpxAgent: "antigravity",
+      };
+    case "xai":
+      return {
+        adapterType: "grok_local",
+      };
+    case "openrouter":
+      return {
+        adapterType: "paperclip_runner",
+        runnerProvider: "opencode",
+      };
+    case "github":
+      return {
+        adapterType: "paperclip_runner",
+        runnerProvider: "acpx",
+        acpxAgent: "copilot",
+      };
+  }
+}
+
+/**
  * Maps a newly connected user AI provider to the runner harness + model used
- * when migrating agents off starter inference. Deployment repositories may
- * supply `configuredTargets` (via `PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS`)
- * to override adapter/provider/model defaults without a Core release.
+ * when migrating agents off starter inference. Core carries no hardcoded vendor
+ * model catalog: the model must come from `overrideModel`, the active
+ * `ai.trial.provide` plugin's `migrationTargetModels` / `defaultModel`, or
+ * `configuredTargets` (e.g. `PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS`).
+ * Returns `null` when no target model is supplied (fail-closed).
  */
 export function defaultMigrationTargetForProvider(
   provider: AiProvider,
   _method: AiAuthMethod,
   overrideModel?: string,
   configuredTargets?: CloudTrialMigrationTargetOverrides,
-): CloudTrialMigrationTarget {
+): CloudTrialMigrationTarget | null {
   const customModel = overrideModel?.trim() || undefined;
   const configured = configuredTargets?.[provider];
-  let base: CloudTrialMigrationTarget;
-  switch (provider) {
-    case "openai":
-      base = {
-        adapterType: "paperclip_runner",
-        runnerProvider: "codex",
-        model: "gpt-6-luna",
-      };
-      break;
-    case "anthropic":
-      base = {
-        adapterType: "paperclip_runner",
-        runnerProvider: "claude",
-        model: "claude-sonnet-4-6",
-      };
-      break;
-    case "google":
-      base = {
-        adapterType: "paperclip_runner",
-        runnerProvider: "acpx",
-        acpxAgent: "antigravity",
-        model: "gemini-2.5-pro",
-      };
-      break;
-    case "xai":
-      base = {
-        adapterType: "grok_local",
-        model: "grok-4",
-      };
-      break;
-    case "openrouter":
-      base = {
-        adapterType: "paperclip_runner",
-        runnerProvider: "opencode",
-        model: CLOUD_TRIAL_DEFAULT_MODEL,
-      };
-      break;
-    case "github":
-      base = {
-        adapterType: "paperclip_runner",
-        runnerProvider: "acpx",
-        acpxAgent: "copilot",
-        model: "gpt-5.6-luna",
-      };
-      break;
+  const model = (customModel ?? configured?.model?.trim()) || undefined;
+  if (!model) {
+    return null;
   }
 
-  const merged: CloudTrialMigrationTarget = {
+  const base = defaultMigrationHarnessForProvider(provider);
+  return {
     adapterType: configured?.adapterType ?? base.adapterType,
     ...(configured?.runnerProvider !== undefined
       ? { runnerProvider: configured.runnerProvider }
@@ -262,9 +303,8 @@ export function defaultMigrationTargetForProvider(
       : base.acpxAgent !== undefined
         ? { acpxAgent: base.acpxAgent }
         : {}),
-    model: customModel ?? configured?.model ?? base.model,
+    model,
   };
-  return merged;
 }
 
 export function isAgentUsingCloudTrialInference(runtimeConfig: unknown): boolean {

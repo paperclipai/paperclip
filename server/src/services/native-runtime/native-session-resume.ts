@@ -44,9 +44,15 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean; interactiveDecisionViewsEnabled?: boolean; liveApps?: boolean },
+  options?: {
+    codeModeEnabled?: boolean;
+    installableRoutinesEnabled?: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
+    liveApps?: boolean;
+  },
 ): string {
   const codeModeEnabled = options?.codeModeEnabled === true;
+  const installableRoutinesEnabled = options?.installableRoutinesEnabled === true;
   const interactiveDecisionViewsEnabled = options?.interactiveDecisionViewsEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
@@ -70,6 +76,7 @@ export function nativeToolContractFingerprintForTarget(
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
           runPaperclipScript: "experimental_enable_code_mode_gated.v1",
           codeModeEnabled,
+          ...(installableRoutinesEnabled ? { installableRoutinesEnabled: true } : {}),
           ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
@@ -201,10 +208,12 @@ export function resolveValidLockedToolContractFingerprint(input: {
   const allowed = new Set<string>();
   for (const liveApps of [false, true]) {
     for (const codeModeEnabled of [false, true]) {
-      for (const interactiveDecisionViewsEnabled of [false, true]) {
-        allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-          codeModeEnabled, interactiveDecisionViewsEnabled, liveApps,
-        }));
+      for (const installableRoutinesEnabled of [false, true]) {
+        for (const interactiveDecisionViewsEnabled of [false, true]) {
+          allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+            codeModeEnabled, installableRoutinesEnabled, interactiveDecisionViewsEnabled, liveApps,
+          }));
+        }
       }
     }
   }
@@ -533,6 +542,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
+      processHostHash: heartbeatRuns.processHostHash,
       runnerProfileJson: sql<{
         nativeToolContractFingerprint: unknown;
         nativeExecutionInput: unknown;
@@ -717,6 +727,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
@@ -747,6 +758,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
         interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -760,6 +772,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
         interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       })
     : null;
   if (checkpoint)
@@ -814,6 +827,7 @@ export function rebindNativeSessionCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
   interactiveDecisionViewsEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
@@ -851,6 +865,7 @@ export function rebindNativeSessionCheckpoint(input: {
       input.currentExecution.provider.kind,
       {
         codeModeEnabled: input.codeModeEnabled === true,
+        installableRoutinesEnabled: input.installableRoutinesEnabled === true,
         interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
         liveApps: usesLiveApps(input.currentExecution),
       },

@@ -319,6 +319,12 @@ const secret = "run-search-test";
       db, binding: f.auth, gateway: f.gateway, budget: { toolCatalog: { appToolDelivery: "deferred" } },
     });
     const search = (args: Record<string, unknown>) => apps.execute({ tool: SEARCH_TOOL, arguments: args });
+    const definition = apps.definitions().find(tool => tool.name === SEARCH_TOOL)!;
+    expect(definition.description).toMatch(/omit cursor.*first page/i);
+    expect(definition.inputSchema).toMatchObject({
+      properties: { cursor: { minLength: 1, description: expect.stringMatching(/omit cursor.*nextCursor/i) } },
+    });
+    await expect(search({ query: "tool", cursor: "" })).rejects.toThrow(/omit cursor/i);
     for (const field of ["query", "cursor", "limit"]) {
       const args = { query: "", schemaTool: "private-ref", [field]: field === "limit" ? 5 : "private-value" };
       await expect(search(args)).rejects.toThrow(
