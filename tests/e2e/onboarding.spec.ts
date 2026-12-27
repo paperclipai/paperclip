@@ -22,6 +22,10 @@ import { test, expect } from "@playwright/test";
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("create-company path: naming creates the company, and no goal is invented", async ({
     page,
   }) => {
