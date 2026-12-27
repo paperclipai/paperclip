@@ -3718,6 +3718,42 @@ describe("TaskChatThread runtime transcript selection", () => {
     );
   });
 
+  it("keeps an answer to a steered message visible when the run ends, and folds only the work", async () => {
+    const runId = "native-steered-answer";
+    const command = (ts: string, toolUseId: string) => [
+      { kind: "tool_call", ts, name: "command_execution", toolUseId, input: { command: `sleep-${toolUseId}` } },
+      { kind: "tool_result", ts, toolUseId, content: "", isError: false },
+    ];
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      assistantEntry("2026-08-25T18:00:01.000Z", "Starting.", "progress"),
+      ...command("2026-08-25T18:00:03.000Z", "one"),
+      assistantEntry("2026-08-25T18:00:04.000Z", "17 times 3 is 51.", "progress"),
+      ...command("2026-08-25T18:00:05.000Z", "two"),
+      assistantEntry("2026-08-25T18:00:06.000Z", "All done.", "final"),
+    ]);
+    const comment = { companyId: "company-1", issueId: "issue-1", presentation: null, metadata: null };
+    renderThread({
+      comments: [
+        { ...comment, id: "steered-question", authorType: "user", authorAgentId: null, authorUserId: "user-1", body: "What is 17 times 3?",
+          runId: null, consumedByRunId: runId, steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z"),
+          createdAt: new Date("2026-08-25T18:00:02.000Z"), updatedAt: new Date("2026-08-25T18:00:02.000Z") },
+        { ...comment, id: "steered-final", authorType: "agent", authorAgentId: "agent-1", authorUserId: null, body: "All done.",
+          runId, createdAt: new Date("2026-08-25T18:00:07.000Z"), updatedAt: new Date("2026-08-25T18:00:07.000Z") },
+      ],
+      onAdd: async () => {},
+      linkedRuns: [{ runId, runtimeMode: "native", status: "succeeded", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:07.000Z",
+        resultJson: { presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "steered-final" } } }],
+    });
+    const fold = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find(button => button.textContent?.includes("Ran"))!;
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).toContain("17 times 3 is 51.");
+    expect(container.querySelector('[aria-label="Activity history"]')).toBeNull();
+    await act(async () => fold.click());
+    expect(container.querySelectorAll('[aria-label="Activity history"]')).toHaveLength(2);
+    expect(container.textContent!.split("17 times 3 is 51.")).toHaveLength(2);
+  });
+
   it("keeps a pending native permission answerable after same-turn steering", async () => {
     const runId = "native-pending-steered";
     nativeTranscriptState.transcriptByRun.set(runId, [
