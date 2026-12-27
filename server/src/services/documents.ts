@@ -8,7 +8,7 @@ import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
-import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
+import { conflict, HttpError, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
 import type { ImportIssueDocumentRow } from "./import-write-types.js";
@@ -17,6 +17,13 @@ import { reconstructDocumentRevisionBodiesInTx } from "./document-revision-delta
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
+
+/** A revision check refused the write before any new revision was stored. */
+export class DocumentRevisionConflict extends HttpError {
+  constructor(message: string, currentRevisionId: string | null) {
+    super(409, message, { currentRevisionId });
+  }
+}
 
 async function resolveVerifiedRunId(
   tx: Pick<Db, "select">,
@@ -465,7 +472,7 @@ export function documentService(db: Db) {
           if (snapshot) {
             const head = await lockDocumentRevisionHead(tx, snapshot.id);
             if (!head) {
-              throw conflict("Document was updated by someone else", { currentRevisionId: null });
+              throw new DocumentRevisionConflict("Document was updated by someone else", null);
             }
             existing = { ...snapshot, ...head };
           }
@@ -574,14 +581,13 @@ export function documentService(db: Db) {
             }
 
             if (!input.baseRevisionId) {
-              throw conflict("Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.", {
-                currentRevisionId: existing.latestRevisionId,
-              });
+              throw new DocumentRevisionConflict(
+                "Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.",
+                existing.latestRevisionId,
+              );
             }
             if (input.baseRevisionId !== existing.latestRevisionId) {
-              throw conflict("Document was updated by someone else", {
-                currentRevisionId: existing.latestRevisionId,
-              });
+              throw new DocumentRevisionConflict("Document was updated by someone else", existing.latestRevisionId);
             }
 
             await notifyIssueGraphRecovery(tx, { companyId: issue.companyId, issueId: issue.id });

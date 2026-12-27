@@ -2044,6 +2044,42 @@ describe("PaperclipRunnerToolAuthority", () => {
       .toMatchObject({ body: "Second revision.", latestRevisionNumber: 2 });
   });
 
+  it("returns a correctable tool error for external writes against a missing or stale base", async () => {
+    const binding = { companyId, agentId, issueId, runId };
+    const external = new PaperclipRunnerToolAuthority(db, { ...binding, dotRuntime: true });
+    const local = new PaperclipRunnerToolAuthority(db, binding);
+    const owner = randomUUID();
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner" });
+    const muse = new PaperclipRunnerToolAuthority(db, { ...binding, museRuntime: true, externalAuthorizingUserId: owner });
+    const key = "shared-brief";
+    const write = (baseRevisionId: string | null) => ({
+      tool: "write_document", callId: randomUUID(), arguments: {
+        key, title: "Brief", body: "Merged", baseRevisionId, idempotencyKey: randomUUID(),
+      },
+    });
+    const { document } = await documentService(db).upsertIssueDocument({
+      issueId, key, title: "Brief", format: "markdown", body: "Other editor", baseRevisionId: null,
+    });
+    for (const base of [null, randomUUID()]) {
+      const call = write(base);
+      for (const runtime of [external, muse]) {
+        await expect(runtime.execute(call)).resolves.toMatchObject({
+          outcome: "failed", code: "document_revision_conflict", message: expect.stringContaining("latestRevisionId"),
+        });
+      }
+      await expect(local.execute(call)).rejects.toMatchObject({ status: 409, details: { currentRevisionId: document.latestRevisionId } });
+    }
+    expect(await documentService(db).getIssueDocumentByKey(issueId, key))
+      .toMatchObject({ body: "Other editor", latestRevisionNumber: 1 });
+    const fresh = write(document.latestRevisionId);
+    const result = await external.execute(fresh);
+    expect(result).toMatchObject({ disposition: "applied" });
+    await expect(external.execute(fresh)).resolves.toEqual(result);
+    expect(await documentService(db).getIssueDocumentByKey(issueId, key))
+      .toMatchObject({ body: "Merged", latestRevisionNumber: 2 });
+  });
+
   it("returns the exact accepted plan revision in task context", async () => {
     const plan = await documentService(db).getIssueDocumentByKey(
       issueId,

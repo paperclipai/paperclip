@@ -3398,6 +3398,17 @@ describe("durable Dot Runner integration", () => {
         await expect(f.broker.operation(f.principal, assignment!.id, writeId, "tool", { ...args, arguments: { ...args.arguments, body: "changed" } })).rejects.toThrow("different arguments");
         const document = await documentService(db).getIssueDocumentByKey(issue!.id, "report");
         expect(document?.body).toBe("17 + 25 = 42.");
+        if (provider === "openai_dot" && !managed) {
+          // The runner will reject finish if the rejected write never got a tool result.
+          const staleId = randomUUID();
+          await f.broker.operation(f.principal, assignment!.id, staleId, "tool", {
+            ...args, arguments: { ...args.arguments, idempotencyKey: staleId, baseRevisionId: randomUUID(), body: "Stale" },
+          });
+          await vi.waitFor(async () => expect(await f.broker.operationStatus(f.principal, assignment!.id, staleId))
+            .toMatchObject({ status: "completed", isError: true, result: { code: "document_revision_conflict" } }), { timeout: 10000 });
+          expect((await documentService(db).getIssueDocumentByKey(issue!.id, "report"))?.latestRevisionId)
+            .toBe(document!.latestRevisionId);
+        }
         const result = { reportedWorkDisposition: "completed", summary: "Saved the arithmetic report.",
           completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
             criteria: execution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "passed", evidenceRefs: [] })), remainingWork: [] },

@@ -158,7 +158,7 @@ import {
 import { CAPABILITY_CANONICAL_OPERATIONS, CAPABILITY_SEMANTIC_TOOL_CATALOG, parseNativeExecutionInput, runnerCodexDynamicToolsFit, SemanticToolOutcomeUnknownError, toolInputVariantError, withInteractiveDecisionViewRequestHumanInput } from "../../vendor/paperclip-runner/index.js";
 import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
-import { documentService } from "../documents.js";
+import { DocumentRevisionConflict, documentService } from "../documents.js";
 import { issueService } from "../issues.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
@@ -1683,7 +1683,19 @@ export class PaperclipRunnerToolAuthority {
           { limit: boundedLimit(input.limit, 50, 200), companyId: this.binding.companyId });
         return boundedDocumentRead(call.tool, { revisions });
       }
-      case "write_document": return this.#writeDocument(input);
+      case "write_document":
+        try {
+          return await this.#writeDocument(input);
+        } catch (error) {
+          // Return a semantic result after rollback so an external runner can
+          // settle this call. Other failures may still have unknown effects.
+          if (!(error instanceof DocumentRevisionConflict) || !(this.binding.dotRuntime || this.binding.museRuntime)) throw error;
+          return {
+            outcome: "failed",
+            code: "document_revision_conflict",
+            message: "Read the current document, merge your changes, and use its latestRevisionId as baseRevisionId in a new call.",
+          };
+        }
       case "list_agents":
         return { actors: (await agentService(this.db).list(this.binding.companyId)).map(redactedActor) };
       case "get_agent": {
