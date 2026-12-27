@@ -140,9 +140,9 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
     });
   });
 
-  it("keeps the old assignee's queued mention run, which addresses the agent itself", async () => {
+  it.each(["issue_comment_mentioned", "interaction_pending"])("keeps the old assignee's queued %s run, which addresses the agent itself", async (wakeReason) => {
     const f = await seed({ queuedRunHoldsLock: false });
-    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason: "issue_comment_mentioned" } })
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason } })
       .where(eq(heartbeatRuns.id, f.queuedRunId));
     await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
       .send({ assigneeAgentId: f.morganId }).expect(200);

@@ -23,6 +23,7 @@ import {
   eq,
   getTableColumns,
   gt,
+  inArray,
   isNull,
   or,
   sql,
@@ -94,6 +95,17 @@ function supportsMaterializedDerivedPaging(db: Db): boolean {
 
 export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
   "execution_review_participant_recovery";
+
+const OUTGOING_ASSIGNEE_TASK_WAKE_REASONS = [
+  "issue_assigned",
+  "issue_monitor_due",
+  "issue_commented",
+  "issue_reopened_via_comment",
+  "issue_continuation_needed",
+  "issue_blockers_resolved",
+  "issue_children_completed",
+  "issue_status_changed",
+] as const;
 
 // Task keys of plugin agent sessions: `plugin:<pluginKey>:session:<uuid>`
 // (see `agentSessions.create` in plugin-host-services.ts).
@@ -2579,7 +2591,7 @@ export function createHeartbeatRunState(db: Db) {
         sql`${heartbeatRuns.status} = 'queued'`,
         isNull(heartbeatRuns.startedAt),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'wakeReason', '') <> 'issue_comment_mentioned'`,
+        inArray(sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeReason'`, [...OUTGOING_ASSIGNEE_TASK_WAKE_REASONS]),
       )).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
       return run ?? null;
     },
