@@ -374,5 +374,5 @@ export function claudeHookCanonicalEvent(
 export function claudeUserInputRead(event: unknown): boolean {
   const runtime = record(event);
   return runtime.type === "status" && runtime.tag === "session_info_update"
-    && record(record(runtime._meta).claudeCode).userInputRead === true;
+    && (runtime.userInputRead === true || record(record(runtime._meta).claudeCode).userInputRead === true);
 }

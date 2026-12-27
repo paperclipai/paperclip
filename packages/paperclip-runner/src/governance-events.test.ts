@@ -305,6 +305,7 @@ describe("Claude user input reads", () => {
   it("accepts only the adapter's own session update", () => {
     const read = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
     expect(claudeUserInputRead(read)).toBe(true);
+    expect(claudeUserInputRead({ type: "status", tag: "session_info_update", text: "", userInputRead: true })).toBe(true);
     expect(claudeUserInputRead({ ...read, tag: "usage_update" })).toBe(false);
     expect(claudeUserInputRead({ ...read, _meta: { claudeCode: { userInputRead: "yes" } } })).toBe(false);
     expect(claudeUserInputRead({ type: "status", tag: "session_info_update", text: "title" })).toBe(false);

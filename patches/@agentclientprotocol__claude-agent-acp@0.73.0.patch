@@ -1,5 +1,5 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 0214a50..a85f8bc 100644
+index 0214a50..6067456 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
 @@ -125,6 +125,10 @@ function parseAsyncTaskStopRequest(value) {
@@ -296,7 +296,7 @@ index 0214a50..a85f8bc 100644
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -3327,6 +3484,15 @@ export class ClaudeAcpAgent {
+@@ -3327,6 +3484,22 @@ export class ClaudeAcpAgent {
                          // Done before the `cancelled` guard so a turn enqueued after a cancel
                          // is still promoted — activateTurn() clears the flag. The turn's own
                          // echo is then dropped from the feed (the client already shows it).
@@ -305,14 +305,21 @@ index 0214a50..a85f8bc 100644
 +                                if (item.type !== "tool_use")
 +                                    continue;
 +                                (session.paperclipMainToolUses ??= new Set()).add(item.id);
-+                                if (session.activeTurn && /^mcp__paperclip\w*__paperclip_(finish|block)$/.test(item.name))
++                                if (/^mcp__paperclip\w*__paperclip_(finish|block)$/.test(item.name))
++                                    (session.paperclipReportCalls ??= new Set()).add(item.id);
++                            }
++                        }
++                        if (message.type === "user" && Array.isArray(message.message.content)) {
++                            for (const item of message.message.content) {
++                                if (item.type === "tool_result" && session.paperclipReportCalls?.delete(item.tool_use_id) &&
++                                    item.is_error !== true && !/"(accepted|success)\\*":\s*false/.test(JSON.stringify(item.content)) && session.activeTurn)
 +                                    session.activeTurn.paperclipReported = true;
 +                            }
 +                        }
                          if (message.type === "user" && "uuid" in message && message.uuid) {
                              if (session.pendingGoalUpdate?.commandUuid === message.uuid) {
                                  session.pendingGoalUpdate.started = true;
-@@ -3398,7 +3564,9 @@ export class ClaudeAcpAgent {
+@@ -3398,7 +3571,9 @@ export class ClaudeAcpAgent {
                                      // being activated — clearing would forget them and let its
                                      // result re-emit the answer.
                                      activateTurn(queued);
@@ -322,7 +329,7 @@ index 0214a50..a85f8bc 100644
                                  break;
                              }
                              if ("isReplay" in message && message.isReplay) {
-@@ -3407,7 +3575,8 @@ export class ClaudeAcpAgent {
+@@ -3407,7 +3582,8 @@ export class ClaudeAcpAgent {
                                  // lane tells "the answer is still ahead" from "the turn is over"
                                  // (see Turn.steeredEchoes).
                                  if (isSteering(session.activeTurn)) {
@@ -332,7 +339,7 @@ index 0214a50..a85f8bc 100644
                                  }
                                  // Unrelated replay (e.g. the echo of an already-settled turn).
                                  break;
-@@ -4506,6 +4675,53 @@ export class ClaudeAcpAgent {
+@@ -4506,6 +4682,53 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -386,7 +393,7 @@ index 0214a50..a85f8bc 100644
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5527,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5534,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -412,7 +419,7 @@ index 0214a50..a85f8bc 100644
                  ...mcpServers,
                  ...(fileChangeAuditSupport
                      ? { [FILE_CHANGE_AUDIT_SERVER_NAME]: fileChangeAuditSupport.mcpServer }
-@@ -5329,6 +5555,16 @@ export class ClaudeAcpAgent {
+@@ -5329,6 +5562,16 @@ export class ClaudeAcpAgent {
              allowDangerouslySkipPermissions: ALLOW_BYPASS,
              permissionMode: initialPermissionMode,
              canUseTool: this.canUseTool(sessionId),

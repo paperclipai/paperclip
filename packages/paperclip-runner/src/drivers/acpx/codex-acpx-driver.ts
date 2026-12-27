@@ -108,6 +108,7 @@ import {
   type AcpxRecoveryWorkspaceLease,
 } from "./runtime-sandbox.js";
 
+import { claudeUserInputRead } from "../../governance-events.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
 import { claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
@@ -1896,7 +1897,7 @@ class CodexAcpxSession implements HarnessSession {
     index: number,
   ): void {
     const fallbackItemId = `${turnId}:acp:${index}`;
-    if (event.type === "status" && (event as { userInputRead?: unknown }).userInputRead === true) {
+    if (claudeUserInputRead(event)) {
       this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
       return;
     }
