@@ -3513,7 +3513,7 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 .paperclip-markdown :where(ul, ol) {
-  padding-left: 1.5rem;
+  padding-inline-start: 1.5rem;
 }
 
 .paperclip-markdown ul {
@@ -3524,17 +3524,17 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   /* Enough inline start room to hold outside markers without clipped digits
      when markdown lists sit flush against an overflow-constrained container. */
   list-style-type: decimal;
-  padding-left: 2.5rem;
+  padding-inline-start: 2.5rem;
 }
 
 .paperclip-markdown li {
   margin: 0.14rem 0;
-  padding-left: 0.2rem;
+  padding-inline-start: 0.2rem;
 }
 
 @media (width < 48rem) {
   .paperclip-mobile-thread .paperclip-markdown :where(ul, ol) {
-    padding-left: calc(var(--spacing) * 5);
+    padding-inline-start: calc(var(--spacing) * 5);
   }
 }
 
@@ -3698,14 +3698,14 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 }
 
 .paperclip-markdown blockquote {
-  margin-left: 0;
-  padding-left: 0.95rem;
-  border-left: 0.24rem solid color-mix(in oklab, var(--border) 84%, var(--muted-foreground) 16%);
+  margin-inline-start: 0;
+  padding-inline-start: 0.95rem;
+  border-inline-start: 0.24rem solid color-mix(in oklab, var(--border) 84%, var(--muted-foreground) 16%);
   color: var(--muted-foreground);
 }
 
 .paperclip-markdown.paperclip-markdown-on-accent blockquote {
-  border-left-color: color-mix(in oklab, currentColor 56%, transparent);
+  border-inline-start-color: color-mix(in oklab, currentColor 56%, transparent);
   color: color-mix(in oklab, currentColor 88%, transparent);
 }
 
@@ -3761,7 +3761,15 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 
 .paperclip-markdown th {
   font-weight: 600;
-  text-align: left;
+  text-align: start;
+}
+
+.paperclip-markdown [dir] {
+  text-align: start;
+}
+
+.paperclip-markdown :where(pre, .paperclip-markdown-codeblock) {
+  direction: ltr;
 }
 
 .paperclip-mermaid {
