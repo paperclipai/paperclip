@@ -887,6 +887,48 @@ describe("Codex ACPX runtime adapter", () => {
     await port.close({ reason: "test finished" });
   });
 
+  it("steers a running Grok turn, shows what the model read, and cancels a turn Grok starts too late", async () => {
+    const pending = pendingExtensionTurn("turn-1");
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    pending.turn.events = (async function* () {
+      await released;
+      wire("inbound", { method: "session/update", params: { sessionId: "backend-1", update: { sessionUpdate: "agent_message_chunk" } } });
+      yield { type: "text_delta", text: "Updated", stream: "output" };
+    })() as never;
+    const runtime = Object.assign(fakeRuntime(), { requestExtension: vi.fn(async (_input: unknown): Promise<unknown> => ({ status: "queued" })) });
+    vi.mocked(runtime.startTurn).mockReturnValue(pending.turn);
+    let created!: AcpRuntimeOptions;
+    const wire = (direction: "inbound" | "outbound", message: Record<string, unknown>) =>
+      created.onAcpMessage!(direction, { jsonrpc: "2.0", ...message } as never);
+    const options = openOptions(fakeCommand());
+    options.profile = { ...options.profile, agent: "grok" };
+    const port = await openQualifiedAcpxRuntime(options, {
+      createRegistry: () => registry(), createStore: () => store(),
+      createRuntime: (value) => { created = value; return runtime as never; },
+    });
+    initializeOverWire(created, {});
+    expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: false });
+    const turn = port.startTurn({ text: "Initial", requestId: "turn-1" });
+    wire("outbound", { id: 50, method: "session/prompt", params: { sessionId: "backend-1" } });
+    wire("inbound", { method: "session/update", params: { sessionId: "backend-1", update: { sessionUpdate: "tool_call", toolCallId: "t1" } } });
+    await port.steerActiveTurn!("One", "turn-1");
+    await port.steerActiveTurn!("Two", "turn-1");
+    expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual(["One", "Two"].map((text) => ({
+      handle: HANDLE, method: "_x.ai/interject", sessionMode: "persistent",
+      params: { sessionId: "backend-1", text, interjectionId: expect.stringMatching(/^paperclip-/) },
+    })));
+    release();
+    const events = [];
+    for await (const event of turn.events) events.push("userInputRead" in event ? "read" : event.type);
+    expect(events).toEqual(["read", "read", "read", "text_delta"]);
+    // Grok answers "queued" also when the turn has already ended.
+    wire("inbound", { id: 50, result: { stopReason: "end_turn" } });
+    await expect(port.steerActiveTurn!("Late", "turn-1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
+    pending.settle(); await turn.result;
+    await port.close({ reason: "test finished" });
+  });
+
   it("keeps the agent's goal capability with its saved capabilities and restores it without reconnecting", async () => {
     const goal = { version: 1, controlMethod: "_session/goal", actions: ["set", "pause", "resume", "clear"] };
     const saved: AcpSessionRecord[] = [];

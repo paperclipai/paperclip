@@ -2,6 +2,7 @@ import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./re
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
+import { createGrokLiveSteering, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
 import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
@@ -17,6 +18,7 @@ import type { ProviderFailure } from "../../contracts/provider-failure.generated
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import type { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -150,6 +152,7 @@ function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnContr
     },
     accepted: (response) => response.outcome === "injected",
   };
+  if (agent === "grok") return grokInterjectRequest(sessionId, text, `paperclip-${randomUUID()}`);
   return {
     method: mode === "steer" ? "pi/steer" : "pi/follow_up",
     params: { sessionId, message: text },
@@ -495,7 +498,9 @@ export async function openQualifiedAcpxRuntime(
       ? { steering: pi.steering === true, queuedFollowUp: pi.queuedFollowUp === true }
       : options.profile.agent === "claude" && claude.version === 1
         ? { steering: claude.steering === true, queuedFollowUp: false }
-        : null;
+        // Grok Build does not advertise its interject method. The admitted
+        // binary is pinned by digest, so its presence is known.
+        : options.profile.agent === "grok" ? { steering: true, queuedFollowUp: false } : null;
   };
   const runnerOwnedMcpServerNames = new Set(
     options.mcpServers
@@ -511,6 +516,12 @@ export async function openQualifiedAcpxRuntime(
   const extensionRequests = new Set(extensionProfile.extensionRequests);
   const extensionNotifications = new Set(extensionProfile.extensionNotifications);
   const promptUsage = options.profile.agent === "grok" ? createGrokPromptUsageCollector() : undefined;
+  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering((sessionId) => {
+    // ACPX can cancel only its own prompt, and this turn has none.
+    const input = agentProcess?.stdin;
+    if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+  }) : null;
+  let agentProcess: ChildProcess | null = null;
   const promptReceipts = createAcpxPromptReceiptCollector(options.profile.agent);
   const providerCycleTurn: { active: AcpxRuntimeExtensionTurn | null } = { active: null };
   const permissionReplies = createAcpxPermissionReplyConfirmations();
@@ -756,6 +767,7 @@ export async function openQualifiedAcpxRuntime(
         acceptGoalNotification(message);
       }
       permissionReplies.observe(direction, message);
+      grokSteering?.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
       // the provider stream, so the record is durable before the prompt leaves.
@@ -787,12 +799,11 @@ export async function openQualifiedAcpxRuntime(
       modelGate.connect();
       bootRpcStartedAt.clear();
       claudePlanModeTracker?.connect();
-      return children.add(
-        options.command.spawn(input.args, { ...input.options, env: agentEnvironment() }, {
-          credentialFenceFds,
-          activateCredentialFenceOwner: options.activateCredentialFenceOwner!,
-        }) as ChildProcess,
-      );
+      agentProcess = options.command.spawn(input.args, { ...input.options, env: agentEnvironment() }, {
+        credentialFenceFds,
+        activateCredentialFenceOwner: options.activateCredentialFenceOwner!,
+      }) as ChildProcess;
+      return children.add(agentProcess);
     },
   };
   const runtime = createRuntime(runtimeOptions) as GoalAwareAcpRuntime;
@@ -1035,6 +1046,7 @@ export async function openQualifiedAcpxRuntime(
       modelGate,
       promptReceipts,
       providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
+      grokSteering,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1496,6 +1508,7 @@ function runtimePort(
   modelGate?: AcpxEffectiveModelGate,
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
+  grokSteering?: GrokLiveSteering | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
@@ -1520,11 +1533,16 @@ function runtimePort(
       const control = activeTurnControlRequest(agent, mode, identity.backendSessionId, text);
       const response = await abortableExtensionResult(runtime.requestExtension!({
         handle, method: control.method, params: control.params, sessionMode: "persistent",
-      }), active.signal);
+      }), active.signal).catch((error: unknown) => {
+        if (grokSteering?.turnAnswered()) throw new AcpxTurnSettledError();
+        throw error;
+      });
+      if (grokSteering?.turnAnswered()) throw new AcpxTurnSettledError();
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
       if (response.outcome === "promptRequired") throw new AcpxTurnSettledError();
       if (!control.accepted(response)) throw new Error("ACPX extension control was not acknowledged");
+      grokSteering?.steered();
     };
     const delivery = extensionControls.then(send);
     // Preserve caller ordering without letting one rejection deadlock later calls.
@@ -1911,6 +1929,7 @@ function runtimePort(
       extensionBoundary.promptDispatch = promptDispatch;
       promptUsage?.begin(input.requestId, identity.backendSessionId);
       promptReceipts?.begin(input.requestId, identity.backendSessionId);
+      grokSteering?.begin(identity.backendSessionId);
       // A guardian can outlive the provider while ACP awaits a callback.
       // Native exit or a typed ACP agent disconnect retires this turn; losing
       // the controller connection must preserve deliverable input instead.
@@ -2012,6 +2031,7 @@ function runtimePort(
               const next = await abortableExtensionResult(iterator.next(), providerDeath.signal);
               if (next.done) break;
               approval.signal.throwIfAborted();
+              if (grokSteering) yield* grokSteering.takeReads();
               yield next.value;
             }
           } catch (error) {

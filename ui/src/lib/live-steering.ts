@@ -14,8 +14,8 @@ export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterCo
   if (agent?.adapterType !== "paperclip_runner") return false;
   const config = agent.adapterConfig ?? {};
   const provider = config.provider ?? "codex";
-  return provider === "codex" ||
-    (provider === "acpx" && ["claude", "pi"].includes(String(config.acpxAgent ?? "claude")));
+  return provider === "codex" || provider === "opencode" ||
+    (provider === "acpx" && ["antigravity", "claude", "grok", "pi"].includes(String(config.acpxAgent ?? "claude")));
 }
 
 export function messageCanJoinLiveTurn(body: string): boolean {
