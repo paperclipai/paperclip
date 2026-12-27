@@ -157,9 +157,10 @@ describe("skills catalog manifest", () => {
     const helper = { path: source.path + "/scripts/run.py", type: "blob", size: Buffer.byteLength(script) };
     const tree = [{ path: source.path + "/SKILL.md", type: "blob", size: Buffer.byteLength(markdown) }, helper];
     let status = 200;
+    let entrypointStatus = 200;
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if (url.includes("/git/trees/")) return Response.json({ tree });
-      if (url.endsWith("/SKILL.md")) return new Response(markdown);
+      if (url.endsWith("/SKILL.md")) return new Response(markdown, { status: entrypointStatus });
       return new Response(script, { status });
     }));
     const build = () => buildCatalogManifest({ packageDir });
@@ -175,8 +176,18 @@ describe("skills catalog manifest", () => {
     expect(recovered.errors).toEqual([]);
     expect(recovered.manifest.skills).toEqual([{ ...baseline.manifest.skills[0], tags: ["updated"] }]);
 
+    await configure(source.commit, []);
+    entrypointStatus = 503;
+    const offline = await build();
+    expect(offline.errors).toEqual([]);
+    expect(offline.manifest.skills).toEqual(baseline.manifest.skills);
+    entrypointStatus = 200;
     status = 404;
-    expect((await build()).errors).toEqual([expect.stringContaining("run.py failed to fetch pinned GitHub file: HTTP 404")]);
+    const missing = expect.stringContaining("run.py failed to fetch pinned GitHub file: HTTP 404");
+    expect((await build()).errors).toEqual([missing]);
+    entrypointStatus = 503;
+    expect((await build()).errors).toContainEqual(missing);
+    entrypointStatus = 200;
     status = 503;
     const unavailable = expect.stringContaining("run.py failed to fetch pinned GitHub file: HTTP 503");
     await configure("b".repeat(40), []);
@@ -184,6 +195,9 @@ describe("skills catalog manifest", () => {
     await configure(source.commit, []);
     helper.size++;
     expect((await build()).errors).toEqual([unavailable]);
+    entrypointStatus = 503;
+    expect((await build()).errors).toContainEqual(unavailable);
+    entrypointStatus = 200;
     helper.size--;
     helper.path = source.path + "/scripts/other.py";
     expect((await build()).errors).toEqual([expect.stringContaining("other.py failed to fetch pinned GitHub file: HTTP 503")]);

@@ -345,7 +345,7 @@ async function buildReferencedCatalogSkill(
   const key = `paperclipai/${candidate.kind}/${candidate.category}/${candidate.slug}`;
   const source = buildCatalogSkillSource(descriptor.source, errors, `${prefix}/${CATALOG_REFERENCE_FILE}`);
   if (!source) return null;
-  const fallbackSkill = canReuseExistingReferencedSkill(
+  const cachedSkill = canReuseExistingReferencedSkill(
     existingSkill,
     candidate,
     source,
@@ -355,9 +355,10 @@ async function buildReferencedCatalogSkill(
     : null;
   const errorStart = errors.length;
 
-  const files = await collectReferencedSkillFiles(
-    source, descriptor.files ?? [SKILL_ENTRYPOINT], prefix, errors, fallbackSkill,
+  const { files, missingHelper } = await collectReferencedSkillFiles(
+    source, descriptor.files ?? [SKILL_ENTRYPOINT], prefix, errors, cachedSkill,
   );
+  const fallbackSkill = missingHelper ? null : cachedSkill;
   const skillMarkdown = await readReferencedFileText(source, SKILL_ENTRYPOINT, prefix, errors);
   if (!skillMarkdown) {
     const nextErrors = errors.slice(errorStart);
@@ -568,16 +569,19 @@ async function collectReferencedSkillFiles(
   includePatterns: string[],
   prefix: string,
   errors: string[],
-  fallbackSkill: CatalogSkill | null,
-): Promise<CatalogSkillFile[]> {
+  cachedSkill: CatalogSkill | null,
+): Promise<{ files: CatalogSkillFile[]; missingHelper: boolean }> {
   const tree = await fetchGitHubTree(source, prefix, errors);
   const cached = new Map<string, CatalogSkillFile>();
+  let missingHelper = false;
   if (
-    Array.isArray(fallbackSkill?.files) &&
-    fallbackSkill.files.every((file) => file && typeof file.path === "string" && /^[a-f0-9]{64}$/.test(file.sha256)) &&
-    buildContentHash(fallbackSkill.files) === fallbackSkill.contentHash
+    Array.isArray(cachedSkill?.files) &&
+    cachedSkill.files.every((file) =>
+      file && typeof file.path === "string" && typeof file.sha256 === "string" && /^[a-f0-9]{64}$/.test(file.sha256)
+    ) &&
+    buildContentHash(cachedSkill.files) === cachedSkill.contentHash
   ) {
-    for (const file of fallbackSkill.files) cached.set(file.path, file);
+    for (const file of cachedSkill.files) cached.set(file.path, file);
   }
   const sourceRoot = source.path ? `${source.path}/` : "";
   const normalizedPatterns: string[] = [];
@@ -610,6 +614,7 @@ async function collectReferencedSkillFiles(
         typeof entry.size !== "number" || entry.size !== previous.sizeBytes ||
         fetchErrors.length !== 1 || !isRecoverableReferencedFetchError(fetchErrors[0]!)
       ) {
+        if (relativePath !== SKILL_ENTRYPOINT) missingHelper = true;
         errors.push(...fetchErrors);
         continue;
       }
@@ -629,7 +634,7 @@ async function collectReferencedSkillFiles(
     if (b.path === SKILL_ENTRYPOINT) return 1;
     return a.path.localeCompare(b.path);
   });
-  return files;
+  return { files, missingHelper };
 }
 
 async function fetchGitHubTree(
