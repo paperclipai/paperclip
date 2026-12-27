@@ -200,8 +200,6 @@ function mockManagedRuntime(method: "api_key" | "subscription") {
   );
 }
 
-// Load the route graph once with this file's mocks. A cold transform can
-// otherwise consume the entire setup hook before the first request.
 vi.resetModules();
 const [{ agentRoutes }, { errorHandler }] = await Promise.all([
   vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),

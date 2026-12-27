@@ -31,31 +31,25 @@ const managedCloudConfig = { v: 1, mode: "cloud", catalogVersion: "test", featur
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); Object.defineProperty(process, "platform", originalPlatform); Object.defineProperty(process, "arch", originalArchitecture); });
 
 function resetSelectionState() {
-  state.activeTemplate.mockReset().mockResolvedValue(null);
   state.disabled = [];
   state.overridden.clear();
   state.settings = {};
-  state.getEnvironment.mockReset();
+  for (const lookup of [state.getEnvironment, state.managedEnvironment, state.ensureKubernetesEnvironment]) lookup.mockReset();
+  for (const probe of [state.activeTemplate, state.kubernetesEnvironment, state.sandboxQualification]) probe.mockReset().mockResolvedValue(null);
   state.bindings.mockReset().mockResolvedValue([]);
-  state.managedEnvironment.mockReset();
-  state.kubernetesEnvironment.mockReset().mockResolvedValue(null);
-  state.ensureKubernetesEnvironment.mockReset();
   state.ssh.mockReset().mockResolvedValue({ stdout: "Linux\nx86_64\n" });
-  state.sandboxQualification.mockReset().mockResolvedValue(null);
   state.resolveEnvironment.mockReset().mockResolvedValue({ driver: "ssh", config: {} });
 }
 
 describe("Cursor Cloud runner selection", () => {
+  const controller = { driver: "local", platform: "linux", architecture: "x64" } as const;
   beforeEach(() => {
     resetSelectionState();
-    vi.spyOn(localPlatform, "localAgentRunnerTarget").mockReturnValue({
-      driver: "local", platform: "linux", architecture: "x64", libc: "glibc", glibcVersion: PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION,
-    });
+    vi.spyOn(localPlatform, "localAgentRunnerTarget")
+      .mockReturnValue({ ...controller, libc: "glibc", glibcVersion: PAPERCLIP_RUNNER_MINIMUM_GLIBC_VERSION });
   });
   it("requires a supported controller even when the selected Computer supports the runner", () => {
-    vi.mocked(localPlatform.localAgentRunnerTarget).mockReturnValue({
-      driver: "local", platform: "linux", architecture: "x64", libc: "unknown",
-    });
+    vi.mocked(localPlatform.localAgentRunnerTarget).mockReturnValue({ ...controller, libc: "unknown" });
     expect(agentRunnerAvailability("cursor_cloud", target, []).supportedRunners).toEqual(["legacy"]);
   });
   it("uses the supplied managed adapter snapshot for Cursor availability", () => {
