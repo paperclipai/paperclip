@@ -4,6 +4,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
 import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
+import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -126,7 +127,8 @@ export function ChatShareComposer({
   });
   // Only a check that answered counts. While it is loading or has failed,
   // nobody is treated as reachable, so a failed check never permits a send.
-  const checked = recipientIds.length > 0 && access.isSuccess && !access.isFetching;
+  const checkError = access.error;
+  const checked = recipientIds.length > 0 && access.data !== undefined && !checkError && !access.isFetching;
   const blockReasons = new Map<string, ChatShareBlockReason>((access.data?.blocked ?? []).map((ref) => [ref.id, ref.reason]));
   const blockedIds = new Set(blockReasons.keys());
   const held = checked ? recipients.filter((person) => blockedIds.has(person.id)) : [];
@@ -278,7 +280,7 @@ export function ChatShareComposer({
           </span>
         </p>
       ) : null}
-      {access.isError ? (
+      {checkError ? (
         <p role="alert" data-testid="chat-share-check-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
           Couldn't check who can open {taskName}.
           <Button type="button" variant="outline" size="sm" onClick={() => void access.refetch()}>
@@ -317,9 +319,9 @@ export function ChatShareComposer({
         rows={mobile ? 2 : 1}
         className="field-sizing-content min-h-9 w-full resize-none bg-transparent px-1 py-1.5 text-sm text-foreground outline-none placeholder:text-muted-foreground"
       />
-      {send.isError ? (
+      {send.error ? (
         <p role="alert" className="px-1 text-sm text-destructive">
-          {send.error instanceof Error ? send.error.message : "Couldn't send the share."}
+          {describeError(send.error).body}
         </p>
       ) : null}
       <div className="flex items-center justify-between gap-3">
