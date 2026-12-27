@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -44,13 +44,14 @@ import { GitConnectionFailureError } from "../git-connection-failure.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
-import { conflict, forbidden, unprocessable } from "../../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
 import { continuesAutomatically, continuesAutomaticallySql, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { sourceRunPersonOwnedReason } from "../fresh-continuation-fallback.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../trust-preset-resolver.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../accounting-transaction.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
-import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
+import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure, resolveExecutionRunAdapterConfig } from "./run-preparation.js";
+import { secretService } from "../secrets.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata, WorkspaceValidationFailure } from "./workspaces.js";
 import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
@@ -2617,6 +2618,97 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.failRunSetup(f.setup(wrap(accessDenied)));
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "permission_denied" });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "archived secret (secret_inactive)",
+      expectedCode: "secret_inactive",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecrets).set({ status: "archived" }).where(eq(companySecrets.id, secretId));
+      },
+    },
+    {
+      label: "disabled secret version (version_inactive)",
+      expectedCode: "version_inactive",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecretVersions).set({ status: "disabled" }).where(eq(companySecretVersions.secretId, secretId));
+      },
+    },
+    {
+      label: "deleted secret (secret_deleted)",
+      expectedCode: "secret_deleted",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecrets).set({ status: "deleted" }).where(eq(companySecrets.id, secretId));
+      },
+    },
+    {
+      label: "missing secret version (version_missing)",
+      expectedCode: "version_missing",
+      version: 999,
+      mutate: async () => {},
+    },
+  ] as const)("preserves real secret preflight $label instead of collapsing to setup_failed", async ({ expectedCode, version, mutate }) => {
+    const f = await fixture();
+    const secretsSvc = secretService(db);
+    const created = await secretsSvc.create(f.run.companyId, {
+      name: `preflight-secret-${randomUUID().slice(0, 8)}`,
+      provider: "local_encrypted",
+      value: "test-secret-material",
+    });
+    const env = {
+      PREFLIGHT_API_KEY: { type: "secret_ref" as const, secretId: created.id, version },
+    };
+    await secretsSvc.syncEnvBindingsForTarget(f.run.companyId, { targetType: "agent", targetId: f.agent.id }, env);
+    await mutate(db, created.id);
+
+    let thrown: unknown;
+    try {
+      await resolveExecutionRunAdapterConfig({
+        db,
+        companyId: f.run.companyId,
+        agentId: f.agent.id,
+        adapterType: f.agent.adapterType,
+        heartbeatRunId: f.run.id,
+        executionRunConfig: { env },
+        projectEnv: null,
+        secretsSvc,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(HttpError);
+    await f.completion.failRunSetup(f.setup(thrown));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "direct secret_team_access_denied (403)", makeError: () => forbidden("Agent is not a member of the team that owns this secret", { code: "secret_team_access_denied" }), expectedCode: "secret_team_access_denied" },
+    { label: "direct secret_system_only (403)", makeError: () => forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" }), expectedCode: "secret_system_only" },
+    { label: "direct secret_connection_oauth (403)", makeError: () => forbidden("Connection sign-in tokens are used only by their connection", { code: "secret_connection_oauth" }), expectedCode: "secret_connection_oauth" },
+    { label: "direct secret_scope_invalid (422)", makeError: () => unprocessable("User-scoped secrets must be resolved through user secret declarations", { code: "secret_scope_invalid" }), expectedCode: "secret_scope_invalid" },
+    { label: "direct binding_missing (422)", makeError: () => unprocessable("Secret is not bound", { code: "binding_missing" }), expectedCode: "binding_missing" },
+    { label: "direct responsible_user_missing (422)", makeError: () => unprocessable("Responsible user is required", { code: "responsible_user_missing" }), expectedCode: "responsible_user_missing" },
+    { label: "direct user_secret_missing (422)", makeError: () => unprocessable("User secret value is not configured", { code: "user_secret_missing" }), expectedCode: "user_secret_missing" },
+    { label: "wrapped secret_inactive (422)", makeError: () => new Error("Environment preparation failed", { cause: unprocessable("Secret is not active", { code: "secret_inactive" }) }), expectedCode: "secret_inactive" },
+    { label: "wrapped secret_deleted (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret not found", { code: "secret_deleted" }) }), expectedCode: "secret_deleted" },
+    { label: "wrapped version_missing (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret version not found", { code: "version_missing" }) }), expectedCode: "version_missing" },
+  ] as const)("classifies $label as non-retryable $expectedCode with missing_access cause", async ({ makeError, expectedCode }) => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(makeError()));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
