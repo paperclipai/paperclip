@@ -1154,6 +1154,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0576_messy_celestials.sql",
   "0577_material_living_tribunal.sql",
   "0581_round_northstar.sql",
+  "0584_confused_jack_flag.sql",
 ]);
 
 async function applyPendingMigrationsManually(
@@ -1274,6 +1275,11 @@ async function applyPendingMigrationsManually(
   }
 }
 
+const PUBLISHED_MIGRATION_HASHES = new Map<string, readonly string[]>([
+  ["0355_agent_tool_definition_hooks.sql", ["7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6"]],
+  ["0582_quarantined_artifacts_issues_to_private.sql", ["67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c"]],
+]);
+
 async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<string, string>> {
   const mapped = new Map<string, string>();
 
@@ -1282,8 +1288,8 @@ async function mapHashesToMigrationFiles(migrationFiles: string[]): Promise<Map<
       const content = await readMigrationFileContent(migrationFile);
       const hash = createHash("sha256").update(content).digest("hex");
       mapped.set(hash, migrationFile);
-      if (migrationFile === "0355_agent_tool_definition_hooks.sql") {
-        mapped.set("7ac76adac0220da522c78e51da20490aeb0f90512b4370a05af9f8dd0f75eda6", migrationFile);
+      for (const legacyHash of PUBLISHED_MIGRATION_HASHES.get(migrationFile) ?? []) {
+        mapped.set(legacyHash, migrationFile);
       }
     }),
   );

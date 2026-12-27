@@ -300,12 +300,6 @@ export const recordsApi = {
       body,
     ),
 
-  promoteRecord: (companyId: string, recordId: string, expectedGeneration: number) =>
-    api.post<CompanyRecordDetail>(
-      `/companies/${encodeURIComponent(companyId)}/records/${encodeURIComponent(recordId)}/promote`,
-      { expectedGeneration },
-    ),
-
   getRecordByRef: (
     companyId: string,
     dbRef: string,
@@ -679,12 +673,6 @@ export function useRecordDetailMutations({
     onError: handleMutationError,
   });
 
-  const promoteRecordMutation = useMutation({
-    mutationFn: () => recordsApi.promoteRecord(companyId, record!.id, record!.generation),
-    onSuccess: syncUpdatedRecord,
-    onError: handleMutationError,
-  });
-
   const reloadConflict = async () => {
     setError(null);
     setConflictError(false);
@@ -706,8 +694,7 @@ export function useRecordDetailMutations({
     putDocumentMutation.isPending ||
     restoreDocumentRevisionMutation.isPending ||
     uploadPropertyFilesMutation.isPending ||
-    removeAttachmentMutation.isPending ||
-    promoteRecordMutation.isPending;
+    removeAttachmentMutation.isPending;
 
   return {
     pending,
@@ -738,7 +725,6 @@ export function useRecordDetailMutations({
     unlinkTask: (issueId: string) => unlinkTaskMutation.mutate(issueId),
     saveDocumentBody: (body: string, changeSummary: string | null) =>
       putDocumentMutation.mutateAsync({ body, changeSummary }).then(() => undefined),
-    promoteRecord: () => promoteRecordMutation.mutate(),
     restoreDocumentRevision: (revisionId: string) =>
       restoreDocumentRevisionMutation.mutateAsync(revisionId).then(() => undefined),
     toggleArchive: (archived: boolean) =>

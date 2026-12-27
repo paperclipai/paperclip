@@ -1,0 +1,12 @@
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 1d0d8fa2..9f0c1371 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -3279,6 +3279,7 @@ packages:
+   '@mdxeditor/editor@4.2.3':
+     resolution: {integrity: sha512-5uz0vjZ8YhFFk2k23BJKPZyvAmV6dHXW3vJ9YzDeM6o7gz0G7V0Dpjj3ngmuez/9+lkx6wRlnaRfLWRqzQopAA==}
+     engines: {node: '>=16'}
++    deprecated: 'Security fixes: upgrade to 5.0.5, or at least 4.6.8 on 4.x. See https://github.com/mdx-editor/editor/security/advisories'
+     peerDependencies:
+       react: ^19.2.8
+       react-dom: ^19.2.8

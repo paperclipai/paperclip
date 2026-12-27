@@ -574,10 +574,16 @@ describe("durable Dot Runner integration", () => {
     const files = new Map<string, Buffer>();
     const transfers = createPublicMcpTransfers(db, f.oauth, async () => { throw new Error("Personal API dispatch forbidden"); }, {
       provider: "local_disk", putFile: async input => {
-        if (!Buffer.isBuffer(input.body)) throw new Error("Expected bounded upload bytes");
-        files.set(input.objectKey!, input.body);
+        const chunks: Buffer[] = [];
+        const data = Buffer.isBuffer(input.body)
+          ? input.body
+          : await (async () => {
+              for await (const chunk of input.body) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              return Buffer.concat(chunks);
+            })();
+        files.set(input.objectKey!, data);
         return { provider: "local_disk", objectKey: input.objectKey!, contentType: input.contentType, originalFilename: input.originalFilename,
-          byteSize: input.body.length, sha256: createHash("sha256").update(input.body).digest("hex") };
+          byteSize: data.length, sha256: createHash("sha256").update(data).digest("hex") };
       }, getObject: async (_company, key) => ({ stream: Readable.from(files.get(key)!) }),
       headObject: async () => ({ exists: true }), deleteObject: async (_company, key) => { files.delete(key); },
     }, { pathPrefix: "/mcp/runner/files", agentSession: { authorize: (principal, sessionId, taskId, write, database) => dotRunnerBroker(database ?? db).authorizeFileSession(principal, sessionId, taskId, write) } });
@@ -3235,11 +3241,17 @@ describe("durable Dot Runner integration", () => {
           const uploadStorageRelease = new Promise<void>(resolve => { releaseUploadStorage = resolve; });
           const transfers = createPublicMcpTransfers(db, f.oauth, async () => { throw new Error("Personal API dispatch forbidden"); }, {
             provider: "local_disk", putFile: async input => {
-              if (!Buffer.isBuffer(input.body)) throw new Error("Expected bounded bytes");
-              const objectKey = input.objectKey!; files.set(objectKey, input.body);
+              const chunks: Buffer[] = [];
+              const data = Buffer.isBuffer(input.body)
+                ? input.body
+                : await (async () => {
+                    for await (const chunk of input.body) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+                    return Buffer.concat(chunks);
+                  })();
+              const objectKey = input.objectKey!; files.set(objectKey, data);
               if (revokeDuringUpload) { storingUpload = true; await uploadStorageRelease; }
-              return { provider: "local_disk", objectKey, contentType: input.contentType, byteSize: input.body.length,
-                sha256: createHash("sha256").update(input.body).digest("hex"), originalFilename: input.originalFilename };
+              return { provider: "local_disk", objectKey, contentType: input.contentType, byteSize: data.length,
+                sha256: createHash("sha256").update(data).digest("hex"), originalFilename: input.originalFilename };
             }, getObject: async (_company, key) => ({ stream: Readable.from(files.get(key)!) }),
             headObject: async () => ({ exists: true }), deleteObject: async (_company, key) => { files.delete(key); },
           }, { pathPrefix: "/mcp/runner/files", agentSession: { authorize: (principal, sessionId, taskId, write, database) => dotRunnerBroker(database ?? db).authorizeFileSession(principal, sessionId, taskId, write) } });

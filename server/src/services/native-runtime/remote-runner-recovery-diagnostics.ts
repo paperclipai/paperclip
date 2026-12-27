@@ -448,6 +448,8 @@ export function formatStoppedPluginTaskStatus(
   ].join("\n");
 }
 
+export const DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS = 1_500;
+
 export async function readStoppedPluginTaskDiagnostics(input: {
   status: StoppedPluginTaskStatusSummary;
   readState: () => Promise<unknown>;
@@ -460,23 +462,30 @@ export async function readStoppedPluginTaskDiagnostics(input: {
   readStateRecord?: Record<string, unknown>;
   exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
 }> {
-  if (input.status.sessionStateAvailable !== true) {
+  const cleanCompletedExit =
+    input.status.phase === "completed" &&
+    (input.status.exitCode === undefined || input.status.exitCode === 0);
+  if (input.status.sessionStateAvailable !== true && cleanCompletedExit) {
     return { durableState: "not_retained", exitedDiagnostics: {} };
   }
+  const timeoutMs = input.timeoutMs ?? DEFAULT_STOPPED_PLUGIN_TASK_DIAGNOSTIC_TIMEOUT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const raw = await (input.timeoutMs !== undefined
+    const raw = await (timeoutMs > 0
       ? Promise.race([
           input.readState(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error("read_state_timeout")), input.timeoutMs);
+            timer = setTimeout(() => reject(new Error("read_state_timeout")), timeoutMs);
             timer.unref?.();
           }),
         ])
       : input.readState());
     const parsed = input.parseStateResult(raw);
     if (!parsed || parsed.kind !== "state") {
-      return { durableState: "not_state", exitedDiagnostics: {} };
+      return {
+        durableState: input.status.sessionStateAvailable === true ? "not_state" : "not_retained",
+        exitedDiagnostics: {},
+      };
     }
     const stateRecord = (parsed as { kind: "state"; state: Record<string, unknown> }).state;
     if (!input.matchesIdentity(stateRecord)) {
@@ -491,7 +500,10 @@ export async function readStoppedPluginTaskDiagnostics(input: {
       },
     };
   } catch {
-    return { durableState: "read_failed", exitedDiagnostics: {} };
+    return {
+      durableState: input.status.sessionStateAvailable === true ? "read_failed" : "not_retained",
+      exitedDiagnostics: {},
+    };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }

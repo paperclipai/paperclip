@@ -24,7 +24,6 @@ import {
 import { verifyPluginLeasedEventAuthenticity } from "./webhook-broker-event-auth.js";
 import {
   getCachedPluginBrokerIdentity,
-  readFallbackIdentity,
   resolvePluginBrokerIdentityDetailed,
   type WebhookBrokerIdentity,
   type WebhookBrokerIdentityResolution,
@@ -373,7 +372,7 @@ export function createWebhookBrokerConnectorFromPlugin(
   const cachedOnCreate = options.initialIdentity !== undefined
     ? options.initialIdentity
     : getCachedPluginBrokerIdentity(plugin, options.channel, now().getTime()).identity;
-  let cachedIdentity: WebhookBrokerIdentity | null = cachedOnCreate ?? readFallbackIdentity(env);
+  let cachedIdentity: WebhookBrokerIdentity | null = cachedOnCreate;
   let trackedEventWakeVersion: 1 | null = null;
   const runChannelOp = (
     channel: WebhookBrokerChannel,
@@ -391,8 +390,7 @@ export function createWebhookBrokerConnectorFromPlugin(
     managed: plugin.managed,
     instanceIdentity(): WebhookBrokerIdentity {
       if (!cachedIdentity) {
-        cachedIdentity = getCachedPluginBrokerIdentity(plugin, options.channel, now().getTime()).identity
-          ?? readFallbackIdentity(env);
+        cachedIdentity = getCachedPluginBrokerIdentity(plugin, options.channel, now().getTime()).identity;
       }
       if (!cachedIdentity) {
         throw new PaperclipCloudConnectorError(
@@ -412,11 +410,10 @@ export function createWebhookBrokerConnectorFromPlugin(
         return { identity: cachedIdentity, transientFailure: false };
       }
       if (!probed.transientFailure) {
-        cachedIdentity = readFallbackIdentity(env);
-        return { identity: cachedIdentity, transientFailure: false };
+        cachedIdentity = null;
+        return { identity: null, transientFailure: false };
       }
-      const effective = cachedIdentity ?? readFallbackIdentity(env);
-      return effective ? { identity: effective, transientFailure: false } : probed;
+      return cachedIdentity ? { identity: cachedIdentity, transientFailure: false } : probed;
     },
     async ensureIdentity(): Promise<WebhookBrokerIdentity | null> {
       const resolution = await this.ensureIdentityStatus!();

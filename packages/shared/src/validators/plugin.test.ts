@@ -56,6 +56,22 @@ describe("plugin capability constants", () => {
     });
     expect(parsed.capabilities).toEqual(["telemetry.events.subscribe"]);
   });
+
+  it("includes inspection.authority.provide and validates manifests declaring it", () => {
+    expect(PLUGIN_CAPABILITIES).toContain("inspection.authority.provide");
+    const parsed = pluginManifestV1Schema.parse({
+      id: "example.inspection-authority",
+      apiVersion: 1,
+      version: "0.1.0",
+      displayName: "Inspection Authority",
+      description: "Authorizes read-only operator inspection requests.",
+      author: "Tests",
+      categories: ["connector"],
+      capabilities: ["inspection.authority.provide"],
+      entrypoints: { worker: "./dist/worker.js" },
+    });
+    expect(parsed.capabilities).toEqual(["inspection.authority.provide"]);
+  });
 });
 
 describe("plugin manifest validators", () => {

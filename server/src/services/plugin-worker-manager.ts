@@ -90,6 +90,9 @@ const BOUNDED_LOOKUP_RECOVERY_METHODS = new Set<HostToWorkerMethodName>([
   "resolveTrialInferenceCredentials",
   "markTrialInferenceExhausted",
   "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
 ]);
 
 function isBoundedLookupRecoveryMethod(method: HostToWorkerMethodName): boolean {
@@ -348,6 +351,8 @@ export const SENSITIVE_PLUGIN_RPC_METHODS: ReadonlySet<string> = new Set([
   "syncMcpRevocationIndex",
   "verifyMcpSubscriptionAuthority",
   "resolveTrialInferenceCredentials",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
 ]);
 
 const MCP_BROKER_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
@@ -360,7 +365,12 @@ const TRIAL_INFERENCE_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
   "resolveTrialInferenceCredentials",
 ]);
 
-const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
+const INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS: ReadonlySet<string> = new Set([
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+]);
+
+const SENSITIVE_RAW_LINE_PATTERN = /"(?:accessToken|refreshToken|apiKey|token|permit|code|state|returnState|redemptionId|session|claimId|deviceKey|proof)"\s*:/i;
 
 export function isSensitivePluginRpcMethod(method: string): boolean {
   return SENSITIVE_PLUGIN_RPC_METHODS.has(method);
@@ -375,6 +385,12 @@ export function sanitizeSensitiveRpcError(
     return {
       code: error.code,
       message: `Trial inference RPC "${method}" failed`,
+    };
+  }
+  if (INSPECTION_AUTHORITY_SENSITIVE_RPC_METHODS.has(method)) {
+    return {
+      code: error.code,
+      message: `Inspection authority RPC "${method}" failed`,
     };
   }
   if (MCP_BROKER_SENSITIVE_RPC_METHODS.has(method)) {
@@ -1460,6 +1476,19 @@ export function createPluginWorkerHandle(
 
     if (method === "onEvent" && isRecord(params.event)) {
       const companyId = readNonEmptyString(params.event.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (
+      (method === "authorizeInspectionRead" || method === "formatInspectionResponse")
+      && isRecord(params.query)
+    ) {
+      const companyId = readNonEmptyString(params.query.companyId);
+      return companyId ? { companyId } : null;
+    }
+
+    if (method === "authorizeInspectionLiveness" && isRecord(params.target)) {
+      const companyId = readNonEmptyString(params.target.companyId);
       return companyId ? { companyId } : null;
     }
 

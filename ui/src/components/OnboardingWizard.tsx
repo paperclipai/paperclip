@@ -130,7 +130,6 @@ import {
 } from "./onboarding/core-model-sources";
 import { useMobileOnboardingViewport } from "./onboarding/useMobileOnboardingViewport";
 import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
-import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
 import { DEFAULT_AGENT_ROLE } from "../lib/onboarding-agent-role";
@@ -530,6 +529,7 @@ function OnboardingWizardInner({
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
   const [selectedManagedHarnessKey, setSelectedManagedHarnessKey] = useState<string | null>(null);
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
+  const [pluginStepBannerActive, setPluginStepBannerActive] = useState(false);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
   const [gatewayConnection, setGatewayConnection] = useState<{
@@ -859,10 +859,7 @@ function OnboardingWizardInner({
     queryFn: () => authApi.getSession(),
     enabled: effectiveOnboardingOpen,
   });
-  const sessionOnboardingVariant =
-    (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
-    (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
-    null;
+  const sessionOnboardingVariant = onboardingSession?.onboardingVariant ?? null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
   const cloudTrialStatusQueryEnabled =
     effectiveOnboardingOpen &&
@@ -871,27 +868,53 @@ function OnboardingWizardInner({
     (cloudTrialInferenceEnabled ||
       Boolean(cloudInstance) ||
       sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
-  const { data: cloudTrialStatusRaw, isPending: cloudTrialStatusPending } = useQuery({
+  const {
+    data: cloudTrialStatusRaw,
+    isPending: cloudTrialStatusPending,
+    isError: cloudTrialStatusError,
+  } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
     enabled: cloudTrialStatusQueryEnabled,
   });
-  const onboardingVariantPending =
-    (effectiveOnboardingOpen && onboardingSessionPending) ||
-    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending);
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
       ? getCloudTrialOnboardingVariant(cloudTrialStatus)
       : sessionOnboardingVariant ?? "baseline";
+  const trialConnectionsQueryEnabled =
+    cloudTrialStatusQueryEnabled &&
+    (cloudTrialInferenceEnabled ||
+      resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: trialConnections, isPending: trialConnectionsPending } = useQuery(
+    aiConnectionsQueryOptions(createdCompanyId, { enabled: trialConnectionsQueryEnabled }),
+  );
+  const hasModelProvider = (trialConnections?.connections ?? []).some(
+    (connection) => connection.status !== "revoked",
+  );
+  const cloudTrialStatusLoading =
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending) ||
+    (trialConnectionsQueryEnabled && trialConnectionsPending);
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    cloudTrialStatusLoading;
+  const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
-    (!cloudTrialStatus ||
-      cloudTrialStatus.status === "not_issued" ||
-      cloudTrialStatus.status === "active");
+    !cloudTrialStatusError &&
+    !hasModelProvider &&
+    (!cloudTrialStatusQueryEnabled ||
+      cloudTrialStatusLoading ||
+      (cloudTrialStatus != null &&
+        (cloudTrialStatus.status === "not_issued" ||
+          cloudTrialStatus.status === "active") &&
+        Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
+    !trialConnectionsPending &&
+    !hasModelProvider &&
     Boolean(cloudTrialStatus) &&
+    Boolean(resolvedCloudTrialModel) &&
     (cloudTrialStatus?.status === "not_issued" || cloudTrialStatus?.status === "active");
   const [startingCloudTrial, setStartingCloudTrial] = useState(false);
   const trackedTrialExposureCompaniesRef = useRef<Set<string>>(new Set());
@@ -921,6 +944,13 @@ function OnboardingWizardInner({
       if (!agentId) {
         const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
         const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        if (!trialModel) {
+          setError("Starter inference is unavailable because no trial model is configured. Connect a model provider to continue.");
+          if (step === 3) {
+            setStep(4);
+          }
+          return;
+        }
         await setupSave.current.catch(() => {});
         const hire = await agentsApi.hire(createdCompanyId, {
           ...(setupAgentId ? { setupAgentId } : {}),
@@ -1244,7 +1274,6 @@ function OnboardingWizardInner({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(runnerDiscovery.data ?? allAdapters, {
-    cloud: cloudInstance,
     harnessPolicy,
   });
 
@@ -1252,11 +1281,10 @@ function OnboardingWizardInner({
     () =>
       resolveCoreModelSources({
         adapters: runnerDiscovery.data ?? allAdapters,
-        cloud: cloudInstance,
         harnessPolicy,
         disabledTypes,
       }),
-    [runnerDiscovery.data, allAdapters, cloudInstance, harnessPolicy, disabledTypes],
+    [runnerDiscovery.data, allAdapters, harnessPolicy, disabledTypes],
   );
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
   const availableManagedBaseHarnesses = useMemo(() => {
@@ -1269,7 +1297,7 @@ function OnboardingWizardInner({
             !adapter.disabled &&
             adapter.supportedRunners?.length !== 0 &&
             !disabledTypes.has(adapter.type) &&
-            (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+            harnessPolicy.isCloudHarnessAllowed(adapter.type),
         )
         .map((adapter) => adapter.type);
     }
@@ -1277,10 +1305,10 @@ function OnboardingWizardInner({
       .filter(
         (adapter) =>
           !disabledTypes.has(adapter.type) &&
-          (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+          harnessPolicy.isCloudHarnessAllowed(adapter.type),
       )
       .map((adapter) => adapter.type);
-  }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
+  }, [allAdapters, disabledTypes, harnessPolicy, runnerDiscovery.data]);
   const managedHarnesses = useManagedAiHarnessChoices({
     companyId: createdCompanyId,
     open: effectiveOnboardingOpen && step >= 3,
@@ -1331,12 +1359,13 @@ function OnboardingWizardInner({
     }
   }, [activeManagedHarness, selectedManagedHarnessKey]);
 
-  const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
-    ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
-    : null;
-  const mobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
-    && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
-    && desktopNudgeDismissedFor !== createdCompanyId);
+  useEffect(() => {
+    if (step !== 4 || !createdCompanyId) {
+      setPluginStepBannerActive(false);
+    }
+  }, [step, createdCompanyId]);
+
+  const mobileDesktopHandoffAvailable = pluginStepBannerActive;
   const mobileDesktopHandoffAvailableRef = useRef(mobileDesktopHandoffAvailable);
   mobileDesktopHandoffAvailableRef.current = mobileDesktopHandoffAvailable;
 
@@ -2465,6 +2494,7 @@ function OnboardingWizardInner({
         captureOnboardingStepSubmitted({ step: "name_org", via: "enter", companyId: createdCompanyId });
         void handleCreateCompany();
       } else if (step === 3 && agentName.trim()) {
+        if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
         captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
         if (isFreeInferenceOnboarding) {
           void handleStartWithCloudTrial({ launchToChat: true });
@@ -2844,6 +2874,7 @@ function OnboardingWizardInner({
                         if (e.key === "Enter" && !e.nativeEvent.isComposing && agentName.trim()) {
                           e.preventDefault();
                           if (isFreeInferenceOnboarding) {
+                            if (cloudTrialStatusLoading) return;
                             void handleStartWithCloudTrial({ launchToChat: true });
                           } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
                             void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
@@ -2871,7 +2902,7 @@ function OnboardingWizardInner({
                               Start right away
                             </span>
                             <Badge variant="secondary" className="rounded-full text-xs">
-                              {resolveCloudTrialModel(cloudTrialStatus?.defaultModel).split("/").pop() ?? "Starter"}
+                              {resolvedCloudTrialModel?.split("/").pop() ?? "Starter"}
                             </Badge>
                           </div>
                           <p className="text-xs text-muted-foreground">
@@ -2912,6 +2943,7 @@ function OnboardingWizardInner({
                       if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
                       modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
                     }}
+                    onActiveChange={setPluginStepBannerActive}
                   />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
@@ -3447,14 +3479,14 @@ function OnboardingWizardInner({
                     step === 4
                       ? false
                       : step === 3
-                        ? (isFreeInferenceOnboarding ? startingCloudTrial : (loading || step3DiscoveringManagedHarness))
+                        ? (isFreeInferenceOnboarding ? (startingCloudTrial || cloudTrialStatusLoading) : (loading || step3DiscoveringManagedHarness))
                         : loading
                   }
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim() || (isFreeInferenceOnboarding && startingCloudTrial) || loading || step3DiscoveringManagedHarness
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || cloudTrialStatusLoading)) || loading || step3DiscoveringManagedHarness
                         : step === 4
                           ? true
                           : loading || launchStateIncomplete
@@ -3464,6 +3496,7 @@ function OnboardingWizardInner({
                       captureOnboardingStepSubmitted({ step: "name_org", via: "button", companyId: createdCompanyId });
                       void handleCreateCompany();
                     } else if (step === 3) {
+                      if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
                       captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
                       if (isFreeInferenceOnboarding) {
                         void handleStartWithCloudTrial({ launchToChat: true });

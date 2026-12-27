@@ -6,11 +6,14 @@ import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
+  AcceptRoutineTemplateOfferInput,
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
   Approval,
   CompactIssue,
+  DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
+  InstallRoutineTemplateResult,
   CreateIssueTreeHold,
   DocumentRevision,
   ExactDocumentRevision,
@@ -26,6 +29,7 @@ import type {
   IssueAttachment,
   IssueCostSummary,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueQueuedCommentQueue,
   IssueDocument,
@@ -40,6 +44,7 @@ import type {
   IssueTreeHold,
   IssueWatchdog,
   IssueWorkProduct,
+  RecommendRoutineTemplateInteraction,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
   RunnerGoalProjection,
@@ -728,6 +733,39 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/decision`,
       decision,
     ),
+  acceptRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body: AcceptRoutineTemplateOfferInput,
+  ) =>
+    api.post<
+      {
+        interaction: RecommendRoutineTemplateInteraction;
+        installed?: InstallRoutineTemplateResult;
+        routine?: InstallRoutineTemplateResult["routine"];
+        triggerId?: string | null;
+        cadenceLabel?: string;
+        timezone?: string;
+        startPaused?: boolean;
+      }
+    >(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/accept`,
+      body,
+    ),
+  declineRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/decline`,
+      body ?? {},
+    ),
+  undoDeclineRoutineTemplateOffer: (issueId: string, interactionId: string) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/undo-decline`,
+      {},
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -768,6 +806,7 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
@@ -777,6 +816,7 @@ export const issuesApi = {
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
       }),
       hasCommentReceipt,
     ),
@@ -784,6 +824,8 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  undoMessage: (id: string, commentId: string) =>
+    api.post<UndoIssueMessageResult>(`/issues/${id}/comments/${commentId}/undo`, {}),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,

@@ -239,7 +239,7 @@ A trusted local installation without accounts uses a local board preference key.
 
 ### Task collection creation filters
 
-Tasks opens All tasks for new users. A saved view or an explicit view in the URL
+Tasks opens Mine for new users. A saved view or an explicit view in the URL
 takes precedence over this default.
 The task table orders rows by Last updated, newest first, without highlighting a
 column header. Selecting a column sort activates its header and direction arrow;
@@ -619,7 +619,7 @@ reviewer-scoped draft on the next edit. Reviewers with unsent answers from the
 older version need to enter them again. Older inbox cards that kept answers
 only while open have no saved copy to restore.
 
-Tasks defaults to **All tasks**, with a saved view per person and company. Mine uses
+Tasks defaults to **Mine**, with a saved view per person and company. Mine uses
 the previous Inbox's personal participation rules, mixed attention items,
 read/unread title weights, keyboard shortcuts, archive and undo, mobile
 swipe-to-archive, grouping, and saved columns. Its existing preferences carry
@@ -642,7 +642,7 @@ In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by 
 folds Inbox into Tasks. The Inbox nav row goes away and its unread badge moves
 to Tasks. A Views menu on the task list covers the inbox views (Mine, Unread,
 Blocked, Recent, Everything) and the task-status views (All, Active, Backlog,
-Done). Bare `/issues` opens the last-used view, defaulting to All tasks; links that
+Done). Bare `/issues` opens the last-used view, defaulting to Mine; links that
 carry a task filter open All. Old `/inbox` links redirect to the matching view.
 
 ### CSV file previews

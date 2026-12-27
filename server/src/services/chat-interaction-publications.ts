@@ -320,6 +320,8 @@ export async function enqueueIssueInteractionChatPublications(
     if (endpoint.assignedAgentId !== interaction.createdByAgentId) continue;
     // Routine offers are accepted in Paperclip only; chat actions cannot create routines.
     if (interaction.kind === "suggest_routine") continue;
+    // Routine template recommendations are accepted in Paperclip only; chat actions cannot install routines.
+    if (interaction.kind === "recommend_routine_template") continue;
     // Bar proposals are accepted in Paperclip only, by someone who may edit the responsibility.
     if (interaction.kind === "propose_responsibility_bar") continue;
     // Automation proposals are accepted in Paperclip only, by someone who may set up routines.
@@ -369,7 +371,7 @@ export async function enqueueIssueInteractionChatPublications(
         Boolean(question && (multipleQuestion !== null || question.options.length > 5))) ||
       (telegramPlan !== null && Boolean(question && (multipleQuestion !== null || question.options.length > telegramPlan.inlineSelectionThreshold)));
     const multipleActionId = multipleQuestion ? createChatQuestionOptionActionToken() : null;
-    const presentation = chatInteractionPresentation(interaction, { compactChoices: Boolean(inlineSelection || checklist || suggestedOptions.length > 1), nativeCustomAnswer: Boolean(customQuestion) });
+    const presentation = chatInteractionPresentation(interaction, { compactChoices: endpoint.provider !== "telegram" && Boolean(inlineSelection || checklist || suggestedOptions.length > 1), nativeCustomAnswer: Boolean(customQuestion) });
     const presentationBody = telegramPlan ? telegramPlan.formatBody(presentation.body) : presentation.body;
     const requiresBoard =
       (endpoint.provider === "slack" && slackInteractionRequiresBoard(presentationBody)) ||

@@ -264,8 +264,14 @@ function isMovedProjectlessTaskDirectory(input: {
 }): boolean {
   const { workspace, owner, taskWorkspaceOwner } = input;
   if (!input.canReplaceTaskDirectory || !input.issueId) return false;
-  if (owner.agentId !== input.agentId) return false;
-  if (!nonEmptyTrimmedString(owner.environmentId) || owner.environmentId === taskWorkspaceOwner.environmentId) return false;
+  if (!nonEmptyTrimmedString(owner.agentId)) return false;
+  if (!nonEmptyTrimmedString(owner.environmentId)) return false;
+  if (
+    owner.environmentId === taskWorkspaceOwner.environmentId &&
+    owner.driverKey === taskWorkspaceOwner.driverKey
+  ) {
+    return false;
+  }
   if (!nonEmptyTrimmedString(owner.pluginKey) || !nonEmptyTrimmedString(owner.driverKey) || !nonEmptyTrimmedString(taskWorkspaceOwner.driverKey)) {
     return false;
   }

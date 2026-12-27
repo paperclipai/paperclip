@@ -98,8 +98,8 @@ vi.mock("@/components/ProjectProperties", () => ({
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
   ProjectWorkspacesContent: () => <div data-project-workspaces />,
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: () => <div data-issues-list />,
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: () => <div data-issues-list />,
 }));
 vi.mock("@/components/BudgetPolicyCard", () => ({
   BudgetPolicyCard: ({ summary }: { summary: { scopeId: string; amount: number } }) => (

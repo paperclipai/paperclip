@@ -83,7 +83,11 @@ describe("company routes", () => {
   // misread the first segment as a company prefix and `useNavigate` skipped the
   // rewrite, dropping the `/PAP/` prefix and crashing into "Company not found".
   it("re-prefixes team catalog routes so navigate preserves the company prefix", () => {
-    expect(isBoardPathWithoutPrefix("/teams")).toBe(false);
+    expect(isBoardPathWithoutPrefix("/teams")).toBe(true);
+    expect(isBoardPathWithoutPrefix("/teams/team-sales")).toBe(true);
+    expect(extractCompanyPrefixFromPath("/teams/team-sales")).toBeNull();
+    expect(applyCompanyPrefix("/teams/team-sales", "PAP")).toBe("/PAP/teams/team-sales");
+    expect(toCompanyRelativePath("/PAP/teams/team-sales")).toBe("/teams/team-sales");
     expect(isBoardPathWithoutPrefix("/teams-catalog")).toBe(true);
     expect(isBoardPathWithoutPrefix("/teams-catalog/core-exec-team")).toBe(true);
     expect(extractCompanyPrefixFromPath("/teams-catalog/core-exec-team")).toBeNull();

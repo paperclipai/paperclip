@@ -27,7 +27,7 @@ import {
 } from "./cloud-onboarding-state.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { publishLiveEvent } from "./live-events.js";
-import { trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent } from "../telemetry.js";
 import {
   CloudTrialExhaustedError,
   CloudTrialWorkRequiresModelError,
@@ -248,7 +248,7 @@ export async function holdIssueForCloudTrialWorkGate(
   });
 
   if (newlyHeld) {
-    trackCloudPostHogEvent(
+    void emitServerTelemetryPluginEvent(
       "cloud_trial.work_gated",
       {
         gate_reason: gateReason,

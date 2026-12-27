@@ -124,6 +124,7 @@ import {
 } from "../drivers/runtime-context-materializer.js";
 import { resolvePackagedRunnerBinary, resolvePackagedRunnerBinaryAsync } from "./runner-binary.js";
 import { RUNNERD_CANONICAL_ITEM, RUNNERD_RUN_TERMINAL, RUNNERD_RUNTIME_ACTIVITY, RUNNERD_SYNTHESIZED_FALLBACK } from "../drivers/codex/codex-driver-values.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { crashPoint } from "../crash-point.js";
 import { isTerminalOperation, settleEarlierToolCalls, staleTerminalCallResult } from "./terminal-call-freshness.js";
 
@@ -137,6 +138,7 @@ const MAX_NOTIFICATION_BYTES = 4 * 1024 * 1024;
 // How often the event pump retries events that it is holding back itself.
 const PUMP_HELD_RETRY_MS = 5;
 const RUNNER_CLIENT_VERSION = "0.3.0";
+const WARM_PROVIDER_PREPARATION_GRACE_MS = 15_000;
 const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
@@ -1646,9 +1648,51 @@ function runnerCloseDeadlines(
   };
 }
 
+function formatAdoptedRunnerExitDetail(
+  exitError?: Error | null,
+  redact: (text: string) => string = redactProviderDiagnostic,
+): string {
+  if (!exitError || typeof exitError !== "object") return "";
+  const record = exitError as Error & { code?: unknown; remoteRunnerRecovery?: unknown };
+  const recovery =
+    record.remoteRunnerRecovery && typeof record.remoteRunnerRecovery === "object"
+      ? (record.remoteRunnerRecovery as Record<string, unknown>)
+      : null;
+  const parts: string[] = [];
+  if (typeof exitError.message === "string") {
+    const cleaned = redact(exitError.message).replace(/\s+/g, " ").trim();
+    if (cleaned && cleaned !== "runner_remote_process_identity_unavailable") {
+      parts.push(cleaned);
+    }
+  }
+  if (recovery) {
+    if (typeof recovery.runnerRecoverableFailure === "string" && recovery.runnerRecoverableFailure.trim()) {
+      parts.push(`recoverableFailure=${redact(recovery.runnerRecoverableFailure).trim()}`);
+    }
+    if (typeof recovery.runnerLifecycle === "string" && recovery.runnerLifecycle.trim()) {
+      parts.push(`lifecycle=${redact(recovery.runnerLifecycle).trim()}`);
+    }
+    if (Array.isArray(recovery.runnerDiagnostics)) {
+      const diagnostics = recovery.runnerDiagnostics
+        .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+        .slice(-3)
+        .map((entry) => redact(entry).replace(/\s+/g, " ").trim());
+      if (diagnostics.length > 0) parts.push(`diagnostics=${diagnostics.join(" | ")}`);
+    }
+    if (typeof recovery.runnerExitEvidence === "string" && recovery.runnerExitEvidence.trim()) {
+      const evidence = redact(recovery.runnerExitEvidence).replace(/\s+/g, " ").trim();
+      if (evidence) parts.push(evidence);
+    }
+  }
+  const raw = parts.join("; ").trim();
+  if (!raw) return "";
+  return redact(raw).slice(-700);
+}
+
 function createAdoptedRunnerExitedError(
   message: string,
   exitError?: Error | null,
+  redact?: (text: string) => string,
 ): Error {
   const record = exitError && typeof exitError === "object"
     ? (exitError as Error & { code?: unknown; remoteRunnerRecovery?: unknown })
@@ -1662,8 +1706,9 @@ function createAdoptedRunnerExitedError(
           stage: "process_verification",
           reason: "process_not_running",
         };
+  const detail = formatAdoptedRunnerExitDetail(exitError, redact);
   return Object.assign(
-    new Error(message, exitError ? { cause: exitError } : undefined),
+    new Error(detail ? `${message}: ${detail}` : message, exitError ? { cause: exitError } : undefined),
     {
       code: "runner_remote_process_identity_unavailable",
       remoteRunnerRecovery,
@@ -1675,6 +1720,7 @@ async function awaitAdoptedRunnerAuthentication(input: {
   activeConnectionCount: () => number;
   isAlive: () => Promise<boolean> | boolean;
   readExitError?: () => Promise<Error | null> | Error | null;
+  redact?: (text: string) => string;
   isExitObserved?: () => boolean;
   waitForStateChange?: (maxDelayMs: number) => Promise<void>;
   probeIntervalMs?: number;
@@ -1711,6 +1757,7 @@ async function awaitAdoptedRunnerAuthentication(input: {
         throw createAdoptedRunnerExitedError(
           "native_adopted_runner_exited: runner exited before PRP authentication",
           exitError,
+          input.redact,
         );
       }
       const now = Date.now();
@@ -1725,6 +1772,7 @@ async function awaitAdoptedRunnerAuthentication(input: {
           throw createAdoptedRunnerExitedError(
             "native_adopted_runner_exited: runner exited before PRP authentication",
             exitError,
+            input.redact,
           );
         }
         if (input.activeConnectionCount() === 1) return;
@@ -4449,6 +4497,8 @@ const CONTROLLER_NETWORK_ENVIRONMENT_KEYS = [
 export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_AI_PROVIDER_KEY",
   "PAPERCLIP_AI_PROVIDER_URL",
+  "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW",
+  "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
   "PATH",
   "LANG",
@@ -4476,6 +4526,8 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "RUST_BACKTRACE",
   "OPENROUTER_API_KEY",
   ...OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS,
+  "PAPERCLIP_AI_PROXY_BASE_URL",
+  "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
 ]);
@@ -4492,9 +4544,13 @@ export function createSanitizedOpenCodeRunnerEnvironment(
     }
   }
   for (const key of [
+    "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW",
+    "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
     "PAPERCLIP_AGENT_KEY_ID",
     "PAPERCLIP_AGENT_PUBLIC_KEY",
     "PAPERCLIP_AGENT_PRIVATE_KEY",
+    "PAPERCLIP_AI_PROXY_BASE_URL",
+    "PAPERCLIP_AI_PROXY_TOKEN",
     "PAPERCLIP_OPENROUTER_PROXY_URL",
     "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
     "OPENROUTER_API_KEY",
@@ -4544,7 +4600,7 @@ export function unwrapToolResponse(response: Record<string, unknown>, preserveEn
   };
 }
 
-/** Only a live, admitted Pi ACP session can enable native turn controls. */
+/** Only a live session of an agent admitted for a control can enable it. */
 export function parseAcpxTurnControlCapabilities(
   value: unknown,
   agent: unknown,
@@ -4559,7 +4615,8 @@ export function parseAcpxTurnControlCapabilities(
     || typeof controls.steering !== "boolean" || typeof controls.queuedFollowUp !== "boolean") {
     throw new Error("ACPX turn control capabilities are malformed");
   }
-  if (agent !== "pi" && (controls.steering || controls.queuedFollowUp)) {
+  if ((controls.steering && !GENERATED_ACPX_STEERING_AGENTS.includes(String(agent)))
+    || (controls.queuedFollowUp && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(String(agent)))) {
     throw new Error("ACPX profile cannot advertise these turn controls");
   }
   return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
@@ -5331,8 +5388,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const reconnectGraceMs = Math.min(this.options.runnerReconnectGraceMs ?? 5_000,
       this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()));
     await waitForWarmAttachmentReadiness({
-      graceMs: reconnectGraceMs,
-      waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(deadline),
+      graceMs: Math.max(reconnectGraceMs, Math.min(WARM_PROVIDER_PREPARATION_GRACE_MS,
+        this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()))),
+      waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(Math.min(deadline, Date.now() + reconnectGraceMs)),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
         {
@@ -10289,6 +10347,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             createAdoptedRunnerExitedError(
               "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
               exitError,
+              (text) => this.#redactExitDiagnostic(text),
             ),
           );
         })
@@ -10341,6 +10400,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         activeConnectionCount: () => core.activeRunnerConnectionCount(),
         isAlive: () => adoptedRunner.isAlive(),
         readExitError: () => this.#adoptedRunnerExitError ?? adoptedRunner.readExitError?.() ?? null,
+        redact: (text) => this.#redactExitDiagnostic(text),
         isExitObserved: () => this.#evidence.runnerExited,
         waitForStateChange: (maxDelayMs) => this.#waitForStateChange(maxDelayMs),
         probeIntervalMs: 250,
@@ -10397,19 +10457,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
   }
 
+  #redactExitDiagnostic(text: string): string {
+    return redactProviderDiagnostic(
+      redactObservabilityDiagnostic(
+        text,
+        this.options.environment,
+        this.options.observability?.otelConfig,
+      ),
+    );
+  }
+
   async #readExitedRunnerDiagnosticFallback(
     exitCode: number | null,
     signal: NodeJS.Signals | null,
   ): Promise<string> {
     const unexpectedExit = signal !== null || (exitCode !== null && exitCode !== 0);
-    const redact = (text: string): string =>
-      redactProviderDiagnostic(
-        redactObservabilityDiagnostic(
-          text,
-          this.options.environment,
-          this.options.observability?.otelConfig,
-        ),
-      );
+    const redact = (text: string): string => this.#redactExitDiagnostic(text);
     const parts: string[] = [];
     const diagnosticsDir = resolve(this.#root, "diagnostics");
     for (const fileName of ["runnerd.stderr.log", "runnerd.process-stderr.log"]) {

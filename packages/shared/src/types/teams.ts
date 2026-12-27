@@ -11,6 +11,15 @@ export type TeamMemberSubjectType = (typeof TEAM_MEMBER_SUBJECT_TYPES)[number];
 export const TEAM_MEMBER_ROLES = ["lead", "member"] as const;
 export type TeamMemberRole = (typeof TEAM_MEMBER_ROLES)[number];
 
+export const TEAM_AGENT_TRUST_POSTURES = [
+  "empty",
+  "standard",
+  "low_trust",
+  "mixed",
+] as const;
+export type TeamAgentTrustPosture =
+  (typeof TEAM_AGENT_TRUST_POSTURES)[number];
+
 export interface Team {
   id: string;
   companyId: string;
@@ -25,7 +34,13 @@ export interface Team {
   createdAt: Date;
   updatedAt: Date;
   memberCount?: number;
+  humanCount?: number;
+  agentCount?: number;
+  agentTrustPosture?: TeamAgentTrustPosture;
+  standardTrustAgentCount?: number;
+  lowTrustAgentCount?: number;
   currentActorRole?: TeamMemberRole | null;
+  subjectRole?: TeamMemberRole | null;
   breakGlass?: boolean;
 }
 

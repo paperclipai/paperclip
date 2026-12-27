@@ -46,9 +46,9 @@ export function grantIsSharedAgent(grant: IssueAccessGrant): boolean {
   return grant.subjectType === "agent" && isSharedAgentVisibility(grant.agentVisibility);
 }
 
-/** Only explicit + assignment grants are revocable from the share sheet; project grants are managed on the project. */
+/** Explicit, assignment, and direct team grants are revocable from the share sheet; inherited/project grants are managed at their source. */
 export function grantIsRevocable(source: IssueAccessGrantSource): boolean {
-  return source === "explicit" || source === "assignment";
+  return source === "explicit" || source === "assignment" || source === "team";
 }
 
 /** Keep this UI gate aligned with assertCanManageIssuePrivacy on the server. */

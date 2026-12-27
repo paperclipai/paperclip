@@ -197,10 +197,21 @@ export function aiConnectionService(db: Db) {
       );
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
-      if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? [], userTeamIds))
+      const grantMembers = membersByGrantId.get(grant.id) ?? [];
+      if (!canUseCredential(grant, userId, grantMembers, userTeamIds))
         return [];
       if (installedConnectionIds && !installedConnectionIds.has(connection.id))
         return [];
+      const restrictedAudience =
+        grant.kind === "team"
+          ? { userCount: 0, teamCount: 1 }
+          : grant.kind === "organization" && grantMembers.length > 0
+            ? (() => {
+                const userCount = grantMembers.filter((m) => m.subjectType === "user").length;
+                const teamCount = grantMembers.filter((m) => m.subjectType === "team").length;
+                return userCount > 0 || teamCount > 0 ? { userCount, teamCount } : undefined;
+              })()
+            : undefined;
       return [
         {
           id: connection.id,
@@ -211,6 +222,7 @@ export function aiConnectionService(db: Db) {
             ? { usePaidCredits: metadata.data.usePaidCredits !== false }
             : {}),
           usageProbeSupported: supportsAiConnectionUsage(metadata.data.provider, metadata.data.method, metadata.data.routing),
+          ...(restrictedAudience ? { restrictedAudience } : {}),
           name: connection.name,
           accountLabel: grant.providerTenant?.name,
           ...(needsReconnect ? { unavailableReason: "Reconnect with a separate sign-in to protect your existing terminal login." } : {}),
@@ -344,8 +356,14 @@ export function aiConnectionService(db: Db) {
     allowUninstalledPersonal?: boolean;
     allowUninstalledShared?: boolean;
     allowLegacyValidation?: boolean;
+    /** Fall back to the responsible user's eligible personal default when a pinned shared/delegated grant isn't shared with them. */
+    allowPersonalDefaultFallback?: boolean;
     binding: AiConnectionBinding;
-  }) {
+  }): Promise<{
+    connection: typeof toolConnections.$inferSelect;
+    grant: typeof connectionGrants.$inferSelect;
+    attribution: AiConnectionAttribution;
+  }> {
     const { companyId, userId, agentId, binding } = input;
     // The grant-kind checks below cover only these three modes. Callers parse
     // the binding first, but an unknown mode must never skip those checks.
@@ -462,7 +480,33 @@ export function aiConnectionService(db: Db) {
     if (!canUseCredential(grant, userId, audience, userTeamIds)) {
       // Membership was checked above. A known user's sharing choice is an
       // operator action; absent identity must remain an unclassified denial.
-      if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
+      if (userId) {
+        if (
+          input.allowPersonalDefaultFallback &&
+          binding.mode !== "responsible_user" &&
+          !metadata.data.routing
+        ) {
+          try {
+            return await select({
+              ...input,
+              binding: {
+                provider: binding.provider,
+                method: binding.method,
+                mode: "responsible_user",
+              },
+              allowPersonalDefaultFallback: false,
+            });
+          } catch {
+            // Preserve the original access-mismatch failure when no eligible
+            // personal default is available for this agent.
+          }
+        }
+        throw aiConnectionCredentialNotSharedFailure({
+          connectionName: connection.name,
+          grantId: grant.id,
+          hasRouting: Boolean(metadata.data.routing),
+        });
+      }
       throw forbidden("This credential is not shared with the responsible user");
     }
     const agentTeamIds = await getActorTeamIds(db, companyId, "agent", agentId);

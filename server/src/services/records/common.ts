@@ -592,7 +592,6 @@ export function mapDocumentSummary(docRow: {
   latestBody: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
-  sourceTrust?: import("@paperclipai/shared").SourceTrustMetadata | null;
   updatedAt: Date;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -603,7 +602,6 @@ export function mapDocumentSummary(docRow: {
     body: docRow.latestBody,
     latestRevisionId: docRow.latestRevisionId ?? null,
     latestRevisionNumber: docRow.latestRevisionNumber,
-    ...(docRow.sourceTrust !== undefined ? { sourceTrust: docRow.sourceTrust ?? null } : {}),
     updatedAt: docRow.updatedAt.toISOString(),
     updatedByUserId: docRow.updatedByUserId ?? null,
     updatedByAgentId: docRow.updatedByAgentId ?? null,

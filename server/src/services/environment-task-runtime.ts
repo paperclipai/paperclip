@@ -312,6 +312,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           ...(status.kind === "status" && typeof status.sessionStateAvailable === "boolean"
             ? { sessionStateAvailable: status.sessionStateAvailable }
             : {}),
+          ...(status.kind === "status" ? { phase: status.phase } : {}),
         });
       }
       if (resumeFrom !== await resolvePluginTaskResume(db, { companyId: input.companyId, leaseId: lease.id,
@@ -714,7 +715,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
-      : operation.kind === "prepare" ? 60_000 : 15_000;
+      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
           && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {

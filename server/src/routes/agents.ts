@@ -328,7 +328,7 @@ import {
 } from "../services/default-agent-instructions.js";
 import { buildOnboardingFirstAgentInstructionsBundle } from "../services/onboarding-first-task-assets.js";
 import { emitSkillAgentSynced } from "../services/skill-telemetry.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
@@ -3800,7 +3800,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         let environment = requestedEnvironment;
         const managedOnly = await managedSandboxFloorActive(instanceSettings);
         if (managedOnly && (!environment || environment.driver === "local")) {
-          environment = await environmentsSvc.findManagedSandboxEnvironment(companyId);
+          environment = typeof environmentsSvc.findManagedExecutionEnvironment === "function"
+            ? await environmentsSvc.findManagedExecutionEnvironment(companyId)
+            : await environmentsSvc.findManagedSandboxEnvironment(companyId);
         }
         const managedController = environment?.driver === "sandbox" || (environment?.driver === "plugin"
           && (await pluginEnvironmentRunnerTaskDriver(db, environment, options.pluginWorkerManager))?.supportedAdapters?.includes("openai_dot"));
@@ -5493,7 +5495,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
       if ((agent.runtimeConfig as Record<string, unknown> | null)?.cloudTrialInference === true) {
         const rawModel = (agent.adapterConfig as Record<string, unknown> | null)?.model;
-        trackCloudPostHogEvent(
+        void emitServerTelemetryPluginEvent(
           "cloud_trial.started",
           {
             source: "onboarding_wizard",

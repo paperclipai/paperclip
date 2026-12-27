@@ -171,6 +171,13 @@ export async function submitTaskReply(
   };
   await expect(composer).toBeVisible(remainingBudget ? options() : { timeout: 30_000 });
   const editor = composer.locator('[contenteditable="true"], textarea').first();
+  // Focus starts the lazy editor upgrade. Let it finish before inserting
+  // the reply so the replacement cannot discard the text.
+  await editor.focus(remainingBudget ? options() : { timeout: 30_000 });
+  await composer.getByTestId("lazy-markdown-editor-fallback").waitFor({
+    state: "detached",
+    timeout: remainingBudget ? options().timeout : 20_000,
+  });
   if (remainingBudget) await editor.fill(body, options());
   else await editor.fill(body);
   const submittedAtMs = Date.now();

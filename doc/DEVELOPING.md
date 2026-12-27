@@ -191,11 +191,10 @@ Expected:
 - `/api/health` returns `{"status":"ok"}`
 - `/api/companies` returns a JSON array
 
-On `*.staging.paperclip.app`, the account menu shows the running server's
-short commit SHA below the user's email. Hover over it for the full SHA,
-or follow the link to inspect the commit on GitHub.
-Opening the menu refreshes `/api/health` so the label reflects recent deploys.
-The label is hidden on other hosts and when commit metadata is unavailable.
+To inspect server restart time and running commit metadata from the UI, enable
+**Server Info Debug View** (`enableServerInfoDebugView`) under **Settings →
+Experimental**. When enabled, the account drawer shows a Server section fed by
+`/api/health` and refreshes it whenever the drawer opens.
 
 ## One-Command Local Run
 
@@ -672,7 +671,8 @@ select affected sources for review; do not maintain review fingerprints or appen
 a shared review journal. Record executed evidence in the PR, issue, or CI result.
 
 The [Storybook map contract](../maps/storybook-map/README.md) describes annotations
-and the [published guide](https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/?path=/story/overview-storybook-guide--coverage-guide).
+and the Storybook coverage guide (`overview-storybook-guide--coverage-guide` in
+`pnpm storybook`, or in your [published branch Storybook](STORYBOOK-DEPLOYMENT.md)).
 Use `maintain-storybook` for source alignment and `review-storybook` for rendering
 and interactions. Generated guides, example counts and structural checks do not
 establish production behavior. Feature recipes retain optional verification

@@ -42,13 +42,10 @@ vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
   useWorkspaceIsolationControls: () => ({ visible: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ isCloud: false }),
-}));
-
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({ policy: null }),
-}));
+vi.mock("@/hooks/useCloudHarnessPolicy", async () => {
+  const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
+  return { useCloudHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+});
 
 vi.mock("@/hooks/useProjectOrder", () => ({
   useProjectOrder: ({ projects }: { projects: unknown[] }) => ({ orderedProjects: projects }),

@@ -60,7 +60,7 @@ import type {
 } from "@paperclipai/shared";
 
 import {
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
 } from "../../attachment-types.js";
 
 import {
@@ -85,6 +85,7 @@ type ChatConfigurationOptions = Pick<ReturnType<typeof createChatCredentials>, "
   get: (endpointId: string) => Promise<ChatEndpoint>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
   getWebhookPublicBaseUrl: () => string | null;
+  hasExplicitWebhookPublicBaseUrl?: () => boolean;
   invalidateRuntime: (endpointId: string) => Promise<boolean>;
   /** Provider-owned durable/resource settlement before destroying credentials. */
   prepareCredentialRemoval?: (endpointId: string, authority: { responsibleUserId?: string | null; preserveQueuedDeliveries?: true; reauthorize(): Promise<void> }) => Promise<"settled" | "unhandled">;
@@ -639,6 +640,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
         ? resolveTelegramTransportMode(
             getWebhookPublicBaseUrl(),
             isSupportedTelegramWebhookBaseUrl,
+            options.hasExplicitWebhookPublicBaseUrl?.() ?? true,
           )
         : null;
     if (
@@ -1073,7 +1075,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       return {
         provider: "telegram",
         userName,
-        maxDownloadBytes: MAX_ATTACHMENT_BYTES,
+        maxDownloadBytes: MAX_BUFFERED_ATTACHMENT_BYTES,
         transport:
           endpoint.setup.telegramTransport === "long_polling"
             ? "long_polling"

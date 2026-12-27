@@ -557,12 +557,21 @@ describeEmbeddedPostgres(
 
     it("handles Teams /connect as discovery-only in DM and shared channels, links accounts, activates via /finish, and satisfies idleChatHistoryChecks", async () => {
       const fixture = await seedCompany();
+      const deferred: Array<() => void | Promise<void>> = [];
+      const flushDeferred = async () => {
+        while (deferred.length > 0) {
+          await deferred.shift()!();
+        }
+      };
       const { runtime, service } = createService(
         new FakeChatSdkRuntime(),
         teamsTokenFetch,
         {
           publicBaseUrl: "https://paperclip.customer.example",
           webhookPublicBaseUrl: "https://paperclip.customer.example",
+          scheduleDeferredWork: (task) => {
+            deferred.push(task);
+          },
         },
       );
 
@@ -679,6 +688,7 @@ describeEmbeddedPostgres(
           },
         }),
       });
+      await flushDeferred();
       await service.processPendingProviderEffects();
 
       expect(channelThread.post).toHaveBeenCalledTimes(1);
@@ -729,6 +739,7 @@ describeEmbeddedPostgres(
           },
         }),
       });
+      await flushDeferred();
       await service.processPendingProviderEffects();
 
       const endpointRuntime = runtime.get(endpoint.id)!;
@@ -807,6 +818,7 @@ describeEmbeddedPostgres(
         null,
       );
       expect(confirmed).toEqual({ ok: true, endpointId: endpoint.id });
+      await flushDeferred();
       await service.processPendingProviderEffects();
 
       expect(
@@ -919,6 +931,7 @@ describeEmbeddedPostgres(
           },
         }),
       });
+      await flushDeferred();
       await service.processPendingProviderEffects();
       expect(disabledChannelThread.post).not.toHaveBeenCalled();
 

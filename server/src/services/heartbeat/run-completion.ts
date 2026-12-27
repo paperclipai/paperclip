@@ -1,5 +1,4 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
-import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
@@ -14,6 +13,7 @@ import {
   type PredecessorRetirementFallback,
 } from "../native-runtime/predecessor-retirement.js";
 import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import { readUnconfirmedPluginCheckpointStatus } from "../plugin-checkpoint-status-diagnostics.js";
 import {
   hasPortableTaskOwnershipUnverifiedError,
   PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
@@ -22,6 +22,10 @@ import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fall
 import { type NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { hasProvenNoNativeProviderWork, settleUnclaimedNativeCoordinatorRow } from "../native-runtime/unclaimed-coordinator.js";
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import {
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+} from "../continuation-cause.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import {
   classifyNativeAttachmentStagingRefusal,
@@ -51,6 +55,7 @@ import { nativeTaskSessionPublicationHandled } from "../native-runtime/native-ta
 import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResumeCause } from "../native-runtime/native-exact-resume-failure.js";
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
+import { externalObjectService } from "../external-objects.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
@@ -120,6 +125,7 @@ import { findPendingTaskWorkspaceRecoveryHoldError } from "../execution-workspac
 import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
 import { publishLiveEvent } from "../live-events.js";
 import { HttpError } from "../../errors.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -184,6 +190,40 @@ function classifyPreExecutionNativePlatformErrorCode(
     if (Array.isArray(value.errors)) {
       for (const item of value.errors.slice(0, 3)) {
         const branch = classifyPreExecutionNativePlatformErrorCode(item, depth + 1);
+        if (branch) return branch;
+      }
+    }
+  }
+  return null;
+}
+
+const PLUGIN_RECOVERY_SETUP_CODES = [
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+] as const;
+
+type PluginRecoverySetupCode = (typeof PLUGIN_RECOVERY_SETUP_CODES)[number];
+
+/** Match same-run plugin recovery refusals by explicit error code or bare/prefixed message. */
+function classifyPluginRecoverySetupErrorCode(error: unknown, depth = 0): PluginRecoverySetupCode | null {
+  if (!error || depth > 4) return null;
+  if (typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    for (const candidate of PLUGIN_RECOVERY_SETUP_CODES) {
+      if (code === candidate) return candidate;
+    }
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  for (const candidate of PLUGIN_RECOVERY_SETUP_CODES) {
+    if (message === candidate || message.startsWith(`${candidate}: `)) return candidate;
+  }
+  if (typeof error === "object") {
+    const value = error as { cause?: unknown; errors?: unknown };
+    const nested = classifyPluginRecoverySetupErrorCode(value.cause, depth + 1);
+    if (nested) return nested;
+    if (Array.isArray(value.errors)) {
+      for (const item of value.errors.slice(0, 3)) {
+        const branch = classifyPluginRecoverySetupErrorCode(item, depth + 1);
         if (branch) return branch;
       }
     }
@@ -365,7 +405,7 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
       return "chat_failed_run_retry_not_authorized";
     }
     if (
-      (cause.status === 403 || cause.status === 409 || cause.status === 422) &&
+      (cause.status === 403 || cause.status === 404 || cause.status === 409 || cause.status === 422) &&
       code &&
       NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code)
     ) {
@@ -1035,6 +1075,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       keepIdleOnFailure:
         outcome === "failed" &&
         (autoRetryScheduled ||
+          runErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE ||
           (finalizedRun
             ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
             : runErrorCode === "provider_quota") ||
@@ -1156,48 +1197,84 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               issueId,
               runId: livenessRun.id,
             }));
-          const comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
-            issueId!,
-            resolved.text!,
-            { agentId: agent.id, runId: livenessRun.id },
-            { authorizationReason: presentationAuthorizationReason, completionReply: true },
-          ));
-          await persistValidFencedSchemaBlocksOnComment(
-            db,
-            livenessRun.companyId,
-            comment.id,
-            resolved.text!,
-          );
-          presentationDecision = {
-            ...presentationDecision,
-            commentId: comment.id,
-            reasonCodes: [
-              ...presentationDecision.reasonCodes,
-              "resolved_response_materialized",
-            ],
-          };
-          await measureRunPhase("response.activity", () => logActivity(db, {
-            companyId: livenessRun.companyId,
-            actorType: "agent",
-            actorId: agent.id,
-            agentId: agent.id,
-            runId: livenessRun.id,
-            issueId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: issueId,
-            details: {
+          let comment: Awaited<ReturnType<typeof issuesSvc.addComment>> | null = null;
+          try {
+            comment = await measureRunPhase("response.add_comment", () => issuesSvc.addComment(
+              issueId!,
+              resolved.text!,
+              { agentId: agent.id, runId: livenessRun.id },
+              {
+                authorizationReason: presentationAuthorizationReason,
+                completionReply: true,
+                beforeLockedWrite: async (tx) => {
+                  await assertLowTrustTaskWriteAllowed(
+                    tx,
+                    livenessRun.companyId,
+                    { id: issueId!, companyId: livenessRun.companyId },
+                    { type: "agent", agentId: agent.id, runId: livenessRun.id },
+                  );
+                },
+              },
+            ));
+          } catch (err) {
+            if (
+              err instanceof HttpError &&
+              err.status === 403 &&
+              (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+            ) {
+              logger.warn(
+                { issueId, runId: livenessRun.id, agentId: agent.id },
+                "suppressed low-trust completion reply on shared or open task",
+              );
+              presentationDecision = {
+                ...presentationDecision,
+                commentAction: "none",
+                reasonCodes: [
+                  ...presentationDecision.reasonCodes,
+                  "issue_comment_suppressed",
+                ],
+              };
+            } else {
+              throw err;
+            }
+          }
+          if (comment) {
+            await persistValidFencedSchemaBlocksOnComment(
+              db,
+              livenessRun.companyId,
+              comment.id,
+              resolved.text!,
+            );
+            await externalObjectService(db).syncCommentSafely(comment.id);
+            presentationDecision = {
+              ...presentationDecision,
               commentId: comment.id,
-              bodySnippet: isLowTrustQuarantined(comment.sourceTrust)
-                ? LOW_TRUST_QUARANTINED_BODY
-                : comment.body.slice(0, 120),
-              identifier: issueRef?.identifier ?? null,
-              issueTitle: issueRef?.title ?? null,
-              authorizationReason: presentationAuthorizationReason,
-              source: "run_presentation_resolver",
-              presentationSource: presentationDecision.chosenSource,
-            },
-          }));
+              reasonCodes: [
+                ...presentationDecision.reasonCodes,
+                "resolved_response_materialized",
+              ],
+            };
+            await measureRunPhase("response.activity", () => logActivity(db, {
+              companyId: livenessRun.companyId,
+              actorType: "agent",
+              actorId: agent.id,
+              agentId: agent.id,
+              runId: livenessRun.id,
+              issueId,
+              action: "issue.comment_added",
+              entityType: "issue",
+              entityId: issueId,
+              details: {
+                commentId: comment.id,
+                bodySnippet: comment.body.slice(0, 120),
+                identifier: issueRef?.identifier ?? null,
+                issueTitle: issueRef?.title ?? null,
+                authorizationReason: presentationAuthorizationReason,
+                source: "run_presentation_resolver",
+                presentationSource: presentationDecision.chosenSource,
+              },
+            }));
+          }
         } else if (presentationDecision.commentAction === "create") {
           presentationDecision = {
             ...presentationDecision,
@@ -1855,6 +1932,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const deferPredecessorRetirementReport = !stoppedDuringFailure && Boolean(predecessorRetirementFallback)
       && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
+    const pluginTaskCheckpointStatus = !stoppedDuringFailure ? readUnconfirmedPluginCheckpointStatus(err) : null;
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
@@ -1870,6 +1948,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...parseObject(stopSnapshot?.resultJson),
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
           ...(pluginTaskError ? { pluginTaskError } : {}),
+          ...(pluginTaskCheckpointStatus ? { pluginTaskCheckpointStatus } : {}),
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
@@ -2365,9 +2444,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // stays with its creation record and the cleanup reconciler.
     const environmentProviderUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findEnvironmentProviderUnavailableError(outerErr) : null;
+    const pluginRecoverySetupErrorCode = classifyPluginRecoverySetupErrorCode(outerErr);
     const restoreIsNonRetryable = Boolean(remoteWorkspaceRestoreFailure && !remoteWorkspaceRestoreFailure.retryable);
     const transientEnvironmentRpcUnavailable = !providerDispatchStarted && !environmentProviderUnavailable
       && !restoreIsNonRetryable
+      && !pluginRecoverySetupErrorCode
       && !(outerErr instanceof EnvironmentRunError && outerErr.code === "lease_acquire_failed")
       ? findTransientEnvironmentRpcUnavailableError(outerErr)
       : null;
@@ -2421,6 +2502,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       remoteWorkspacePreparationTimeout?.code ??
       reusableSandboxResumeFailure?.code ??
       (restoreIsNonRetryable ? remoteWorkspaceRestoreFailure?.code : null) ??
+      pluginRecoverySetupErrorCode ??
       resolvedEnvironmentProviderUnavailable?.code ??
       remoteWorkspaceRestoreFailure?.code ??
       pluginWorkerUnavailableFailure?.code ??
@@ -2518,6 +2600,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(isAiProviderBudgetExhaustedError(outerErr)
+        ? {
+            aiProviderBudgetExhausted: {
+              pluginKey: outerErr.pluginKey,
+              ...(outerErr.connectionId ? { connectionId: outerErr.connectionId } : {}),
+            },
+          }
+        : {}),
       ...(failureCause ? { failureCause } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
@@ -2757,7 +2847,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        keepIdleOnFailure:
+          Boolean(nonRetryablePreflightCode) ||
+          controllerLeaseLost ||
+          setupRetryScheduled ||
+          setupFailureErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
       }).catch(() => undefined);
     }
     } finally {

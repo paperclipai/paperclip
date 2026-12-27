@@ -102,11 +102,19 @@ export async function readBoundTaskFinalReply(input: {
   };
   const timeout = input.deadlineAt - Date.now();
   if (timeout <= 0) throw new Error("native_reply_deadline");
+  // A thread remount can briefly remove the bubble between observations.
+  // Retry the entire pair within the original deadline and retain the second read.
+  let confirmed: Awaited<ReturnType<typeof read>> | undefined;
   await expect.poll(async () => {
-    return Boolean((await read()).match);
+    const first = await read();
+    if (!first.match) return false;
+    const second = await read();
+    if (!second.match || second.match.anchor !== first.match.anchor || second.match.body !== first.match.body) return false;
+    confirmed = second;
+    return true;
   }, { timeout, intervals: [1000, 2000, 5000] }).toBe(true);
-  const { match, run, events, comments } = await read();
-  if (!match) throw new Error("native_reply_changed");
+  if (!confirmed?.match) throw new Error("native_reply_changed");
+  const { match, run, events, comments } = confirmed;
   const source = match.anchor === run.resultJson?.presentationDecision?.commentId ? "posted-comment" : "native-turn";
   const finalEvent = source === "native-turn" ? nativeFinalReplyEvents(events, run)[0] : null;
   const sourceBody = source === "posted-comment" ? comments.find(comment => comment.id === match.anchor)?.body : finalEvent?.body;

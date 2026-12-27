@@ -45,7 +45,6 @@ import {
   onRecordPatchedInTx,
 } from "../coordination/index.js";
 import { appendRecordChangeInTx } from "./records-history.js";
-import { resolveRecordWriteSourceTrust } from "./trust-policy.js";
 
 type AssetSelectRow = typeof assets.$inferSelect;
 
@@ -422,12 +421,10 @@ export async function attachUploadedAssetToRecord(params: {
         })
         .returning();
 
-      const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
       const [updatedInlineRow] = await tx
         .update(records)
         .set({
           generation: recordRow.generation + 1,
-          ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
           updatedByUserId: actor?.userId ?? null,
           updatedByAgentId: actor?.agentId ?? null,
           updatedAt: now,
@@ -575,7 +572,6 @@ export async function attachUploadedAssetToRecord(params: {
       )
       .returning();
 
-    const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
     const [updatedRow] = await tx
       .update(records)
       .set({
@@ -584,7 +580,6 @@ export async function attachUploadedAssetToRecord(params: {
           [col.id]: nextIds,
         },
         generation: recordRow.generation + 1,
-        ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
         updatedByUserId: actor?.userId ?? null,
         updatedByAgentId: actor?.agentId ?? null,
         updatedAt: now,
@@ -806,13 +801,11 @@ export async function removeAttachmentFromRecord(params: {
     let finalRow = recordRow;
     if (valuesChanged || inlineRemoved) {
       const now = new Date();
-      const writeSourceTrust = resolveRecordWriteSourceTrust(actor);
       const [saved] = await tx
         .update(records)
         .set({
           values: nextValues,
           generation: recordRow.generation + 1,
-          ...(writeSourceTrust ? { sourceTrust: writeSourceTrust } : {}),
           updatedByUserId: actor?.userId ?? null,
           updatedByAgentId: actor?.agentId ?? null,
           updatedAt: now,
