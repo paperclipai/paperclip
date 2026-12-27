@@ -1410,6 +1410,30 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     expect(captured.get(clearedRun!.id)?.config?.paperclipConnectionInstructions).toMatchObject({
       text: expect.stringContaining("Check moved-project connection guidance."),
     });
+
+    // Recovery of an already-admitted run must preserve the admitted project pin
+    // in Postgres and fail closed if the issue changed projects after admission.
+    await db.update(issues).set({ projectId: projectB!.id }).where(eq(issues.id, f.issueId));
+    const recovery = await configuration(
+      f,
+      { provider: "codex", homeMode: "isolated" },
+      { issueId: f.issueId, projectId: projectB!.id },
+      "paperclip_runner",
+      false,
+      "shared_workspace",
+      null,
+      undefined,
+      true,
+    );
+    await db
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId: f.issueId, projectId: originalProjectId } })
+      .where(eq(heartbeatRuns.id, recovery.run.id));
+    await expect(recovery.prepare()).rejects.toMatchObject({
+      message: "Project context does not match issue context",
+    });
+    const [unchangedRecoveryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, recovery.run.id));
+    expect(unchangedRecoveryRun?.contextSnapshot?.projectId).toBe(originalProjectId);
   });
 });
 

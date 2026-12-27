@@ -248,10 +248,13 @@ async function prepareHeartbeatExecutionConfigurationInner(
   // Heartbeat setup updates in-memory context.projectId to the live issue's
   // project before configuration runs, and because `context` aliases
   // `run.contextSnapshot` in memory, Postgres still holds the enqueue-time
-  // projectId until workspace preparation completes. Sync Postgres conditionally
-  // here so gateway/policy reads during setup see the setup project while
-  // avoiding a write when contextSnapshot already matches.
-  if (!isSyntheticPrewarm && issueId) {
+  // projectId until workspace preparation completes. For runs entering initial
+  // admission, sync Postgres conditionally here so setup-time gateway/policy
+  // reads see the setup project while avoiding a write when it already matches.
+  // Recovery of an already-admitted run (`persistedNativeExecutionInput` or
+  // `adoptingLiveRunner`) must preserve its admitted project pin and fail
+  // closed on project drift.
+  if (!isSyntheticPrewarm && !persistedNativeExecutionInput && !input.task.adoptingLiveRunner && issueId) {
     const resolvedProjectId =
       taskProjectContext?.id ??
       (typeof context.projectId === "string" && context.projectId.trim().length > 0
