@@ -8,6 +8,7 @@ import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.j
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
+import { resolveBundledAcpBridgeBin } from "../acp-bridge-command.js";
 import { emitStartupReuse, environmentStartupReuse, summarizeStartupReuse, type StartupReuseReason } from "../startup-reuse.js";
 import { withAdapterExecutionPhase, type AdapterExecutionPhase } from "../execution-phase.js";
 import fs from "node:fs/promises";
@@ -930,7 +931,8 @@ async function resolveBuiltInAgentCommand(input: {
   if (executionTargetIsRemote) {
     return { command: binName, shellCommand: binName };
   }
-  const resolved = (await findAncestorBin(packageRootDir, binName)) ?? binName;
+  const resolved = (await resolveBundledAcpBridgeBin({ startDir: packageRootDir, packageName: `@agentclientprotocol/${binName}`, binName }))
+    ?? (await findAncestorBin(packageRootDir, binName)) ?? binName;
   return { command: resolved, shellCommand: shellQuote(resolved) };
 }
 

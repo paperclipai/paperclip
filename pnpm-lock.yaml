@@ -217,7 +217,7 @@ importers:
   packages/adapters/claude-local:
     dependencies:
       '@agentclientprotocol/claude-agent-acp':
-        specifier: ^0.73.0
+        specifier: 0.73.0
         version: 0.73.0(patch_hash=bbjjj7n3fbmhr65dn5jaoztolu)(@anthropic-ai/sdk@1.22.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.3(zod@4.6.7))
       '@anthropic-ai/sdk':
         specifier: 1.22.0
@@ -242,7 +242,7 @@ importers:
   packages/adapters/codex-local:
     dependencies:
       '@agentclientprotocol/codex-acp':
-        specifier: ^1.6.2
+        specifier: 1.6.2
         version: 1.6.2(patch_hash=w3fxpyt6a33fnmex5amzvihceu)
       '@paperclipai/adapter-utils':
         specifier: workspace:*

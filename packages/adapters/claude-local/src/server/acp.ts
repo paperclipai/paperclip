@@ -41,6 +41,7 @@ import {
   commandPathCandidates,
   parseObject,
 } from "@paperclipai/adapter-utils/server-utils";
+import { resolveBundledAcpBridgeBin } from "@paperclipai/adapter-utils/acp-bridge-command";
 import { resolveEnvBillingIdentity, resolveManagedApiKeyBilling } from "./acp-billing.js";
 import {
   materializeRemoteClaudeConfig,
@@ -668,6 +669,7 @@ async function resolveClaudeAcpCommand(config: Record<string, unknown>): Promise
   const configured = firstNonEmptyString(config.agentCommand, config.acpAgentCommand);
   if (configured) return configured;
   return (
+    (await resolveBundledAcpBridgeBin({ startDir: packageRootDir, packageName: "@agentclientprotocol/claude-agent-acp", binName: "claude-agent-acp" })) ??
     (await findAncestorBin(packageRootDir, "claude-agent-acp")) ??
     (await findCommandOnPath("claude-agent-acp")) ??
     path.join(packageRootDir, "node_modules", ".bin", "claude-agent-acp")
