@@ -339,12 +339,14 @@ describe("ConnectionIntentInteractionBody setup-options caching", () => {
     });
 
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("Use My Claude subscription");
-      expect(container.textContent).toContain("Switch Bug Bot to Responsible user’s default");
+      expect(container.textContent).toContain("Set My Claude subscription as my default and use");
+      expect(container.textContent).toContain("also applies to your other agents that use Responsible user’s default");
+      // Without an existing personal default, the switch-agent button is hidden so it cannot fail validation.
+      expect(container.textContent).not.toContain("Switch Bug Bot to Responsible user’s default");
     });
 
     const usePersonalButton = Array.from(container.querySelectorAll("button")).find((button) =>
-      button.textContent?.includes("Use My Claude subscription"),
+      button.textContent?.includes("Set My Claude subscription as my default and use"),
     );
     await act(async () => {
       usePersonalButton!.click();

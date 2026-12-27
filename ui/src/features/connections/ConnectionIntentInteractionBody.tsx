@@ -312,27 +312,26 @@ export function ConnectionIntentInteractionBody({
   const switchToResponsibleDefaultMutation = useMutation({
     mutationFn: async () => {
       const binding = setupQuery.data?.aiConnection;
-      if (!binding || binding.mode === "responsible_user") return;
-      const agent = await agentsApi.get(interaction.payload.requestingAgentId, interaction.companyId);
       const personalDefault = setupQuery.data?.aiAccessMismatch?.availableConnections.find(
         (c) => c.ownership === "personal" && c.isDefault,
       );
+      if (!binding || binding.mode === "responsible_user" || !personalDefault) return;
+      // Complete first so the server installs the requesting agent on the user's
+      // personal default before PATCH /agents/:id validates the responsible_user binding.
+      const updatedInteraction = await connectionIntentsApi.complete(interaction.id, personalDefault.id);
+      const agent = await agentsApi.get(interaction.payload.requestingAgentId, interaction.companyId);
       await agentsApi.update(agent.id, {
         runtimeConfig: {
           ...agent.runtimeConfig,
           aiConnection: {
             provider: binding.provider,
-            method: personalDefault?.method ?? binding.method,
+            method: personalDefault.method,
             mode: "responsible_user",
           },
         },
       }, interaction.companyId);
       await queryClient.invalidateQueries({ queryKey: ["agents"] });
-      if (personalDefault) {
-        return connectionIntentsApi.complete(interaction.id, personalDefault.id);
-      }
-      await setupQuery.refetch();
-      return undefined;
+      return updatedInteraction;
     },
     onSuccess: async (updatedInteraction) => {
       if (updatedInteraction) {
@@ -547,6 +546,8 @@ export function ConnectionIntentInteractionBody({
   const aiConnection = setupQuery.data?.aiConnection;
   const accessMismatch = isAi ? setupQuery.data?.aiAccessMismatch : undefined;
   const personalMismatchConnections = accessMismatch?.availableConnections.filter((c) => c.ownership === "personal") ?? [];
+  const personalDefaultMismatchConnection = personalMismatchConnections.find((c) => c.isDefault);
+  const hasNonDefaultPersonalMismatchConnection = personalMismatchConnections.some((c) => !c.isDefault);
   const needsOwnAiConnection = isAi && !accessMismatch && (!repair || setupQuery.data?.aiConnectionRequiresAdoption) && aiConnection?.mode === "responsible_user";
   const aiProviderName = aiConnection ? AI_CONNECTION_CAPABILITIES[aiConnection.provider].name : serviceName;
   const aiMismatchBusy = usePersonalAiAccountMutation.isPending || switchToResponsibleDefaultMutation.isPending || completeMutation.isPending;
@@ -570,7 +571,10 @@ export function ConnectionIntentInteractionBody({
         {personalMismatchConnections.length > 0 ? (
           <div className="space-y-2">
             <p className="text-sm text-muted-foreground">
-              Choose one of your {aiProviderName} accounts to run {interaction.payload.requestingAgentName} on this task.
+              Choose one of your {aiProviderName} accounts to run {interaction.payload.requestingAgentName}.
+              {hasNonDefaultPersonalMismatchConnection
+                ? ` Setting an account as your ${aiProviderName} default also applies to your other agents that use Responsible user’s default.`
+                : ""}
             </p>
             <div className="flex flex-wrap gap-2">
               {personalMismatchConnections.map((account) => (
@@ -583,7 +587,9 @@ export function ConnectionIntentInteractionBody({
                   <span className={ANALYTICS_MASK_CLASS}>
                     {usePersonalAiAccountMutation.isPending && usePersonalAiAccountMutation.variables?.id === account.id
                       ? "Continuing…"
-                      : `Use ${account.name}`}
+                      : account.isDefault
+                        ? `Use ${account.name}`
+                        : `Set ${account.name} as my default and use`}
                   </span>
                 </Button>
               ))}
@@ -603,7 +609,7 @@ export function ConnectionIntentInteractionBody({
             onCancel={() => { closeSetup(); returnFocusToCard(); }}
           />
         )}
-        {accessMismatch.canSwitchToResponsibleUserDefault ? (
+        {accessMismatch.canSwitchToResponsibleUserDefault && personalDefaultMismatchConnection ? (
           <div className="pt-1">
             <Button
               type="button"

@@ -336,7 +336,11 @@ export function aiConnectionService(db: Db) {
     /** Fall back to the responsible user's eligible personal default when a pinned shared/delegated grant isn't shared with them. */
     allowPersonalDefaultFallback?: boolean;
     binding: AiConnectionBinding;
-  }) {
+  }): Promise<{
+    connection: typeof toolConnections.$inferSelect;
+    grant: typeof connectionGrants.$inferSelect;
+    attribution: AiConnectionAttribution;
+  }> {
     const { companyId, userId, agentId, binding } = input;
     // The grant-kind checks below cover only these three modes. Callers parse
     // the binding first, but an unknown mode must never skip those checks.
@@ -474,7 +478,11 @@ export function aiConnectionService(db: Db) {
             // personal default is available for this agent.
           }
         }
-        throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
+        throw aiConnectionCredentialNotSharedFailure({
+          connectionName: connection.name,
+          grantId: grant.id,
+          hasRouting: Boolean(metadata.data.routing),
+        });
       }
       throw forbidden("This credential is not shared with the responsible user");
     }

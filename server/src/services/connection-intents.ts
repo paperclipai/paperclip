@@ -1715,7 +1715,7 @@ function createConnectionIntentService(db: Db) {
     ) : undefined;
     const selectUsableAiConnection = async (): Promise<{
       connectionId: string | null;
-      credentialNotShared: { connectionName?: string } | null;
+      credentialNotShared: { connectionName?: string; hasRouting?: boolean } | null;
     }> => {
       if (!managed) return { connectionId: null, credentialNotShared: null };
       try {
@@ -1737,7 +1737,10 @@ function createConnectionIntentService(db: Db) {
           const detail = readAiCredentialAccessFailure(error);
           return {
             connectionId: null,
-            credentialNotShared: { connectionName: detail?.connectionName },
+            credentialNotShared: {
+              connectionName: detail?.connectionName,
+              hasRouting: detail?.hasRouting,
+            },
           };
         }
         if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) {
@@ -1765,7 +1768,7 @@ function createConnectionIntentService(db: Db) {
     ]);
     const usableAiConnectionId = usableAiResult.connectionId;
     const aiAccessMismatch =
-      managed && !usableAiConnectionId && usableAiResult.credentialNotShared
+      managed && !usableAiConnectionId && usableAiResult.credentialNotShared && !usableAiResult.credentialNotShared.hasRouting
         ? {
             ...(usableAiResult.credentialNotShared.connectionName
               ? { configuredConnectionName: usableAiResult.credentialNotShared.connectionName }
