@@ -189,7 +189,7 @@ describe("ProjectProperties general configuration", () => {
     expect(container.textContent).toContain("Avery Chen");
   });
 
-  it("renders a clickable unlocked icon button for open projects that toggles visibility to private", async () => {
+  it("renders a clickable unlocked icon button for open projects that prompts before making the project private", async () => {
     const onFieldUpdate = vi.fn();
     await renderGeneral(makeProject({ visibility: "open" }), onFieldUpdate);
 
@@ -200,6 +200,38 @@ describe("ProjectProperties general configuration", () => {
 
     await act(async () => {
       toggle.click();
+    });
+
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+    const dialog = document.body.querySelector('[role="alertdialog"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("Make this project private?");
+    expect(dialog!.textContent).toContain("stay private");
+
+    const cancelBtn = [...dialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Keep open",
+    ) as HTMLButtonElement;
+    expect(cancelBtn).toBeDefined();
+
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      toggle.click();
+    });
+
+    const reopenedDialog = document.body.querySelector('[role="alertdialog"]');
+    expect(reopenedDialog).not.toBeNull();
+    const confirmBtn = [...reopenedDialog!.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Make private",
+    ) as HTMLButtonElement;
+    expect(confirmBtn).toBeDefined();
+
+    await act(async () => {
+      confirmBtn.click();
     });
 
     expect(onFieldUpdate).toHaveBeenCalledWith("visibility", { visibility: "private" });
