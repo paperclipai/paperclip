@@ -4,6 +4,7 @@ import { readPluginLoginCredential } from "./plugin-login-credential.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "./environment-lease-controller.js";
 import { RetainedSandboxAbsentError, resumeReplyConfirmsAbsence } from "./retained-sandbox-absent-error.js";
+import { hasAttachedTaskRunner } from "./native-runtime/attached-task-runners.js";
 import { warmHarnessesForTaskDriver } from "./native-runtime/native-warm-capability.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
@@ -4175,7 +4176,8 @@ function createPluginEnvironmentDriver(
           workerManager.call(plugin.id, "environmentResumeLease", {
             driverKey: parsed.config.driverKey, companyId: input.companyId, environmentId: input.environment.id,
             issueId: input.issueId, config: parsed.config.driverConfig, runId: input.heartbeatRunId!,
-            providerLeaseId: previousProviderLeaseId, leaseMetadata: previous.metadata ?? undefined,
+            providerLeaseId: previousProviderLeaseId, leaseMetadata: hasAttachedTaskRunner(previousProviderLeaseId)
+              ? { ...previous.metadata, runnerTaskAttached: true } : previous.metadata ?? undefined,
           }),
         );
         if (!resumed?.providerLeaseId) {

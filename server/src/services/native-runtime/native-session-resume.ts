@@ -748,7 +748,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   if (input.previousRun && (execution.schema === "paperclip.native-execution-input.v4" || execution.schema === "paperclip.native-execution-input.v5")) {
     const previousSchema = record(record(input.previousRun.runnerProfileJson).nativeExecutionInput).schema;
     if ((previousSchema === "paperclip.native-execution-input.v4" || previousSchema === "paperclip.native-execution-input.v5") && previousSchema !== execution.schema) {
-      const { completionSources: _sources, ...common } = execution as typeof execution & { completionSources?: unknown };
+      const { completionSources: _sources, directReply: _directReply, ...common } = execution as typeof execution & { completionSources?: unknown; directReply?: true };
       const retainedFormat = parseNativeExecutionInput({ ...common, schema: previousSchema });
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,

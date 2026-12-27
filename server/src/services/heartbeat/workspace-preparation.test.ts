@@ -1551,11 +1551,20 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     input.environment.selectedEnvironmentId = secondEnv.id;
     input.environment.selectedEnvironmentForConfig = await environmentService(db).getById(secondEnv.id);
 
+    const otherPluginEnv = await environmentService(db).create({ name: `Other ${issue.id}`, driver: "plugin", status: "active", envVars: {}, config: { pluginKey: `other.${issue.id}`, driverKey: "second" } });
     const [otherAgent] = await db.insert(agents).values({
       companyId: issue.companyId, name: "Other Agent", adapterType: "paperclip_runner", status: "active",
-      defaultEnvironmentId: secondEnv.id,
+      defaultEnvironmentId: otherPluginEnv.id,
     }).returning();
-    await expect(prepareHeartbeatWorkspace(db, { ...input, agent: otherAgent })).rejects.toMatchObject({
+    await expect(prepareHeartbeatWorkspace(db, {
+      ...input,
+      agent: otherAgent,
+      environment: {
+        ...input.environment,
+        selectedEnvironmentId: otherPluginEnv.id,
+        selectedEnvironmentForConfig: await environmentService(db).getById(otherPluginEnv.id),
+      },
+    })).rejects.toMatchObject({
       resultJson: { reason: "plugin_workspace_owner_mismatch" },
     });
 

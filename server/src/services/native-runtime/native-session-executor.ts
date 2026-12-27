@@ -53,6 +53,7 @@ import { notifyExternalAgentSettlement } from "../../modules/external-agents/ind
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { releaseRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { registerIdleLocalWorkProbe, type IdleLocalWork } from "../idle-local-work.js";
+import { registerAttachedTaskRunnerProbe } from "./attached-task-runners.js";
 import { isLeavingRunStartsToReplacement, subscribeRunStartHandoverChanges } from "../run-start-handover.js";
 import type { NativeCleanupOutcome } from "./retained-native-session-cleanup.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
@@ -192,7 +193,7 @@ import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, run
   type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
-import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
+import { inspectPluginRunnerCheckpointSettlement, isSettledPluginRunnerControlState, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
@@ -260,6 +261,7 @@ import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoi
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   AdapterExecutionResult,
   AdapterRuntimeEvent,
@@ -1430,6 +1432,8 @@ type WarmNativeSession = {
   released?: boolean;
   controllerDetachedForRestart?: boolean;
   finishRelease?: () => Promise<void>;
+  parkRunner?: (limitMs?: number) => Promise<void>;
+  parkedIdleMs?: number;
   closeOnReleaseReason?: string;
   idleCloseRetries?: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -1714,6 +1718,13 @@ function forgetUnretiredOwnerOnOtherSandbox(scope: string, entry: WarmNativeSess
   return true;
 }
 
+const WARM_RUNNER_SWEEP_PARK_LIMIT_MS = 10_000;
+
+async function parkIdleWarmRunner(entry: WarmNativeSession, limitMs?: number): Promise<void> {
+  if (entry.released || entry.closeOnReleaseReason) return;
+  await entry.parkRunner?.(limitMs);
+}
+
 async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
   entry.controllerDetachedForRestart = true;
   if (!entry.session.detachControllerForRestart) throw new Error("native_session_released_detach_unavailable");
@@ -1778,7 +1789,17 @@ export function readNativeSessionIdleWork(): IdleLocalWork {
 }
 registerIdleLocalWorkProbe(readNativeSessionIdleWork);
 
+registerAttachedTaskRunnerProbe(pluginTaskId => [...warmNativeSessions.values()].some(entry =>
+  entry.pluginTaskId === pluginTaskId && !entry.released && !entry.closeOnReleaseReason));
+
 export const WARM_HANDOFF_CLOSE_DELAY_MS = 1_000;
+
+export const WARM_RUNNER_PARK_DELAY_DEFAULT_MS = 300_000;
+
+export function warmRunnerParkDelayMs(idleTimeoutMs: number, configured = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS): number {
+  const delay = configured?.trim() ? Number(configured) : WARM_RUNNER_PARK_DELAY_DEFAULT_MS;
+  return Math.min(Number.isFinite(delay) && delay >= 0 ? delay : WARM_RUNNER_PARK_DELAY_DEFAULT_MS, idleTimeoutMs);
+}
 
 function warmIdleCloseDelay(idleTimeoutMs: number): number {
   return isLeavingRunStartsToReplacement() ? Math.min(idleTimeoutMs, WARM_HANDOFF_CLOSE_DELAY_MS) : idleTimeoutMs;
@@ -2109,6 +2130,10 @@ export async function closeIdleWarmNativeSessionsForRestart(): Promise<WarmNativ
   });
 }
 
+export async function parkIdleWarmNativeSessionsForShutdown(): Promise<WarmNativeSessionCloseResult> {
+  return closeIdleWarmNativeSessions({ reason: "controller restart", detachReleased: true });
+}
+
 export async function prepareIdleWarmNativeSessionsForSleep(input: {
   canRetire: () => boolean;
 }): Promise<WarmNativeSessionCloseResult> {
@@ -2153,6 +2178,14 @@ async function closeIdleWarmNativeSessions(input: {
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
   let stopped = false;
   const closeEntry = async (sessionId: string, entry: WarmNativeSession) => {
+    const retiring = input.detachReleased && !entry.closeOnReleaseReason ? closingWarmNativeSessions.get(sessionId) : undefined;
+    if (retiring) {
+      await Promise.race([retiring.catch(() => undefined), delay(WARM_RUNNER_SWEEP_PARK_LIMIT_MS, undefined, { ref: false })]);
+      if (warmNativeSessions.get(sessionId) !== entry) {
+        closed += 1;
+        return;
+      }
+    }
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
       || (input.canRetire && (entry.instructionPreparationRunId || closingWarmNativeSessions.has(sessionId)))) {
       // A busy turn can complete while another idle session is checkpointing.
@@ -2164,15 +2197,26 @@ async function closeIdleWarmNativeSessions(input: {
     }
     // The host owns retention after release; a quiet local handle needs no retirement for sleep.
     if (input.canRetire && entry.released && !entry.closeOnReleaseReason) return;
-    const detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
+    const park = (input.detachReleased === true || input.canRetire !== undefined) && entry.parkRunner !== undefined
+      && !entry.released && !entry.closeOnReleaseReason;
+    let detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
     if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
     // Keep a fenced owner until both retirement and stopped collection succeed.
     // Failure must not make a live directory eligible for a replacement owner.
     entry.busy = true;
-    if (!detach) entry.closeOnReleaseReason = input.reason;
+    if (!detach && !park) entry.closeOnReleaseReason = input.reason;
     let forcedStopFailure: unknown;
     const closing: Promise<void> = Promise.resolve().then(async () => {
       try {
+        if (park) {
+          await parkIdleWarmRunner(entry, WARM_RUNNER_SWEEP_PARK_LIMIT_MS);
+          if (warmNativeSessions.get(sessionId) !== entry) {
+            closed += 1;
+            return;
+          }
+          detach = entry.released === true && !entry.closeOnReleaseReason;
+          if (!detach) entry.closeOnReleaseReason ??= input.reason;
+        }
         await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason, input.forceStopUnsettled ? {
           discardUnsettledSession: true,
           onForcedStopFailed: error => { forcedStopFailure = error; },
@@ -7156,7 +7200,7 @@ export async function recoverPluginRunnerCheckpoint(input: {
     NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8");
   const control = record(JSON.parse(controlBytes));
   const pendingSuspend = pendingPluginRunnerSuspend(control, identity);
-  if (!isSettledRemoteWarmControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
+  if (!isSettledPluginRunnerControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
   const journalUnchanged = () => {
     try {
       return readBoundedNativeFile(controlPath,
@@ -10429,8 +10473,14 @@ async function restoreWarmRunnerdController(input: {
           prior.companyId !== input.execution.binding.companyId || prior.agentId !== input.execution.binding.agentId ||
           prior.sessionId !== nativeSessionKey(input.execution) || typeof prior.runId !== "string" || !prior.runId ||
           typeof prior.issueId !== "string" || !prior.issueId) throw new Error("native_session_supervisor_checkpoint_mismatch");
-      runId = prior.runId;
-      issueId = prior.issueId;
+      const attachedAfterSnapshot = prior.runId !== reference.runId
+        && prior.issueId === input.execution.binding.issueId
+        && reference.runId !== input.execution.binding.runId
+        && pluginRunnerdAuthorityLifecycle(root, reference as RunnerdDurableIdentity) === "suspended";
+      if (!attachedAfterSnapshot) {
+        runId = prior.runId;
+        issueId = prior.issueId;
+      }
     }
   }
   // A prior admission can leave a full projection before later commits under
@@ -11793,10 +11843,19 @@ function armWarmNativeSessionIdleTimer(
       return;
     }
     current.busy = true;
-    const released = current.released === true;
-    if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!))
-      .then(() => { forgetWarmNativeSession(sessionId, current); })
+    const wasReleased = current.released === true;
+    let released = false;
+    const closing = parkIdleWarmRunner(current).then(async () => {
+      if (warmNativeSessions.get(sessionId) !== current) return;
+      released = current.released === true && (wasReleased || !current.closeOnReleaseReason);
+      if (released && !wasReleased && current.parkedIdleMs && !isLeavingRunStartsToReplacement()) {
+        armWarmNativeSessionIdleTimer(sessionId, current, current.parkedIdleMs);
+        return;
+      }
+      if (!released) current.closeOnReleaseReason ??= "warm native session idle timeout";
+      await (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!));
+      forgetWarmNativeSession(sessionId, current);
+    })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
@@ -12904,6 +12963,16 @@ export function firstMeaningfulAgentEventKind(
     (value): value is string => typeof value === "string" && value.trim().length > 0,
   );
   return text ? kind : null;
+}
+
+function reconciledActiveTurn(
+  event: Pick<PrpEvent, "eventType" | "payload">,
+): boolean {
+  if (event.eventType !== "session.reconciled") return false;
+  const payload = record(event.payload);
+  if (payload.terminalTurnId != null) return false;
+  const activeTurnId = payload.activeTurnId ?? payload.activeProviderTurnId;
+  return typeof activeTurnId === "string" && activeTurnId.trim().length > 0;
 }
 
 export type NativeSessionSteeringState = {
@@ -16038,7 +16107,9 @@ async function executePaperclipNativeSessionAttempt(
         }
         // Agent output means the turn is under way, even for an attempt that
         // reattached to a turn whose start was saved before a restart.
-        if (firstMeaningfulAgentEventKind(event)) endRunStartup(input.execution.binding.runId);
+        if (firstMeaningfulAgentEventKind(event) || reconciledActiveTurn(event)) {
+          endRunStartup(input.execution.binding.runId);
+        }
         if (!firstAgentEventRecorded && turnStartedAtMs !== null) {
           const kind = firstMeaningfulAgentEventKind(event);
           if (kind) {
@@ -16189,7 +16260,12 @@ async function executePaperclipNativeSessionAttempt(
       onDuplicateEvent: async (event, cursor) => {
         // A replayed turn start or agent output, after a restart, shows the
         // turn was already under way, so the run is past startup.
-        if (event.eventType === "turn.submitted" || event.eventType === "turn.started" || firstMeaningfulAgentEventKind(event)) {
+        if (
+          event.eventType === "turn.submitted" ||
+          event.eventType === "turn.started" ||
+          firstMeaningfulAgentEventKind(event) ||
+          reconciledActiveTurn(event)
+        ) {
           endRunStartup(input.execution.binding.runId);
         }
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
@@ -16388,6 +16464,7 @@ async function executePaperclipNativeSessionAttempt(
         entry.instructionPreparationRunId = undefined;
         entry.instructionWorkingCopy = input.instructionWorkingCopy?.checkpointWarm ? undefined : input.instructionWorkingCopy;
         entry.busy = true;
+        entry.parkRunner = undefined;
         entry.ownerToken = warmSessionOwnerToken;
         reusingReleasedRunner = entry.released === true;
         entry.released = false;
@@ -18973,8 +19050,8 @@ async function executePaperclipNativeSessionAttempt(
       if (retainSession && ownedSession?.ownerToken === warmSessionOwnerToken && !ownedSession.closeOnReleaseReason
         && pluginTaskSessionOwners.get(ownedSession.session)?.driver.releaseResume) {
         const scope = warmSessionId, entry = ownedSession, token = warmSessionOwnerToken;
-        entry.finishRelease = async () => {
-          const current = () => warmNativeSessions.get(scope) === entry && entry.ownerToken === token;
+        const current = () => warmNativeSessions.get(scope) === entry && entry.ownerToken === token;
+        entry.parkRunner = async (limitMs = Number.POSITIVE_INFINITY) => {
           if (!current()) return;
           try {
             if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
@@ -18983,7 +19060,7 @@ async function executePaperclipNativeSessionAttempt(
               forgetWarmNativeSession(scope, entry);
               return;
             }
-            const deadline = Date.now() + Math.min(lifecyclePolicy.idleTimeoutMs,
+            const deadline = Date.now() + Math.min(limitMs, lifecyclePolicy.idleTimeoutMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind,
                 input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false));
             let released: DurableRecoveryIdentity | false | undefined;
@@ -19052,11 +19129,20 @@ async function executePaperclipNativeSessionAttempt(
           } catch {
             // The business turn already settled. An unknown release stays owned and active.
             logger.warn({ runId: input.execution.binding.runId }, "Retained Runner release remains unconfirmed");
+          }
+        };
+        entry.finishRelease = async () => {
+          if (!current()) return;
+          const parkDelayMs = warmRunnerParkDelayMs(lifecyclePolicy.idleTimeoutMs);
+          entry.parkedIdleMs = lifecyclePolicy.idleTimeoutMs - parkDelayMs;
+          try {
+            if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
+            if (parkDelayMs === 0 || entry.closeOnReleaseReason) await entry.parkRunner?.();
           } finally {
             if (current()) {
               delete entry.finishRelease;
               entry.busy = false;
-              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(lifecyclePolicy.idleTimeoutMs));
+              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(entry.released ? lifecyclePolicy.idleTimeoutMs : parkDelayMs));
             }
           }
         };

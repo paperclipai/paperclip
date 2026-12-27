@@ -28,6 +28,7 @@ import {
   nativeStagedAttachmentRefusal,
   type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
+import { hasAttachedTaskRunner } from "./attached-task-runners.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
 import * as completionFeedback from "./native-completion-feedback.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
@@ -496,6 +497,9 @@ import {
   nativeSessionWorkspaceScope,
   reserveWarmNativeInstructionDirectory,
   closeIdleWarmNativeSessionsForRestart,
+  parkIdleWarmNativeSessionsForShutdown,
+  prepareIdleWarmNativeSessionsForSleep,
+  warmRunnerParkDelayMs,
   LOCAL_WARM_IDLE_SESSION_LIMIT,
   WARM_IDLE_CLOSE_MAX_RETRIES,
   WARM_IDLE_CLOSE_RETRY_MS,
@@ -604,6 +608,7 @@ import {
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
 import { onNativeRunnerEvidence } from "./native-runner-evidence-signal.js";
 
+beforeEach(() => { vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", "0"); });
 beforeEach(() => {
   state.localRuntimeApiUrl.mockReset().mockReturnValue("http://127.0.0.1:43219");
   // These transport-wiring fixtures use a partial Db double and synthetic IDs.
@@ -11730,6 +11735,62 @@ describe("native startup stage after a restart", () => {
     } finally { finishRunStartupStages(runId); }
     expect(before).not.toBeNull();
     expect(after).toEqual({ stage: null, sessionResumed: false });
+  });
+
+  it.each([
+    ["committed activeTurnId", "committed", { activeTurnId: "turn-in-flight", terminalTurnId: null }],
+    ["committed activeProviderTurnId", "committed", { activeProviderTurnId: "provider-turn-in-flight" }],
+    ["replayed activeTurnId", "duplicate", { activeTurnId: "turn-in-flight", terminalTurnId: null }],
+  ] as const)("ends startup when a resumed reattached run reconciles an active turn (%s)", async (_label, delivery, reconciledPayload) => {
+    const runId = execution.binding.runId;
+    const event = (eventType: string, payload: Record<string, unknown>) => ({
+      eventType, payload, itemId: "message", emittedAt: new Date().toISOString(),
+    }) as PrpEvent;
+    beginRunStartupStages({ id: runId, companyId: execution.binding.companyId, agentId: execution.binding.agentId, issueId: null });
+    let afterResumed: unknown, afterReconciled: unknown;
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      await accountingEvents.committed!(event("session.resumed", { providerSessionId: "provider-1" }));
+      afterResumed = getRunStartupStage(runId);
+      if (delivery === "committed") {
+        await accountingEvents.committed!(event("session.reconciled", reconciledPayload));
+      } else {
+        await accountingEvents.duplicate!(event("session.reconciled", reconciledPayload));
+      }
+      afterReconciled = getRunStartupStage(runId);
+      return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
+        turnId: "turn", normalizedSessionId: "session", providerSessionId: null,
+        driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1 };
+    });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner", onEvent: async () => {} });
+    } finally { finishRunStartupStages(runId); }
+    expect(afterResumed).toEqual({ stage: "starting_agent", sessionResumed: true });
+    expect(afterReconciled).toEqual({ stage: null, sessionResumed: true });
+  });
+
+  it.each([
+    ["idle session", { activeTurnId: null, terminalTurnId: null }],
+    ["settled terminal turn", { activeTurnId: "turn-1", terminalTurnId: "turn-1" }],
+    ["null provider turn", { activeProviderTurnId: null, previousProviderTurnId: "turn-1" }],
+  ] as const)("keeps startup stage when session.reconciled has no active turn (%s)", async (_label, reconciledPayload) => {
+    const runId = execution.binding.runId;
+    const event = (eventType: string, payload: Record<string, unknown>) => ({
+      eventType, payload, itemId: "message", emittedAt: new Date().toISOString(),
+    }) as PrpEvent;
+    beginRunStartupStages({ id: runId, companyId: execution.binding.companyId, agentId: execution.binding.agentId, issueId: null });
+    let afterReconciled: unknown;
+    state.execute.mockReset().mockImplementationOnce(async () => {
+      await accountingEvents.committed!(event("session.resumed", { providerSessionId: "provider-1" }));
+      await accountingEvents.committed!(event("session.reconciled", reconciledPayload));
+      afterReconciled = getRunStartupStage(runId);
+      return { result: { summary: "cancelled" }, terminal: { runTerminalState: "cancelled" },
+        turnId: "turn", normalizedSessionId: "session", providerSessionId: null,
+        driverKind: "test", driverVersion: "1", nativeEventCount: 1, highestContiguousSourceSeq: 1 };
+    });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(), execution, runnerInstanceId: "runner", onEvent: async () => {} });
+    } finally { finishRunStartupStages(runId); }
+    expect(afterReconciled).toEqual({ stage: "starting_agent", sessionResumed: true });
   });
 });
 
@@ -29982,6 +30043,111 @@ describe("runnerd provider runtime wiring", () => {
         if (previousHome === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME = previousHome;
       }
     });
+
+  it.each([
+    [1_800_000, undefined, 300_000], [60_000, undefined, 60_000], [1_800_000, "900000", 900_000], [60_000, "900000", 60_000],
+    [1_800_000, "0", 0], [1_800_000, "", 300_000], [1_800_000, "-1", 300_000], [1_800_000, "soon", 300_000],
+  ])("parks a warm Runner with a %i ms idle window and a configured delay of %s after %i ms", (idleTimeoutMs, configured, expected) => {
+    vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", configured);
+    expect(warmRunnerParkDelayMs(idleTimeoutMs)).toBe(expected);
+  });
+
+  it.each([
+    ["idle timeout", undefined], ["early park", "50"], ["controller restart", undefined], ["tenant sleep", undefined], ["unconfirmed park", undefined], ["a follow-up ends", undefined],
+    ["shutdown start", undefined], ["restart during a park", "50"],
+  ] as const)("keeps a settled warm Runner running until %s, then parks it", async (retirement, parkDelay) => {
+    await closeIdleWarmNativeSessionsForRestart();
+    vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", parkDelay);
+    vi.stubEnv("PAPERCLIP_HOME", isolatedStateDirectory);
+    const current = scopedNativeExecution(`kept-${retirement.replaceAll(" ", "-")}`);
+    const timed = retirement === "idle timeout" || retirement === "unconfirmed park" || retirement === "early park";
+    current.session.lifecyclePolicy = { mode: "warm", idleTimeoutMs: timed ? 400 : 60_000 };
+    const source = { runnerInstanceId: "kept-runner", environmentLeaseId: "kept-lease", runId: current.binding.runId,
+      normalizedSessionId: current.session.normalizedSessionId!, turnId: "settled-turn", itemId: "settled-item" };
+    const root = await initializeScopedRunnerRoot(current, source.runnerInstanceId);
+    await writeRunnerAuthority(root, source, "ready");
+    const home = join(isolatedStateDirectory, "selected-account");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+    const task = vi.fn(async (_operation: unknown) => ({ kind: "description", taskId: "retained-task",
+      launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1, releaseResumeVersion: 1,
+      runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } }));
+    let settledRunId = source.runId;
+    let finishPark = () => {};
+    const parking = retirement === "restart during a park" ? new Promise<void>(resolve => { finishPark = resolve; }) : undefined;
+    const release = vi.fn(async () => {
+      await parking;
+      if (retirement === "unconfirmed park") throw new Error("fixture lost release reply");
+      return { ...source, runId: settledRunId };
+    });
+    const close = vi.fn(async () => {}), detachControllerForRestart = vi.fn(async () => {});
+    const validated = validatePrpStructuredRunResult({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+      summary: "Completed", completionClaim: { contractRevision: current.completionContract.contract.revision,
+        objectiveSatisfied: true, criteria: [], remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] });
+    if (!validated.ok) throw new Error("Invalid completion fixture");
+    const session = { release, close, detachControllerForRestart };
+    state.execute.mockReset().mockImplementation(async options => {
+      await options.onSession?.(session);
+      return { result: validated.result, terminal: { runTerminalState: "succeeded" }, turnId: source.turnId,
+        normalizedSessionId: source.normalizedSessionId, providerSessionId: "provider-session", driverKind: "test", driverVersion: "1",
+        nativeEventCount: 1, highestContiguousSourceSeq: 1, usage: null };
+    });
+    const followUpDb = (execution: NativeExecutionInput) => {
+      const db = leaseDb(execution), ordinarySelect = db.select.bind(db);
+      db.select = ((fields?: Record<string, unknown>) =>
+        fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson
+          ? priorNativeRunDb(current, "succeeded").select(fields as never) : ordinarySelect(fields as never)) as Db["select"];
+      return db;
+    };
+    const run = (execution: NativeExecutionInput, db = leaseDb(execution)) => executePaperclipNativeSession({ db, execution,
+        runnerInstanceId: source.runnerInstanceId, useRunnerd: true, runnerIngressAuthorized: true,
+        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", environmentId: "retained-environment",
+          leaseId: source.environmentLeaseId, runnerTask: task, sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-task" } },
+        managedAiCredentialHome: home, managedAiCredentialIdentity: "selected-revision", managedAiAccountIdentity: "selected-account",
+      });
+    const rebind = vi.fn(), createOwner = pluginTaskRuntime.createPluginRunnerTaskOwner;
+    const owners = vi.spyOn(pluginTaskRuntime, "createPluginRunnerTaskOwner").mockImplementation(input => ({ ...createOwner(input), rebind }));
+    onTestFinished(() => { owners.mockRestore(); });
+    try {
+      await expect(run(current)).resolves.toMatchObject({ sessionId: source.normalizedSessionId });
+      if (retirement === "a follow-up ends") {
+        const next = { ...current, binding: { ...current.binding, runId: `${current.binding.runId}-next` } };
+        const issues = vi.spyOn(issueServiceModule, "issueService").mockReturnValue({ update: vi.fn(async () => ({ status: "in_progress", statusVersion: 1 })) } as unknown as ReturnType<typeof issueServiceModule.issueService>);
+        onTestFinished(() => { issues.mockRestore(); });
+        await expect(run(next, followUpDb(next)))
+          .resolves.toMatchObject({ sessionId: source.normalizedSessionId });
+        settledRunId = next.binding.runId;
+        expect(state.execute).toHaveBeenCalledTimes(2);
+        expect(state.execute.mock.calls[1]![0].existingSession).toBe(session);
+        expect(rebind).toHaveBeenCalledOnce();
+      }
+      expect(release).not.toHaveBeenCalled();
+      expect(readNativeSessionIdleWork()).toBe("present");
+      expect(hasAttachedTaskRunner("retained-task")).toBe(true);
+      expect(hasAttachedTaskRunner("other-task")).toBe(false);
+      if (retirement === "controller restart" || retirement === "a follow-up ends") expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+      if (retirement === "shutdown start") expect(await parkIdleWarmNativeSessionsForShutdown()).toMatchObject({ closed: 1, failed: 0 });
+      if (retirement === "restart during a park") {
+        await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+        const sweep = closeIdleWarmNativeSessionsForRestart();
+        await new Promise(resolve => setTimeout(resolve, 50));
+        finishPark();
+        expect(await sweep).toMatchObject({ closed: 1, busy: 0, failed: 0 });
+        expect(release).toHaveBeenCalledOnce();
+      }
+      if (retirement === "tenant sleep") expect(await prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true })).toMatchObject({ closed: 1, failed: 0 });
+      if (retirement === "early park") {
+        await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"));
+        expect(detachControllerForRestart).not.toHaveBeenCalled();
+      }
+      const retired = retirement === "unconfirmed park" ? close : detachControllerForRestart;
+      await vi.waitFor(() => expect(retired).toHaveBeenCalledOnce(), { timeout: 3_000 });
+      await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"));
+      expect(release).toHaveBeenCalled();
+      expect(hasAttachedTaskRunner("retained-task")).toBe(false);
+      expect(retirement === "unconfirmed park" ? detachControllerForRestart : close).not.toHaveBeenCalled();
+    } finally { await closeIdleWarmNativeSessionsForRestart(); }
+  });
 
   it.each(["created", "replacement"] as const)(
     "forgets an unretired released warm plugin-task owner on a fresh %s sandbox instead of throwing supervisor busy",
