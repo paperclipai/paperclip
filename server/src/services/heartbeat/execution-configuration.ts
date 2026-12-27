@@ -17,7 +17,7 @@ import { permittedInstructionsConfig } from "../agent-instructions-policy.js";
 import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
-import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, agentModelDefaults, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
 import { isAiProviderBudgetExhaustedError } from "../ai-provider-exhaustion-signal.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
@@ -655,7 +655,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       projectId: taskProjectContext?.id ?? null,
       routineId: routineEnvContext.routineId,
       responsibleUserId,
-      executionRunConfig: stripAiEnv ? { ...executionRunConfig, env: stripAiAuthBindings(executionRunConfig.env) } : executionRunConfig,
+      executionRunConfig: stripAiEnv ? { ...executionRunConfig, env: { ...stripAiAuthBindings(executionRunConfig.env), ...agentModelDefaults(executionRunConfig.env) } } : executionRunConfig,
       projectEnv: stripAiEnv ? stripAiAuthBindings(taskProjectContext?.env) : taskProjectContext?.env ?? null,
       routineEnv: stripAiEnv ? stripAiAuthBindings(routineEnvContext.env) : routineEnvContext.env,
       secretsSvc,
