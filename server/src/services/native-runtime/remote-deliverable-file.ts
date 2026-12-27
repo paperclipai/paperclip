@@ -4,10 +4,10 @@ import os from "node:os";
 import path, { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { badRequest, HttpError } from "../../errors.js";
 
-export const MAX_REMOTE_DELIVERABLE_BYTES = MAX_ATTACHMENT_BYTES;
+export const MAX_REMOTE_DELIVERABLE_BYTES = MAX_BUFFERED_ATTACHMENT_BYTES;
 export const REMOTE_FILE_STREAM_CHUNK_BYTES = 2 * 1024 * 1024;
 const REMOTE_CHUNK_HEADER_OVERHEAD_BYTES = 1024;
 const PREFIX = "paperclip_runner_file_handoff_";

@@ -448,6 +448,12 @@ export function environmentRunOrchestrator(
       localEnvironmentId: input.localEnvironmentId,
     }));
 
+    // Enforce team/subject environment access control (agent ∩ responsibleUser).
+    await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+      agentId: input.agentId,
+      responsibleUserId: input.actingUserId ?? null,
+    });
+
     // The remote-sandbox warm default needs a provider that keeps reusable
     // leases. Probe it only for a run the default can apply to; every other
     // run resolves without it, exactly as before.

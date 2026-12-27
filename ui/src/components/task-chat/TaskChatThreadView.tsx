@@ -54,10 +54,52 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
     default: m.PluginChatTurnEmbeds,
   })),
 );
+type TaskChatRecordActivityCardComponent =
+  typeof import("./TaskChatRecordActivityCard")["TaskChatRecordActivityCard"];
+let resolvedTaskChatRecordActivityCard: TaskChatRecordActivityCardComponent | null = null;
+let taskChatRecordActivityCardPromise: Promise<TaskChatRecordActivityCardComponent> | null = null;
+
+export function getResolvedTaskChatRecordActivityCard(): TaskChatRecordActivityCardComponent | null {
+  return resolvedTaskChatRecordActivityCard;
+}
+
+export function loadTaskChatRecordActivityCard(): Promise<TaskChatRecordActivityCardComponent> {
+  if (resolvedTaskChatRecordActivityCard) return Promise.resolve(resolvedTaskChatRecordActivityCard);
+  if (!taskChatRecordActivityCardPromise) {
+    taskChatRecordActivityCardPromise = import("./TaskChatRecordActivityCard").then((m) => {
+      resolvedTaskChatRecordActivityCard = m.TaskChatRecordActivityCard;
+      return m.TaskChatRecordActivityCard;
+    });
+  }
+  return taskChatRecordActivityCardPromise;
+}
+
 const LazyTaskChatRecordActivityCard = lazy(() =>
-  import("./TaskChatRecordActivityCard").then((m) => ({
-    default: m.TaskChatRecordActivityCard,
-  })),
+  loadTaskChatRecordActivityCard().then((Component) => ({ default: Component })),
+);
+
+type TaskChatRoutineEditCardComponent =
+  typeof import("./TaskChatRoutineEditCard")["TaskChatRoutineEditCard"];
+let resolvedTaskChatRoutineEditCard: TaskChatRoutineEditCardComponent | null = null;
+let taskChatRoutineEditCardPromise: Promise<TaskChatRoutineEditCardComponent> | null = null;
+
+export function getResolvedTaskChatRoutineEditCard(): TaskChatRoutineEditCardComponent | null {
+  return resolvedTaskChatRoutineEditCard;
+}
+
+export function loadTaskChatRoutineEditCard(): Promise<TaskChatRoutineEditCardComponent> {
+  if (resolvedTaskChatRoutineEditCard) return Promise.resolve(resolvedTaskChatRoutineEditCard);
+  if (!taskChatRoutineEditCardPromise) {
+    taskChatRoutineEditCardPromise = import("./TaskChatRoutineEditCard").then((m) => {
+      resolvedTaskChatRoutineEditCard = m.TaskChatRoutineEditCard;
+      return m.TaskChatRoutineEditCard;
+    });
+  }
+  return taskChatRoutineEditCardPromise;
+}
+
+const LazyTaskChatRoutineEditCard = lazy(() =>
+  loadTaskChatRoutineEditCard().then((Component) => ({ default: Component })),
 );
 type TaskChatProtocolCardComponent =
   typeof import("./TaskChatProtocolCard")["TaskChatProtocolCard"];
@@ -267,11 +309,24 @@ function renderItem(
     case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
     case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
     case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
-    case "record_activity": return (
-      <Suspense fallback={null}>
-        <LazyTaskChatRecordActivityCard item={item} companyId={companyId} />
-      </Suspense>
-    );
+    case "record_activity": {
+      const RecordActivityCard =
+        resolvedTaskChatRecordActivityCard ?? LazyTaskChatRecordActivityCard;
+      return (
+        <Suspense fallback={null}>
+          <RecordActivityCard item={item} companyId={companyId} />
+        </Suspense>
+      );
+    }
+    case "routine_edit": {
+      const RoutineEditCard =
+        resolvedTaskChatRoutineEditCard ?? LazyTaskChatRoutineEditCard;
+      return (
+        <Suspense fallback={null}>
+          <RoutineEditCard item={item} companyId={companyId} />
+        </Suspense>
+      );
+    }
     case "message": {
       // Compute the actions once: the bubble renders them for a runless reply
       // (footer = actions + timestamp), while an attached turn hands them to
@@ -684,6 +739,36 @@ function signatureOf(it: TaskChatItem): number {
       (n, child) => n + signatureOf(child),
       it.summary.length + (it.interstitial?.text.length ?? 0),
     );
+  }
+  if (it.kind === "record_activity") {
+    const { presentation } = it;
+    const suppCount = it.supplementaryNotices?.length ?? 0;
+    if (presentation.variant === "table") {
+      return 1 + presentation.rows.length + presentation.totalCount + suppCount;
+    }
+    if (presentation.variant === "bulk") {
+      return (
+        1 +
+        presentation.groups.reduce((n, g) => n + g.rows.length + g.totalCount, presentation.groups.length) +
+        suppCount
+      );
+    }
+    if (presentation.variant === "updated") {
+      return 1 + presentation.diffs.length + (presentation.notesSummary ? 1 : 0) + suppCount;
+    }
+    if (presentation.variant === "cleanup") {
+      return 1 + presentation.items.length + suppCount;
+    }
+    if (presentation.variant === "single") {
+      return 1 + presentation.record.properties.length + (presentation.record.generation ?? 0) + suppCount;
+    }
+    return 1 + suppCount;
+  }
+  if (it.kind === "routine_edit") {
+    if (it.presentation.variant === "diff") {
+      return 1 + it.presentation.card.fieldChanges.length + (it.presentation.card.toRevisionNumber ?? 0);
+    }
+    return 1;
   }
   return 1;
 }

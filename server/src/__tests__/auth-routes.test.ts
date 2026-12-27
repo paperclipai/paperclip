@@ -59,23 +59,11 @@ describe("auth routes", () => {
     email: "jane@example.com",
     image: "https://example.com/jane.png",
   };
-  const originalSentryDsn = process.env.SENTRY_DSN;
-  const originalSentryDsnFrontend = process.env.SENTRY_DSN_FRONTEND;
-  const originalSentryDsnBackend = process.env.SENTRY_DSN_BACKEND;
-
   afterEach(() => {
     vi.unstubAllEnvs();
-    if (originalSentryDsn === undefined) delete process.env.SENTRY_DSN;
-    else process.env.SENTRY_DSN = originalSentryDsn;
-    if (originalSentryDsnFrontend === undefined) delete process.env.SENTRY_DSN_FRONTEND;
-    else process.env.SENTRY_DSN_FRONTEND = originalSentryDsnFrontend;
-    if (originalSentryDsnBackend === undefined) delete process.env.SENTRY_DSN_BACKEND;
-    else process.env.SENTRY_DSN_BACKEND = originalSentryDsnBackend;
   });
 
   it("returns the persisted user profile in the session payload", async () => {
-    vi.stubEnv("SENTRY_ENVIRONMENT", undefined);
-    delete process.env.SENTRY_DSN;
     const app = await createApp(
       {
         type: "board",
@@ -94,10 +82,6 @@ describe("auth routes", () => {
         userId: "user-1",
       },
       user: baseUser,
-      sentryDsn: null,
-      sentryEnvironment: null,
-      browserTracing: null,
-      browserAnalytics: null,
       onboardingVariant: "baseline",
     });
   });
@@ -111,18 +95,24 @@ describe("auth routes", () => {
     expect(res.body.session.userId).toBe(actorId);
   });
 
-  it("returns null browserAnalytics and browserTracing after private plugin migration", async () => {
+  it("omits retired browserAnalytics, browserTracing, and Sentry fields after private plugin migration", async () => {
     const actor = { type: "board", userId: "user-1", source: "session" } as Express.Request["actor"];
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "tenant-token");
     vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "stack-1");
     vi.stubEnv("PAPERCLIP_POSTHOG_PROJECT_TOKEN", "phc_test");
     vi.stubEnv("PAPERCLIP_POSTHOG_BROWSER_ENABLED", "1");
     vi.stubEnv("PAPERCLIP_POSTHOG_ENVIRONMENT", "staging");
+    vi.stubEnv("SENTRY_DSN", "https://public@o0.ingest.sentry.io/1");
+    vi.stubEnv("SENTRY_DSN_FRONTEND", "https://public-frontend@o0.ingest.sentry.io/1");
+    vi.stubEnv("SENTRY_DSN_BACKEND", "https://public-backend@o0.ingest.sentry.io/2");
+    vi.stubEnv("SENTRY_ENVIRONMENT", "staging");
 
     const res = await request(createApp(actor, baseUser)).get("/api/auth/get-session");
     expect(res.status).toBe(200);
-    expect(res.body.browserAnalytics).toBeNull();
-    expect(res.body.browserTracing).toBeNull();
+    expect(res.body.browserAnalytics).toBeUndefined();
+    expect(res.body.browserTracing).toBeUndefined();
+    expect(res.body.sentryDsn).toBeUndefined();
+    expect(res.body.sentryEnvironment).toBeUndefined();
   });
 
   it("preserves the session when optional navigation bootstrap cannot load", async () => {
@@ -134,83 +124,7 @@ describe("auth routes", () => {
     expect(response.body.boardBootstrap).toBeUndefined();
   });
 
-  it("sends sentryDsn for a board actor when SENTRY_DSN is set", async () => {
-    process.env.SENTRY_DSN = "https://public@o0.ingest.sentry.io/1";
-    const app = await createApp(
-      {
-        type: "board",
-        userId: "user-1",
-        source: "session",
-      },
-      baseUser,
-    );
-
-    const res = await request(app).get("/api/auth/get-session");
-
-    expect(res.status).toBe(200);
-    expect(res.body.sentryDsn).toBe("https://public@o0.ingest.sentry.io/1");
-  });
-
-  it("sends sentryDsn for a board actor when only SENTRY_DSN_FRONTEND is set", async () => {
-    delete process.env.SENTRY_DSN;
-    delete process.env.SENTRY_DSN_BACKEND;
-    process.env.SENTRY_DSN_FRONTEND = "https://public-frontend@o0.ingest.sentry.io/1";
-    const app = await createApp(
-      {
-        type: "board",
-        userId: "user-1",
-        source: "session",
-      },
-      baseUser,
-    );
-
-    const res = await request(app).get("/api/auth/get-session");
-
-    expect(res.status).toBe(200);
-    expect(res.body.sentryDsn).toBe("https://public-frontend@o0.ingest.sentry.io/1");
-  });
-
-  it("sends a null sentryDsn when only SENTRY_DSN_BACKEND is set", async () => {
-    delete process.env.SENTRY_DSN;
-    delete process.env.SENTRY_DSN_FRONTEND;
-    process.env.SENTRY_DSN_BACKEND = "https://public-backend@o0.ingest.sentry.io/2";
-    const app = await createApp(
-      {
-        type: "board",
-        userId: "user-1",
-        source: "session",
-      },
-      baseUser,
-    );
-
-    const res = await request(app).get("/api/auth/get-session");
-
-    expect(res.status).toBe(200);
-    expect(res.body.sentryDsn).toBe(null);
-  });
-
-  it("sends only the front-end DSN when SENTRY_DSN_FRONTEND and SENTRY_DSN_BACKEND differ", async () => {
-    delete process.env.SENTRY_DSN;
-    process.env.SENTRY_DSN_FRONTEND = "https://public-frontend@o0.ingest.sentry.io/1";
-    process.env.SENTRY_DSN_BACKEND = "https://public-backend@o0.ingest.sentry.io/2";
-    const app = await createApp(
-      {
-        type: "board",
-        userId: "user-1",
-        source: "session",
-      },
-      baseUser,
-    );
-
-    const res = await request(app).get("/api/auth/get-session");
-
-    expect(res.status).toBe(200);
-    expect(res.body.sentryDsn).toBe("https://public-frontend@o0.ingest.sentry.io/1");
-    expect(res.body.sentryDsn).not.toBe("https://public-backend@o0.ingest.sentry.io/2");
-  });
-
-  it("answers 401 and sends no DSN when the actor type is none", async () => {
-    process.env.SENTRY_DSN = "https://public@o0.ingest.sentry.io/1";
+  it("answers 401 when the actor type is none", async () => {
     const app = await createApp(
       {
         type: "none",
@@ -222,30 +136,6 @@ describe("auth routes", () => {
     const res = await request(app).get("/api/auth/get-session");
 
     expect(res.status).toBe(401);
-    expect(res.body.sentryDsn).toBeUndefined();
-  });
-
-  it.each(["staging", "production", "preview"])(
-    "sends the configured Sentry environment %s to board actors",
-    async (environment) => {
-      vi.stubEnv("SENTRY_ENVIRONMENT", environment);
-      const app = createApp({ type: "board", userId: "user-1", source: "session" }, baseUser);
-
-      const res = await request(app).get("/api/auth/get-session");
-
-      expect(res.status).toBe(200);
-      expect(res.body.sentryEnvironment).toBe(environment);
-    },
-  );
-
-  it.each([undefined, ""])("sends null for an unset Sentry environment (%s)", async (environment) => {
-    vi.stubEnv("SENTRY_ENVIRONMENT", environment);
-    const app = createApp({ type: "board", userId: "user-1", source: "session" }, baseUser);
-
-    const res = await request(app).get("/api/auth/get-session");
-
-    expect(res.status).toBe(200);
-    expect(res.body.sentryEnvironment).toBeNull();
   });
 
   it.each([

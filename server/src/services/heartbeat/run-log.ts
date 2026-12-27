@@ -172,6 +172,24 @@ export function redactCanonicalNativeRunLogChunk(chunk: string, options: Canonic
     options.redactInvitations !== false)}\n`;
 }
 
+export function withRetainedOutputSecrets(redactIdentity: <T>(value: T) => T, retained: <T>(value: T) => T) {
+  return <T>(value: T): T => redactIdentity(retained(value));
+}
+
+export function* canonicalNativeRunLogVerificationForms(chunk: string, options: CanonicalNativeLogRedaction & {
+  redactRetainedOutputSecrets?: <T>(value: T) => T;
+}) {
+  const { redactRetainedOutputSecrets: retained, ...current } = options;
+  yield* canonicalNativeRunLogRedactionForms(chunk, current);
+  if (!retained) return;
+  yield* canonicalNativeRunLogRedactionForms(chunk, {
+    ...current, redactIdentity: withRetainedOutputSecrets(current.redactIdentity, retained),
+  });
+  yield* canonicalNativeRunLogRedactionForms(chunk, {
+    ...current, redactIdentity: (value) => retained(current.redactIdentity(value)),
+  });
+}
+
 /** New complete-value forms first; old text projections are computed only when
  * an archive needs them. An old malformed projection never repairs evidence.
  */

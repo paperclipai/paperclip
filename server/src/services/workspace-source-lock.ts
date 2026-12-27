@@ -6,15 +6,35 @@ import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { canonicalRepositoryRoot } from "./execution-workspace-source-roots.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
 import { withWorkspaceLockKeepalive } from "./native-runtime/native-workspace-lock-keepalive.js";
+import {
+  createSessionAdvisoryLockTracker,
+  isDedicatedLockConnectionPooled,
+  registerSessionAdvisoryLockTracker,
+  unregisterSessionAdvisoryLockTracker,
+  withReservedSessionConnection,
+  type SessionAdvisoryLockTracker,
+} from "./session-advisory-lock.js";
 import { WORKSPACE_SOURCE_KEY_LIMIT } from "./workspace-source-key-limit.js";
 
 type SourceTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
-type SourceLockScope = { db: Db; companyId: string; keys: Set<string>; transaction: SourceTransaction; active: boolean };
+type SourceLockScope = {
+  db: Db;
+  companyId: string;
+  keys: Set<string>;
+  transaction: SourceTransaction;
+  tracker?: SessionAdvisoryLockTracker;
+  active: boolean;
+};
 const sourceLocks = new AsyncLocalStorage<SourceLockScope>();
 export class IsolatedRepositorySourceBusy extends Error {}
 export type WorkspaceSourceLockWait = { waitMs: number; signal?: AbortSignal };
 
-async function acquireQueuedSourceLocks(db: Db, transaction: SourceTransaction, keys: string[], wait: WorkspaceSourceLockWait) {
+async function acquireQueuedSourceLocksInTransaction(
+  db: Db,
+  transaction: SourceTransaction,
+  keys: string[],
+  wait: WorkspaceSourceLockWait,
+) {
   wait.signal?.throwIfAborted();
   const deadline = performance.now() + wait.waitMs;
   const [settings] = await transaction.execute(sql`select current_setting('lock_timeout') as lock_timeout,
@@ -54,6 +74,73 @@ async function acquireQueuedSourceLocks(db: Db, transaction: SourceTransaction, 
   }
 }
 
+async function acquireQueuedSourceLocksOnSession(
+  db: Db,
+  dedicated: Db,
+  tracker: SessionAdvisoryLockTracker,
+  scope: SourceLockScope,
+  keys: string[],
+  wait: WorkspaceSourceLockWait,
+  settings: { lock_timeout: string; pid: number; backend_start: string },
+): Promise<{ lockTimeoutDirty: boolean }> {
+  wait.signal?.throwIfAborted();
+  const deadline = performance.now() + wait.waitMs;
+  let cancelling: Promise<unknown> | undefined;
+  const cancel = () => {
+    cancelling ??= withDedicatedDbConnection(db, async control => {
+      const timer = setTimeout(() => { void control.$client.end({ timeout: 0 }); }, 1000);
+      try {
+        await control.execute(sql`select pg_cancel_backend(pid) from pg_stat_activity
+          where pid=${settings.pid} and backend_start=${settings.backend_start}::timestamptz
+            and datname=current_database() and usename=current_user`);
+      } finally { clearTimeout(timer); }
+    }).catch(() => undefined);
+  };
+  wait.signal?.addEventListener("abort", cancel, { once: true });
+  let lockTimeoutModified = false;
+  let lockTimeoutDirty = false;
+  try {
+    for (const key of keys) {
+      wait.signal?.throwIfAborted();
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+      await dedicated.execute(sql`select set_config('lock_timeout', ${`${remaining}ms`}, false)`);
+      lockTimeoutModified = true;
+      const rows = await dedicated.execute(sql`select pg_backend_pid() as pid,
+        pg_advisory_lock(hashtextextended(${key}, 0))`);
+      if (Number((rows[0] as { pid?: unknown } | undefined)?.pid) !== settings.pid) {
+        lockTimeoutDirty = true;
+        throw new Error("advisory_lock_session_lost");
+      }
+      tracker.keys.add(key);
+      scope.keys.add(key);
+    }
+    wait.signal?.throwIfAborted();
+    if (performance.now() >= deadline) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    if (lockTimeoutModified) {
+      await dedicated.execute(sql`select set_config('lock_timeout', ${settings.lock_timeout}, false)`);
+      lockTimeoutModified = false;
+    }
+    wait.signal?.throwIfAborted();
+    return { lockTimeoutDirty };
+  } catch (error) {
+    wait.signal?.throwIfAborted();
+    if ((error as { cause?: { code?: string }; code?: string }).cause?.code === "55P03"
+      || (error as { code?: string }).code === "55P03") throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+    throw error;
+  } finally {
+    wait.signal?.removeEventListener("abort", cancel);
+    await cancelling;
+    if (lockTimeoutModified) {
+      try {
+        await dedicated.execute(sql`select set_config('lock_timeout', ${settings.lock_timeout}, false)`);
+      } catch {
+        lockTimeoutDirty = true;
+      }
+    }
+  }
+}
+
 // Timers and detached promises keep the async context that created them, so
 // work can see a scope whose transaction has committed and whose dedicated
 // connection is closed. Only a live scope holds locks.
@@ -90,6 +177,26 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
   const held = heldScope();
   if (wait && held?.db === db) throw new Error("workspace_source_wait_requires_independent_scope");
   const acquire = async (scope: SourceLockScope, nonblocking: boolean) => {
+    if (scope.tracker) {
+      const newlyAcquired: string[] = [];
+      try {
+        for (const key of keys) {
+          if (scope.keys.has(key)) continue;
+          const acquired = await scope.tracker.acquire(key, { tryOnly: nonblocking });
+          if (nonblocking && !acquired) throw new IsolatedRepositorySourceBusy("workspace_source_busy");
+          scope.keys.add(key);
+          newlyAcquired.push(key);
+        }
+      } catch (error) {
+        if (newlyAcquired.length > 0) {
+          for (const key of newlyAcquired) scope.keys.delete(key);
+          const clean = await scope.tracker.unlockKeys(newlyAcquired);
+          if (!clean) await scope.tracker.dedicated.$client.end({ timeout: 1 }).catch(() => undefined);
+        }
+        throw error;
+      }
+      return;
+    }
     for (const key of keys) {
       if (scope.keys.has(key)) continue;
       const lock = nonblocking ? sql`pg_try_advisory_xact_lock(hashtextextended(${key}, 0))`
@@ -107,31 +214,85 @@ export async function withWorkspaceSourceLocks<T>(db: Db,
     await acquire(held, !onlyProjectKeys || alreadyHasProject);
     return action(held.transaction);
   }
-  return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
-    const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
+  if (isDedicatedLockConnectionPooled(db)) {
+    return withDedicatedDbConnection(db, connection => connection.transaction(async transaction => {
+      const scope: SourceLockScope = { db, companyId: input.companyId, transaction, keys: new Set<string>(), active: true };
+      try {
+        let idleTimeoutMs: number;
+        if (wait) {
+          await acquireQueuedSourceLocksInTransaction(db, transaction, keys, wait);
+          for (const key of keys) scope.keys.add(key);
+          const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+          idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+        } else if (!tryOnly && keys.length === 1) {
+          const rows = await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${keys[0]!}, 0)),
+            (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+          scope.keys.add(keys[0]!);
+          idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+        } else {
+          await acquire(scope, tryOnly);
+          const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
+          idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+        }
+        return await withWorkspaceLockKeepalive(transaction, idleTimeoutMs,
+          () => sourceLocks.run(scope, () => action(transaction)));
+      } finally {
+        scope.active = false;
+      }
+    }));
+  }
+  return withReservedSessionConnection(db, async ({ dedicated, sessionDb, markDirty }) => {
+    const lockHandle = sessionDb as unknown as SourceTransaction;
+    let tracker: SessionAdvisoryLockTracker | undefined;
+    const scope: SourceLockScope = { db, companyId: input.companyId, transaction: lockHandle, keys: new Set<string>(), active: true };
     try {
       let idleTimeoutMs: number;
       if (wait) {
-        await acquireQueuedSourceLocks(db, transaction, keys, wait);
-        for (const key of keys) scope.keys.add(key);
-        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
-        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+        const [settings] = await sessionDb.execute(sql`select current_setting('lock_timeout') as lock_timeout,
+          pg_backend_pid() as pid,
+          backend_start::text as backend_start,
+          coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms
+          from pg_stat_activity where pid = pg_backend_pid()`);
+        const pid = Number(settings?.pid);
+        idleTimeoutMs = Number(settings?.idle_timeout_ms);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid);
+        scope.tracker = tracker;
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
+        const queued = await acquireQueuedSourceLocksOnSession(db, sessionDb, tracker, scope, keys, wait, {
+          lock_timeout: String(settings?.lock_timeout ?? "0"),
+          pid,
+          backend_start: String(settings?.backend_start ?? ""),
+        });
+        if (queued.lockTimeoutDirty) markDirty();
       } else if (!tryOnly && keys.length === 1) {
-        const rows = await transaction.execute(sql`select pg_advisory_xact_lock(hashtextextended(${keys[0]!}, 0)),
-          (select setting::bigint from pg_settings where name = 'idle_in_transaction_session_timeout') as idle_timeout_ms`);
+        const rows = await sessionDb.execute(sql`select pg_advisory_lock(hashtextextended(${keys[0]!}, 0)),
+          pg_backend_pid() as pid,
+          coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
+        const pid = Number((rows[0] as { pid?: unknown } | undefined)?.pid);
+        idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid, [keys[0]!]);
+        scope.tracker = tracker;
         scope.keys.add(keys[0]!);
-        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
       } else {
+        const rows = await sessionDb.execute(sql`select pg_backend_pid() as pid,
+          coalesce((select setting::bigint from pg_settings where name = 'idle_session_timeout'), 0) as idle_timeout_ms`);
+        const pid = Number((rows[0] as { pid?: unknown } | undefined)?.pid);
+        idleTimeoutMs = Number((rows[0] as { idle_timeout_ms?: unknown } | undefined)?.idle_timeout_ms);
+        tracker = createSessionAdvisoryLockTracker(sessionDb, dedicated, pid);
+        scope.tracker = tracker;
+        registerSessionAdvisoryLockTracker(sessionDb, tracker);
         await acquire(scope, tryOnly);
-        const rows = await transaction.execute(sql`select setting::bigint as idle_timeout_ms from pg_settings where name = 'idle_in_transaction_session_timeout'`);
-        idleTimeoutMs = Number(rows[0]?.idle_timeout_ms);
       }
-      return await withWorkspaceLockKeepalive(transaction, idleTimeoutMs,
-        () => sourceLocks.run(scope, () => action(transaction)));
+      return await withWorkspaceLockKeepalive(sessionDb, idleTimeoutMs,
+        () => sourceLocks.run(scope, () => action(lockHandle)));
     } finally {
       scope.active = false;
+      unregisterSessionAdvisoryLockTracker(sessionDb);
+      const clean = tracker ? await tracker.unlockAll() : true;
+      if (!clean) markDirty();
     }
-  }));
+  });
 }
 
 export async function managedProjectSourceIdentity(companyId: string, cwd: string): Promise<string | null> {

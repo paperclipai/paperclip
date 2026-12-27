@@ -1,11 +1,8 @@
 import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
-import {
-  isLowTrustQuarantined,
-  resolveActorSourceTrustForIssue,
-  sanitizeQuarantinedCommentForHigherTrust,
-} from "../source-trust.js";
+import { authorizationService } from "../authorization.js";
+import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
@@ -90,7 +87,7 @@ export class PaperclipRunnerSemanticAuthority {
   readonly #db: Db;
   readonly #binding: PaperclipRunnerSemanticBinding;
   readonly #dispatcher: PaperclipSemanticDispatcher;
-  #fullContextSnapshot: { snapshot: NativeTaskContextSnapshot; scopeIssueIds: string[] } | null = null;
+  #fullContextSnapshot: { snapshot: NativeTaskContextSnapshot; scopeIssueIds: string[]; scopeProjectId: string | null } | null = null;
 
   constructor(db: Db, binding: PaperclipRunnerSemanticBinding) {
     this.#db = db;
@@ -133,8 +130,19 @@ export class PaperclipRunnerSemanticAuthority {
         switch (operationId) {
           case "get_task_context": {
             if (cached) {
-              const permitted = await readableNativeTaskContextIssueIds(this.#db, this.#contextAccess(context), cached.scopeIssueIds);
-              if (cached.scopeIssueIds.some(id => !permitted.has(id))) {
+              const cachedAccess = this.#contextAccess(context);
+              const [permitted, projectDecisions] = await Promise.all([
+                readableNativeTaskContextIssueIds(this.#db, cachedAccess, cached.scopeIssueIds),
+                cached.scopeProjectId
+                  ? authorizationService(this.#db).decideReads(cachedAccess.actor, [
+                      { type: "project", companyId: this.#binding.companyId, projectId: cached.scopeProjectId },
+                    ])
+                  : Promise.resolve(null),
+              ]);
+              if (
+                cached.scopeIssueIds.some((id) => !permitted.has(id)) ||
+                (projectDecisions && !projectDecisions[0]?.allowed)
+              ) {
                 this.#fullContextSnapshot = null;
                 return { value: { outcome: "failed", code: "paperclip_runner_context_access_revoked", retryable: false,
                   message: "Task context snapshot is no longer accessible. Start a new full context read." }, references: [] };
@@ -142,9 +150,15 @@ export class PaperclipRunnerSemanticAuthority {
               return { value: jsonValue(pageNativeTaskContextSnapshot(cached.snapshot, input)),
                 references: [{ kind: "task", id: context.issue.id }] };
             }
+            const contextAccess = this.#contextAccess(context);
+            const projectContext = await loadAuthorizedTaskProjectContext(this.#db, {
+              companyId: this.#binding.companyId,
+              projectId: context.issue.projectId,
+              actor: contextAccess.actor,
+            });
             const taskContext = {
                 ...((input as Record<string, unknown>).view === "full"
-                  ? await authorizedRunExecutionContinuation(this.#db, this.#contextAccess(context),
+                  ? await authorizedRunExecutionContinuation(this.#db, contextAccess,
                     context.run.contextSnapshot, this.#binding.issueId) : {}),
                 company: { id: this.#binding.companyId },
                 actor: {
@@ -162,12 +176,22 @@ export class PaperclipRunnerSemanticAuthority {
                   projectId: context.issue.projectId, goalId: context.issue.goalId,
                   executionRunId: context.issue.executionRunId,
                 },
+                ...(projectContext.length > 0 ? { projectContext } : {}),
                 run: { id: context.run.id, status: context.run.status, invocationSource: context.run.invocationSource },
             };
             const snapshot = input.view === "full" ? prepareNativeTaskContextSnapshot(taskContext) : null;
+            const projectContextIssueIds = projectContext
+              .map((item) => item.issueId)
+              .filter((id): id is string => typeof id === "string" && id.length > 0);
             this.#fullContextSnapshot = snapshot && snapshot.byteSize <= NATIVE_TASK_CONTEXT_SNAPSHOT_MAX_BYTES
-              ? { snapshot, scopeIssueIds: [...new Set([this.#binding.issueId,
-                ...continuationReviewIssueIds(taskContext.executionContinuation)])] } : null;
+              ? {
+                  snapshot,
+                  scopeProjectId: projectContext.length > 0 ? context.issue.projectId : null,
+                  scopeIssueIds: [...new Set([this.#binding.issueId,
+                    ...projectContextIssueIds,
+                    ...continuationReviewIssueIds(taskContext.executionContinuation)])],
+                }
+              : null;
             return {
               value: jsonValue(snapshot ? pageNativeTaskContextSnapshot(snapshot, input) : fitNativeTaskContext(taskContext)),
               references: [{ kind: "task", id: context.issue.id }],
@@ -179,7 +203,6 @@ export class PaperclipRunnerSemanticAuthority {
                 id: issueComments.id,
                 body: issueComments.body,
                 origin: issueComments.origin,
-                sourceTrust: issueComments.sourceTrust,
                 authorAgentId: issueComments.authorAgentId,
                 authorUserId: issueComments.authorUserId,
                 createdAt: issueComments.createdAt,
@@ -195,20 +218,13 @@ export class PaperclipRunnerSemanticAuthority {
               )
               .orderBy(desc(issueComments.createdAt))
               .limit(boundedLimit(input.limit));
-            const readerSourceTrust = await resolveActorSourceTrustForIssue({
-              db: this.#db,
-              issue: context.issue,
-              actor: { actorType: "agent", actorId: context.agent.id, agentId: context.agent.id, runId: context.run.id },
-            });
             await recordTaskHistoryRead(this.#db, { companyId: this.#binding.companyId, agentId: this.#binding.agentId,
               runId: this.#binding.runId, comments: rows }).catch(error =>
               logger.warn({ err: error, runId: this.#binding.runId }, "could not record the task history a run read"));
-            const comments = rows.reverse().map(({ updatedAt: _updatedAt, ...row }) => {
-              const comment = isLowTrustQuarantined(readerSourceTrust)
-                ? row
-                : sanitizeQuarantinedCommentForHigherTrust(row);
-              return { ...comment, body: fastResponseHistoryBody(comment) };
-            });
+            const comments = rows.reverse().map(({ updatedAt: _updatedAt, ...row }) => ({
+              ...row,
+              body: fastResponseHistoryBody(row),
+            }));
             const arrived = await commentsArrivedDuringRun(this.#db, { companyId: this.#binding.companyId,
               runId: this.#binding.runId, agentId: this.#binding.agentId, comments: rows }).catch(() => [] as string[]);
             return {

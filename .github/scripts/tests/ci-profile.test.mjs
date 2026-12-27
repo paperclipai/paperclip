@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { createEtagPaginatedClient, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, resolveHoneycombConfig, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { buildProfileStepSummary } from "../../../scripts/ci-profile/initialize.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
 const at = (seconds) => new Date(1_800_000_000_000 + seconds * 1000).toISOString();
@@ -360,6 +361,23 @@ test("export paces batches and retries only rejected transient events", async ()
   assert.deepEqual(retried, [[1, 2], [2]]);
   assert.equal(pauses.at(-1), 1000);
   await assert.rejects(sendEvents([events[0]], "test-only", "paperclip-ci", async () => ({ ok: true, json: async () => [{ status: 400 }] })), /status 400/);
+  await assert.rejects(sendEvents([events[0]], "test-only", ""), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.throws(() => resolveHoneycombConfig({}, { dryRun: false }), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.deepEqual(resolveHoneycombConfig({}, { dryRun: true }), { dataset: "", team: "", environment: "" });
+  assert.deepEqual(
+    resolveHoneycombConfig({ HONEYCOMB_CI_DATASET: "ds", HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "prod" }),
+    { dataset: "ds", team: "org", environment: "prod" },
+  );
+  const envSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+    HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "staging", HONEYCOMB_CI_DATASET: "ci-ds",
+  }, 1_800_000_000);
+  assert.match(envSummary, /https:\/\/ui\.honeycomb\.io\/org\/environments\/staging\/datasets\/ci-ds\/trace\?/);
+  const fallbackSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+  }, 1_800_000_000);
+  assert.doesNotMatch(fallbackSummary, /ui\.honeycomb\.io/);
+  assert.match(fallbackSummary, /Trace ID: `[a-f0-9]{32}`/);
 });
 
 function secretReference(text, includeQuoted = false) {

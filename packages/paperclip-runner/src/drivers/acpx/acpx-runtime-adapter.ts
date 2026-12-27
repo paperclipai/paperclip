@@ -11,6 +11,8 @@ import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effor
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
+import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
@@ -133,6 +135,26 @@ interface AcpxRuntimeExtensionBoundary {
   steering: AcpxRuntimeSteeringCapability | null;
   /** The started turn whose first session/prompt request is not yet written. */
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
+}
+
+function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
+  method: string;
+  params: Record<string, unknown>;
+  accepted(response: Record<string, unknown>): boolean;
+} {
+  if (agent === "claude") return {
+    method: "_session/steering",
+    params: {
+      sessionId, prompt: [{ type: "text", text: text.trimStart().startsWith("/") ? `Message:\n${text}` : text }],
+      _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } },
+    },
+    accepted: (response) => response.outcome === "injected",
+  };
+  return {
+    method: mode === "steer" ? "pi/steer" : "pi/follow_up",
+    params: { sessionId, message: text },
+    accepted: (response) => response.accepted === true,
+  };
 }
 
 /**
@@ -462,12 +484,18 @@ export async function openQualifiedAcpxRuntime(
   const applyAgentInitialize = (result: unknown): void => {
     const capability = goalCapabilityFromAcpMessage({ result });
     if (capability) goalState.capability = capability;
-    // Only the runner-owned Pi wrapper has an admitted steering contract.
-    // Never infer it from generic ACP prompt support or native-only features.
-    const pi = objectRecord(objectRecord(objectRecord(objectRecord(result).agentCapabilities)._meta).paperclipPi);
+    // Only the runner-owned Pi and Claude wrappers have an admitted steering
+    // contract. Never infer it from generic ACP prompt support or native-only
+    // features: an unpatched Claude wrapper also advertises steering, but its
+    // steer aborts the running generation.
+    const metadata = objectRecord(objectRecord(objectRecord(result).agentCapabilities)._meta);
+    const pi = objectRecord(metadata.paperclipPi);
+    const claude = objectRecord(metadata.paperclipClaude);
     extensionBoundary.steering = options.profile.agent === "pi" && pi.version === 1
       ? { steering: pi.steering === true, queuedFollowUp: pi.queuedFollowUp === true }
-      : null;
+      : options.profile.agent === "claude" && claude.version === 1
+        ? { steering: claude.steering === true, queuedFollowUp: false }
+        : null;
   };
   const runnerOwnedMcpServerNames = new Set(
     options.mcpServers
@@ -989,6 +1017,7 @@ export async function openQualifiedAcpxRuntime(
     throw new Error("ACPX runtime omitted its session handle");
   try {
     return runtimePort(
+      options.profile.agent,
       runtime,
       handle,
       { ...requireIdentity(handle), ...(modeBinding ? { mode: modeBinding.selectedMode } : {}), ...(selectedPiThinkingLevel ? { piThinkingLevel: selectedPiThinkingLevel } : {}), ...(selectedClaudeEffort ? { claudeEffort: selectedClaudeEffort } : {}), ...(selectedGrokEffort ? { grokEffort: selectedGrokEffort } : {}), ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }) },
@@ -1449,6 +1478,7 @@ function lateHandshakeCleanup(
 }
 
 function runtimePort(
+  agent: QualifiedAcpxAgent,
   runtime: GoalAwareAcpRuntime,
   handle: AcpRuntimeHandle,
   identity: AcpxRuntimePortIdentity,
@@ -1470,12 +1500,15 @@ function runtimePort(
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
   let extensionControls: Promise<void> = Promise.resolve();
-  const controlActiveTurn = (method: "pi/steer" | "pi/follow_up", text: string, requestId: string): Promise<void> => {
+  const controlActiveTurn = (mode: AcpxTurnControlMode, text: string, requestId: string): Promise<void> => {
     const active = extensionBoundary.active;
-    const supported = method === "pi/steer"
+    const supported = mode === "steer"
       ? extensionBoundary.steering?.steering : extensionBoundary.steering?.queuedFollowUp;
-    if (!supported || !runtime.requestExtension || !active || active.requestId !== requestId || active.signal.aborted) {
+    if (!supported || !runtime.requestExtension) {
       return Promise.reject(new Error("ACPX extension control does not own a supported active turn"));
+    }
+    if (!active || active.requestId !== requestId || active.signal.aborted) {
+      return Promise.reject(new AcpxTurnSettledError());
     }
     if (!text.trim() || Buffer.byteLength(text, "utf8") > 65_536 || text.includes("\0")) {
       return Promise.reject(new Error("ACPX extension control message is invalid"));
@@ -1484,12 +1517,14 @@ function runtimePort(
       await abortableExtensionResult(active.promptStarted, active.signal);
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
+      const control = activeTurnControlRequest(agent, mode, identity.backendSessionId, text);
       const response = await abortableExtensionResult(runtime.requestExtension!({
-        handle, method, params: { sessionId: identity.backendSessionId, message: text }, sessionMode: "persistent",
+        handle, method: control.method, params: control.params, sessionMode: "persistent",
       }), active.signal);
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
-      if (response.accepted !== true) throw new Error("ACPX extension control was not acknowledged");
+      if (response.outcome === "promptRequired") throw new AcpxTurnSettledError();
+      if (!control.accepted(response)) throw new Error("ACPX extension control was not acknowledged");
     };
     const delivery = extensionControls.then(send);
     // Preserve caller ordering without letting one rejection deadlock later calls.
@@ -1749,8 +1784,8 @@ function runtimePort(
     steeringCapability() {
       return extensionBoundary.steering === null ? null : structuredClone(extensionBoundary.steering);
     },
-    steerActiveTurn: (text, requestId) => controlActiveTurn("pi/steer", text, requestId),
-    queueFollowUp: (text, requestId) => controlActiveTurn("pi/follow_up", text, requestId),
+    steerActiveTurn: (text, requestId) => controlActiveTurn("steer", text, requestId),
+    queueFollowUp: (text, requestId) => controlActiveTurn("follow_up", text, requestId),
     goalCapability() {
       return goalState.capability === null
         ? null

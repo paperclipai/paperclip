@@ -466,4 +466,158 @@ describe("TelegramPollingLoop", () => {
     expect(isLeasedChatEndpoint({ provider: "telegram", setup: { telegramTransport: "webhook" } })).toBe(false);
     expect(isLeasedChatEndpoint({ provider: "telegram", setup: { telegramTransport: "long_polling" } })).toBe(true);
   });
+
+  it("backs off exponentially when getUpdates returns 200 but onUpdate repeatedly throws", async () => {
+    vi.useFakeTimers();
+    const persistence = createMemoryPersistence();
+    const requestTimes: number[] = [];
+    let loop: TelegramPollingLoop | null = null;
+    try {
+      const fetchImpl = vi.fn(async () => {
+        requestTimes.push(Date.now());
+        if (requestTimes.length >= 4) {
+          void loop?.stop();
+          return new Response(JSON.stringify({ ok: true, result: [] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: [{ update_id: 500, message: { text: "transient fail" } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof globalThis.fetch;
+
+      loop = new TelegramPollingLoop({
+        botToken: "123456:test-token",
+        companyId: "c-backoff",
+        endpointId: "e-backoff",
+        persistence,
+        fetchImpl,
+        pollTimeoutSeconds: 1,
+        assertOwned: async () => true,
+        onUpdate: async () => {
+          throw new Error("Transient Telegram polled-update ingress error (503)");
+        },
+      });
+      loop.start();
+      for (let i = 0; i < 3; i += 1) {
+        await vi.waitFor(() => expect(requestTimes.length).toBeGreaterThanOrEqual(i + 1));
+        await vi.advanceTimersToNextTimerAsync();
+      }
+      await vi.waitFor(() => expect(requestTimes.length).toBeGreaterThanOrEqual(4));
+      await loop.stop();
+
+      const gaps = [
+        requestTimes[1]! - requestTimes[0]!,
+        requestTimes[2]! - requestTimes[1]!,
+        requestTimes[3]! - requestTimes[2]!,
+      ];
+      expect(gaps).toEqual([1_000, 2_000, 4_000]);
+    } finally {
+      await loop?.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries loadOffset failures instead of resetting offset to undefined", async () => {
+    vi.useFakeTimers();
+    let readAttempts = 0;
+    const seenOffsets: Array<number | undefined> = [];
+    const basePersistence = createMemoryPersistence();
+    const state = createPaperclipChatSdkState({
+      companyId: "c-offset",
+      endpointId: "e-offset",
+      persistence: basePersistence,
+    });
+    await state.connect();
+    await state.set(TELEGRAM_POLLING_OFFSET_KEY, 4242);
+
+    const flakyPersistence: ChatSdkStatePersistence = {
+      ...basePersistence,
+      read: async (scope, key) => {
+        readAttempts += 1;
+        if (readAttempts === 1) {
+          throw new Error("temporary db blip");
+        }
+        return basePersistence.read(scope, key);
+      },
+    };
+    let loop: TelegramPollingLoop | null = null;
+    try {
+      const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { offset?: number };
+        seenOffsets.push(body.offset);
+        void loop?.stop();
+        return new Response(JSON.stringify({ ok: true, result: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }) as unknown as typeof globalThis.fetch;
+
+      loop = new TelegramPollingLoop({
+        botToken: "123456:test-token",
+        companyId: "c-offset",
+        endpointId: "e-offset",
+        persistence: flakyPersistence,
+        fetchImpl,
+        pollTimeoutSeconds: 1,
+        assertOwned: async () => true,
+        onUpdate: async () => true,
+      });
+      loop.start();
+      await vi.waitFor(() => expect(readAttempts).toBe(1));
+      expect(seenOffsets).toEqual([]);
+      await vi.advanceTimersToNextTimerAsync();
+      await vi.waitFor(() => expect(seenOffsets).toEqual([4242]));
+      await loop.stop();
+    } finally {
+      await loop?.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("redacts Telegram bot tokens from handleTelegramPollingFatalError health messages", async () => {
+    const updates: Array<Record<string, unknown>> = [];
+    const fakeTx = {
+      execute: vi.fn(async () => undefined),
+      update: () => ({
+        set: (values: Record<string, unknown>) => ({
+          where: async () => {
+            updates.push(values);
+          },
+        }),
+      }),
+    };
+    const fakeDb = {
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(fakeTx),
+    };
+    const token = "123456789:AAH_secretFatalToken_0123456789abcdef-";
+    await handleTelegramPollingFatalError(fakeDb as never, {
+      endpointId: "ep-redact",
+      status: 404,
+      description: `Not Found for https://api.telegram.org/bot${token}/getUpdates`,
+      context: {
+        credentialFingerprint: "fp-1",
+        generation: 1,
+        localEpoch: 1,
+        version: "1:fp-1:1",
+      } as never,
+      runtimeCallbackEndpoint: async () =>
+        ({
+          id: "ep-redact",
+          companyId: "company-1",
+          connectionId: "conn-1",
+        }) as never,
+      invalidateRuntime: async () => true,
+    });
+    expect(updates).toHaveLength(2);
+    for (const row of updates) {
+      expect(String(row.healthMessage)).not.toContain("AAH_secretFatalToken");
+      expect(String(row.lastError)).not.toContain("AAH_secretFatalToken");
+    }
+  });
 });

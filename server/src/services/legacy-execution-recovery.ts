@@ -1,3 +1,4 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../lib/task-markdown-context.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { invalidatePendingPreparationContinuationCache } from "./deferred-execution-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -46,8 +47,8 @@ export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
 
 const unusedReconciliationContextKeys = [
   "executionContinuation", "paperclipWake", "paperclipWakeComment",
-  "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact", "paperclipTaskAssignment",
-  "paperclipTaskAssignmentCompact", "paperclipWorkspace", "paperclipEnvironment", "paperclipContinuationSummary",
+  ...RENDERED_TASK_MARKDOWN_KEYS, "paperclipTaskAssignment", "paperclipTaskAssignmentCompact",
+  "paperclipWorkspace", "paperclipEnvironment", "paperclipContinuationSummary",
 ] as const;
 
 export const legacyReconciliationRunFields = {

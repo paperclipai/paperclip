@@ -448,6 +448,15 @@ describe("intentional legacy Stop presentation", () => {
   });
 });
 
+it("offers no Retry for a run whose message was undone, until a new message waits behind it", () => {
+  const undone = { ...run, status: "cancelled", undone: true };
+  const input = { run: undone, agent, paused: false, approval: false };
+  expect(projectTaskInterruption(issue, input)).toMatchObject({ state: "resolved", canRetry: false });
+  expect(projectTaskInterruption(issue, { ...input, run: { ...undone, undone: false } })).toMatchObject({ state: "failed", canRetry: true });
+  expect(projectTaskInterruption(issue, { ...input, wait: { id: "new-message", requestedAt: new Date(0) } }))
+    .toMatchObject({ state: "failed" });
+});
+
 it("preserves a provider explanation on a failed task without changing retry authority", () => {
   const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "anthropic", phase: "startup",
     category: "rate_limit", message: "API error: 429 This request would exceed your account's rate limit.",
@@ -818,6 +827,47 @@ describe("hand-off of a run that failed before any provider work", () => {
       .toMatchObject({ state: "failed", canRetry: true });
     expect(projectTaskInterruption(inProgress, { run: { ...failedWithErrorCode, finishedAt: new Date(now - 31_000) }, agent, paused: false, approval: false }, now))
       .toMatchObject({ state: "failed", canRetry: true });
+  });
+
+  it("hides the failed-attempt banner when a zero-provider-work fallback was suppressed by a task-owned wait gate", () => {
+    const inReview = { ...issue, status: "in_review" };
+    const suppressed = {
+      ...failedWithErrorCode,
+      resultJson: {
+        ...failedWithErrorCode.resultJson,
+        predecessorRetirementFallback: { version: 1, providerWorkStarted: false },
+        continuationScheduling: "refused",
+        preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" },
+      },
+    };
+    expect(projectTaskInterruption(inReview, { run: suppressed, agent, paused: false, approval: false }, now))
+      .toMatchObject({ state: "resolved", canRetry: false });
+  });
+
+  it("surfaces previous_run_cleanup_required on a queued run instead of showing working or move_forward", () => {
+    const queuedRun = { ...run, status: "queued" as const, finishedAt: null };
+    expect(projectTaskInterruption(inProgress, {
+      run: queuedRun,
+      agent,
+      paused: false,
+      approval: false,
+      predecessorCleanupRequired: true,
+      waitingContinuation: { queuedAt: now - 600_000, personRequested: false },
+    }, now)).toMatchObject({
+      state: "failed",
+      canRetry: false,
+      retryWait: {
+        reason: "previous_run_cleanup_required",
+        message: expect.stringContaining("cleanup did not finish automatically"),
+      },
+    });
+    expect(projectTaskInterruption(inProgress, {
+      run: queuedRun,
+      agent,
+      paused: false,
+      approval: false,
+      predecessorCleanupRequired: false,
+    }, now)).toMatchObject({ state: "working", canRetry: false });
   });
 });
 

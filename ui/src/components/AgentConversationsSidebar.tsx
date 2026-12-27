@@ -22,7 +22,17 @@ const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false }: { compact?: boolean; mobileSwitcher?: boolean } = {}) {
+export function AgentConversationsSidebar({
+  compact = false,
+  mobileSwitcher = false,
+  topNavSwitcher = false,
+  topNavActions = false,
+}: {
+  compact?: boolean;
+  mobileSwitcher?: boolean;
+  topNavSwitcher?: boolean;
+  topNavActions?: boolean;
+} = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const chatChromeReady = useChatInitialLoadSettled();
@@ -81,10 +91,10 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     }
     const conversations = (chats.data ?? []).flatMap(chat => {
       const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
-      return agent ? [agent] : [];
+      return agent && agent.status !== "terminated" ? [agent] : [];
     });
     const listedIds = new Set(conversations.map(agent => agent.id));
-    if (resolvedActive && !listedIds.has(resolvedActive.id)) {
+    if (resolvedActive && resolvedActive.status !== "terminated" && !listedIds.has(resolvedActive.id)) {
       conversations.unshift(resolvedActive);
       listedIds.add(resolvedActive.id);
     }
@@ -98,6 +108,17 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       orderedAgents: [...conversations, ...teammates],
     };
   }, [roster, chats.data, activeRef, historyAgentsSignature, memberships.isSuccess, memberships.data]);
+  const visibleAgentIds = useMemo(
+    () => new Set(orderedAgents.map((agent) => agent.id)),
+    [orderedAgents],
+  );
+  const visibleUnreadMessageCounts = useMemo(() => {
+    const filtered = new Map<string, number>();
+    for (const [id, count] of unreadMessageCounts) {
+      if (visibleAgentIds.has(id)) filtered.set(id, count);
+    }
+    return filtered;
+  }, [visibleAgentIds, unreadMessageCounts]);
   const existingChatAgentIds = useMemo(() => {
     const ids = (chats.data ?? []).flatMap(chat => chat.conversationAgentId ? [chat.conversationAgentId] : []);
     if (activeId && !chatByAgentId.has(activeId)) ids.unshift(activeId);
@@ -111,13 +132,18 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     const prefix = `agent-chat:${companyId}:`;
     return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
   }, [companyId, agentChatPins.orderedKeys]);
+  const activeRoster = useMemo(
+    () => roster.filter((agent) => agent.status !== "terminated"),
+    [roster],
+  );
   const preloadTargets = useMemo(() => {
-    if (!isChatsRoute || !chats.data?.length) return [];
+    if (!isChatsRoute || !agents.isSuccess || !chats.data?.length) return [];
     const chatsData: Issue[] = chats.data;
     function* orderedConversationChats(): Iterable<Issue> {
       const seenChatIds = new Set<string>();
       const takeChat = (chat: Issue | undefined): Issue | null => {
         if (!chat?.id || seenChatIds.has(chat.id)) return null;
+        if (chat.conversationAgentId && !visibleAgentIds.has(chat.conversationAgentId)) return null;
         seenChatIds.add(chat.id);
         return chat;
       };
@@ -135,11 +161,11 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       }
     }
     return topTaskTargets(orderedConversationChats(), (chat) => ({ id: chat.id, identifier: chat.identifier ?? null }));
-  }, [isChatsRoute, chats.data, chatByAgentId, orderedAgents, pinnedAgentIds]);
+  }, [agents.isSuccess, isChatsRoute, chats.data, chatByAgentId, orderedAgents, pinnedAgentIds, visibleAgentIds]);
   usePreloadTaskChats(
     companyId,
     preloadTargets,
-    Boolean(isChatsRoute && companyId && chats.isSuccess && preloadTargets.length > 0),
+    Boolean(!topNavActions && isChatsRoute && companyId && agents.isSuccess && chats.isSuccess && preloadTargets.length > 0),
     { cooldownScope: "agent-conversations" },
   );
 
@@ -247,20 +273,23 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
 
   const sidebar = useMemo(
     () => (
-      <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
+      <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={activeRoster}
         compact={compact}
         mobileSwitcher={mobileSwitcher}
+        topNavSwitcher={topNavSwitcher}
+        topNavActions={topNavActions}
         existingChatAgentIds={existingChatAgentIds}
         activeId={activeId}
         activeAgent={active}
         previews={previews}
         unreadAgentIds={unreadAgentIds}
-        unreadMessageCounts={unreadMessageCounts}
+        unreadMessageCounts={visibleUnreadMessageCounts}
         pinnedAgentIds={pinnedAgentIds}
         pinError={agentChatPins.error}
         onReorderPins={handleReorderPins}
         onCreateAgent={handleCreateAgent}
         onConfigureAgent={handleConfigureAgent}
+        onViewAgentTasks={handleConfigureAgent}
         renderAgentAction={renderAgentAction}
         // Loaded chats stay listed through an outage (the banner covers it); an
         // outage before the first load is a skeleton, and only a real failure is an error.
@@ -270,22 +299,24 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         historyLoading={historyLoading}
         historyError={historyError}
         onRetryHistory={handleRetryHistory}
-        onAddChat={compact || mobileSwitcher ? undefined : handleAddChat}
+        onAddChat={compact || mobileSwitcher || topNavSwitcher || topNavActions ? undefined : handleAddChat}
         onSelect={handleSelect} />
     ),
     [
       companyId,
       userId,
       orderedAgents,
-      roster,
+      activeRoster,
       compact,
       mobileSwitcher,
+      topNavSwitcher,
+      topNavActions,
       existingChatAgentIds,
       activeId,
       active,
       previews,
       unreadAgentIds,
-      unreadMessageCounts,
+      visibleUnreadMessageCounts,
       pinnedAgentIds,
       agentChatPins.error,
       handleReorderPins,
@@ -303,7 +334,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     ],
   );
 
-  if (compact || mobileSwitcher) return sidebar;
+  if (compact || mobileSwitcher || topNavSwitcher || topNavActions) return sidebar;
   return (
     <div
       className="contents"

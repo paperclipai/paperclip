@@ -31,6 +31,7 @@ import {
   isRecordUuidLike,
 } from "@/components/records/record-utils";
 import { cn } from "@/lib/utils";
+import { ChatRecordMediaSpotlight } from "./ChatRecordMediaPreview";
 import {
   ChatRecordCardShell,
   ChatRecordDatabaseBreadcrumb,
@@ -112,8 +113,14 @@ export function SingleRecordCard({
         </Button>
       </div>
 
-      {record.properties.length > 0 || record.excerpt ? (
+      {record.media || record.properties.length > 0 || record.excerpt ? (
         <div className="space-y-3 px-3 py-2.5 sm:px-4 sm:py-3">
+          {record.media ? (
+            <ChatRecordMediaSpotlight
+              media={record.media}
+              recordTitle={record.title}
+            />
+          ) : null}
           {record.properties.length > 0 ? (
             <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
               {record.properties.map((prop) => (
@@ -368,6 +375,15 @@ export function UpdatedRecordDiffCard({
           </Link>
         </Button>
       </div>
+
+      {record.media ? (
+        <div className="border-b border-border/70 px-3 py-2.5 sm:px-4 sm:py-3">
+          <ChatRecordMediaSpotlight
+            media={record.media}
+            recordTitle={record.title}
+          />
+        </div>
+      ) : null}
 
       {diffs.length > 0 ? (
         <div className="divide-y divide-border/70">

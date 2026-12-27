@@ -43,6 +43,13 @@ vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }
 vi.mock("@/hooks/useIssueDocuments", () => ({ useIssueDocuments: () => ({ data: [] }) }));
 vi.mock("@/hooks/useIssuePlanDocument", () => ({ useIssuePlanDocument: () => ({ data: null }) }));
 vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div data-testid="properties" /> }));
+const dottasRightTaskFlag = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/hooks/useDottasRightTaskEnabled", () => ({
+  useDottasRightTaskEnabled: () => ({ enabled: dottasRightTaskFlag.enabled, loaded: true }),
+}));
+vi.mock("./RightTaskPanel", () => ({
+  RightTaskPanel: ({ taskRef }: { taskRef: string }) => <div data-testid="right-task-panel-stub">RightTaskPanel:{taskRef}</div>,
+}));
 
 const issue = { id: "task", companyId: "company", identifier: "TASK-1", title: "Task", status: "todo", priority: "medium" } as Issue;
 const other = {
@@ -86,6 +93,7 @@ function seed(tabsToSeed = [taskPanelPropertiesTab()]) {
 
 beforeEach(() => {
   window.localStorage.clear();
+  dottasRightTaskFlag.enabled = false;
   resetTaskPanelBrowseForTests();
   resetCarriedTaskPanelStateForTests();
   selectedCompany.current = null;
@@ -200,4 +208,15 @@ it("keeps today's tabs when the Tasks tab does not browse and nothing was carrie
   seed();
   await render({ tasksTab: { count: 0, content: <div data-testid="tasks-index" /> }, taskPeekEnabled: false });
   expect(tabs()).toEqual(["Properties*"]);
+});
+
+it("renders RightTaskPanel in full-bleed mode when Dotta's Right Task is enabled", async () => {
+  dottasRightTaskFlag.enabled = true;
+  seed();
+  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
+  expect(tabs()).toEqual(["Properties", "TASK-2*"]);
+  expect(container.querySelector('[data-testid="right-task-panel-stub"]')?.textContent).toBe("RightTaskPanel:TASK-2");
+  const viewport = container.querySelector('[data-side-panel-content-viewport="true"]');
+  expect(viewport?.className).toContain("overflow-hidden");
+  expect(viewport?.className).not.toContain("p-4");
 });

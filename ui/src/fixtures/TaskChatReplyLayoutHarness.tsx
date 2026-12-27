@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { revealWords, wordCount } from "@/components/design-sandbox/word-reveal";
+import { revealWords, wordCount } from "../../storybook/support/design-sandbox/word-reveal";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";

@@ -474,14 +474,19 @@ export function healthRoutes(
       return;
     }
 
-    const [settledBootstrap, settledDevServer, settledWorkspace, settledDatabaseBackup, settledNativeRecovery] =
-      await Promise.allSettled([
-        bootstrapPromise,
-        devServerPromise,
-        workspaceReadinessPromise,
-        databaseBackupPromise,
-        nativeRecoveryPromise,
-      ]);
+    const [
+      settledBootstrap,
+      settledDevServer,
+      settledWorkspace,
+      settledDatabaseBackup,
+      settledNativeRecovery,
+    ] = await Promise.allSettled([
+      bootstrapPromise,
+      devServerPromise,
+      workspaceReadinessPromise,
+      databaseBackupPromise,
+      nativeRecoveryPromise,
+    ]);
     if (settledBootstrap.status === "rejected") throw settledBootstrap.reason;
     if (settledDevServer.status === "rejected") throw settledDevServer.reason;
     if (settledWorkspace.status === "rejected") throw settledWorkspace.reason;
@@ -536,6 +541,7 @@ export function healthRoutes(
       bootstrapInviteActive,
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
+        interactiveDecisionViewsEnabled: true,
       },
       serverInfo,
       startupRecovery,

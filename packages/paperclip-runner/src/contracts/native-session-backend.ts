@@ -323,6 +323,10 @@ export interface NativeSession {
   snapshot(
     options?: NativeSessionSnapshotOptions,
   ): Promise<PersistedNativeSession>;
+  recoverySnapshot?(saved: PersistedNativeSession): Promise<{
+    checkpoint: PersistedNativeSession;
+    settledResultTurnId: string | null;
+  }>;
   /**
    * Idempotently stop provider work and release every pending `events().next()`
    * before this promise resolves. Implementations must settle every promise

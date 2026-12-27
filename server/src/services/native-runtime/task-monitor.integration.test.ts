@@ -119,9 +119,11 @@ describeEmbeddedPostgres("native task monitors", () => {
     const value = await fixture(), otherId = randomUUID();
     const policy = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review",
       trustBoundary: { mode: "low_trust_review", companyId: value.companyId, rootIssueId: value.issueId } } };
+    await db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } })
+      .where(eq(agents.id, value.agentId));
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: value.issueId, executionPolicy: policy } })
       .where(eq(heartbeatRuns.id, value.runId));
-    await db.update(issues).set({ executionPolicy: policy }).where(eq(issues.id, value.issueId));
+    await db.update(issues).set({ executionPolicy: policy, visibility: "private", privacyRootIssueId: value.issueId }).where(eq(issues.id, value.issueId));
     await db.insert(issues).values({ id: otherId, companyId: value.companyId,
       title: "Owned task outside the review boundary", status: "in_progress", assigneeAgentId: value.agentId });
     await expect(value.call({ idempotencyKey: "review-check", monitor: value.monitor }))

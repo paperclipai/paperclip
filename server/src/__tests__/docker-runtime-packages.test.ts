@@ -30,11 +30,13 @@ it("installs the GitHub CLI from a checksum-pinned upstream release, not from De
   expect(stageBody("production")).toMatch(/^COPY --from=gh-client \/out\/bin\/gh \/usr\/local\/bin\/gh$/m);
 });
 
-it("applies Debian security updates in the weekly-refreshed production tool layer", () => {
+it("applies Debian security updates and purges global npm caches in the weekly-refreshed production tool layer", () => {
   const production = stageBody("production");
   const epoch = production.indexOf('echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}"');
+  const npmCleanup = production.indexOf("rm -rf /root/.npm /root/.cache");
   const upgrade = production.indexOf("apt-get upgrade -y");
   expect(epoch).toBeGreaterThanOrEqual(0);
+  expect(npmCleanup).toBeGreaterThan(epoch);
   expect(upgrade, "the upgrade must run in the layer the weekly epoch refreshes").toBeGreaterThan(epoch);
-  expect(production.slice(epoch, upgrade)).not.toMatch(/^RUN /m);
+  expect(production.slice(epoch, Math.max(npmCleanup, upgrade))).not.toMatch(/^RUN /m);
 });

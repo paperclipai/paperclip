@@ -2037,6 +2037,7 @@ describe("MarkdownEditor", () => {
       for (const [href, label] of [
         ["agent://iris", "@Iris"], ["project://spring", "@Spring"],
         ["user://local-board", "@Local user"], ["/issues/PAP-1", "PAP-1"],
+        ["user://paperclip-id:AbC123", "@Taylor Lee"],
       ]) {
         paragraph.append($createLinkNode(href).append($createTextNode(label)), $createTextNode(" "));
       }
@@ -2049,6 +2050,10 @@ describe("MarkdownEditor", () => {
     expect(displays[1].textContent).toBe("Spring");
     expect(displays[2].querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
     expect(displays[2].textContent).not.toContain("@");
+    const person = editable.querySelector('a[href="user://paperclip-id:AbC123"]');
+    expect(person?.getAttribute("data-mention-kind")).toBe("user");
+    expect(person?.querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("TL");
+    expect(person?.querySelector("[data-mention-display]")?.textContent).toContain("Taylor Lee");
     const task = displays[3].closest("a")!;
     task.dispatchEvent(new MouseEvent("mouseenter"));
     await vi.waitFor(() => {
@@ -2059,7 +2064,7 @@ describe("MarkdownEditor", () => {
     });
     task.dispatchEvent(new MouseEvent("mouseleave"));
     await vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"]')).toBeNull());
-    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 ");
+    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 @Taylor Lee ");
     expect(onChange).not.toHaveBeenCalled();
     editor.setRootElement(null);
     await act(() => root.unmount());

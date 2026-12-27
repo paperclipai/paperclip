@@ -22,6 +22,7 @@ import { bindHeartbeatRunnerHomeMode } from "../services/heartbeat/execution-con
 import { prefetchHeartbeatWarmExecutionConfiguration } from "../services/heartbeat/warm-prepare-speculation.js";
 import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createWarmTurnPrepareTestHarness, type WarmTurnPrepareFixture } from "./helpers/warm-turn-prepare-cache-fixture.js";
 
 const embeddedSupport = await getEmbeddedPostgresTestSupport();
@@ -110,7 +111,7 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
         trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false,
-        requestedExecutionWorkspaceMode: "agent_default",
+        requestedExecutionWorkspaceMode: "agent_default" as const,
       },
       environment: {
         selectedEnvironmentId: null,
@@ -438,6 +439,118 @@ describeEmbedded("Agent-scoped pre-compiled runtime snapshots on brand-new tasks
         reason: "agent_snapshot_issue_override",
         detail: "issue_scoped_tool_policies",
       });
+    }
+  });
+
+  it("reuses a matching checkout-overlapped early fingerprint prefetch with zero extra DB queries and falls back fail-closed on mismatch", async () => {
+    const task1 = await harness.seedFixture();
+    const task2 = await insertNewIssue(task1, 2);
+    const task3 = await insertNewIssue(task1, 3);
+    const cache = new WarmTurnPrepareCache();
+
+    // Cold cache: startEarlyFingerprintPrefetch returns null and issues zero DB queries.
+    const coldPrefetch = cache.startEarlyFingerprintPrefetch(harness.db, {
+      key: { companyId: task1.companyId, agentId: task1.agentId, issueId: task1.issueId },
+      selectedEnvironmentId: null,
+      wakeCommentIds: [],
+    });
+    expect(coldPrefetch).toBeNull();
+
+    // Populate agent snapshot via task1.
+    const r1 = await harness.runPrepare(task1, cache);
+    expect(r1.prepared.prepared).toBe(true);
+    expect(cache.agentSnapshotSize).toBe(1);
+    const [agentRow] = await harness.db.select().from(agents).where(eq(agents.id, task1.agentId));
+    expect(agentRow).toBeDefined();
+    const sharedPolicy = {
+      trustPreset: { kind: "standard" as const, preset: "standard" as const, boundary: null, sourcePresets: {} },
+      useIsolatedTaskDirectory: false,
+      explicitTaskDirectory: false,
+      requestedExecutionWorkspaceMode: "agent_default" as const,
+    };
+
+    // Start early prefetch for brand-new task2 (matching environment & wakeCommentIds).
+    const earlyMatch = cache.startEarlyFingerprintPrefetch(harness.db, {
+      key: { companyId: task2.companyId, agentId: task2.agentId, issueId: task2.issueId },
+      selectedEnvironmentId: null,
+      wakeCommentIds: [],
+    });
+    expect(earlyMatch).not.toBeNull();
+    expect(earlyMatch!.scope).toBe("agent");
+    await earlyMatch!.validationPromise;
+    await earlyMatch!.availablePromise;
+
+    // Consuming the matching early prefetch inside prefetchHeartbeatWarmExecutionConfiguration
+    // must hit the agent snapshot with zero additional DB statements.
+    const meter = meterDatabaseStatements(harness.db, harness.connectionString);
+    try {
+      const beforeMatch = meter.read();
+      const speculation = prefetchHeartbeatWarmExecutionConfiguration(harness.db, {
+        run: { ...r1.run, id: randomUUID(), contextSnapshot: { issueId: task2.issueId } },
+        agent: agentRow!,
+        issueId: task2.issueId,
+        context: { issueId: task2.issueId },
+        responsibleUserId: task2.userId,
+        acceptedPlanContinuationWake: false,
+        taskProjectContext: null,
+        routineEnvContext: { routineId: null, env: null },
+        sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+        aiBinding: undefined,
+        policy: sharedPolicy,
+        environment: {
+          selectedEnvironmentId: null,
+          selectedEnvironmentForConfig: null,
+          persistedNativeExecutionInput: null,
+        },
+        warmPrepareCache: cache,
+        earlyFingerprintPrefetch: earlyMatch,
+        bindHomeMode: bindHeartbeatRunnerHomeMode,
+      });
+      expect(speculation).not.toBeNull();
+      const consumed = await speculation!.consume();
+      const afterMatch = meter.read();
+      expect(consumed.lookup.hit).toBe(true);
+      if (consumed.lookup.hit) expect(consumed.lookup.scope).toBe("agent");
+      expect(afterMatch.statements - beforeMatch.statements).toBe(0);
+
+      // Mismatched selectedEnvironmentId on early prefetch must fail closed and run a fresh DB query.
+      const earlyMismatch = cache.startEarlyFingerprintPrefetch(harness.db, {
+        key: { companyId: task3.companyId, agentId: task3.agentId, issueId: task3.issueId },
+        selectedEnvironmentId: randomUUID(),
+        wakeCommentIds: [],
+      });
+      expect(earlyMismatch).not.toBeNull();
+      await earlyMismatch!.drain();
+
+      const beforeMismatch = meter.read();
+      const mismatchSpec = prefetchHeartbeatWarmExecutionConfiguration(harness.db, {
+        run: { ...r1.run, id: randomUUID(), contextSnapshot: { issueId: task3.issueId } },
+        agent: agentRow!,
+        issueId: task3.issueId,
+        context: { issueId: task3.issueId },
+        responsibleUserId: task3.userId,
+        acceptedPlanContinuationWake: false,
+        taskProjectContext: null,
+        routineEnvContext: { routineId: null, env: null },
+        sourceWorkspaceConfig: agentRow!.adapterConfig as Record<string, unknown>,
+        aiBinding: undefined,
+        policy: sharedPolicy,
+        environment: {
+          selectedEnvironmentId: null,
+          selectedEnvironmentForConfig: null,
+          persistedNativeExecutionInput: null,
+        },
+        warmPrepareCache: cache,
+        earlyFingerprintPrefetch: earlyMismatch,
+        bindHomeMode: bindHeartbeatRunnerHomeMode,
+      });
+      expect(mismatchSpec).not.toBeNull();
+      const consumedMismatch = await mismatchSpec!.consume();
+      const afterMismatch = meter.read();
+      expect(consumedMismatch.lookup.hit).toBe(true);
+      expect(afterMismatch.statements - beforeMismatch.statements).toBeGreaterThanOrEqual(1);
+    } finally {
+      meter.uninstall();
     }
   });
 });
