@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  activityLog,
   agentWakeupRequests,
   heartbeatRuns,
   issueComments,
@@ -11,6 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
@@ -307,6 +309,26 @@ async function requeuedWakeReason(db: Db, input: {
   return null;
 }
 
+// Status changes and agent checkouts also touch issues.updatedAt. Only the
+// latest actual edit can show that a person supplied a newer task brief.
+async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, after: string) {
+  const [edit] = await db.select({
+    matches: sql<boolean>`
+      ${activityLog.actorType} = 'user' and ${activityLog.agentId} is null and ${activityLog.runId} is null
+      and ${activityLog.details}->>'source' is distinct from 'comment'
+      and ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
+      and ${activityLog.details}->>'description' = ${issue.description}`,
+  }).from(activityLog).where(and(
+    eq(activityLog.companyId, issue.companyId),
+    eq(activityLog.entityType, "issue"),
+    eq(activityLog.entityId, issue.id),
+    eq(activityLog.action, "issue.updated"),
+    gt(activityLog.createdAt, new Date(after)),
+    sql`${activityLog.details}->'_previous' ? 'description'`,
+  )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
+  return edit?.matches === true;
+}
+
 export async function buildExecutionContinuation(input: {
   db: Db;
   companyId: string;
@@ -506,17 +528,11 @@ export async function buildExecutionContinuation(input: {
           ),
         }
       : undefined;
-  const latestRequest = messages.findLast(
+  const latestComment = messages.findLast(
     (row) =>
       row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
   );
-  const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
-  const objectiveSource = latestRequest
-    ? { kind: "comment" as const, id: latestRequest.id, revision: latestRequest.updatedAt }
-    : issue.description !== null && issue.description !== undefined
-      ? { kind: "description" as const, id: issue.id, revision: hashObjectiveSource(issue.description) }
-      : { kind: "title" as const, id: issue.id, revision: hashObjectiveSource(issue.title) };
-  const priorRuns = await db
+  const priorRunsQuery = db
     .select({ id: heartbeatRuns.id, result: historyResult, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, runtimeMode: heartbeatRuns.runtimeMode, retryOfRunId: heartbeatRuns.retryOfRunId })
     .from(heartbeatRuns)
     .where(
@@ -528,6 +544,21 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
+  // Only arbitrate between the task brief and history. Leave delivered
+  // requests, explicit interactions and conversation turns alone.
+  const [priorRuns, revisedBrief] = await Promise.all([
+    priorRunsQuery,
+    latestComment && issue.description?.trim() && !isConversation(issue) && !triggerInteraction && originCommentIds.length === 0
+      ? boardRevisedBrief(db, issue, latestComment.updatedAt)
+      : false,
+  ]);
+  const latestRequest = revisedBrief ? undefined : latestComment;
+  const hashObjectiveSource = (value: string) => createHash("sha256").update(value.trim()).digest("hex");
+  const objectiveSource = latestRequest
+    ? { kind: "comment" as const, id: latestRequest.id, revision: latestRequest.updatedAt }
+    : issue.description !== null && issue.description !== undefined
+      ? { kind: "description" as const, id: issue.id, revision: hashObjectiveSource(issue.description) }
+      : { kind: "title" as const, id: issue.id, revision: hashObjectiveSource(issue.title) };
   const completedActions = priorRuns.flatMap((run) =>
     Object.entries(object(object(run.result).apiToolReceipts)).flatMap(
       ([receiptId, receipt]) => {

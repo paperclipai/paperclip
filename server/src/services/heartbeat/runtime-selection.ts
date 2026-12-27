@@ -478,6 +478,9 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         );
       const latestRequest = latestComment?.body;
       if (
+        // A historical comment must not replace a newer board brief. Explicit
+        // wake comments have already been admitted above.
+        executionContinuation?.objectiveSource?.kind !== "description" &&
         latestRequest &&
         !requests.some(
           (request) => request === latestRequest.trim(),
