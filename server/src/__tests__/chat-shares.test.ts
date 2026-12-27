@@ -260,24 +260,27 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     };
     const metered = createDb(tempDb!.connectionString);
     const meter = meterDatabaseStatements(metered, tempDb!.connectionString);
-    const reader = boardActor(ctx.companyId, ctx.recipient);
-    const listed = async () => {
-      await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
-      const before = meter.read().statements;
-      const page = await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
-      return { statements: meter.read().statements - before, shares: page.shares.length };
-    };
+    try {
+      const reader = boardActor(ctx.companyId, ctx.recipient);
+      const listed = async () => {
+        await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+        const before = meter.read().statements;
+        const page = await chatShareService(metered).listReceived(ctx.companyId, reader, ctx.recipient);
+        return { statements: meter.read().statements - before, shares: page.shares.length };
+      };
 
-    for (let index = 0; index < 2; index += 1) await share();
-    const few = await listed();
-    for (let index = 0; index < 20; index += 1) await share();
-    const many = await listed();
+      for (let index = 0; index < 2; index += 1) await share();
+      const few = await listed();
+      for (let index = 0; index < 20; index += 1) await share();
+      const many = await listed();
 
-    expect(few.shares).toBe(2);
-    expect(many.shares).toBe(22);
-    expect(many.statements).toBe(few.statements);
-    expect(many.statements).toBeLessThanOrEqual(8);
-    meter.uninstall();
+      expect(few.shares).toBe(2);
+      expect(many.shares).toBe(22);
+      expect(many.statements).toBe(few.statements);
+      expect(many.statements).toBeLessThanOrEqual(8);
+    } finally {
+      meter.uninstall();
+    }
   });
 
   it("answers 404 while the experimental setting is off", async () => {
