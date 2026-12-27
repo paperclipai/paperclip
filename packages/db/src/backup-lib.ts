@@ -9,6 +9,23 @@ import { createGunzip, createGzip } from "node:zlib";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 
+/**
+ * Driver options shared by every backup and restore connection. These
+ * sessions stream `COPY TO STDOUT` per table without holding a live open
+ * transaction, and long stalls are expected while a big archive is written,
+ * so the explicit `0` keeps them out of the idle-in-transaction guardrail —
+ * both Paperclip's own default (`resolveDatabaseClientOptions`) and a
+ * cluster-wide `idle_in_transaction_session_timeout`, which a session would
+ * otherwise inherit. Exposed so tests can pin the exemption.
+ */
+export function backupConnectionOptions(connectTimeoutSeconds: number): Record<string, unknown> {
+  return {
+    max: 1,
+    connect_timeout: connectTimeoutSeconds,
+    connection: { idle_in_transaction_session_timeout: "0" },
+  };
+}
+
 export type BackupRetentionPolicy = {
   dailyDays: number;
   weeklyWeeks: number;
@@ -541,7 +558,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, backupConnectionOptions(connectTimeout));
   let sqlClosed = false;
   const closeSql = async () => {
     if (sqlClosed) return;
@@ -576,7 +593,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
-        sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        sql = connectPostgres(opts.connectionString, backupConnectionOptions(connectTimeout));
         sqlClosed = false;
       }
       if (dumped) {
@@ -980,7 +997,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
         emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
         await writer.writeRaw("\n");
-        const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        const copySql = connectPostgres(opts.connectionString, backupConnectionOptions(connectTimeout));
         try {
           const copyStream = await copySql
             .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
@@ -1112,7 +1129,7 @@ export async function runDatabaseRestore(opts: RunDatabaseRestoreOptions): Promi
     }
   }
 
-  const sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  const sql = connectPostgres(opts.connectionString, backupConnectionOptions(connectTimeout));
 
   try {
     await sql`SELECT 1`;
