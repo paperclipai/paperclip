@@ -17,6 +17,7 @@ const fixture = vi.hoisted(() => ({
   generatedAt: "2026-08-02T15:00:00.000Z",
   listCalls: [] as Array<{ view?: string }>,
   resetPrioritization: vi.fn(async (_companyId: string) => ({ ok: true })),
+  resolverRendered: vi.fn(),
   navigate: vi.fn(),
   breadcrumbs: vi.fn(),
   openPanel: vi.fn(),
@@ -66,11 +67,12 @@ vi.mock("@/api/attention", () => ({
     list: async (_companyId: string, options: { view?: string }) => {
       fixture.listCalls.push(options);
       const view = options.view ?? "mine";
+      const items = fixture.byView[view] ?? [];
       return {
         companyId: "company",
         generatedAt: fixture.generatedAt,
-        items: [...(fixture.byView[view] ?? [])],
-        viewCounts: { mine: 3, unassigned: 0, company: 0, archived: 0, all: 3 },
+        items: [...items],
+        viewCounts: { mine: items.length, unassigned: 0, company: 0, archived: 0, all: items.length },
         receipts: [],
         ...(view === "mine" && fixture.prioritization ? { prioritization: fixture.prioritization } : {}),
       };
@@ -92,7 +94,10 @@ vi.mock("motion/react", () => ({
 vi.mock("@/components/PropertiesPanel", () => ({ PROPERTIES_PANE_HEADER_SLOT_ID: "test-sidebar" }));
 vi.mock("@/components/DecisionResolver", () => ({ DecisionResolver: () => null }));
 vi.mock("@/components/AttentionInteractionResolver", () => ({
-  AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => <span>{interactionId}</span>,
+  AttentionInteractionResolver: ({ interactionId }: { interactionId: string }) => {
+    fixture.resolverRendered(interactionId);
+    return <span>{interactionId}</span>;
+  },
 }));
 
 function card(
@@ -154,6 +159,7 @@ describe("CoordinatorNeedsYou personalized prioritization", () => {
     fixture.prioritization = undefined;
     fixture.listCalls = [];
     fixture.resetPrioritization.mockClear();
+    fixture.resolverRendered.mockReset();
     localStorage.clear();
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -223,17 +229,30 @@ describe("CoordinatorNeedsYou personalized prioritization", () => {
     await flush();
   }
 
+  async function chooseGroupBy(label: string) {
+    if (filterTrigger().getAttribute("aria-expanded") !== "true") {
+      await act(async () => {
+        filterTrigger().click();
+      });
+      await flush();
+    }
+    const button = [...document.querySelectorAll<HTMLButtonElement>('[data-filter-options="group-by"] button')].find(
+      (node) => node.textContent?.trim() === label,
+    );
+    expect(button, `group-by -> ${label}`).toBeDefined();
+    await act(async () => {
+      button!.click();
+    });
+    await flush();
+  }
+
   it("sorts by priority with Decide-now pinned first when active, respects sort switching, and resets learned priorities", async () => {
     fixture.prioritization = prioritizationMeta(true, 3);
     fixture.byView = {
       mine: [
-        // Newest activity, lowest priority rank
         card("newest-low-priority", { rank: 3, activityAt: "2026-08-02T14:55:00.000Z" }),
-        // Older activity, highest priority rank
         card("older-top-priority", { rank: 1, activityAt: "2026-08-02T10:00:00.000Z" }),
-        // Explicit decide-by today should pin before non-decide-now items
         card("due-today", { rank: 2, activityAt: "2026-08-02T12:00:00.000Z", decideBy: "today" }),
-        // Stale card remains in the collapsed stale group
         card("stale-item", { rank: 4, activityAt: "2026-07-01T10:00:00.000Z", stale: true }),
       ],
     };
@@ -241,25 +260,20 @@ describe("CoordinatorNeedsYou personalized prioritization", () => {
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["due-today", "older-top-priority", "newest-low-priority"]));
 
-    // Sort popover exposes Priority, Newest first, Oldest first, and Reset learned priorities
     const popover = await openSort();
     const optionTexts = [...popover.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(optionTexts).toEqual(["Priority", "Newest first", "Oldest first", "Reset learned priorities"]);
 
-    // Switch to Newest first -> respects user preference and persists
     await chooseSort("Newest first");
     expect(cards()).toEqual(["newest-low-priority", "due-today", "older-top-priority"]);
     expect(localStorage.getItem(ATTENTION_SORT_KEY)).toBe("newest");
 
-    // Switch to Oldest first
     await chooseSort("Oldest first");
     expect(cards()).toEqual(["older-top-priority", "due-today", "newest-low-priority"]);
 
-    // Switch back to Priority
     await chooseSort("Priority");
     expect(cards()).toEqual(["due-today", "older-top-priority", "newest-low-priority"]);
 
-    // Reset learned priorities triggers the API and refetches
     const callsBeforeReset = fixture.listCalls.length;
     await chooseSort("Reset learned priorities");
     expect(fixture.resetPrioritization).toHaveBeenCalledWith("company");
@@ -278,24 +292,55 @@ describe("CoordinatorNeedsYou personalized prioritization", () => {
     await visit("/decisions");
     await vi.waitFor(() => expect(cards()).toEqual(["due-today", "top-ranked"]));
 
-    // Switch Group by -> No grouping
-    await act(async () => {
-      filterTrigger().click();
-    });
-    await flush();
-    const noGroupBtn = [...document.querySelectorAll<HTMLButtonElement>('[data-filter-options="group-by"] button')].find(
-      (btn) => btn.textContent?.trim() === "No grouping",
-    );
-    expect(noGroupBtn).toBeDefined();
-    await act(async () => {
-      noGroupBtn!.click();
-    });
-    await flush();
+    await chooseGroupBy("No grouping");
 
     const headings = [...container.querySelectorAll("h2")].map((h) => h.textContent?.trim());
     expect(headings).toContain("Decide now");
     expect(headings).toContain("Prioritized");
     expect(cards()).toEqual(["due-today", "top-ranked"]);
+  });
+
+  it("bounds render work for a 320-card prioritized feed with ungrouped shelves and paging", async () => {
+    const baseMs = Date.parse("2026-08-02T14:55:00.000Z");
+    const largeFeed = Array.from({ length: 320 }, (_, i) =>
+      card(`item-${i}`, {
+        rank: 320 - i,
+        activityAt: new Date(baseMs - i * 60_000).toISOString(),
+        decideBy: i === 250 ? "today" : null,
+      }),
+    );
+    fixture.prioritization = prioritizationMeta(true, largeFeed.length);
+    fixture.byView = { mine: largeFeed };
+
+    let renders = 0;
+    const renderBudget = 400;
+    fixture.resolverRendered.mockImplementation(() => {
+      if (++renders > renderBudget) {
+        throw new Error(`Exceeded bounded resolver render budget (${renderBudget})`);
+      }
+    });
+
+    await visit("/decisions");
+    await vi.waitFor(() => expect(cards()).toHaveLength(40));
+    expect(cards()[0]).toBe("item-250");
+    expect(cards()[1]).toBe("item-319");
+
+    await chooseGroupBy("No grouping");
+    const headings = [...container.querySelectorAll("h2")].map((h) => h.textContent?.trim());
+    expect(headings).toEqual(["Decide now", "Prioritized"]);
+    expect(cards()).toHaveLength(40);
+
+    const more = [...container.querySelectorAll("button")].find((el) => el.textContent === "Show more decisions");
+    expect(more).toBeDefined();
+    await act(async () => {
+      more!.click();
+    });
+    await flush();
+    expect(cards()).toHaveLength(80);
+    expect(cards()[0]).toBe("item-250");
+    expect(cards()[1]).toBe("item-319");
+    expect(renders).toBeGreaterThan(0);
+    expect(renders).toBeLessThanOrEqual(renderBudget);
   });
 
   it("falls back to newest-first and hides Priority controls when prioritization is inactive or on non-mine views", async () => {
@@ -319,7 +364,6 @@ describe("CoordinatorNeedsYou personalized prioritization", () => {
     const optionTexts = [...popover.querySelectorAll("button")].map((b) => b.textContent?.trim());
     expect(optionTexts).toEqual(["Newest first", "Oldest first"]);
 
-    // Even when active on mine, switching to ?view=all falls back cleanly
     fixture.prioritization = prioritizationMeta(true, 2);
     await visit("/decisions?view=all");
     await vi.waitFor(() => expect(cards()).toEqual(["newer-rank-2", "older-rank-1"]));
