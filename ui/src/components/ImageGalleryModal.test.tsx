@@ -429,7 +429,6 @@ describe("ImageGalleryModal zoom & pan", () => {
       toJSON: () => ({}),
     });
 
-    // Two fingers touch down 100px apart centered on stage (200, 300)
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointerdown", {
         pointerId: 1,
@@ -449,7 +448,6 @@ describe("ImageGalleryModal zoom & pan", () => {
       }));
     });
 
-    // Pinch out to 200px apart -> 2x zoom (200%)
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointermove", {
         pointerId: 1,
@@ -473,7 +471,6 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(img.style.width).toBe("360px");
     expect(img.style.height).toBe("240px");
 
-    // Lift second finger and continue panning with the remaining finger without jumping
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointerup", {
         pointerId: 2,
@@ -500,13 +497,11 @@ describe("ImageGalleryModal zoom & pan", () => {
 
     expect(getZoomCanvas().style.transform).toBe("translate(30px, 20px) scale(2)");
 
-    // Trailing click after pinch must not dismiss the modal
     await act(() => {
       stage.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(onOpenChange).not.toHaveBeenCalled();
 
-    // Pinch back in from 200px to 100px -> back to 100% and thumbnail preview
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointerdown", {
         pointerId: 3,
@@ -581,7 +576,6 @@ describe("ImageGalleryModal zoom & pan", () => {
       toJSON: () => ({}),
     });
 
-    // Off-center pinch: midpoint (260, 340) -> (+60, +40) relative to stage center (200, 300), distance = 100
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointerdown", {
         pointerId: 1,
@@ -601,8 +595,6 @@ describe("ImageGalleryModal zoom & pan", () => {
       }));
     });
 
-    // Spread to distance 200 (2x) while shifting midpoint to (290, 320) -> (+90, +20)
-    // Expected: nextX = 90 - 60 * 2 = -30, nextY = 20 - 40 * 2 = -60, zoom = 2
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointermove", {
         pointerId: 1,
@@ -622,8 +614,6 @@ describe("ImageGalleryModal zoom & pan", () => {
 
     expect(getZoomCanvas().style.transform).toBe("translate(-30px, -60px) scale(2)");
 
-    // Add a third finger at (290, 320), lift finger 1, then translate both remaining fingers (2 & 3) by (+10, +15)
-    // Re-baselining prevents any zoom/position jump when the active pair changes from [1, 2] to [2, 3].
     await act(() => {
       stage.dispatchEvent(new PointerEvent("pointerdown", {
         pointerId: 3,
@@ -656,7 +646,6 @@ describe("ImageGalleryModal zoom & pan", () => {
       }));
     });
 
-    // Same distance (100px) with midpoint shifted by (+10, +15) -> translate(-20px, -45px) scale(2)
     expect(getZoomCanvas().style.transform).toBe("translate(-20px, -45px) scale(2)");
   });
 
@@ -698,11 +687,9 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(topBar).not.toBeNull();
     expect(bottomBar).not.toBeNull();
 
-    // Zoom controls live in the bottom bar so the top bar stays uncluttered on mobile
     expect(topBar!.querySelector('[aria-label="Zoom controls"]')).toBeNull();
     expect(bottomBar!.querySelector('[aria-label="Zoom controls"]')).not.toBeNull();
 
-    // Counter stays on a single line and never shrinks
     const counter = topBar!.querySelector<HTMLElement>("[data-gallery-counter]");
     expect(counter).not.toBeNull();
     expect(counter!.textContent?.trim()).toBe("1 / 2");

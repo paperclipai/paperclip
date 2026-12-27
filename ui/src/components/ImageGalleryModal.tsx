@@ -307,7 +307,6 @@ export function ImageGalleryModal({
           try {
             e.currentTarget.setPointerCapture?.(pointerId);
           } catch {
-            // Ignore capture errors when pointer is no longer active
           }
         }
         startPinchFromActivePointers();
@@ -315,7 +314,6 @@ export function ImageGalleryModal({
         try {
           e.currentTarget.setPointerCapture?.(e.pointerId);
         } catch {
-          // Ignore capture errors when pointer is no longer active
         }
       }
     },
@@ -584,7 +582,6 @@ export function ImageGalleryModal({
             </div>
           </div>
 
-          {/* Main area: nav buttons outside image on desktop, compact floating on mobile */}
           <div className="relative flex-1 flex items-center min-h-0">
             {/* Left nav zone */}
             {items.length > 1 ? (
@@ -653,7 +650,6 @@ export function ImageGalleryModal({
             ) : null}
           </div>
 
-          {/* Bottom bar: zoom controls + safe-area bottom clearance */}
           <div
             data-gallery-bottom-bar
             className="shrink-0 pb-(--sz-safe-bottom)"
