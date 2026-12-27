@@ -142,19 +142,18 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
   }, 30_000);
 
   it("serializes concurrent runtime invalidations for the same agent so a higher event ID cannot commit before a lower one", async () => {
+    const runtimeEventScope = and(
+      eq(resourceLifecycleEvents.companyId, companyId),
+      eq(resourceLifecycleEvents.resourceType, "agent_runtime"),
+      eq(resourceLifecycleEvents.resourceId, agentId),
+    );
     const beforeEvents = await db
       .select({ id: resourceLifecycleEvents.id })
       .from(resourceLifecycleEvents)
-      .where(
-        and(
-          eq(resourceLifecycleEvents.companyId, companyId),
-          eq(resourceLifecycleEvents.resourceType, "agent_runtime"),
-          eq(resourceLifecycleEvents.resourceId, agentId),
-        ),
-      );
+      .where(runtimeEventScope);
     const maxBeforeId = beforeEvents.reduce((max, row) => (row.id > max ? row.id : max), 0);
+    const attempt = randomUUID();
 
-    const committedOrder: string[] = [];
     let markFirstInserted!: () => void;
     const firstInserted = new Promise<void>((resolve) => {
       markFirstInserted = resolve;
@@ -163,66 +162,82 @@ describe("paperclip_connector_runtime_update trigger lock mode on agents", () =>
     const firstCanCommit = new Promise<void>((resolve) => {
       allowFirstCommit = resolve;
     });
+    let tx2Pid: number | null = null;
+    let tx2Settled = false;
 
     const tx1 = db.transaction(async (tx) => {
       await tx
         .update(toolConnections)
-        .set({ name: "Concurrent Update 1", updatedAt: new Date() })
+        .set({ name: `Concurrent Update 1 ${attempt}`, updatedAt: new Date() })
         .where(eq(toolConnections.id, connectionId));
+      const [own] = await tx
+        .select({ id: resourceLifecycleEvents.id })
+        .from(resourceLifecycleEvents)
+        .where(and(runtimeEventScope, gt(resourceLifecycleEvents.id, maxBeforeId)));
       markFirstInserted();
       await firstCanCommit;
-    }).then(() => {
-      committedOrder.push("tx1");
+      return own?.id ?? null;
     });
-
-    await firstInserted;
-
-    let tx2Pid: number | null = null;
-    const tx2 = db.transaction(async (tx) => {
-      const [row] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
-      tx2Pid = Number(row!.pid);
-      await tx
-        .update(toolConnections)
-        .set({ name: "Concurrent Update 2", updatedAt: new Date() })
-        .where(eq(toolConnections.id, secondConnectionId));
-    }).then(() => {
-      committedOrder.push("tx2");
+    const tx2 = firstInserted.then(() =>
+      db.transaction(async (tx) => {
+        const [row] = await tx.execute<{ pid: number }>(sql`SELECT pg_backend_pid() AS pid`);
+        tx2Pid = Number(row!.pid);
+        await tx
+          .update(toolConnections)
+          .set({ name: `Concurrent Update 2 ${attempt}`, updatedAt: new Date() })
+          .where(eq(toolConnections.id, secondConnectionId));
+        const own = await tx
+          .select({ id: resourceLifecycleEvents.id })
+          .from(resourceLifecycleEvents)
+          .where(and(runtimeEventScope, gt(resourceLifecycleEvents.id, maxBeforeId)));
+        return own.map((event) => event.id);
+      }),
+    ).finally(() => {
+      tx2Settled = true;
     });
+    tx1.catch(() => markFirstInserted());
+    const bothSettled = Promise.allSettled([tx1, tx2]);
 
-    // Wait until PostgreSQL explicitly reports tx2 blocked on the per-agent advisory lock
-    // while tx1 is still uncommitted, proving tx2 cannot bypass tx1 and commit out of order.
-    let tx2BlockedOnAdvisory = false;
-    for (let poll = 0; poll < 500 && !tx2BlockedOnAdvisory; poll++) {
-      if (tx2Pid !== null) {
-        const [activity] = await db.execute<{ wait_event_type: string | null; wait_event: string | null }>(
-          sql`SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = ${tx2Pid}`,
-        );
-        if (activity?.wait_event_type === "Lock" && activity?.wait_event === "advisory") {
-          tx2BlockedOnAdvisory = true;
-          break;
+    try {
+      await firstInserted;
+      let tx2BlockedOnAdvisory = false;
+      for (let poll = 0; poll < 500 && !tx2BlockedOnAdvisory && !tx2Settled; poll++) {
+        if (tx2Pid !== null) {
+          const [activity] = await db.execute<{ wait_event_type: string | null; wait_event: string | null }>(
+            sql`SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = ${tx2Pid}`,
+          );
+          if (activity?.wait_event_type === "Lock" && activity?.wait_event === "advisory") {
+            tx2BlockedOnAdvisory = true;
+            break;
+          }
         }
+        await new Promise((resolve) => setTimeout(resolve, 10));
       }
-      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(tx2BlockedOnAdvisory).toBe(true);
+      expect(tx2Settled).toBe(false);
+      const visibleWhileFirstOpen = await db
+        .select({ id: resourceLifecycleEvents.id })
+        .from(resourceLifecycleEvents)
+        .where(and(runtimeEventScope, gt(resourceLifecycleEvents.id, maxBeforeId)));
+      expect(visibleWhileFirstOpen).toEqual([]);
+    } finally {
+      allowFirstCommit();
+      await bothSettled;
     }
 
-    expect(tx2BlockedOnAdvisory).toBe(true);
-    expect(committedOrder).toEqual([]);
+    const [firstEventId, secondTxEventIds] = await Promise.all([tx1, tx2]);
 
-    allowFirstCommit();
-    await Promise.all([tx1, tx2]);
-
-    expect(committedOrder).toEqual(["tx1", "tx2"]);
+    expect(firstEventId).not.toBeNull();
+    expect(secondTxEventIds).toContain(firstEventId);
+    expect(secondTxEventIds.length).toBeGreaterThanOrEqual(2);
+    expect(Math.max(...secondTxEventIds)).toBeGreaterThan(firstEventId!);
     const committedEvents = await db
       .select({ id: resourceLifecycleEvents.id })
       .from(resourceLifecycleEvents)
-      .where(
-        and(
-          eq(resourceLifecycleEvents.companyId, companyId),
-          eq(resourceLifecycleEvents.resourceType, "agent_runtime"),
-          eq(resourceLifecycleEvents.resourceId, agentId),
-          gt(resourceLifecycleEvents.id, maxBeforeId),
-        ),
-      );
-    expect(committedEvents.length).toBeGreaterThanOrEqual(2);
+      .where(and(runtimeEventScope, gt(resourceLifecycleEvents.id, maxBeforeId)));
+    expect(committedEvents.map((event) => event.id).sort((a, b) => a - b)).toEqual(
+      [...secondTxEventIds].sort((a, b) => a - b),
+    );
   }, 30_000);
 });

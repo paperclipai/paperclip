@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { heartbeatsApi } from "../api/heartbeats";
 import { queryKeys } from "../lib/queryKeys";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "./useSharedPolling";
 
 export const COMPANY_LIVE_RUNS_STALE_TIME_MS = 30_000;
@@ -20,12 +21,13 @@ export function companyLiveRunsQueryOptions(companyId: string) {
  * channel (`"live-runs"`). Updates are event-sourced via LiveUpdatesProvider.
  */
 export function useCompanyLiveRunsQuery(companyId: string | null) {
+  const chatChromeReady = useChatInitialLoadSettled();
   const liveRunsQueryKey = queryKeys.liveRuns(companyId!);
   const sharedRuns = useSharedPollingQuery({
     companyId,
     resourceKey: COMPANY_LIVE_RUNS_RESOURCE_KEY,
     queryKey: liveRunsQueryKey,
-    enabled: !!companyId,
+    enabled: !!companyId && chatChromeReady,
     refetchInterval: false,
     leaderOnly: true,
   });

@@ -194,9 +194,13 @@ export async function currentControllerProcess(): Promise<ControllerProcess> {
  * stamp without one still proves exit when its PID is gone in this PID space;
  * a live PID then stays ambiguous, which fails closed.
  */
+export function readCurrentControllerProcessStamp(): ControllerProcess {
+  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+}
+
 export function currentControllerProcessStamp(): ControllerProcess {
   notifyStamp();
-  return { bootId, pid: process.pid, hostHash, processStartedAt: resolvedProcessStartedAt, ...deploymentField() };
+  return readCurrentControllerProcessStamp();
 }
 
 export function readControllerProcess(value: unknown): ControllerProcess | null {

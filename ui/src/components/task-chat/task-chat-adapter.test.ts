@@ -3,6 +3,8 @@ import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import {
   commentsToTaskChatItems,
   formatTaskChatTimestamp,
+  groupFastReplies,
+  replyCopyText,
 } from "./task-chat-adapter";
 
 describe("commentsToTaskChatItems", () => {
@@ -412,5 +414,61 @@ describe("commentsToTaskChatItems", () => {
       author: "human",
       text: "Still in the initial session.",
     });
+  });
+});
+
+describe("groupFastReplies", () => {
+  const agent = { id: "agent" };
+  const receipt = { id: "receipt", kind: "message", origin: "fast_response", author: "agent", agent, text: "Checking." } as const;
+  const answer = { id: "answer", kind: "message", author: "agent", agent, sourceRunId: "run", text: "Done." } as const;
+
+  it("continues the first task receipt and leaves missing or paged-out sources alone", () => {
+    const comments = new Map([[receipt.id, { fastResponseSourceCommentId: null } as IssueChatComment]]);
+    const items = [{ kind: "brief" as const, id: "brief" }, receipt, answer];
+    expect(groupFastReplies(items, comments, { initialRunId: "run" }).items[2]).toMatchObject({ fastReplyText: receipt.text });
+    expect(groupFastReplies(items, comments, { initialRunId: "cancelled" }).items).toBe(items);
+    expect(groupFastReplies(items, new Map(), { initialRunId: "run" }).items).toBe(items);
+    comments.set(receipt.id, { fastResponseSourceCommentId: "older" } as IssueChatComment);
+    expect(groupFastReplies(items, comments).items).toBe(items);
+  });
+
+  it("copies every paragraph once and stops at a different run, author or human turn", () => {
+    const comments = new Map([[receipt.id, { fastResponseSourceCommentId: null } as IssueChatComment]]);
+    const progress = { ...answer, id: "progress", text: "First draft." };
+    for (const other of [
+      { ...answer, id: "unrelated", sourceRunId: "other" },
+      { ...answer, id: "unrelated", agent: { id: "other" } },
+      { kind: "message" as const, id: "unrelated", author: "human" as const, text: "Wait." },
+    ]) {
+      const { items } = groupFastReplies([receipt, progress, answer, other], comments, { initialRunId: "run" });
+      expect(items[1]).toMatchObject({ hasContinuation: true });
+      const last = items[2]!;
+      if (last.kind !== "message") throw Error("Expected the saved answer");
+      expect(replyCopyText(last)).toBe("Checking.\n\nFirst draft.\n\nDone.");
+      expect(items[3]).toBe(other);
+    }
+  });
+
+  it("matches each source and run once in a long thread without mutating the input", () => {
+    const comments = new Map<string, IssueChatComment>();
+    const items = Array.from({ length: 500 }, (_, i) => {
+      const id = "question-" + i;
+      const run = "run-" + i;
+      const fast = { ...receipt, id: "receipt-" + i };
+      comments.set(id, { consumedByRunId: run } as IssueChatComment);
+      comments.set(fast.id, { fastResponseSourceCommentId: id } as IssueChatComment);
+      return [
+        { kind: "message" as const, id, author: "human" as const, text: "Check?" },
+        fast, { ...answer, id: "answer-" + i, sourceRunId: run },
+      ];
+    }).flat();
+    let visits = 0;
+    const indexed = new Proxy(items, { get(target, key, receiver) {
+      if (++visits > items.length * 8) throw new Error("Excessive thread scans");
+      return Reflect.get(target, key, receiver);
+    } });
+    const grouped = groupFastReplies(indexed, comments).items;
+    expect(grouped.filter(item => item.kind === "message" && item.fastReplyText)).toHaveLength(500);
+    expect(items[1]).not.toHaveProperty("hasContinuation");
   });
 });

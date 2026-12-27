@@ -2,7 +2,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { JourneyError } from "./product-journeys/types.js";
 import { sendChatMessage } from "./chat-flow.js";
-import { hireHandoffMentions } from "./product-journeys/hire-delegate-flow.js";
+import { hireHandoffMentions, openSavedHireResult } from "./product-journeys/hire-delegate-flow.js";
 import { sendHireHandoffMessage } from "./product-journeys/hire-delegate-composer.js";
 import { composerResources as r, startHireComposerFixture } from "./hire-delegate-composer.fixture.js";
 
@@ -167,4 +167,30 @@ test("page loss after intent persistence keeps the intent without replaying Send
   })).rejects.toMatchObject({ code: "journey_operation_failed" });
   expect(intents).toEqual(["review"]);
   expect(await saved(page, "page-loss-after-intent")).toEqual([]);
+});
+
+test("checklist selects the hire when mention options arrive after the query", async ({ page }) => {
+  const key = "late-options";
+  await open(page, key, key);
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 10_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+for (const compact of [false, true]) test(`saved hire result waits for client navigation before reloading with a ${compact ? "compact" : "full"} header`, async ({ page }) => {
+  const origin = "https://qa.example.test";
+  const path = "/QA/issues/QA-2";
+  await page.route(origin + "/**", route => route.fulfill({
+    contentType: "text/html",
+    body: new URL(route.request().url()).pathname === path
+      ? `<div data-testid="issue-detail-header" ${compact ? "hidden" : ""}><h2>Saved review</h2></div>
+         <nav data-task-header="desktop" ${compact ? "" : "hidden"}><div aria-current="page"><h2>Saved review</h2></div></nav>`
+      : `<div id="comment-reply"><a href="${path}" onclick="event.preventDefault();
+          setTimeout(() => history.pushState({}, '', this.href), 300)">Review</a></div>`,
+  }));
+  await page.goto(origin + "/QA/chat");
+  const comment = { id: "reply", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" };
+  expect(await openSavedHireResult(page, origin, "QA", [comment], "lead",
+    { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 5000,
+    { companyId: "company", chatId: "chat", runId: "callback" })).toBe(true);
 });

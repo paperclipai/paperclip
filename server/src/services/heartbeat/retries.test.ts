@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, projects, projectWorkspaces } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
+import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import * as legacy from "../heartbeat.js";
+import { createHeartbeatRunCompletion, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
+import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
+import { createHeartbeatRunPreparation } from "./run-preparation.js";
+import { buildEffectiveRunSessionConfigMetadata } from "./workspaces.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import * as extracted from "./retries.js";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../remote-workspace-writer-hold.js";
@@ -320,6 +327,7 @@ describePostgres("heartbeat retry module database wiring", () => {
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await database?.cleanup(); });
 
   afterEach(async () => {
+    await db.delete(nativeRunFinalizations);
     await db.delete(activityLog);
     await db.delete(issues);
     await db.delete(heartbeatRunEvents);
@@ -554,6 +562,247 @@ describePostgres("heartbeat retry module database wiring", () => {
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "runner_revision_wait" });
   });
+
+  it.each(["muse", "openai_dot"] as const)(
+    "schedules runner_revision_wait for %s when runner_revision_mismatch stopped before provider work",
+    async (provider) => {
+      const { run, agent } = await fixture();
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider },
+      }).where(eq(agents.id, agent.id)).returning();
+      const [failed] = await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode: "runner_revision_mismatch",
+        runnerProfileJson: {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: provider } },
+        },
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+      const scheduled = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, externalAgent!, { now });
+      expect(scheduled).toMatchObject({ outcome: "scheduled", attempt: 1, maxAttempts: 10 });
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      expect(successor).toMatchObject({
+        status: "scheduled_retry",
+        scheduledRetryReason: "runner_revision_wait",
+        scheduledRetryAttempt: 1,
+      });
+    },
+  );
+
+  it.each([
+    { label: "providerWorkStarted is true", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } },
+    { label: "executionRecovery is absent", errorCode: "runner_revision_mismatch", resultJson: {} },
+    { label: "executionRecovery is non-bootstrap", errorCode: "runner_revision_mismatch", resultJson: { executionRecovery: { kind: "interrupted", providerWorkStarted: false } } },
+    { label: "non-revision-mismatch failure", errorCode: "reusable_sandbox_resume_failed", resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } },
+  ])(
+    "keeps external-execution refusal for muse/openai_dot when $label",
+    async ({ errorCode, resultJson }) => {
+      const { run, agent } = await fixture();
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "muse" },
+      }).where(eq(agents.id, agent.id)).returning();
+      const [failed] = await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode,
+        runnerProfileJson: {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: "muse" } },
+        },
+        resultJson,
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+
+      const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, externalAgent!, { now });
+      expect(result).toMatchObject({
+        outcome: "not_scheduled",
+        reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.",
+      });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id))).toEqual([]);
+    },
+  );
+
+  it.each([
+    { provider: "muse", turnStarted: false },
+    { provider: "openai_dot", turnStarted: false },
+    { provider: "muse", turnStarted: true },
+  ] as const)(
+    "routes native failRun runner_revision_mismatch through scheduleBoundedRetryForRun for $provider (turnStarted=$turnStarted)",
+    async ({ provider, turnStarted }) => {
+      const { companyId, agent, issue } = await fixture();
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider },
+      }).where(eq(agents.id, agent.id)).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId: agent.id,
+        source: "on_demand",
+        status: "claimed",
+      }).returning();
+      const [nativeRun] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: agent.id,
+        scopeKind: "issue",
+        issueId: issue.id,
+        nativeIssueId: issue.id,
+        wakeupRequestId: wake!.id,
+        status: "running",
+        runtimeMode: "native",
+        runnerProfileJson: {
+          adapterDispatch: { adapterType: "paperclip_runner" },
+          nativeExecutionInput: { provider: { kind: provider } },
+        },
+        contextSnapshot: { issueId: issue.id },
+      }).returning();
+      await db.update(issues).set({ executionRunId: nativeRun!.id, checkoutRunId: nativeRun!.id }).where(eq(issues.id, issue.id));
+      await db.insert(nativeRunFinalizations).values({
+        companyId,
+        issueId: issue.id,
+        runId: nativeRun!.id,
+        phase: "terminal_failure",
+        failureCode: "runner_revision_mismatch",
+        leaseOwner: null,
+        resultId: null,
+        recoveryState: null,
+      });
+      if (turnStarted) {
+        await appendHeartbeatRunEvent(db, {
+          companyId,
+          agentId: agent.id,
+          runId: nativeRun!.id,
+          eventType: "turn.started",
+          stream: "system",
+          level: "info",
+          message: "Provider started",
+        });
+      }
+
+      const state = createHeartbeatRunState(db);
+      const { retries } = boundRetries();
+      const lifecycleDeps: HeartbeatLifecycleDependencies = {
+        ...state,
+        ...createHeartbeatRunPreparation(db),
+        issuesSvc: { addComment: vi.fn(), listReviewAttention: vi.fn() },
+        recovery: { escalateStrandedAssignedIssue: vi.fn() },
+        companySkills: { completeTestRunForIssue: vi.fn() },
+        budgets: { getInvocationBlock: vi.fn(async () => null) },
+        treeControlSvc: { getActivePauseHoldGate: vi.fn(async () => null) },
+        enqueueWakeup: vi.fn(),
+        getCurrentUserRedactionOptions: vi.fn(async () => ({ enabled: false })),
+        getAgentInvokability: (target: Agent | null | undefined) => evaluateAgentInvokabilityFromDb(db, target),
+        emitTerminalAgentTaskRun: vi.fn(),
+        budgetHooks: {},
+      };
+      const lifecycle = createHeartbeatLifecycle(db, lifecycleDeps);
+      const completionDeps: HeartbeatRunCompletionDependencies = {
+        ...state,
+        ...lifecycle,
+        classifyAndPersistRunLiveness: async r => r,
+        completeSkillTestRunForHeartbeatOutcome: async () => null,
+        refreshContinuationSummaryForRun: async () => null,
+        findRunIssueComment: async () => null,
+        findLatestCompletedFinalAgentMessage: async () => null,
+        finalizeIssueCommentPolicy: async () => ({ outcome: "not_applicable", queuedRun: null }),
+        handleIssueReviewPathDisposition: async () => undefined,
+        handleRunLivenessContinuation: vi.fn(),
+        handleSuccessfulRunHandoff: vi.fn(),
+        updateRuntimeState: vi.fn(),
+        scheduleBoundedRetryForRun: retries.scheduleBoundedRetryForRun,
+        scheduleInteractionContinuationInfrastructureRetryIfEligible: async () => null,
+        timerClaimWasFirstHeartbeat: () => undefined,
+        releaseIssueExecutionAndPromote: async () => undefined,
+        finalizeAgentStatus: async () => undefined,
+        enqueueWakeup: vi.fn(),
+        issuesSvc: { addComment: vi.fn() },
+        recovery: { reconcileLegacyContinuation: vi.fn(), reconcileResolvedDependencyWakeBackstop: vi.fn() },
+        getCurrentUserRedactionOptions: lifecycleDeps.getCurrentUserRedactionOptions,
+        budgetHooks: {},
+        runLogStore: { finalize: async () => ({ bytes: 0, sha256: "log", compressed: false }) },
+        traceStore: { finalize: vi.fn() },
+        processRunCancellationSettlements: new Map(),
+        failedProcessRunCancellations: new Map(),
+      };
+      const completion = createHeartbeatRunCompletion(db, completionDeps);
+      const mismatch = Object.assign(
+        new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+        {
+          data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+          pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+        },
+      );
+      const rpcMismatch = new Error("Plugin Runner task failed", {
+        cause: new JsonRpcCallError({
+          code: -32002,
+          message: mismatch.message,
+          data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        }),
+      });
+      const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata({
+        adapterType: externalAgent!.adapterType,
+        effectiveAdapterConfig: externalAgent!.adapterConfig as Record<string, unknown>,
+        agentRuntimeConfig: {},
+        issueOverrides: null,
+        workspaceConfig: null,
+        environment: null,
+        environmentEnv: null,
+        projectEnv: null,
+        routineEnv: null,
+        runtimeSkills: [],
+      });
+      await completion.failRun({
+        run: nativeRun!,
+        runId: nativeRun!.id,
+        agent: externalAgent!,
+        issueId: issue.id,
+        issueRef: null,
+        signal: new AbortController().signal,
+        err: rpcMismatch,
+        output: {
+          handle: { store: "local_file", logRef: "test-log" },
+          outputProgressState: { pending: null },
+          flushOutputProgress: async () => {},
+          stdoutExcerpt: "",
+          stderrExcerpt: "",
+        },
+        session: {
+          runtimeForAdapter: { sessionId: null, sessionDisplayId: null },
+          previousSessionParams: null,
+          taskKey: null,
+          configuredModel: null,
+          sessionConfigMetadata,
+        },
+        readFailureReportSecrets: () => [],
+        identityRedactor: createAgentIdentityRedactor(),
+        requiredWorkspaceRestoreEvidence: {},
+        legacyAdapterEntered: false,
+        goalCheckpointSession: { current: null },
+        previousSessionDisplayId: null,
+        taskSession: null,
+      });
+
+      const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, nativeRun!.id));
+      expect(updatedRun).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+      const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, nativeRun!.id));
+      if (turnStarted) {
+        expect(successors).toEqual([]);
+        expect(updatedRun!.error).toContain("not retrying automatically");
+      } else {
+        expect(successors).toHaveLength(1);
+        expect(successors[0]).toMatchObject({
+          status: "scheduled_retry",
+          scheduledRetryReason: "runner_revision_wait",
+          scheduledRetryAttempt: 1,
+        });
+        const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, nativeRun!.id));
+        expect(coordinator?.failureDetail).toMatchObject({ successorRunId: successors[0]!.id });
+      }
+    },
+  );
 
   it("waits out a storage outage in its own lane without spending failure retries", async () => {
     const { run, agent } = await fixture();

@@ -13,7 +13,7 @@ import {
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 const PROVIDER_CANARY = "provider-body-canary-7c1e";

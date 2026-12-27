@@ -23,6 +23,17 @@ describe("local import package-cache boundary", () => {
       .rejects.toMatchObject({ status: 422, details: { code: "skill_package_cache_import_denied" } });
   });
 
+  it.each(["../../runtime-context-assets", "../other/__packages__", "../other/managed", "__versions__", "__runtime__", "__runtime_cache_v1__"])(
+    "refuses direct and aliased imports from %s", async directory => {
+      const source = path.join(managed, directory, "private");
+      await fs.mkdir(source, { recursive: true });
+      const alias = path.join(managed, "linked");
+      await fs.symlink(source, alias);
+      for (const target of [source, alias]) {
+        await expect(assertLocalImportOutsideSkillPackageCache(await fs.realpath(target), managed)).rejects.toThrow("package caches");
+      }
+    });
+
   it("rejects a symlink alias of the cache", async () => {
     const alias = path.join(managed, "alias");
     await fs.symlink(path.join(cache, "snapshot"), alias, "dir");

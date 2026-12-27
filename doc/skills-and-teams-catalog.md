@@ -70,11 +70,14 @@ Plugin environment drivers can declare `skillKeys` that reference their own
 manifest-managed skills. Selecting that environment adds those skills to the
 normal authorized skill selection, including an explicitly empty optional
 selection. Core installs a missing managed skill in the current company's
-library during lifecycle reconciliation or new-run admission and preserves existing
-skill edits and explicit version pins. When a person creates a setup draft, Core
-also starts this installation once in the background. The draft does not wait for
-it. A failure is logged, and the next run installs the missing skills. One
-installation checks Core's bundled skills once, for all missing keys. New managed skills use
+library during lifecycle reconciliation and during agent creation, direct hire,
+or environment updates, preserving existing skill edits and explicit version
+pins. When a person creates or updates a setup draft, Core starts this
+installation in the background so draft creation stays fast. Direct agent
+creation, agent hire (`POST /api/companies/:companyId/agent-hires`), and
+non-draft environment updates await the best-effort installation before
+returning so the first run does not fail with a missing environment skill. New
+managed skills use
 `plugin-<short-plugin-id>-<skill-slug>` for both the library slug and SKILL.md name.
 The short ID is the final dot-separated plugin ID component, without a leading
 `plugin-`. An unrelated skill can keep the same slug in a separate canonical
@@ -168,59 +171,21 @@ catalog change.
 
 ## Skill Version Snapshot Retention
 
-The native Runner uses [content-addressed runtime assets](skill-package-storage.md).
-Directory-based adapters and audits use a separate disposable directory at
-`<instance>/skills/<companyId>/__versions__/<skillId>/<versionId>/`. Both
-use the same file list, including references and executable scripts. If a
-directory disappears, the next reader can restore it from the stored version.
+Directory adapters, the native Runner and installed skill audits share the
+[content-addressed runtime bundle](skill-package-storage.md). Access checks
+and version ownership apply even when another installation has already
+published the same bytes. Agent settings can inspect the expected location
+without installing the bundle or extending its lifetime.
 
-Agent settings inspect version-cache locations without projecting repository
-snapshots, checking all files or updating access records. An absent directory
-can remain absent through a native run.
 Skill-list and skill-sync responses report stored assignment pins in
 `desiredSkillEntries`. A resolved runtime `versionId` does not turn a selection
 that follows Latest into a pin when the UI saves another assignment.
 
-The server starts scanning one minute after startup, then hourly, in batches of
-50 inspected directories with one-second continuations. Current versions,
-explicit agent pins, active runs, and unresolved recovery pins stay. A company
-with an active or unsettled run whose pins are unknown is skipped. Optional
-`PAPERCLIP_SKILL_VERSION_RETENTION_KEEP` retains additional newest versions
-(default `0`). Idle versions expire after `PAPERCLIP_SKILL_VERSION_RETENTION_GRACE_MINUTES`
-(default `60`). Separate `__version_access__` records track use; existing caches
-without records receive a full observation period before expiration.
-
-Finished interrupted runs release their pins only after controller ownership,
-native finalization, and environment cleanup have settled. Older native runs
-without a pin map can supply their complete selection from the saved execution
-input. The recovery parser validates its digests, and its company, run, agent,
-and issue binding must match. Captured version IDs remain protected; unversioned
-skills use separate runtime asset bundles. Missing or invalid evidence still
-blocks cleanup. This fallback does not write pins or change recovery records.
-
-Version-directory readers, package cache fills, audits and eviction share a
-company-scoped PostgreSQL lock across processes. Eligible directories are atomically renamed
-to unique managed `.trash-<UUID>` names. Deletion runs outside the preparation
-lock and resumes after a crash. Saved version and repository snapshot rows are
-retained, and normal runtime use restores missing caches without upstream access.
-
-Paperclip Runner records empty selections and resolves authorized versions
-without the company directory lock. Direct publication and reuse of native
-assets use per-digest protection. A shared package directory still needs the
-company lock when a projection reads from it. Directory adapters keep their
-lease while consuming the selected files.
-
-The sweep also handles orphan version directories after explicit skill deletion,
-preserving captured run pins until they settle. Only recognized staging/trash
-names are eligible; unknown directories and symlinked paths are retained.
-
-Set `PAPERCLIP_SKILL_VERSION_RETENTION_DRY_RUN=true` before rollout to inspect
-candidate bytes and skip reasons without deleting or changing access records.
-Set `PAPERCLIP_SKILL_VERSION_RETENTION_ENABLED=false` to disable sweeps while
-leaving restoration available. Internal `skillVersionRetentionService` methods
-support company-scoped diagnosis and bounded instance-wide continuations.
-Server logs report candidates, allocated bytes reclaimed, and skip reasons.
-Compare volume usage separately because concurrent writes affect net savings.
+The runtime asset worker expires unused bundles after 30 days. Active runs
+and unsettled recovery keep their pins. A missing copy can be restored from
+the exact version, including references and executable scripts.
+See [recoverable disk cleanup](recoverable-disk-cleanup.md#skill-version-caches)
+for retention and rolling upgrades.
 
 ## App-Shipped Teams Catalog
 

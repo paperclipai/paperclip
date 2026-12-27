@@ -9,7 +9,7 @@ import {
   Pencil,
   UserCheck,
 } from "lucide-react";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../support/DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { Button } from "@/components/ui/button";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout-appearance";

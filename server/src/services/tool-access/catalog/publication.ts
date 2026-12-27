@@ -249,10 +249,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
           (priorTitle) => descriptorHash({ ...descriptor, title: priorTitle }, riskLevel) === existing.versionHash,
         ),
       );
+      const previousRisk = connectorPolicy.previousRiskForRefresh?.(descriptor.name, riskLevel);
+      const reviewedRiskOnlyChange = previousRisk !== undefined
+        && existing?.riskLevel === previousRisk
+        && existing.schemaHash === schemaHash
+        && existing.versionHash === descriptorHash(descriptor, previousRisk);
       const changed =
         existing &&
         (existing.versionHash !== hash || existing.schemaHash !== schemaHash) &&
-        !paperclipTitleOnlyChange;
+        !paperclipTitleOnlyChange &&
+        !reviewedRiskOnlyChange;
       const paperclipDefined = paperclipDefinedTool(connection, descriptor.name) !== null;
       if (paperclipDefined && existing?.status === "quarantined") releasedNames.add(descriptor.name);
       const leavingPaperclipDefinition = Boolean(!paperclipDefined && existing?.schemaHash

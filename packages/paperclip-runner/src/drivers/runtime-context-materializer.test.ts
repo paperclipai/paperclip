@@ -94,6 +94,20 @@ function context(
 }
 
 describe("runtime context materialization", () => {
+  it("prepares launch configuration without local skill trees only when Core defers delivery", async () => {
+    const root = await mkdtemp(join(tmpdir(), "codex-deferred-"));
+    roots.push(root);
+    const request = {
+      context: context(join(root, "remote-only"), join(root, "instructions")),
+      codexHome: join(root, "codex-home"),
+      sourceCodexHome: join(root, "host-home"),
+    };
+    await prepareIsolatedCodexHome({ ...request, deferSkills: true });
+    expect(await readFile(join(request.codexHome, "config.toml"), "utf8")).toContain("shell_snapshot = false");
+    await expect(stat(join(request.codexHome, "skills"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(prepareIsolatedCodexHome(request)).rejects.toThrow();
+  });
+
   it("restores the legacy working-copy contract without changing its digest or adding new fields", () => {
     const old = context("/skills", "/instructions");
     old.instructions.workingCopy = { rootPath: "/old-run/copy", entryPath: "AGENTS.md" };

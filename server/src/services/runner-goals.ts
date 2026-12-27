@@ -21,6 +21,7 @@ import type {
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { dispatchLiveRunnerGoalControl } from "./runner-goal-control-broker.js";
 import { publishLiveEvent } from "./live-events.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
 const OPEN_ACTION_STATUSES = ["pending", "delivering", "delivered"] as const;
@@ -373,13 +374,28 @@ export function runnerGoalService(
     };
   }
 
-  async function projection(
+  type ProjectionOptions = {
+    knownIssue?: { id: string; companyId: string; assigneeAgentId: string | null };
+  };
+
+  /**
+   * Every statement in `readProjection` is a read-only select, so a replay after
+   * a dropped pooled connection (for example `write EPIPE`) is safe.
+   */
+  function projection(
     companyId: string,
     issueId: string,
     requestedAgentId?: string | null,
-    options?: {
-      knownIssue?: { id: string; companyId: string; assigneeAgentId: string | null };
-    },
+    options?: ProjectionOptions,
+  ): Promise<RunnerGoalProjection | null> {
+    return retryIdempotentDatabaseOperation(() => readProjection(companyId, issueId, requestedAgentId, options));
+  }
+
+  async function readProjection(
+    companyId: string,
+    issueId: string,
+    requestedAgentId?: string | null,
+    options?: ProjectionOptions,
   ): Promise<RunnerGoalProjection | null> {
     const knownIssue = options?.knownIssue;
     if (knownIssue && knownIssue.id === issueId && knownIssue.companyId === companyId) {

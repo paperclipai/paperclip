@@ -102,7 +102,10 @@ function makeCommentBootstrapMockDb(rows: unknown[]) {
     const pass = () => chain;
     chain.from = pass;
     chain.innerJoin = pass;
+    chain.leftJoin = pass;
+    chain.where = pass;
     chain.orderBy = pass;
+    chain.limit = pass;
     chain.then = (resolve: (value: unknown) => unknown, reject?: (err: unknown) => unknown) =>
       Promise.resolve(rows).then(resolve, reject);
     return chain;
@@ -200,6 +203,31 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
     enrichIssueCommentsWithDbMock.mockReset();
   });
 
+  it.each([4, 20])("keeps the fast reply and its source at the %i-comment boundary", async (size) => {
+    const conversation = size === 20;
+    const rows = Array.from({ length: size + 2 }, (_, index) => ({
+      targetIssueId: HANDOFF_ISSUE_ID,
+      sliceKind: conversation ? "conv_recent" : "ord_recent",
+      ord: index + 1,
+      comment: {
+        id: String(index), issueId: HANDOFF_ISSUE_ID, companyId: COMPANY_ID, createdAt: new Date(),
+        origin: index === size ? "fast_response" : "comment",
+        authorAgentId: index > size ? null : "agent", authorUserId: index > size ? USER_ID : null,
+      },
+    }));
+    enrichIssueCommentsWithDbMock.mockImplementationOnce(async (_db, comments) => comments);
+    const empty = async () => null;
+    const result = await readRecentCommentWindowsWithSidecarsForIssues(
+      makeCommentBootstrapMockDb(rows), COMPANY_ID,
+      [{ id: HANDOFF_ISSUE_ID, companyId: COMPANY_ID, conversationAgentId: conversation ? "agent" : null }],
+      { loadSwarmMarkers: empty, prepareRedactor: empty, loadInputFacts: empty },
+    );
+    const window = result.commentWindowsByIssue.get(HANDOFF_ISSUE_ID)!;
+    expect(window.comments.map(c => c.id)).toEqual(rows.map(row => row.comment.id));
+    expect(window.hasMore).toBe(false);
+    if (window.conversation) expect(window.oldestCommentId).toBe(String(size + 1));
+  });
+
   it("overlaps comment enrichment with swarm markers, redactor preparation, and input facts from raw comment rows", async () => {
     const createdAt = new Date("2026-10-06T12:15:00.000Z");
     const commentId = "77777777-7777-4777-8777-777777777777";
@@ -227,6 +255,7 @@ describe("readRecentCommentWindowsWithSidecarsForIssues overlap and settlement",
         sliceKind: "conv_recent",
         ord: 1,
         comment: rawComment,
+        authorUserExists: true,
       },
     ]);
 

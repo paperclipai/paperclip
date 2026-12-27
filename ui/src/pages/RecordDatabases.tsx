@@ -2,7 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  ArrowUpDown,
+  Check,
   Database,
+  Download,
   Globe,
   Lock,
   MoreHorizontal,
@@ -52,6 +55,7 @@ import {
   OpenDatabaseConfirmDialog,
   permissionRowToGrantDto,
 } from "@/components/records/DatabaseShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { EditDatabaseDialog, RenameFolderDialog } from "@/components/records/RecordDatabaseDialogs";
 import {
   RecordFolderTreeRail,
@@ -73,6 +77,17 @@ export interface RecordDatabasesProps {
   folderPrefix?: string | null;
 }
 
+type RecordDatabaseListSort = "name" | "updated" | "created";
+
+const RECORD_DATABASE_LIST_SORT_OPTIONS: readonly {
+  value: RecordDatabaseListSort;
+  label: string;
+}[] = [
+  { value: "name", label: "Name (A–Z)" },
+  { value: "updated", label: "Recently updated" },
+  { value: "created", label: "Recently created" },
+];
+
 export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -81,9 +96,11 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const queryClient = useQueryClient();
 
   const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<RecordDatabaseListSort>("name");
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
   const [editingDatabase, setEditingDatabase] = useState<RecordDatabase | null>(null);
   const [sharingDatabase, setSharingDatabase] = useState<RecordDatabase | null>(null);
+  const [exportingDatabase, setExportingDatabase] = useState<RecordDatabase | null>(null);
   const [confirmOpenDatabase, setConfirmOpenDatabase] = useState<RecordDatabase | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -132,21 +149,37 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     const query = search.trim().toLowerCase();
     const subtreeFilter = normalizedFolder ? `${normalizedFolder}/` : null;
 
-    return allDatabases
-      .filter((db) => {
-        if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
-          return false;
-        }
-        if (!query) return true;
-        return (
-          db.name.toLowerCase().includes(query) ||
-          db.path.toLowerCase().includes(query) ||
-          (db.description?.toLowerCase().includes(query) ?? false)
-        );
-      })
-      .slice()
-      .sort((a, b) => a.path.localeCompare(b.path));
-  }, [allDatabases, normalizedFolder, search]);
+    const matched = allDatabases.filter((db) => {
+      if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        db.name.toLowerCase().includes(query) ||
+        db.path.toLowerCase().includes(query) ||
+        (db.description?.toLowerCase().includes(query) ?? false)
+      );
+    });
+
+    if (sortBy === "updated" || sortBy === "created") {
+      const decorated = matched.map((db) => ({
+        db,
+        timestamp: Date.parse(sortBy === "updated" ? db.updatedAt : db.createdAt),
+      }));
+      decorated.sort((a, b) => {
+        const diff = b.timestamp - a.timestamp;
+        if (Number.isFinite(diff) && diff !== 0) return diff;
+        return a.db.path.localeCompare(b.db.path);
+      });
+      return decorated.map((entry) => entry.db);
+    }
+
+    return matched.slice().sort((a, b) => {
+      const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      if (nameDiff !== 0) return nameDiff;
+      return a.path.localeCompare(b.path);
+    });
+  }, [allDatabases, normalizedFolder, search, sortBy]);
 
   const invalidateAllRecords = async () => {
     if (!selectedCompanyId) return;
@@ -269,22 +302,56 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         />
 
         <div className="min-w-0 flex-1 space-y-3">
-          <div className="relative min-w-0 sm:max-w-sm">
-            <Search
-              className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={
-                normalizedFolder
-                  ? `Search in ${normalizedFolder}…`
-                  : "Search databases…"
-              }
-              aria-label="Search databases"
-              className="pl-8"
-            />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="relative min-w-0 flex-1 sm:max-w-sm">
+              <Search
+                className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground"
+                aria-hidden="true"
+              />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={
+                  normalizedFolder
+                    ? `Search in ${normalizedFolder}…`
+                    : "Search databases…"
+                }
+                aria-label="Search databases"
+                className="pl-8"
+              />
+            </div>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label="Sort databases"
+                  className="shrink-0 gap-1.5 text-xs"
+                >
+                  <ArrowUpDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  <span>
+                    {RECORD_DATABASE_LIST_SORT_OPTIONS.find((opt) => opt.value === sortBy)?.label ??
+                      "Sort"}
+                  </span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
+                {RECORD_DATABASE_LIST_SORT_OPTIONS.map((opt) => (
+                  <DropdownMenuItem
+                    key={opt.value}
+                    onClick={() => setSortBy(opt.value)}
+                    className="justify-between gap-3"
+                  >
+                    <span>{opt.label}</span>
+                    {sortBy === opt.value ? (
+                      <Check className="size-3.5 text-foreground" aria-hidden="true" />
+                    ) : null}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
 
           {allDatabases.length === 0 ? (
@@ -384,6 +451,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMutationError(null);
+                                  setExportingDatabase(db);
+                                }}
+                              >
+                                <Download className="size-3.5" />
+                                Export…
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
@@ -501,6 +577,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         open={Boolean(sharingDatabase)}
         onOpenChange={(open) => {
           if (!open) setSharingDatabase(null);
+        }}
+      />
+
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId ?? ""}
+        database={exportingDatabase}
+        open={Boolean(exportingDatabase)}
+        onOpenChange={(open) => {
+          if (!open) setExportingDatabase(null);
         }}
       />
 

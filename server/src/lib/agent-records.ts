@@ -1,6 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
-import { and, eq, gte, inArray, lt, ne, sql } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, ne, sql } from "drizzle-orm";
 import { agents, costEvents, type Db } from "@paperclipai/db";
+import {
+  ensureCostSpendReadCacheHooks,
+  readCachedMonthlySpendByAgentIds,
+} from "../services/cost-spend-read-cache.js";
 import { canonicalJson } from "@paperclipai/shared/portability-hash";
 import {
   agentAppearanceSchema, resolveAgentAppearance, agentAvatarUrl,
@@ -340,6 +344,7 @@ export function deduplicateAgentName(
 }
 
 export function agentRecordQueries(db: Db) {
+  ensureCostSpendReadCacheHooks(db);
   function currentUtcMonthWindow(now = new Date()) {
     const year = now.getUTCFullYear();
     const month = now.getUTCMonth();
@@ -421,23 +426,7 @@ export function agentRecordQueries(db: Db) {
 
   async function getMonthlySpendByAgentIds(companyId: string, agentIds: string[]) {
     if (agentIds.length === 0) return new Map<string, number>();
-    const { start, end } = currentUtcMonthWindow();
-    const rows = await db
-      .select({
-        agentId: costEvents.agentId,
-        spentMonthlyCents: sql<number>`coalesce(sum(${costEvents.costCents}), 0)::double precision`,
-      })
-      .from(costEvents)
-      .where(
-        and(
-          eq(costEvents.companyId, companyId),
-          inArray(costEvents.agentId, agentIds),
-          gte(costEvents.occurredAt, start),
-          lt(costEvents.occurredAt, end),
-        ),
-      )
-      .groupBy(costEvents.agentId);
-    return new Map(rows.map((row) => [row.agentId, Number(row.spentMonthlyCents ?? 0)]));
+    return readCachedMonthlySpendByAgentIds(db, companyId, agentIds, currentUtcMonthWindow());
   }
 
   async function hydrateAgentSpend<T extends { id: string; companyId: string; spentMonthlyCents: number }>(rows: T[]) {
@@ -451,16 +440,37 @@ export function agentRecordQueries(db: Db) {
     }));
   }
 
-  async function getById(id: string) {
+  const {
+    adapterConfig: _restrictedAdapterConfig,
+    runtimeConfig: _restrictedRuntimeConfig,
+    lifecycleOperation: _restrictedLifecycleOperation,
+    lifecycleRequiredPluginIds: _restrictedLifecycleRequiredPluginIds,
+    harnessVerifiedDigest: _restrictedHarnessVerifiedDigest,
+    harnessVerifiedAt: _restrictedHarnessVerifiedAt,
+    ...restrictedAgentColumns
+  } = getTableColumns(agents);
+
+  async function getByIdInternal(id: string, options?: { restricted?: boolean }) {
     const { start, end } = currentUtcMonthWindow();
     const startIso = start.toISOString();
     const endIso = end.toISOString();
     const outerCompanyId = sql`${agents}.${sql.identifier(agents.companyId.name)}`;
     const outerReportsTo = sql`${agents}.${sql.identifier(agents.reportsTo.name)}`;
     const outerId = sql`${agents}.${sql.identifier(agents.id.name)}`;
+    const agentSelection = options?.restricted
+      ? {
+          ...restrictedAgentColumns,
+          adapterConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          runtimeConfig: sql<Record<string, unknown>>`'{}'::jsonb`,
+          lifecycleOperation: sql<null>`null`,
+          lifecycleRequiredPluginIds: sql<string[]>`'[]'::jsonb`,
+          harnessVerifiedDigest: sql<null>`null`,
+          harnessVerifiedAt: sql<null>`null`,
+        }
+      : agents;
     const result = await db
       .select({
-        agent: agents,
+        agent: agentSelection,
         reportingChain: agentReportingChainJsonbSubquery(outerCompanyId, outerReportsTo).as("reporting_chain"),
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(ce.cost_cents), 0)::double precision
@@ -483,7 +493,8 @@ export function agentRecordQueries(db: Db) {
         readAgentReportingChain(db, flatRow),
         hydrateAgentSpend([flatRow]).then((rows) => rows[0]!),
       ]);
-      return normalizeAgentRow(hydrated, chainRows);
+      const normalized = normalizeAgentRow(hydrated, chainRows);
+      return options?.restricted ? { ...normalized, adapterConfig: {}, runtimeConfig: {} } : normalized;
     }
     const chainRows =
       typeof result.reportingChain === "string"
@@ -491,11 +502,19 @@ export function agentRecordQueries(db: Db) {
         : (result.reportingChain ?? []);
     return normalizeAgentRow(
       {
-        ...result.agent,
+        ...(result.agent as typeof agents.$inferSelect),
         spentMonthlyCents: Number(result.spentMonthlyCents ?? 0),
       },
       chainRows,
     );
+  }
+
+  function getById(id: string) {
+    return getByIdInternal(id);
+  }
+
+  function getRestrictedById(id: string) {
+    return getByIdInternal(id, { restricted: true });
   }
 
   function selectAgentProjectionById<T>(
@@ -630,5 +649,5 @@ export function agentRecordQueries(db: Db) {
   }
 
   return { normalizeAgentRows, normalizeAgentRow, listCompanyAgentRows, listCompanyOrgAgentRows, listCompanyAgentEligibilityRows, hydrateAgentSpend,
-    getById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
+    getById, getRestrictedById, getScopeById, getRuntimeScopeById, getSkillConfigById, getIdentityById, ensureManager, assertNoCycle, assertCompanyShortnameAvailable, assertBuiltInAgentMetadataMutationAllowed };
 }

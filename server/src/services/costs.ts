@@ -9,6 +9,7 @@ import type { BudgetServiceHooks } from "./budgets.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
@@ -140,6 +141,7 @@ export async function createCostEventInTransaction(db: Db, companyId: string, da
 }
 
 export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
+  ensureCostSpendReadCacheHooks(db);
   return {
     createEvent: async (companyId: string, data: Omit<typeof costEvents.$inferInsert, "companyId" | "receiptHash" | "costCents"> & { costCents: MoneyInput }, actor?: Pick<LogActivityInput, "actorType" | "actorId" | "agentId">) => {
       if (data.idempotencyKey?.startsWith("heartbeat:")) throw unprocessable("The heartbeat idempotency namespace is reserved for run receipts");
@@ -715,52 +717,73 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
      * purely internal consumption data, no external rate-limit sources.
      */
     windowSpend: async (companyId: string) => {
-      const windows = [
-        { label: "5h", hours: 5 },
-        { label: "24h", hours: 24 },
-        { label: "7d", hours: 168 },
-      ] as const;
-
       const now = new Date();
-      const results = await Promise.all(
-        windows.map(async ({ label, hours }) => {
-          const since = new Date(now.getTime() - hours * 60 * 60 * 1000);
-          const rows = await db
-            .select({
-              provider: costEvents.provider,
-              biller: sql<string>`case when count(distinct ${costEvents.biller}) = 1 then min(${costEvents.biller}) else 'mixed' end`,
-              costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-              inputTokens: sumAsNumber(ordinaryInputTokens),
-              cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-              outputTokens: sumAsNumber(costEvents.outputTokens),
-            })
-            .from(costEvents)
-            .where(
-              and(
-                eq(costEvents.companyId, companyId),
-                gte(costEvents.occurredAt, since),
-                lte(costEvents.occurredAt, now),
-              ),
-            )
-            .groupBy(costEvents.provider)
-            .orderBy(desc(sumAsNumber(costEvents.costCents)));
+      const since5h = new Date(now.getTime() - 5 * 60 * 60 * 1000).toISOString();
+      const since24h = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+      const since7d = new Date(now.getTime() - 168 * 60 * 60 * 1000).toISOString();
+      const nowIso = now.toISOString();
 
-          return rows.map((row) => ({
-            provider: row.provider,
-            biller: row.biller,
-            window: label as string,
-            windowHours: hours,
-            costCents: row.costCents,
-            costCentsExact: normalizeCents(row.costCentsExact),
-            inputTokens: row.inputTokens,
-            cachedInputTokens: row.cachedInputTokens,
-            outputTokens: row.outputTokens,
-          }));
-        }),
-      );
+      const rows = await db.execute<{
+        provider: string;
+        biller: string;
+        window: string;
+        windowHours: number;
+        costCents: number;
+        costCentsExact: string;
+        inputTokens: number;
+        cachedInputTokens: number;
+        outputTokens: number;
+      }>(sql`
+        WITH bucket_totals AS MATERIALIZED (
+          SELECT
+            ${costEvents.provider} AS provider,
+            CASE
+              WHEN ${costEvents.occurredAt} >= ${since5h}::timestamptz THEN 5
+              WHEN ${costEvents.occurredAt} >= ${since24h}::timestamptz THEN 24
+              ELSE 168
+            END AS bucket_hours,
+            min(${costEvents.biller}) AS min_biller,
+            max(${costEvents.biller}) AS max_biller,
+            coalesce(sum(${costEvents.costCents}), 0) AS cost_cents_numeric,
+            coalesce(sum(${ordinaryInputTokens}), 0) AS input_tokens_numeric,
+            coalesce(sum(${costEvents.cachedInputTokens}), 0) AS cached_input_tokens_numeric,
+            coalesce(sum(${costEvents.outputTokens}), 0) AS output_tokens_numeric
+          FROM ${costEvents}
+          WHERE ${costEvents.companyId} = ${companyId}
+            AND ${costEvents.occurredAt} >= ${since7d}::timestamptz
+            AND ${costEvents.occurredAt} <= ${nowIso}::timestamptz
+          GROUP BY 1, 2
+        )
+        SELECT
+          b.provider AS "provider",
+          CASE WHEN min(b.min_biller) = max(b.max_biller) THEN min(b.min_biller) ELSE 'mixed' END AS "biller",
+          win.window_label AS "window",
+          win.window_hours AS "windowHours",
+          coalesce(sum(b.cost_cents_numeric), 0)::double precision AS "costCents",
+          coalesce(sum(b.cost_cents_numeric), 0)::text AS "costCentsExact",
+          coalesce(sum(b.input_tokens_numeric), 0)::double precision AS "inputTokens",
+          coalesce(sum(b.cached_input_tokens_numeric), 0)::double precision AS "cachedInputTokens",
+          coalesce(sum(b.output_tokens_numeric), 0)::double precision AS "outputTokens"
+        FROM bucket_totals AS b
+        INNER JOIN (
+          VALUES ('5h'::text, 5::int), ('24h'::text, 24::int), ('7d'::text, 168::int)
+        ) AS win(window_label, window_hours)
+          ON b.bucket_hours <= win.window_hours
+        GROUP BY win.window_hours, win.window_label, b.provider
+        ORDER BY win.window_hours ASC, coalesce(sum(b.cost_cents_numeric), 0)::double precision DESC
+      `);
 
-      return results.flat();
+      return Array.from(rows).map((row) => ({
+        provider: row.provider,
+        biller: row.biller,
+        window: row.window,
+        windowHours: Number(row.windowHours),
+        costCents: Number(row.costCents),
+        costCentsExact: normalizeCents(row.costCentsExact),
+        inputTokens: Number(row.inputTokens),
+        cachedInputTokens: Number(row.cachedInputTokens),
+        outputTokens: Number(row.outputTokens),
+      }));
     },
 
     byAgentModel: async (companyId: string, range?: CostDateRange) => {

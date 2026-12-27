@@ -328,13 +328,16 @@ async function checkFolder(repository: ServerRepository, folder: string, known: 
       found.count += 1;
       if ((total.count += 1) > LINK_CHECK_LIMITS.entries) throw new RepositoryUnreadableError(repository, "size");
       spend(budget);
+      const isLink = entry.isSymbolicLink();
+      const isDir = entry.isDirectory();
+      if (!isLink && !isDir) continue;
       const full = path.join(folder, entry.name);
-      if (entry.isSymbolicLink()) {
+      if (isLink) {
         const linked = await findLinkedFolder(repository, full);
         if (linked) found.folders.push(linked);
         found.stamp = "";
       }
-      if (entry.isDirectory()) found.folders.push(full);
+      if (isDir) found.folders.push(full);
     }
   });
   return found;

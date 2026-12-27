@@ -19,7 +19,7 @@ function loadView(key: string, userId: string | null): TaskViewKey {
   try {
     const saved = normalizeTaskViewKey(localStorage.getItem(key));
     if (saved) return saved;
-    const previous = userId ? loadTaskListView(taskListViewStorageKey("coordinator", userId)) : DEFAULT_TASK_VIEW;
+    const previous = userId ? loadTaskListView(taskListViewStorageKey("coordinator", userId), undefined, "inbox") : DEFAULT_TASK_VIEW;
     return previous === "inbox" ? "mine" : previous === "blocked" ? "needs_attention" : previous;
   } catch {
     return DEFAULT_TASK_VIEW;

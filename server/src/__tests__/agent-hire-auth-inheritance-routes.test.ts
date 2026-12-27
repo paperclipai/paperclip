@@ -340,6 +340,13 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const parent = await seedParentAgent(companyId, "claude_local", {
       CLAUDE_CODE_OAUTH_TOKEN: { ...FIXED_CLAUDE_OAUTH_BINDING },
     });
+    await db.insert(companySecretBindings).values({
+      companyId,
+      secretId: childSecret.id,
+      targetType: "agent",
+      targetId: parent.id,
+      configPath: "adapterConfig.env.ANTHROPIC_API_KEY",
+    });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "Claude Child With Own Key",
@@ -644,6 +651,13 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const parent = await seedParentAgent(companyId, "opencode_local", {
       GOOGLE_GENERATIVE_AI_API_KEY: secretRef(parentSecret.id),
     });
+    await db.insert(companySecretBindings).values({
+      companyId,
+      secretId: childSecret.id,
+      targetType: "agent",
+      targetId: parent.id,
+      configPath: "adapterConfig.env.GEMINI_API_KEY",
+    });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {
       name: "OpenCode Google Child",
@@ -688,5 +702,65 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(unrelatedRes.status, JSON.stringify(unrelatedRes.body)).toBe(201);
     expect(childEnvOf(unrelatedRes).GEMINI_API_KEY).toBeUndefined();
     expect(childEnvOf(unrelatedRes).OPENAI_API_KEY).toBeUndefined();
+  });
+
+  it("blocks agents from binding ungranted company secrets via PATCH or hire while allowing granted bindings", async () => {
+    const companyId = await seedCompany();
+    const grantedSecret = await createCompanySecret(companyId, "granted-key");
+    const ungrantedSecret = await createCompanySecret(companyId, "secret-other-agent-key");
+    const agent = await seedParentAgent(companyId, "claude_local", {
+      ANTHROPIC_API_KEY: secretRef(grantedSecret.id),
+    });
+
+    const app = createApp(db, agentActor(companyId, agent.id));
+
+    // 1. Agent cannot bind an ungranted company secret onto itself via PATCH /api/agents/:id
+    const selfPatch = await request(app)
+      .patch(`/api/agents/${agent.id}`)
+      .send({
+        adapterConfig: {
+          env: { ANTHROPIC_API_KEY: secretRef(ungrantedSecret.id) },
+        },
+      });
+    expect(selfPatch.status, JSON.stringify(selfPatch.body)).toBe(403);
+
+    // 2. Agent cannot bind an ungranted company secret onto a child via POST /agent-hires
+    const hireUngranted = await hire(agentActor(companyId, agent.id), companyId, {
+      name: "Unauthorized Secret Child",
+      role: "engineer",
+      adapterType: "claude_local",
+      adapterConfig: {
+        env: { ANTHROPIC_API_KEY: secretRef(ungrantedSecret.id) },
+      },
+    });
+    expect(hireUngranted.status, JSON.stringify(hireUngranted.body)).toBe(403);
+
+    // 3. Positive control: keeping own existing secret ref on PATCH still succeeds
+    const keepExisting = await request(app)
+      .patch(`/api/agents/${agent.id}`)
+      .send({
+        adapterConfig: {
+          env: { ANTHROPIC_API_KEY: secretRef(grantedSecret.id) },
+        },
+      });
+    expect(keepExisting.status, JSON.stringify(keepExisting.body)).toBe(200);
+
+    // 4. Positive control: once explicitly granted in companySecretBindings, agent may bind it
+    await db.insert(companySecretBindings).values({
+      companyId,
+      secretId: ungrantedSecret.id,
+      targetType: "agent",
+      targetId: agent.id,
+      configPath: "adapterConfig.env.ANTHROPIC_API_KEY",
+    });
+    const grantedHire = await hire(agentActor(companyId, agent.id), companyId, {
+      name: "Granted Secret Child",
+      role: "engineer",
+      adapterType: "claude_local",
+      adapterConfig: {
+        env: { ANTHROPIC_API_KEY: secretRef(ungrantedSecret.id) },
+      },
+    });
+    expect(grantedHire.status, JSON.stringify(grantedHire.body)).toBe(201);
   });
 });

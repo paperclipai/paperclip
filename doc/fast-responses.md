@@ -10,7 +10,7 @@ The direct Vercel AI SDK service supports OpenAI Responses, Anthropic Messages, 
 
 Task creation, task comments (including comments submitted with updates), persistent agent chat, steering and queued follow-ups enqueue at human acceptance boundaries. Shared external chat intake covers the existing Slack, GitHub and other chat connectors; email has its own authorization and publication adapter. Experimental board chat uses the same inference service.
 
-Personal Dot chats show ordinary run progress while Dot prepares its reply. Dot supplies the answer in that conversation.
+In personal chats with Dot and Grok Bot, Paperclip shows run progress while the paired agent prepares its own reply. Paperclip suppresses separate fast responses in these chats.
 
 The durable request is unique by `(company_id, source_key)`. The worker runs at most eight pending requests per sweep, receives database work signals, and expires excess work. A claimed request is never regenerated after a restart. A stale claimed request becomes an unknown billing outcome with its reservation retained.
 
@@ -22,7 +22,11 @@ The prompt includes the current message, agent name, accepted/queued state, perm
 
 For work, generation requests a brief reply that leads with the assistant's next action and omits stock acknowledgements and exclamation points. Greetings and short follow-ups use recent conversation when it gives them meaning. A simple greeting can get a brief greeting back. An unqueued English greeting without attachments may get an open invitation when the caller has verified that there are no prior turns. The limits are 256 output tokens and 320 visible characters. Optional reasoning is disabled or minimized where supported. There are no tools, agent runtime, repository access or SDK retries. Empty, overlong, truncated or unsafe formatted output is discarded. Other question-shaped output is discarded, along with any receipt that copies a quoted or inline-code literal in full. The prompt prohibits invented findings, completed-work claims and ETAs, and distinguishes queued work from execution.
 
-A fast response is a separate message. The full reply follows when the agent responds. If the agent starts replying before publication, Paperclip suppresses the pending acknowledgement.
+In Paperclip chat and task chat, the acknowledgement stays visible as the opening paragraph. Consecutive progress comments and the answer from the same agent run follow under one name. The expandable work steps appear below the answer. Copy includes all the paragraphs and feedback applies to the last answer. Each comment keeps its own ID and timestamp in storage.
+
+The recent history window can include up to three extra comments at its older edge to keep a progress update, acknowledgement and human prompt together with the answer. Older history remains available through More messages.
+
+For a comment, the thread groups adjacent replies only when the same agent answers in the run that consumed the source message. For a new task, the opening acknowledgement can continue into the same agent’s first response. An intervening message or missing source leaves the comments separate. If the agent starts replying before publication, Paperclip suppresses the pending acknowledgement.
 
 The assistant names one thing it will examine. It uses the language of the request even when the user asks for a deliverable in another language. For common English requests to check access, read private or linked content, or repeat exact quoted wording, Paperclip uses a local acknowledgement and releases the budget reservation with zero usage. Other requests can receive a specific generated note. Checks replace likely answers, recommendations, access claims, progress claims and promises of a result. A replacement keeps the original provider charge. These checks rely mostly on English phrasing and can miss claims or replace safe notes.
 

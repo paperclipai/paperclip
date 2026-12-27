@@ -114,6 +114,8 @@ export function CompanyAccess() {
     queryKey: queryKeys.access.joinRequests(selectedCompanyId ?? "", "pending_approval"),
     queryFn: () => accessApi.listJoinRequests(selectedCompanyId!, "pending_approval"),
     enabled: !!selectedCompanyId && !!membersQuery.data?.access.canApproveJoinRequests,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const refreshAccessData = async () => {
@@ -200,6 +202,7 @@ export function CompanyAccess() {
         status: reassignmentIssueStatuses,
       }),
     enabled: !!selectedCompanyId && !!removingMember,
+    refetchOnWindowFocus: false,
   });
 
   const archiveMemberMutation = useMutation({

@@ -3,7 +3,7 @@ import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, Routi
 import { GitBranch, Plus, Webhook, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";
-import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor as MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/LazyMarkdownEditor";
 import { RoutineVariablesEditor } from "@/components/RoutineVariablesEditor";
 import { ScheduleEditor } from "@/components/ScheduleEditor";
 import { EnvironmentVariablesEditor, type EnvironmentVariablesEditorHandle } from "@/components/environment-variables-editor";

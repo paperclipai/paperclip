@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
-import { asc, desc, eq, gte, inArray, isNull, lt, and } from "drizzle-orm";
+import { asc, desc, eq, gte, inArray, isNull, lt, and, sql } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
@@ -438,21 +438,18 @@ export function workspaceOperationService(db: Db) {
    */
   async function sweepRuntimeControlOperations(
     executionWorkspaceId: string | null | undefined,
-    options?: { now?: Date; staleAfterMs?: number },
+    options?: { now?: Date; staleAfterMs?: number; companyId?: string | null },
   ) {
     const now = options?.now ?? new Date();
     const staleAfterMs = options?.staleAfterMs ?? RUNTIME_CONTROL_STALE_AFTER_MS;
+    const companyId = options?.companyId ?? null;
+    const conditions = [sql`${workspaceOperations.status} = 'running'`];
+    if (companyId) conditions.push(eq(workspaceOperations.companyId, companyId));
+    if (executionWorkspaceId) conditions.push(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId));
     const candidates = await db
       .select()
       .from(workspaceOperations)
-      .where(
-        executionWorkspaceId
-          ? and(
-              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-              eq(workspaceOperations.status, "running"),
-            )
-          : eq(workspaceOperations.status, "running"),
-      );
+      .where(conditions.length === 1 ? conditions[0] : and(...conditions));
 
     const reconciledIds: string[] = [];
     const live: WorkspaceOperation[] = [];
@@ -527,7 +524,7 @@ export function workspaceOperationService(db: Db) {
      */
     async reconcileStaleRuntimeControlOperations(
       executionWorkspaceId?: string | null,
-      options?: { now?: Date; staleAfterMs?: number },
+      options?: { now?: Date; staleAfterMs?: number; companyId?: string | null },
     ) {
       const result = await sweepRuntimeControlOperations(executionWorkspaceId, options);
       return { reconciled: result.reconciled, operationIds: result.operationIds };
@@ -539,11 +536,15 @@ export function workspaceOperationService(db: Db) {
      * a dead request or a previous server process becomes controllable again on its own.
      */
     async assertRuntimeControlAvailable(input: {
+      companyId?: string | null;
       executionWorkspaceId: string;
       action: string;
       options?: { now?: Date; staleAfterMs?: number };
     }) {
-      const { live } = await sweepRuntimeControlOperations(input.executionWorkspaceId, input.options);
+      const { live } = await sweepRuntimeControlOperations(input.executionWorkspaceId, {
+        ...input.options,
+        companyId: input.companyId,
+      });
       const blocking = live[0];
       if (!blocking) return;
       const owner = readRuntimeControlOwner(blocking.metadata);

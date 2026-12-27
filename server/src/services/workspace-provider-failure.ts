@@ -161,6 +161,8 @@ export type WorkspaceStorageRetryCode =
 const RETRYABLE_PROVIDER_REASON_TO_SETUP_CODE: Partial<Record<PluginWorkspaceOperationFailureReason, WorkspaceStorageRetryCode>> = {
   storage_pending: WORKSPACE_STORAGE_PENDING_CODE,
   remote_incomplete: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  deadline_exceeded: WORKSPACE_STORAGE_INCOMPLETE_CODE,
+  context_changed: WORKSPACE_STORAGE_INCOMPLETE_CODE,
   runtime_updating: WORKSPACE_RUNTIME_UPDATING_CODE,
   runtime_unavailable: WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
 };

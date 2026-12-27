@@ -47,6 +47,7 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { selectHeartbeatEnvironment } from "./environment-selection.js";
+import { buildHeartbeatWorkspaceConfiguration } from "./execution-configuration.js";
 import * as environmentExecutionTarget from "../environment-execution-target.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
@@ -1869,4 +1870,265 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       environment: { id: env.id, driverKey: "tasks", config: { profile: "staging" } },
     });
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+
+  it.each(["review", "reassignment"] as const)(
+    "prepares a separate plugin task directory on a repository-free project with storageProviderPluginId during %s",
+    async (kind) => {
+      const { input, issue, envOrchestrator } = await fixture();
+      const companyId = input.agent.companyId;
+      const storage = await createPluginWorkspaceFixture(db, companyId);
+      const [plugin] = await db.select().from(plugins).where(eq(plugins.id, storage.pluginId));
+      await db.update(plugins).set({
+        manifestJson: {
+          ...plugin.manifestJson,
+          capabilities: [...plugin.manifestJson.capabilities, "environment.drivers.register"],
+          environmentDrivers: [
+            {
+              driverKey: "tasks",
+              supportsTasks: true,
+              displayName: "Agent Computer",
+              configSchema: { type: "object", properties: {} },
+            },
+          ],
+        },
+      }).where(eq(plugins.id, storage.pluginId));
+      const [repoFreeProject] = await db.insert(projects).values({
+        companyId,
+        name: `Repo-free plugin project ${randomUUID().slice(0, 6)}`,
+        executionWorkspacePolicy: {
+          enabled: true,
+          storageProviderPluginId: storage.pluginId,
+        },
+      }).returning();
+      const pluginEnvironment = await environmentService(db).create(companyId, {
+        name: `Plugin computer ${issue.id}`,
+        driver: "plugin",
+        status: "active",
+        envVars: {},
+        config: { pluginKey: plugin.pluginKey, driverKey: "tasks", driverConfig: {} },
+      });
+      await db.update(agents).set({
+        adapterType: "paperclip_runner",
+        defaultEnvironmentId: pluginEnvironment.id,
+      }).where(eq(agents.id, input.agent.id));
+      const [agentB] = await db.insert(agents).values({
+        companyId,
+        name: "Agent B",
+        adapterType: "paperclip_runner",
+        status: "active",
+        defaultEnvironmentId: pluginEnvironment.id,
+      }).returning();
+      await db.update(issues).set({
+        projectId: repoFreeProject.id,
+        projectWorkspaceId: null,
+        executionWorkspaceId: null,
+        executionWorkspacePreference: null,
+        executionWorkspaceSettings: { mode: "isolated_workspace" },
+        assigneeAgentId: input.agent.id,
+      }).where(eq(issues.id, issue.id));
+
+      const workerAgent = (await db.select().from(agents).where(eq(agents.id, input.agent.id)))[0]!;
+      const executionWorkspacesSvc = executionWorkspaceService(db, { pluginWorkerManager: storage.workers });
+      const environmentsSvc = environmentService(db);
+      const instanceSettingsSvc = instanceSettingsService(db);
+      const resolver = createHeartbeatWorkspaceResolver(db);
+      const stopped = new Error("Plugin acquisition boundary");
+      vi.spyOn(envOrchestrator, "acquireForRun").mockRejectedValue(stopped);
+
+      const prepareTurn = async (params: {
+        agentRow: typeof workerAgent;
+        runRow: typeof input.run;
+        context: Record<string, unknown>;
+        wasIssueAssignee: boolean;
+      }) => {
+        const currentIssue = await readIssue(issue.id);
+        const projectPolicy = repoFreeProject.executionWorkspacePolicy as any;
+        const issueSettings = currentIssue.executionWorkspaceSettings as any;
+        const mode = resolveExecutionWorkspaceMode({
+          projectPolicy,
+          issueSettings,
+          legacyUseProjectWorkspace: null,
+        });
+        const sourceWorkspaceConfig = buildExecutionWorkspaceAdapterConfig({
+          agentConfig: (params.agentRow.adapterConfig ?? {}) as Record<string, unknown>,
+          projectPolicy,
+          issueSettings,
+          mode,
+          legacyUseProjectWorkspace: null,
+        });
+        const selection = await selectHeartbeatEnvironment(db, {
+          run: params.runRow,
+          agent: params.agentRow,
+          task: {
+            issueRef: currentIssue,
+            issueContext: currentIssue,
+            issueId: currentIssue.id,
+            context: params.context,
+            executionProjectId: repoFreeProject.id,
+            workspaceProjectContext: { hasWorkspace: false },
+            boundSourceWorkspace: null,
+            hasSelectedWorkspaceSource: false,
+            taskWorkspaceIntent: currentIssue.workspaceSelection,
+            responsibleUserId: null,
+          },
+          policy: {
+            trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+            isolatedWorkspacesEnabled: true,
+            projectExecutionWorkspacePolicy: projectPolicy,
+            issueExecutionWorkspaceSettings: issueSettings,
+            requestedExecutionWorkspaceMode: mode,
+          },
+          config: {
+            config: (params.agentRow.adapterConfig ?? {}) as Record<string, unknown>,
+            sourceWorkspaceConfig,
+            issueAssigneeOverrides: null,
+          },
+          services: {
+            environmentsSvc,
+            executionWorkspacesSvc,
+            instanceSettings: instanceSettingsSvc,
+            findSharedWorkspaceHolder: async () => null,
+            findExecutionWorkspaceHolder: async () => null,
+          },
+        });
+        const { mergedConfig, configSnapshot } = buildHeartbeatWorkspaceConfiguration(
+          sourceWorkspaceConfig,
+          {
+            trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+            useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: selection.explicitTaskDirectory,
+            requestedExecutionWorkspaceMode: mode,
+          },
+          selection.selectedEnvironmentId,
+        );
+        await expect(prepareHeartbeatWorkspace(db, {
+          run: params.runRow,
+          agent: params.agentRow,
+          task: {
+            issueRef: currentIssue,
+            issueId: currentIssue.id,
+            wasIssueAssignee: params.wasIssueAssignee,
+            context: params.context,
+            responsibleUserId: null,
+            previousSessionParams: null,
+          },
+          policy: {
+            trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
+            isolatedWorkspacesEnabled: true,
+            effectiveExecutionWorkspaceMode: selection.effectiveExecutionWorkspaceMode,
+            requestedExecutionWorkspaceMode: mode,
+            useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+            nativeChatWorkspaceScope: selection.nativeChatWorkspaceScope,
+            projectExecutionWorkspacePolicy: projectPolicy,
+            issueExecutionWorkspaceSettings: issueSettings,
+            environmentExecutionWorkspaceSettings: null,
+            executionPolicy: selection.executionPolicy,
+          },
+          reuse: {
+            existingExecutionWorkspace: selection.existingExecutionWorkspace,
+            reusableExistingExecutionWorkspace: selection.reusableExistingExecutionWorkspace,
+            requestedShouldReuseExisting: selection.requestedShouldReuseExisting,
+            workspaceReuseRequest: selection.workspaceReuseRequest,
+            nativeRecoveryExecutionWorkspaceId: selection.nativeRecoveryExecutionWorkspaceId,
+            persistedNativeExecutionInput: selection.persistedNativeExecutionInput,
+            isDotRun: selection.isDotRun,
+            runOptions: {},
+          },
+          config: { mergedConfig, configSnapshot, secretManifest: [] },
+          environment: {
+            localEnvironment: selection.localEnvironment,
+            selectedEnvironmentId: selection.selectedEnvironmentId,
+            selectedEnvironmentForConfig: selection.selectedEnvironmentForConfig,
+            environmentResolution: selection.environmentResolution,
+            resolvedInstanceSettings: selection.resolvedInstanceSettings,
+            detachedCrossStorageReview: selection.detachedCrossStorageReview,
+          },
+          services: {
+            executionWorkspacesSvc,
+            workspaceOperationsSvc: workspaceOperationService(db),
+            envOrchestrator,
+            workspaceWorkers: storage.workers,
+            ...resolver,
+            appendRunEvent: vi.fn(),
+          },
+          controllerLease: { assertOwned: async () => undefined },
+          nativeRunnerPreparationSpans: [],
+        })).rejects.toBe(stopped);
+        return selection;
+      };
+
+      // Turn 1: worker agent creates and binds its adapter_managed plugin task workspace.
+      await prepareTurn({
+        agentRow: workerAgent,
+        runRow: input.run,
+        context: { issueId: issue.id, projectId: repoFreeProject.id },
+        wasIssueAssignee: true,
+      });
+      const workerWorkspaceId = (await readIssue(issue.id)).executionWorkspaceId!;
+      expect(workerWorkspaceId).toBeTruthy();
+
+      // Turn 2: peer agent wakes for native_completion_review or reassignment in the same plugin environment.
+      if (kind === "reassignment") {
+        await db.update(issues).set({ assigneeAgentId: agentB.id }).where(eq(issues.id, issue.id));
+      }
+      const [runB] = await db.insert(heartbeatRuns).values({
+        companyId,
+        agentId: agentB.id,
+        issueId: issue.id,
+        scopeKind: "issue",
+        invocationSource: kind === "review" ? "on_demand" : "assignment",
+        status: "running",
+        runtimeMode: "native",
+      }).returning();
+      const reviewContext = kind === "review"
+        ? {
+            issueId: issue.id,
+            projectId: repoFreeProject.id,
+            nativeReviewAssignment: {
+              kind: "native_completion_review",
+              reviewerAgentId: agentB.id,
+              sourceRunId: input.run.id,
+              requestedAt: "2026-01-01T00:00:00.000Z",
+            },
+          }
+        : { issueId: issue.id, projectId: repoFreeProject.id };
+
+      const secondSelection = await prepareTurn({
+        agentRow: agentB,
+        runRow: runB,
+        context: reviewContext,
+        wasIssueAssignee: kind === "reassignment",
+      });
+      expect(secondSelection.detachedCrossStorageReview).toBe(false);
+      expect(secondSelection.useIsolatedTaskDirectory).toBe(true);
+
+      const allWorkspaces = await db
+        .select()
+        .from(executionWorkspaces)
+        .where(eq(executionWorkspaces.companyId, companyId));
+      const agentBWorkspace = allWorkspaces.find((ws) => ws.id !== workerWorkspaceId);
+      expect(agentBWorkspace).toMatchObject({
+        providerType: "adapter_managed",
+        strategyType: "project_primary",
+        mode: "isolated_workspace",
+        projectId: repoFreeProject.id,
+        projectWorkspaceId: null,
+        metadata: {
+          runnerTaskWorkspaceOwner: {
+            agentId: agentB.id,
+            environmentId: pluginEnvironment.id,
+            pluginKey: plugin.pluginKey,
+            driverKey: "tasks",
+          },
+        },
+      });
+      const finalIssue = await readIssue(issue.id);
+      if (kind === "review") {
+        expect(finalIssue.executionWorkspaceId).toBe(workerWorkspaceId);
+      } else {
+        expect(finalIssue.executionWorkspaceId).toBe(agentBWorkspace!.id);
+      }
+    },
+    EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
+  );
 });

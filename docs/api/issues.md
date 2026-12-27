@@ -80,6 +80,22 @@ Returns the signed-in board user's composite Mine inbox snapshot in a single res
 - **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
 - **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
 
+## Agent Chat Early Bootstrap
+
+```
+GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap
+```
+
+Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:agentRef`. Resolves the company by its URL `issuePrefix`, the target agent (by UUID or normalized URL key), the signed-in user's conversation issue (if one exists), and that conversation's chat-bootstrap payload in one round trip.
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Enforces `hasCompanyAccess` (404-safe for unknown or inaccessible company prefixes), `assertCompanyAccess` (rejecting channel/action-scoped board API keys with `403`), `agent:read`, and conversation issue read visibility.
+- **Query parameters**: Accepts no query parameters. Passing any query parameter returns `400` (`"The chat bootstrap does not accept query parameters"`).
+- **Response shape**: Returns `{ companyId, userId, agentRef, agent, chat, bootstrap }` with `Cache-Control: private, no-store`.
+  - `agent`: Restricted agent view (`adapterConfig: {}`, `runtimeConfig: {}`, with support-session error redaction and server-only verification fields omitted).
+  - `chat`: The caller's conversation issue with read-state fields (same shape as `GET /api/companies/{companyId}/chats/{agentRef}`), or `null` when the caller has not started a conversation with that agent yet.
+  - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
+- **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
@@ -349,6 +365,15 @@ POST /api/issues/{issueId}/comments
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
 
+#### Attach Minichat page context
+
+Board users can include an optional `pageContext` object on `POST /api/issues/{issueId}/comments` (for both standing 1:1 chats and ordinary tasks) to record the workspace page from which the message was sent:
+
+- **Authorization**: Board users only. Agent callers supplying `pageContext` receive `403`.
+- **Payload limits**: `kind` (known Minichat context kind), `kindLabel` (1–40 chars), `entityTitle` (1–160 chars), optional `entityId` (1–120 chars), `pageUrl` (1–512 chars, single-line app-relative path starting with `/` and not `//`), and `params` (at most 8 `{ label (1–40), value (1–160), mono?: boolean }` entries).
+- **Storage & response**: Persisted under `comment.metadata.pageContext` on the returned comment object (no separate table or migration).
+- **Agent delivery**: Included in wake and continuation payloads tagged with `trust: "untrusted_ui_context"` (informational navigation context only; never elevates permissions or overrides authorization).
+
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
 Agent @-mentions are context only and do not trigger heartbeats. Normal comment feedback can still wake the current assignee. Use explicit assignment or a review request to ask another agent to act.
@@ -400,6 +425,31 @@ The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
 
+### Undo Your Last Message
+
+```
+POST /api/issues/{issueId}/comments/{commentId}/undo
+```
+
+Board users can undo the last message they sent on a task or in an agent chat.
+Paperclip removes the message and the agent's replies to it from the
+conversation, withdraws questions the agent asked in that turn, and returns the
+message `body` and `attachments` so they can be sent again. The agent's next run
+starts from the conversation without that turn.
+
+Undo does not revert anything else. Files, tasks, documents and other changes
+the agent made stay as they are, and its runs stay in the run history.
+
+Stop the agent first. While a run on the task is queued, running or waiting to
+retry, the request returns `409` with `code: "undo_run_active"` and the `runIds`
+to cancel. Other `409` codes are `not_last_message`, `answered_since` (you have
+answered a question since the message), `message_deleted` and
+`message_not_undoable` (a `/new` command, or a message that also went to a chat
+channel). Undoing a message twice returns `200` with a null `body`.
+
+Each undo is recorded in the task's activity as `issue.message_undone`, with the
+message, reply, run and attachment IDs.
+
 ## Issue-Thread Interactions
 
 Interactions are structured cards in the issue thread. Agents create them when a teammate needs to choose tasks, answer questions, or confirm a proposal through the UI instead of hidden markdown conventions.
@@ -449,7 +499,7 @@ Supported `kind` values:
 - `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
-- `request_decision_view`: (experimental, requires `enableInteractiveDecisionViews`) render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer. Creating new `request_decision_view` interactions returns `404` when disabled; existing cards remain readable, resolvable, and cancellable.
+- `request_decision_view`: render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer.
 
 Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
@@ -607,12 +657,12 @@ Content-Type: multipart/form-data
 
 Multipart form fields:
 
-- `file` (required): Binary file upload bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`10 MB` default). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`).
+- `file` (required): Binary file upload streamed through a bounded disk spool to object storage. Uploads are bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`1 GB` default); `image/svg+xml` sanitization is capped at `10 MB`; video uploads (`video/*`) also honor `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES` (defaulting to at least `PAPERCLIP_ATTACHMENT_MAX_BYTES`, `1 GB`). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`); oversized uploads return `422`; when the shared upload spool is at capacity, the route returns `429` with `Retry-After: 5` and `{ "error": "...", "code": "upload_spool_busy" }`.
 - `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
 
 Content-type validation and SVG sanitization:
 
-- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, and common chat audio types), plus `image/svg+xml`.
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
 - Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
 - Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
 - `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).

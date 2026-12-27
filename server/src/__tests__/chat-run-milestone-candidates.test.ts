@@ -6,7 +6,7 @@ import {
   issues, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
+import { chatRunAutomaticMilestoneSource, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
 import { enqueueChatRunMilestones, loadChatRunLifecycleMilestoneScopes } from "../services/chat-run-publications.js";
 
@@ -167,6 +167,24 @@ const support = await getEmbeddedPostgresTestSupport();
       .from(chatRunMilestoneSource(since, { companyId: foreignCompanyId }))
       .orderBy(asc(heartbeatRuns.id));
     expect(scopedForeign).toEqual([]);
+
+    const autoFiltered = await db
+      .selectDistinctOn([heartbeatRuns.id], fields)
+      .from(chatRunAutomaticMilestoneSource(since))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoFiltered).toEqual(original);
+
+    const autoScopedIssue = await db
+      .selectDistinctOn([heartbeatRuns.id], fields)
+      .from(chatRunAutomaticMilestoneSource(since, { companyId, issueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoScopedIssue).toEqual(original);
+
+    const autoScopedClosed = await db
+      .select(fields)
+      .from(chatRunAutomaticMilestoneSource(since, { companyId, issueId: closedIssueId }))
+      .orderBy(asc(heartbeatRuns.id));
+    expect(autoScopedClosed).toEqual([]);
   });
 
   it("avoids sequential scans on heartbeat_runs under force_generic_plan", async () => {

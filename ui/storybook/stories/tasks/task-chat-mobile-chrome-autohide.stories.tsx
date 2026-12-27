@@ -1,3 +1,4 @@
+import { bindTaskViewport } from "@/hooks/task-viewport";
 import type { CSSProperties } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, waitFor } from "storybook/test";
@@ -47,7 +48,7 @@ function MobileChromeAutoHide() {
             } as CSSProperties}
             className="flex-1 overflow-visible p-4 pb-(--tc-composer-visible-nav-offset) outline-none"
           >
-            <div data-task-chat-shell="" className="-mx-4 flex h-full min-h-0 w-full flex-1 flex-col">
+            <div ref={bindTaskViewport} data-task-chat-shell="" className="-mx-4 flex h-full min-h-0 w-full flex-1 flex-col">
               <div data-testid="task-chat-thread" className="relative flex min-h-0 flex-1 flex-col">
                 <TaskChatThreadView items={items} />
                 <TaskChatComposerDock mobile streamlined={false}>
@@ -108,7 +109,7 @@ const meta = {
       ],
       "implementation": "production",
       "boundary": "fixtures",
-      "notes": "Production thread scroller, composer dock, bottom navigation, and useMobileNavVisibility in the Layout's mobile task-page frame. Static fixture messages; no agent or provider calls. Physical iPhone touch acceptance is still required.",
+      "notes": "Uses the production task viewport binding. Production thread scroller, composer dock, bottom navigation, and useMobileNavVisibility in the Layout's mobile task-page frame. Static fixture messages; no agent or provider calls. Physical iPhone touch acceptance is still required.",
     },
   },
   globals: { theme: "light", viewport: { value: "mobile", isRotated: false } },
@@ -125,11 +126,13 @@ export const Interactive: Story = {
   },
 };
 
-/** Reading back through the thread tucks the composer and navigation away. */
+/** Reading back through the thread tucks the composer and navigation away without resizing the scroller. */
 export const ReadingBack: Story = {
   name: "02 · Reading back hides composer and nav",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
+    const heightBefore = element.clientHeight;
+    const scrollHeightBefore = element.scrollHeight;
     await dragThread(element, -480);
     await waitFor(() => {
       const state = chromeState(canvasElement);
@@ -137,16 +140,20 @@ export const ReadingBack: Story = {
       expect(state.nav).toBe("false");
       expect(state.dockVisibility).toBe("hidden");
     });
+    expect(element.clientHeight).toBe(heightBefore);
+    expect(element.scrollHeight).toBe(scrollHeightBefore);
   },
 };
 
-/** Heading back toward the latest message brings both back. */
+/** Heading back toward the latest message brings both back without jumping the page. */
 export const HeadingBack: Story = {
   name: "03 · Heading back restores them",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
+    const heightBefore = element.clientHeight;
     await dragThread(element, -480);
     await waitFor(() => expect(chromeState(canvasElement).main).toBe("hidden"));
+    const scrollTopBeforeShow = element.scrollTop;
     await dragThread(element, 40);
     await waitFor(() => {
       const state = chromeState(canvasElement);
@@ -154,5 +161,8 @@ export const HeadingBack: Story = {
       expect(state.nav).toBe("true");
       expect(state.dockVisibility).toBe("visible");
     });
+    expect(element.clientHeight).toBe(heightBefore);
+    // Scroll position only moved by the 40px drag, never jumped by nav/composer height.
+    expect(Math.abs(element.scrollTop - (scrollTopBeforeShow + 40))).toBeLessThanOrEqual(2);
   },
 };

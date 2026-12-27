@@ -7,6 +7,7 @@ import { BUNDLED_PLUGIN_CATALOG, resolveBundledPluginInstalls } from "../service
 import { readDistributionPluginCatalog } from "../services/distribution-plugin-catalog.js";
 import { pluginManifestValidator } from "../services/plugin-manifest-validator.js";
 
+import azureFoundry from "../../../packages/plugins/sandbox-providers/azure-foundry/src/manifest.js";
 import boxd from "../../../packages/plugins/sandbox-providers/boxd/src/manifest.js";
 import createos from "../../../packages/plugins/sandbox-providers/createos/src/manifest.js";
 import cloudflare from "../../../packages/plugins/sandbox-providers/cloudflare/src/manifest.js";
@@ -17,7 +18,7 @@ import kubernetes from "../../../packages/plugins/sandbox-providers/kubernetes/s
 import modal from "../../../packages/plugins/sandbox-providers/modal/src/manifest.js";
 import novita from "../../../packages/plugins/sandbox-providers/novita/src/manifest.js";
 
-const manifests = { boxd, createos, cloudflare, daytona, e2b, "exe-dev": exe_dev, kubernetes, modal, novita };
+const manifests = { "azure-foundry": azureFoundry, boxd, createos, cloudflare, daytona, e2b, "exe-dev": exe_dev, kubernetes, modal, novita };
 const roots: string[] = [];
 function fixture() { const result = bundledImageFixture(); roots.push(result.root); return result; }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });

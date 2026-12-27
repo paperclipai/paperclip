@@ -1,11 +1,11 @@
-import type { SQL } from "drizzle-orm";
-import type { Db } from "@paperclipai/db";
-import type { decisionTriage } from "@paperclipai/db";
+import { and, eq, isNotNull, type SQL } from "drizzle-orm";
+import { decisionRetention, decisionTriage, type Db } from "@paperclipai/db";
 import type { AttentionItem } from "@paperclipai/shared";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import {
   issueSummaryMap,
   materializeAndReadQueueAndTriage,
+  type DeferredIssueContext,
   type QueueMembershipRow,
 } from "./attention-feed-presentation.js";
 import {
@@ -22,7 +22,6 @@ import {
 import {
   EMPTY_DISMISSAL_MAP,
   applyAttentionPresentationBundle,
-  applySummaryEnrichmentFlags,
   loadAttentionPresentationBundle,
   type InteractionDetailMeta,
 } from "./attention-post-hydration.js";
@@ -35,7 +34,7 @@ import {
 import {
   ATTENTION_READ_CONCURRENCY,
   createStatementLimitedDb,
-  enrichAttentionItemsForSummary,
+  groupedSourcePredicate,
 } from "./attention-summary-enrichment.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { decisionRetentionService, type DecisionRetentionState } from "./decision-retention.js";
@@ -111,41 +110,108 @@ export async function loadTaskQuestions(
     ? Promise.resolve(options.precomputedReadCondition)
     : issueReadSqlCondition(readDb, options.actor);
   const fetchedIssuesPromise = options.precomputedReadCondition
-    ? issueSummaryMap(readDb, companyId, candidateIssueIds, options.precomputedReadCondition, true, false, [])
+    ? issueSummaryMap(readDb, companyId, candidateIssueIds, options.precomputedReadCondition, true, true, [])
     : readConditionPromise.then((readCondition) =>
-        issueSummaryMap(readDb, companyId, candidateIssueIds, readCondition, true, false, []),
+        issueSummaryMap(readDb, companyId, candidateIssueIds, readCondition, true, true, []),
       );
   const summaryStubs = feedInteractionRows.map((row) => ({
     sourceKind: "issue_thread_interaction" as const,
     subject: { id: row.id },
   }) as AttentionItem);
+  const retentionPredicate = groupedSourcePredicate(
+    decisionRetention.sourceKind,
+    decisionRetention.sourceId,
+    summaryStubs,
+  );
+  const triagePredicate = groupedSourcePredicate(
+    decisionTriage.sourceKind,
+    decisionTriage.sourceId,
+    summaryStubs,
+  );
 
-  const [readCondition, companyConfig, dismissals, companyAgentRows, fetchedIssues, summaryEnriched] = await Promise.all([
+  const companyAgentRowsPromise = needsCompanyAgents
+    ? loadCompanyAgents(readDb, companyId)
+    : Promise.resolve([]);
+  // Start audience context lookup as soon as readable issues and agent
+  // invokability are known, overlapping with company config, dismissals,
+  // retention, and triage while never passing unreadable issue IDs.
+  const readableContextPromise = Promise.all([fetchedIssuesPromise, companyAgentRowsPromise]).then(
+    async ([fetchedIssues, companyAgentRows]) => {
+      const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
+      const invokabilityCache = new Map<string, boolean>();
+      const isAgentInvokable = (agentId: string) => {
+        const cached = invokabilityCache.get(agentId);
+        if (cached !== undefined) return cached;
+        const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
+        invokabilityCache.set(agentId, result);
+        return result;
+      };
+      const readableInteractionRows = feedInteractionRows.filter(
+        (row) =>
+          (row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId))
+          && fetchedIssues.has(row.issueId),
+      );
+      if (readableInteractionRows.length === 0) {
+        return {
+          fetchedIssues,
+          companyAgentMap,
+          readableInteractionRows,
+          audienceContext: new Map<string, IssueAudienceContext>(),
+        };
+      }
+      const readableIssueIds = [...new Set(readableInteractionRows.map((row) => row.issueId))];
+      const audienceContext = await deps.resolveIssueAudienceContextMap(readDb, companyId, readableIssueIds);
+      return { fetchedIssues, companyAgentMap, readableInteractionRows, audienceContext };
+    },
+  );
+
+  const [
+    readCondition,
+    companyConfig,
+    dismissals,
+    readableContext,
+    archivedRows,
+    allTriageRows,
+  ] = await Promise.all([
     readConditionPromise,
     deps.loadCompanyAttentionConfig(readDb, companyId),
     deps.dismissalByKey(readDb, companyId, options.userId),
-    needsCompanyAgents ? loadCompanyAgents(readDb, companyId) : Promise.resolve([]),
-    fetchedIssuesPromise,
-    enrichAttentionItemsForSummary(readDb, companyId, summaryStubs, now),
+    readableContextPromise,
+    retentionPredicate
+      ? readDb
+          .select({
+            sourceKind: decisionRetention.sourceKind,
+            sourceId: decisionRetention.sourceId,
+            archivedAt: decisionRetention.archivedAt,
+          })
+          .from(decisionRetention)
+          .where(and(
+            eq(decisionRetention.companyId, companyId),
+            isNotNull(decisionRetention.archivedAt),
+            retentionPredicate,
+          ))
+      : Promise.resolve([]),
+    triagePredicate
+      ? readDb
+          .select()
+          .from(decisionTriage)
+          .where(and(eq(decisionTriage.companyId, companyId), triagePredicate))
+      : Promise.resolve([]),
   ]);
 
-  const companyAgentMap = new Map(companyAgentRows.map((agent) => [agent.id, agent]));
-  const invokabilityCache = new Map<string, boolean>();
-  const isAgentInvokable = (agentId: string) => {
-    const cached = invokabilityCache.get(agentId);
-    if (cached !== undefined) return cached;
-    const result = evaluateAgentInvokability(companyAgentMap.get(agentId), companyAgentRows).invokable;
-    invokabilityCache.set(agentId, result);
-    return result;
-  };
-  const readableInteractionRows = feedInteractionRows.filter((row) =>
-    (row.addresseeAgentId === null || !isAgentInvokable(row.addresseeAgentId))
-    && fetchedIssues.has(row.issueId),
-  );
+  const { fetchedIssues, companyAgentMap, readableInteractionRows, audienceContext } = readableContext;
   if (readableInteractionRows.length === 0) return [];
 
-  const readableIssueIds = [...new Set(readableInteractionRows.map((row) => row.issueId))];
-  const audienceContext = await deps.resolveIssueAudienceContextMap(readDb, companyId, readableIssueIds);
+  const archivedAtByKey = new Map<string, string>();
+  for (const row of archivedRows) {
+    if (row.archivedAt) {
+      archivedAtByKey.set(`${row.sourceKind}:${row.sourceId}`, row.archivedAt.toISOString());
+    }
+  }
+  const triageByKey = new Map<string, typeof decisionTriage.$inferSelect>();
+  for (const row of allTriageRows) {
+    triageByKey.set(`${row.sourceKind}:${row.sourceId}`, row);
+  }
 
   const audienceConfig = {
     defaultDecisionOwnerUserId: companyConfig.defaultDecisionOwnerUserId,
@@ -202,16 +268,61 @@ export async function loadTaskQuestions(
 
   if (viewMatchedItems.length === 0) return [];
 
-  const activeItems = applySummaryEnrichmentFlags(viewMatchedItems, summaryEnriched).filter((item) =>
-    isVisibleAttentionQuestion(item, now),
-  );
+  const activeItems = viewMatchedItems
+    .map((item) => {
+      const key = `${item.sourceKind}:${item.subject.id}`;
+      const archivedAt = archivedAtByKey.get(key) ?? null;
+      const triage = triageByKey.get(key);
+      const snoozedUntil = triage?.snoozedUntil ? triage.snoozedUntil.toISOString() : null;
+      if (archivedAt === null && snoozedUntil === null) return item;
+      return { ...item, archivedAt, snoozedUntil };
+    })
+    .filter((item) => isVisibleAttentionQuestion(item, now));
   if (activeItems.length === 0) return [];
 
   activeItems.sort(compareAttentionItems);
 
-  const [{ queueRows, triageRows }, retentionBySource] = await Promise.all([
-    materializeAndReadQueueAndTriage(db, readDb, companyId, activeItems),
+  const activeTriageRows: Array<typeof decisionTriage.$inferSelect> = [];
+  const extraAgentIds: string[] = [];
+  for (const item of activeItems) {
+    const triage = triageByKey.get(`${item.sourceKind}:${item.subject.id}`);
+    if (triage) {
+      activeTriageRows.push(triage);
+      if (triage.setByAgentId) extraAgentIds.push(triage.setByAgentId);
+    }
+  }
+  const preloadedContextByIssueId = new Map<string, DeferredIssueContext>();
+  for (const [issueId, issue] of fetchedIssues) {
+    preloadedContextByIssueId.set(issueId, {
+      companyId: issue.companyId,
+      status: issue.status,
+      executionWorkspaceId: issue.executionWorkspaceId ?? null,
+      project: issue.project,
+      workspace: issue.workspace,
+    });
+  }
+
+  const [{ queueRows, triageRows }, retentionBySource, presentationBundle] = await Promise.all([
+    materializeAndReadQueueAndTriage(db, readDb, companyId, activeItems, {
+      preloadedTriageRows: activeTriageRows,
+    }),
     decisionRetentionService(readDb).syncItems(companyId, activeItems),
+    loadAttentionPresentationBundle({
+      readDb,
+      companyId,
+      items: activeItems,
+      userId: options.userId,
+      actor: options.actor,
+      readCondition,
+      companyAgentMap,
+      contextIssueIdByDedupKey,
+      imageIssueIdByDedupKey,
+      interactionDetailMetaByDedupKey,
+      blockedOwnerByDedupKey: new Map(),
+      readMetadataAgentId,
+      preloadedContextByIssueId,
+      extraAgentIds,
+    }),
   ]);
   const enrichedCandidates = await deps.enrichAttentionItems(
     readDb,
@@ -227,20 +338,6 @@ export async function loadTaskQuestions(
     .sort(compareAttentionItems)
     .map((item, index) => ({ ...item, rank: index + 1 }));
 
-  const presentationBundle = await loadAttentionPresentationBundle({
-    readDb,
-    companyId,
-    items,
-    userId: options.userId,
-    actor: options.actor,
-    readCondition,
-    companyAgentMap,
-    contextIssueIdByDedupKey,
-    imageIssueIdByDedupKey,
-    interactionDetailMetaByDedupKey,
-    blockedOwnerByDedupKey: new Map(),
-    readMetadataAgentId,
-  });
   applyAttentionPresentationBundle({
     items,
     bundle: presentationBundle,

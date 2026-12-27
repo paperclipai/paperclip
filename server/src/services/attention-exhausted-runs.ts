@@ -1,7 +1,6 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { agents, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
-
-import { providerWorkResumed, usageLimitFailure } from "./attention-provider-limits.js";
+import { providerWorkResumedSql, runTaskIdSql, usageLimitFailureSql } from "./attention-provider-limits.js";
 
 const UUID_PATTERN = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
 
@@ -118,31 +117,34 @@ export function listAttentionExhaustedRuns(
     from "candidate_runs"
   ) as "candidate_runs"`;
 
-  return db
-    .select({
-      id: heartbeatRuns.id,
-      companyId: heartbeatRuns.companyId,
-      agentId: heartbeatRuns.agentId,
-      agentName: sql<string>`"candidate_runs"."agent_name"`,
-      status: heartbeatRuns.status,
-      error: options.compact ? sql<string | null>`null` : heartbeatRuns.error,
-      errorCode: heartbeatRuns.errorCode,
-      providerLimited: sql<boolean>`${usageLimitFailure} is true`,
-      providerResumed: sql<boolean>`case when ${usageLimitFailure} then ${providerWorkResumed} else false end`,
-      providerRetryAt: sql<string | null>`case
-        when ${usageLimitFailure}
-          then ${heartbeatRuns.resultJson}#>>'{providerFailure,retryAt}'
-        else null
-      end`,
-      account: sql<string | null>`case
-        when ${usageLimitFailure}
-          then coalesce(
-            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,subscriptionId}', ''),
-            nullif(${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}', '')
-          )
-        else null
-      end`,
-      settledProviderHold: sql<boolean>`case
+  const contextSnapshotSql = options.compact || options.excludeClosedIssues
+    ? sql<Record<string, unknown>>`case
+        when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text, 'taskId', null)
+        when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text, 'taskId', null)
+        else jsonb_build_object(
+          'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+          'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+        )
+      end`
+    : sql<Record<string, unknown>>`jsonb_build_object(
+        'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
+        'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
+      )`;
+
+  const runRowsSubquery = sql`(
+    select
+      ${heartbeatRuns.id} as "id",
+      ${heartbeatRuns.companyId} as "company_id",
+      ${heartbeatRuns.agentId} as "agent_id",
+      "candidate_runs"."agent_name" as "agent_name",
+      ${heartbeatRuns.status} as "status",
+      ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
+      ${heartbeatRuns.errorCode} as "error_code",
+      ${heartbeatRuns.issueId} as "issue_id",
+      ${heartbeatRuns.nativeIssueId} as "native_issue_id",
+      ${heartbeatRuns.contextSnapshot} as "raw_context_snapshot",
+      ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure",
+      case
         when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
           and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
         then exists(
@@ -151,39 +153,70 @@ export function listAttentionExhaustedRuns(
             and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
             and hold.status in ('resolved','cancelled'))
         else false
+      end as "settled_provider_hold",
+      coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) as "bound_task_id",
+      ${contextSnapshotSql} as "context_snapshot",
+      ${heartbeatRuns.createdAt} as "created_at",
+      ${heartbeatRuns.updatedAt} as "updated_at",
+      ${heartbeatRuns.finishedAt} as "finished_at",
+      "candidate_runs"."event_id" as "event_id",
+      ${options.compact ? sql`null::text` : sql`"candidate_runs"."exhaustion_message"`} as "exhaustion_message"
+    from ${candidateRunsSubquery}
+    inner join ${heartbeatRuns}
+      on ${heartbeatRuns.companyId} = ${companyId}
+      and ${heartbeatRuns.id} = "candidate_runs"."run_id"
+    offset 0
+  ) as "run_rows"`;
+
+  const runRowUsageLimit = usageLimitFailureSql({
+    errorCode: sql`"run_rows"."error_code"`,
+    providerFailureCategory: sql`"run_rows"."provider_failure" ->> 'category'`,
+  });
+
+  const runRowTaskId = runTaskIdSql({
+    issueId: sql`"run_rows"."issue_id"`,
+    nativeIssueId: sql`"run_rows"."native_issue_id"`,
+    contextSnapshot: sql`"run_rows"."raw_context_snapshot"`,
+  });
+
+  const runRowProviderResumed = providerWorkResumedSql({
+    companyId: sql`"run_rows"."company_id"`,
+    createdAt: sql`"run_rows"."created_at"`,
+    taskKey: runRowTaskId,
+  });
+
+  return db
+    .select({
+      id: sql<string>`"run_rows"."id"`,
+      companyId: sql<string>`"run_rows"."company_id"`,
+      agentId: sql<string>`"run_rows"."agent_id"`,
+      agentName: sql<string>`"run_rows"."agent_name"`,
+      status: sql<string>`"run_rows"."status"`,
+      error: sql<string | null>`"run_rows"."error"`,
+      errorCode: sql<string | null>`"run_rows"."error_code"`,
+      providerLimited: sql<boolean>`${runRowUsageLimit} is true`,
+      providerResumed: sql<boolean>`case when ${runRowUsageLimit} then ${runRowProviderResumed} else false end`,
+      providerRetryAt: sql<string | null>`case
+        when ${runRowUsageLimit}
+          then "run_rows"."provider_failure" ->> 'retryAt'
+        else null
       end`,
-      boundTaskId: sql<string | null>`coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})`,
-      // Preserve JSON types and issueId/taskId fallback semantics while avoiding
-      // `context_snapshot` detoast on attention lane reads (`compact` or
-      // `excludeClosedIssues`) whenever `issue_id` or `native_issue_id` is
-      // already bound (callers resolve `boundTaskId ?? readRunIssueId(contextSnapshot)`).
-      contextSnapshot: options.compact || options.excludeClosedIssues
-        ? sql<Record<string, unknown>>`case
-            when ${heartbeatRuns.issueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.issueId}::text, 'taskId', null)
-            when ${heartbeatRuns.nativeIssueId} is not null then jsonb_build_object('issueId', ${heartbeatRuns.nativeIssueId}::text, 'taskId', null)
-            else jsonb_build_object(
-              'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-              'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
-            )
-          end`
-        : sql<Record<string, unknown>>`jsonb_build_object(
-            'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-            'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
-          )`,
-      createdAt: heartbeatRuns.createdAt,
-      updatedAt: heartbeatRuns.updatedAt,
-      finishedAt: heartbeatRuns.finishedAt,
-      exhaustionMessage: options.compact
-        ? sql<string | null>`null`
-        : sql<string | null>`"candidate_runs"."exhaustion_message"`,
+      account: sql<string | null>`case
+        when ${runRowUsageLimit}
+          then coalesce(
+            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,subscriptionId}', ''),
+            nullif("run_rows"."raw_context_snapshot"#>>'{aiConnection,connectionId}', '')
+          )
+        else null
+      end`,
+      settledProviderHold: sql<boolean>`"run_rows"."settled_provider_hold"`,
+      boundTaskId: sql<string | null>`"run_rows"."bound_task_id"`,
+      contextSnapshot: sql<Record<string, unknown>>`"run_rows"."context_snapshot"`,
+      createdAt: sql<Date>`"run_rows"."created_at"`.mapWith(heartbeatRuns.createdAt),
+      updatedAt: sql<Date>`"run_rows"."updated_at"`.mapWith(heartbeatRuns.updatedAt),
+      finishedAt: sql<Date | null>`"run_rows"."finished_at"`.mapWith(heartbeatRuns.finishedAt),
+      exhaustionMessage: sql<string | null>`"run_rows"."exhaustion_message"`,
     })
-    .from(candidateRunsSubquery)
-    .innerJoin(
-      heartbeatRuns,
-      and(
-        eq(heartbeatRuns.companyId, companyId),
-        sql`${heartbeatRuns.id} = "candidate_runs"."run_id"`,
-      ),
-    )
-    .orderBy(desc(heartbeatRuns.createdAt), sql`"candidate_runs"."event_id" desc`);
+    .from(runRowsSubquery)
+    .orderBy(sql`"run_rows"."created_at" desc`, sql`"run_rows"."event_id" desc`);
 }

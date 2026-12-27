@@ -48,6 +48,24 @@ export function isAggregatorSyncFresh(
   return elapsed >= 0 && elapsed < AGGREGATOR_WARM_SYNC_INTERVAL_MS;
 }
 
+export function shouldAutoSyncAggregatorApps(
+  data: AggregatorAppsResponse | undefined,
+  options: { passiveBrowse: boolean },
+): boolean {
+  if (!data || data.discovery.availability !== "available" || data.sync.status === "syncing") {
+    return false;
+  }
+  if (
+    options.passiveBrowse
+    && data.apps.length > 0
+    && data.sync.status !== "error"
+    && aggregatorLastCompletedAtMs(data) !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function seedAggregatorAppsCache(
   queryClient: QueryClient,
   connectionId: string,

@@ -220,6 +220,21 @@ describe("saved first chat frame of a recently opened task", () => {
       expect(client.getQueryData(commentsKey("ABC-2"))).toBeDefined();
     });
 
+    it("trims verbose multi-comment conversations to the newest tail that fits the byte budget", () => {
+      // 40 comments x 6 KB = ~240 KB (> 192 KB per-task cap), but each comment is small.
+      // Trimming from the oldest end keeps the newest tail for frame-0 warm-reload paint.
+      const verbose = recentComments(1, 40, "m".repeat(6 * 1024));
+      const storage = savedPage((client) => { openTask(client, 1, { comments: verbose }); });
+      const { client } = page(storage);
+      const restored = client.getQueryData<{ comments: Array<{ id: string }>; hasMore: boolean; oldestCommentId: string | null }>(commentsKey("ABC-1"));
+      expect(restored).toBeDefined();
+      expect(restored!.comments.length).toBeGreaterThan(10);
+      expect(restored!.comments.length).toBeLessThan(40);
+      expect(restored!.comments.at(-1)?.id).toBe("comment-1-39");
+      expect(restored!.hasMore).toBe(true);
+      expect(restored!.oldestCommentId).toBe(restored!.comments[0]?.id);
+    });
+
     it("stops at the total budget, newest tasks first", () => {
       const body = "y".repeat(Math.floor(SAVED_TASK_CHAT_MAX_TASK_BYTES * 0.8));
       const count = Math.ceil(SAVED_TASK_CHAT_MAX_BYTES / (SAVED_TASK_CHAT_MAX_TASK_BYTES * 0.8)) + 2;

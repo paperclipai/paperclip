@@ -15,6 +15,8 @@
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
   TaskBrowser,
@@ -127,6 +129,8 @@ export interface TaskChatTokenUsage {
 export interface TaskChatMessageItem {
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -145,6 +149,8 @@ export interface TaskChatMessageItem {
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
   sourceChannel?: IssueCommentMetadata["sourceChannel"];
+  /** Informational page context attached from Minichat. */
+  pageContext?: IssueCommentMetadata["pageContext"];
   /** Server-derived: this human message asked the assignee's native command (`/swarm`). */
   nativeCommand?: "swarm";
   timestamp?: string;
@@ -575,6 +581,7 @@ export interface TaskChatRunResultItem {
   artifacts: Array<{ kind: string; ref: string; title?: string }>;
   /** Proven by accepted native result and same-run successful terminal events. */
   acceptedResponseWake?: { runId: string; sourceEventId: string };
+  summaryIsReply?: true;
 }
 
 export interface TaskChatRunTerminalItem {
@@ -658,6 +665,7 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  runActive?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */
@@ -725,6 +733,7 @@ export type TaskChatItem =
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
   | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

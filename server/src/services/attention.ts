@@ -1,4 +1,5 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
+import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
@@ -78,6 +79,7 @@ import type {
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -1063,7 +1065,9 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  * list nobody reads.
  */
 export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
-  const row = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const row = await retryIdempotentDatabaseOperation(() => db
     .select({
       issuePrefix: companies.issuePrefix,
       defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
@@ -1083,7 +1087,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
     })
     .from(companies)
     .where(eq(companies.id, companyId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
   return {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
@@ -1091,9 +1095,11 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   };
 }
 
-async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
+export async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
   if (!userId) return new Map<string, DismissalState>();
-  const rows = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       itemKey: inboxDismissals.itemKey,
       kind: inboxDismissals.kind,
@@ -1102,7 +1108,7 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
       fingerprint: inboxDismissals.fingerprint,
     })
     .from(inboxDismissals)
-    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId)));
+    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId))));
   return new Map(rows.map((row) => [row.itemKey, {
     kind: row.kind,
     dismissedAt: row.dismissedAt,
@@ -1611,6 +1617,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         reviewAttentionByIssueId,
       } = await loadAttentionSourceLanes({
         readDb,
+        cacheDb: db,
         companyId,
         readCondition,
         dismissals,
@@ -2510,8 +2517,21 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         return { ...summary, nextCursor: null, items: visibleItems };
       }
 
-      const sort = options.sort ?? "activity";
-      if (sort !== "activity" && sort !== "decide") throw badRequest("sort must be 'activity' or 'decide'");
+      const requestedSort = options.sort;
+      if (requestedSort !== undefined && requestedSort !== "activity" && requestedSort !== "decide" && requestedSort !== "priority") {
+        throw badRequest("sort must be 'activity', 'decide', or 'priority'");
+      }
+      const prioritizationSvc = options.userId && (requestedSort === "priority" || options.view === "mine")
+        ? decisionPrioritizationService(db)
+        : null;
+      const attachedPrioritization = prioritizationSvc
+        ? await timing.time("prioritization", () =>
+            prioritizationSvc.attachCachedScoresForRead(companyId, options.userId!, visibleItems),
+          )
+        : undefined;
+      let prioritization = attachedPrioritization?.meta;
+      const sort: AttentionSortMode = requestedSort
+        ?? (options.view === "mine" && prioritization?.active ? "priority" : "activity");
       let effectiveLimit = ATTENTION_PAGE_DEFAULT_LIMIT;
       if (options.all) {
         if (options.cursor || options.limit !== undefined) {
@@ -2585,11 +2605,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       const selectedComparator = sort === "decide"
         ? (left: AttentionItem, right: AttentionItem) => compareDecideItems(left, right, now)
-        : compareAttentionItems;
-      const rankedItems = keepObligationsTogether(orderBlockedAttentionByWeight(
-        visibleItems.sort(selectedComparator),
-        selectedComparator,
-      ))
+        : sort === "priority"
+          ? (left: AttentionItem, right: AttentionItem) => comparePriorityItems(left, right, now, compareAttentionItems)
+          : compareAttentionItems;
+      const sortedItems = visibleItems.sort(selectedComparator);
+      // In priority mode, blocker weight is already applied within each priority
+      // tier inside `comparePriorityItems` so an undated heavy blocker cannot
+      // displace a due-today/imminent Tier 0 guardrail.
+      const blockerOrdered = sort === "priority"
+        ? sortedItems
+        : orderBlockedAttentionByWeight(sortedItems, selectedComparator);
+      const rankedItems = keepObligationsTogether(blockerOrdered)
         .map((item, index) => ({ ...item, rank: index + 1 }));
       let items: AttentionItem[];
       let nextCursor: string | null;
@@ -2631,6 +2657,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         });
       }
 
+      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0) {
+        prioritization = await timing.time("prioritization", () =>
+          prioritizationSvc.enqueueUnscoredForRead(companyId, options.userId!, items, attachedPrioritization),
+        );
+      }
+
       setRootAttrs({
         "attention.read.total_count": rankedItems.length,
         "attention.read.item_count": items.length,
@@ -2647,6 +2679,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         nextCursor,
         countsBySourceKind,
         items,
+        ...(prioritization ? { prioritization } : {}),
       };
         },
       );

@@ -18,7 +18,11 @@ describe("GitHub link preview boundary", () => {
   it("uses only the current viewer's managed identity with no standing delegation", async () => {
     vi.mocked(resolveManagedGitHubCredential).mockResolvedValue({ configured: true, credential: { token: "token", source: "managed_connection", secretName: null } });
     expect(await resolveLinkPreviewGitHubCredential(db, scope)).toEqual({ token: "token", source: "managed_connection", secretName: null });
-    expect(resolveManagedGitHubCredential).toHaveBeenCalledWith(db, {}, scope.companyId, { responsibleUserId: "alice", allowStandingDelegation: false });
+    expect(resolveManagedGitHubCredential).toHaveBeenCalledWith(db, {}, scope.companyId, {
+      responsibleUserId: "alice",
+      allowStandingDelegation: false,
+      viewerPersonalLookup: true,
+    });
     expect(resolveGitHubApiCredential).not.toHaveBeenCalled();
   });
   it("does not bypass a configured connection that cannot supply credentials", async () => {
@@ -143,10 +147,10 @@ describe("GitHub link preview boundary", () => {
     await provider.resolve(target, scope, new AbortController().signal);
     expect(fetcher.mock.calls.filter(([url]) => url === "https://api.github.com/graphql")).toHaveLength(2);
   });
-  it("assigns 30-minute TTLs to terminal PR states and 5-minute TTLs to active PR states", async () => {
+  it("assigns 24-hour TTL to merged PRs, 2-hour TTL to closed PRs, and 5-minute TTLs to active PR states", async () => {
     for (const [fields, expectedState, expectedMaxAgeMs] of [
-      [{ state: "closed", merged: true }, "merged", 30 * 60_000],
-      [{ state: "closed", merged: false }, "closed", 30 * 60_000],
+      [{ state: "closed", merged: true }, "merged", 24 * 60 * 60_000],
+      [{ state: "closed", merged: false }, "closed", 2 * 60 * 60_000],
       [{ state: "open", draft: false }, "open", 5 * 60_000],
       [{ state: "open", draft: true }, "draft", 5 * 60_000],
       [{ state: "open", mergeable: false }, "conflicts", 5 * 60_000],

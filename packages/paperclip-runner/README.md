@@ -484,6 +484,9 @@ New native sessions that support apps expose `paperclip_search_assigned_tools`
 and `paperclip_call_assigned_tool`, even before the first grant. The model
 can use a direct action immediately. Search covers direct actions, inherited
 access and overflow. Restricted runs keep their existing limits.
+OpenCode also lists `search_assigned_tools` and `call_assigned_tool` when each
+name is free and its operation is public. OpenCode adds the server prefix,
+so both spellings reach the same authorized operation.
 
 Core reserves space for required tools and the execution context. It then
 selects authorized actions that fit the harness and Runner limits. Individual
@@ -494,8 +497,10 @@ Search with `{"query":"github"}` or browse with an empty query. Free-text search
 treats hyphens, underscores and spaces as word separators. For example,
 `pull-request-read`, `pull_request_read` and `pull request read` give the same
 matches. Full gateway names and direct aliases use exact lookup. The default
-limit is 5 and the maximum is 20. Pass `nextCursor` as `cursor` with the same
-query, even after an empty page. Start again to see new matches before the
+limit is 5 and the maximum is 20. Only pages with a non-null `nextCursor`
+include `guidance` on continuing or refining the search. To continue, pass
+`nextCursor` as `cursor` with the same query, even after an empty page.
+Start again to see new matches before the
 cursor. For a large schema, pass `inputSchemaRef` as `schemaTool` with an empty
 query. Follow `nextSchemaOffset` as `schemaOffset` and concatenate the JSON
 chunks. Call with the returned `name`, `ref` and matching `arguments`.

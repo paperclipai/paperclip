@@ -1,6 +1,6 @@
 import { checkOAuthEndpointUrl, oauthEndpointUrlRejectionMessage, type OAuthEndpointKind, type OAuthEndpointUrlRejection } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
-import { originOf, isSmokeLabOAuthUrl } from "./metadata.js";
+import { originOf } from "./metadata.js";
 
 export function createOAuthEndpointPolicy(allowPrivateRemoteEndpoints: () => boolean) {
   /**
@@ -44,26 +44,6 @@ export function createOAuthEndpointPolicy(allowPrivateRemoteEndpoints: () => boo
     );
   }
 
-  /**
-   * Origins for which the plaintext-transport rule is relaxed when checking
-   * `value`. Adds the smoke-lab fixture's own origin, because that provider is
-   * mounted on this deployment's own routes — `assertNotSmokeLabOAuthEndpoints`
-   * is what stops any other connection from claiming those paths — and a smoke
-   * run may be driven against a deployment served over plaintext HTTP.
-   */
-  function insecureTransportExemptions(
-    value: unknown,
-    candidate?: string | null,
-  ): string[] {
-    const origins = firstPartyOrigins(candidate);
-    if (typeof value === "string" && isSmokeLabOAuthUrl(value)) {
-      const origin = originOf(value);
-      if (origin) origins.push(origin);
-    }
-    return origins;
-  }
-
-  /** Throws unless `value` is an endpoint Paperclip may use (and navigate to). */
   function assertOAuthEndpointUrl(
     kind: OAuthEndpointKind,
     value: unknown,
@@ -71,10 +51,7 @@ export function createOAuthEndpointPolicy(allowPrivateRemoteEndpoints: () => boo
   ): string {
     const check = checkOAuthEndpointUrl(value, {
       allowInsecureLoopback: allowPrivateRemoteEndpoints(),
-      allowInsecureOrigins: insecureTransportExemptions(
-        value,
-        options.firstPartyOrigin,
-      ),
+      allowInsecureOrigins: firstPartyOrigins(options.firstPartyOrigin),
     });
     if (!check.ok) throw oauthEndpointRejected(kind, check.reason);
     return check.url;
@@ -96,10 +73,7 @@ export function createOAuthEndpointPolicy(allowPrivateRemoteEndpoints: () => boo
     if (value === null || value === undefined || value === "") return null;
     const check = checkOAuthEndpointUrl(value, {
       allowInsecureLoopback: allowPrivateRemoteEndpoints(),
-      allowInsecureOrigins: insecureTransportExemptions(
-        value,
-        firstPartyOrigin,
-      ),
+      allowInsecureOrigins: firstPartyOrigins(firstPartyOrigin),
     });
     if (check.ok) return check.url;
     if (check.reason !== "missing")

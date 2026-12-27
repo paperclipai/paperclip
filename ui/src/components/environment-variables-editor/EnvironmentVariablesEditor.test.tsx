@@ -325,8 +325,8 @@ describe("EnvironmentVariablesEditor", () => {
     const save = saveButton();
     const revert = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent?.trim() === "Revert")!;
 
-    expect(unsavedBar?.className).toContain("bg-amber-500/10");
-    expect(valueCell?.className).toContain("border-amber-500/70");
+    expect(unsavedBar?.className).toContain("bg-warning-surface");
+    expect(valueCell?.className).toContain("border-warning/70");
     expect(save.className).toContain("h-9");
     expect(save.className).toContain("px-4");
     expect(revert.className).toContain("h-9");
@@ -433,7 +433,7 @@ describe("EnvironmentVariablesEditor", () => {
     nameInput.dispatchEvent(new Event("input", { bubbles: true }));
     await flush();
 
-    expect(nameInput.className).toContain("border-amber-500/70");
+    expect(nameInput.className).toContain("border-warning/70");
     expect(container.textContent).toContain("Unsaved changes");
   });
 
@@ -638,7 +638,7 @@ describe("EnvironmentVariablesEditor", () => {
     const valueInput = container.querySelector<HTMLInputElement>('input[aria-label="Variable value"]')!;
     const valueCell = valueInput.closest<HTMLDivElement>(".relative.flex");
     expect(valueInput.value).toBe("new");
-    expect(valueCell?.className).toContain("border-amber-500/70");
+    expect(valueCell?.className).toContain("border-warning/70");
   });
 
   it("auto-detects a sensitive value and offers a value-preserving Store-as-secret popover", async () => {

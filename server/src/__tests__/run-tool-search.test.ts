@@ -133,10 +133,12 @@ const secret = "run-search-test";
     const first = await f.search();
     expect(first.tools).toEqual([]);
     expect(first.nextCursor).toBeTruthy();
+    expect(first).toHaveProperty("guidance", expect.stringContaining("nextCursor as cursor"));
     expect(JSON.stringify(first)).not.toContain("tool_0019");
     const next = await f.search({ cursor: first.nextCursor! });
     expect(next.tools.map(t => t.description)).toEqual(f.entries.slice(20).map(row => row.description));
     expect(next.nextCursor).toBeNull();
+    expect(next).not.toHaveProperty("guidance");
   });
 
   it("keeps equal names on two connections distinct and prevents a stale call after revocation", async () => {
@@ -285,11 +287,18 @@ const secret = "run-search-test";
     expect(apps.has(names[1]!)).toBe(false);
     const page = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", limit: 1 } }) as Page;
     expect(page.nextCursor).toBeTruthy();
+    expect(page).toHaveProperty("guidance", expect.stringContaining("refine your search"));
     const next = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "", cursor: page.nextCursor } }) as Page;
     const call = (item: Page["tools"][number]) => ({
       tool: CALL_TOOL, arguments: { name: item.name, ref: item.ref, arguments: { query: "deferred" } },
     });
-    const read = call(next.tools[0]!);
+    const mismatched = call({ ...next.tools[0]!, name: page.tools[0]!.name });
+    await expect(apps.execute(mismatched)).rejects.toMatchObject({
+      status: 403, reasonCode: "run_tool_unavailable", message: expect.stringContaining("paperclip_search_assigned_tools"),
+    });
+    expect(f.calls).toHaveLength(1);
+    const fresh = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "tool_0001" } }) as Page;
+    const read = call(fresh.tools[0]!);
     expect(await apps.isReadOnlyCall!(read)).toBe(true);
     expect(await apps.isReadOnlyCall!(call(page.tools[0]!))).toBe(false);
     await apps.execute(read);
@@ -303,6 +312,28 @@ const secret = "run-search-test";
   });
 
   type Page = Awaited<ReturnType<ReturnType<typeof createToolGatewayService>["searchRunTools"]>>;
+
+  it("explains conflicting search fields before a corrected lookup", async () => {
+    const f = await fixture();
+    const apps = createLiveAssignedMcpTools({
+      db, binding: f.auth, gateway: f.gateway, budget: { toolCatalog: { appToolDelivery: "deferred" } },
+    });
+    const search = (args: Record<string, unknown>) => apps.execute({ tool: SEARCH_TOOL, arguments: args });
+    const definition = apps.definitions().find(tool => tool.name === SEARCH_TOOL)!;
+    expect(definition.description).toMatch(/omit cursor.*first page/i);
+    expect(definition.inputSchema).toMatchObject({
+      properties: { cursor: { minLength: 1, description: expect.stringMatching(/omit cursor.*nextCursor/i) } },
+    });
+    await expect(search({ query: "tool", cursor: "" })).rejects.toThrow(/omit cursor/i);
+    for (const field of ["query", "cursor", "limit"]) {
+      const args = { query: "", schemaTool: "private-ref", [field]: field === "limit" ? 5 : "private-value" };
+      await expect(search(args)).rejects.toThrow(
+        `assigned_mcp_tool_invalid_arguments: With schemaTool, ${field === "query" ? 'set query to ""' : 'omit ' + field}.`,
+      );
+    }
+    await expect(search({ query: "tool", schemaOffset: 0 })).rejects.toThrow("schemaOffset requires schemaTool");
+    expect((await search({ query: "tool_0001" }) as Page).tools).toHaveLength(1);
+  });
 
   it("finds a first grant and rejects stale references across OpenCode schema chunks", async () => {
     const f = await fixture();

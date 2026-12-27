@@ -16,6 +16,7 @@ import {
   type RoutineSuggestionResponsibilityFiling,
 } from "../services/routine-suggestions.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { assertAgentCanMutateRoutines } from "./agent-person-authz.js";
 import { assertBoard, getActorInfo } from "./authz.js";
 import { getReadableIssue } from "./readable-issue.js";
 
@@ -90,6 +91,7 @@ export function routineSuggestionRoutes(
     if (req.actor.type !== "agent" || !req.actor.agentId) {
       throw forbidden("Only the agent that finished the task can offer a routine");
     }
+    await assertAgentCanMutateRoutines(db, req, issue.companyId);
     const interaction = await svc.offer(issue, req.body, {
       agentId: req.actor.agentId,
       runId: req.actor.runId ?? null,

@@ -1,5 +1,5 @@
 import { and, asc, eq, isNull, sql, type SQL } from "drizzle-orm";
-import { type Db, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
+import { type Db, teamMembers, teams, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { githubBotToolsForSession } from "./chat-github-tools.js";
 import { hashToolValue } from "./tool-content-guards.js";
 import { discoveryCodec, maxCursorLength, readRunToolReference, runToolReference } from "./run-tool-reference.js";
@@ -8,6 +8,7 @@ import type { RunToolBinding, ToolGatewayDescriptor, ToolGatewaySession } from "
 const scanLimit = 20;
 const cursorTtlMs = 15 * 60_000;
 const maxPageBytes = 640 * 1024;
+const paginationGuidance = "More candidates remain. If you haven't found the action you need, repeat the same query with nextCursor as cursor, or refine your search.";
 
 interface Position {
   toolName: string;
@@ -33,6 +34,10 @@ type Result = {
   inputSchemaRef?: string;
 };
 
+function pageResponse(tools: Result[], nextCursor: string | null) {
+  return nextCursor ? { tools, nextCursor, guidance: paginationGuidance } : { tools, nextCursor };
+}
+
 export function runInstallFilter(binding: RunToolBinding) {
   return sql`${toolCatalogEntries.connectionId} = any(array(
     select ${toolConnectionInstalls.connectionId} from ${toolConnectionInstalls}
@@ -41,7 +46,16 @@ export function runInstallFilter(binding: RunToolBinding) {
     where ${toolConnectionInstalls.companyId} = ${binding.companyId}
       and ${toolConnections.status} = 'active' and ${toolConnections.enabled}
       and ((${toolConnectionInstalls.targetType} = 'agent' and ${toolConnectionInstalls.targetId} = ${binding.agentId})
-        or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${binding.companyId}))
+        or (${toolConnectionInstalls.targetType} = 'company' and ${toolConnectionInstalls.targetId} = ${binding.companyId})
+        or (${toolConnectionInstalls.targetType} = 'team' and exists (
+          select 1 from ${teamMembers} tm
+          inner join ${teams} t on t.id = tm.team_id and t.company_id = tm.company_id
+          where tm.company_id = ${toolConnectionInstalls.companyId}
+            and tm.subject_type = 'agent'
+            and tm.subject_id = ${binding.agentId}
+            and tm.team_id = (case when (${toolConnectionInstalls.targetId}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${toolConnectionInstalls.targetId})::uuid else null end)
+            and t.archived_at is null
+        )))
   ))`;
 }
 
@@ -118,7 +132,7 @@ export async function searchRunPage(
     const cursor = index + 1 < rows.length
       ? cursorCodec.seal({ query: queryHash, position, expires: Date.now() + cursorTtlMs })
       : null;
-    const envelope = bytes({ tools: [], nextCursor: cursor });
+    const envelope = bytes(pageResponse([], cursor));
     if ((cursor && cursor.length > maxCursorLength) || bodyBytes + envelope > maxBytes) {
       if (!nextCursor) return { error: "run_search_page_too_small" } as const;
       break;
@@ -143,5 +157,5 @@ export async function searchRunPage(
     nextCursor = cursor;
     if (tools.length === limit) break;
   }
-  return { tools, nextCursor, scanned: batch.length };
+  return { page: pageResponse(tools, nextCursor), scanned: batch.length };
 }
