@@ -19042,6 +19042,7 @@ describe("native session bounded recovery", () => {
   it.each([
     ["plugin prepare unavailable", "Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying", false],
     ["plugin poll failure", "Plugin Runner operation failed; reconcile the saved task", true],
+    ["plugin poll failure with cause suffix", "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed", true],
   ])("preserves a governance pause Stop instead of native_session_interrupted when %s races cancellation", async (_label, errorMessage, acknowledged) => {
     const updates: Array<{ table: unknown; values: Record<string, unknown> }> = [];
     const stop: Record<string, unknown> = {};
@@ -35577,6 +35578,11 @@ it("classifies runner.drain failures wrapping a definite ACPX session.open rejec
     .toBe("native_session_interrupted");
   expect(nativeSessionFailureSourceCode(new Error('PRP command runner.drain failed: {"result":{"code":"command_execution_failed","message":"drain failed"},"status":"failed"}')))
     .toBe("native_session_interrupted");
+});
+it("classifies underlying transport cause preserved on Plugin Runner operation failed", () => {
+  expect(nativeSessionFailureSourceCode(new Error(
+    "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed",
+  ))).toBe("provider_transport_failed");
 });
 it("classifies a startup session.open timeout as a bounded transient startup failure", () => {
   for (const startupCode of ["runner_local_connect_failed", "runner_direct_wss_failed", "runner_ingress_unavailable"]) {

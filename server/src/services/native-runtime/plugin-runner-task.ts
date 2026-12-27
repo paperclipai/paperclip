@@ -608,7 +608,14 @@ export function createPluginRunnerTaskOwner(input: {
       failSubmitAccepted(error);
       if (stoppedState || prpAuthenticated) return;
       failReady(error);
-      rejectFailure(new Error("Plugin Runner operation failed; reconcile the saved task", { cause: error }));
+      const baseMessage = "Plugin Runner operation failed; reconcile the saved task";
+      const causeMessage = error instanceof Error ? error.message.trim() : typeof error === "string" ? error.trim() : "";
+      const failureMessage = !causeMessage || causeMessage === baseMessage
+        ? baseMessage
+        : causeMessage.startsWith(`${baseMessage}:`)
+          ? causeMessage
+          : `${baseMessage}: ${causeMessage}`;
+      rejectFailure(new Error(failureMessage, { cause: error }));
       if (!submitted) confirmStopped(1);
     });
     return { child, completion, restart: null };
