@@ -657,8 +657,6 @@ export function ProjectDetail() {
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "error");
       scheduleFieldReset(field, 3000);
-      // Field autosave callers don't await this, so report the reason (for
-      // example a strict-secret-mode rejection) here instead of rethrowing.
       const { title, body } = describeError(error, { action: "save project" });
       pushToast({ title, body, tone: "error" });
     }

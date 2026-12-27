@@ -95,7 +95,6 @@ vi.mock("@/plugins/slots", () => ({
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
 vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
-// Mirrors ProjectProperties.commitField: field autosaves fire onFieldUpdate without awaiting it.
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ onFieldUpdate }: { onFieldUpdate?: (field: string, data: Record<string, unknown>) => void }) => (
     <button type="button" data-save-env onClick={() => onFieldUpdate?.("env", { env: { FONTAWESOME_AUTH_TOKEN: "plain" } })}>
