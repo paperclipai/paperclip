@@ -1,4 +1,5 @@
-import { experimentalSettingKey, INSTANCE_FEATURE_KEYS, parseHiddenSettingsList } from "@paperclipai/shared";
+import type { Request } from "express";
+import { type InstanceFeatureKey, experimentalSettingKey, INSTANCE_FEATURE_KEYS, parseHiddenSettingsList } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { getManagedInstanceConfig, MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
 
@@ -19,6 +20,23 @@ export const HIDDEN_SETTINGS_ENV_KEY = "PAPERCLIP_HIDDEN_SETTINGS";
 export const VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY = "PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS";
 
 export type HiddenSettingsEnv = Record<string, string | undefined>;
+
+export function hasExperimentalFeatureGrant(
+  actor: Request["actor"],
+  key: InstanceFeatureKey,
+  env: HiddenSettingsEnv = process.env,
+): boolean {
+  if (actor.type !== "board" || !actor.userId || actor.supportSession) return false;
+  if (actor.source !== "session" && actor.source !== "cloud_tenant") return false;
+  const raw = env.PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS;
+  if (!raw) return false;
+  try {
+    const ids: unknown = JSON.parse(raw)?.[key];
+    return Array.isArray(ids) && ids.every(id => typeof id === "string") && ids.includes(actor.userId);
+  } catch {
+    return false;
+  }
+}
 
 export type ResolvedVisibleExperimentalSettings =
   | { configured: true; keys: ReadonlySet<string> }

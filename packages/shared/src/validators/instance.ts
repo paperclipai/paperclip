@@ -94,6 +94,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
   enableRecords: z.boolean().default(false),
+  enableThreeColumnDecisionInbox: z.boolean().default(false),
   enableInstallableRoutines: z.boolean().default(false),
   // Deprecated compatibility key. Fast responses graduated from Experimental
   // and are always enabled; older stored rows, managed configs, and clients may
@@ -156,6 +157,7 @@ export const managedSettingMetadataSchema = z.object({
 // instances every overlaid key is listed in `managedKeys`; self-hosted
 // responses omit the field entirely.
 export const instanceExperimentalSettingsWithManagedSchema = instanceExperimentalSettingsSchema.extend({
+  canUseThreeColumnDecisionInbox: z.literal(true).optional(),
   managedKeys: z.record(z.string(), managedSettingMetadataSchema).optional(),
 }).strict();
 
