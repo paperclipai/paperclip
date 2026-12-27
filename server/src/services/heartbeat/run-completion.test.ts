@@ -2691,6 +2691,15 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const [sqlRow] = await db
+      .select({
+        continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+        setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, f.run.id));
+    expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
   });
 
   it.each([
@@ -2704,14 +2713,36 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     { label: "wrapped secret_inactive (422)", makeError: () => new Error("Environment preparation failed", { cause: unprocessable("Secret is not active", { code: "secret_inactive" }) }), expectedCode: "secret_inactive" },
     { label: "wrapped secret_deleted (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret not found", { code: "secret_deleted" }) }), expectedCode: "secret_deleted" },
     { label: "wrapped version_missing (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret version not found", { code: "version_missing" }) }), expectedCode: "version_missing" },
-  ] as const)("classifies $label as non-retryable $expectedCode with missing_access cause", async ({ makeError, expectedCode }) => {
+  ] as const)("classifies $label as non-retryable $expectedCode with missing_access cause on recovery runs too", async ({ makeError, expectedCode }) => {
     const f = await fixture();
-    await f.completion.failRunSetup(f.setup(makeError()));
+    const [priorRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      wakeupRequestId: f.wake.id,
+      status: "failed",
+      runtimeMode: "legacy",
+    }).returning();
+    const [recoveryRun] = await db.update(heartbeatRuns).set({
+      retryOfRunId: priorRun!.id,
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "issue_continuation_needed" },
+    }).where(eq(heartbeatRuns.id, f.run.id)).returning();
+
+    await f.completion.failRunSetup({ ...f.setup(makeError()), run: recoveryRun! });
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const [sqlRow] = await db
+      .select({
+        continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+        setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, f.run.id));
+    expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
   });
 
   it("classifies stale task workspace binding denials as non-retryable task_workspace_binding_unavailable", async () => {
