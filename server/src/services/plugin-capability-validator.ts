@@ -175,6 +175,8 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   sidebarAccountMenuHeaderMeta: "ui.action.register",
   chatSetupMethod: "ui.action.register",
   onboardingStepBanner: "ui.action.register",
+  trialBlockedBanner: "ui.action.register",
+  trialGateOverlay: "ui.action.register",
   toolbarButton: "ui.action.register",
   contextMenuItem: "ui.action.register",
   commentAnnotation: "ui.commentAnnotation.register",
@@ -182,6 +184,7 @@ const UI_SLOT_CAPABILITIES: Record<PluginUiSlotType, PluginCapability> = {
   settingsPage: "instance.settings.register",
   companySettingsPage: "instance.settings.register",
   routeSidebar: "ui.sidebar.register",
+  resourceAccessAudience: "ui.action.register",
 };
 
 /**

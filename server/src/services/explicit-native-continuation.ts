@@ -43,6 +43,7 @@ import { undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { canResumePreservedResultFinalization } from "./preserved-result-finalization.js";
 import { isServerReplacementInterruption } from "./server-replacement-interruption.js";
 import { normalizeAgentNameKey } from "./agent-name-key.js";
+import { WORKSPACE_STORAGE_RETRY_CODES } from "./workspace-provider-failure.js";
 import { canonicalExecutionUuid, isCanonicalExecutionUuid } from "./execution-identity.js";
 import { liftInterruptionBlock } from "./interruption-block-release.js";
 import { COORDINATOR_BUSY_MESSAGE, lockSourceCoordinator } from "./source-coordinator-lock.js";
@@ -882,6 +883,15 @@ function isShutdownInterruptedPreparation(run: typeof heartbeatRuns.$inferSelect
     && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
 }
 
+function isBootstrapWorkspaceStorageFailure(run: typeof heartbeatRuns.$inferSelect): boolean {
+  const recovery = run.resultJson?.executionRecovery;
+  const evidence = recovery && typeof recovery === "object" && !Array.isArray(recovery)
+    ? recovery as Record<string, unknown> : null;
+  return run.status === "failed" && run.errorCode !== null
+    && WORKSPACE_STORAGE_RETRY_CODES.has(run.errorCode)
+    && evidence?.kind === "bootstrap" && evidence.providerWorkStarted === false;
+}
+
 /** Re-admit a bounded automatic retry without lending it its parent's receipt.
  * The caller holds the task lock and creates the successor in this transaction.
  * Unchanged user messages and plain task Retries are renewable; Interrupt and
@@ -908,6 +918,7 @@ export async function admitExplicitContinuationRetry(input: {
     eq(heartbeatRuns.agentId, agentId),
   )).for("update");
   const shutdownInterrupted = Boolean(parent && isShutdownInterruptedPreparation(parent));
+  const workspaceStorageBootstrapFailed = Boolean(parent && isBootstrapWorkspaceStorageFailure(parent));
   const releasedClaim = Boolean(task && task.executionRunId === null && shutdownInterrupted);
   if (!task || task.assigneeAgentId !== agentId || (task.executionRunId !== input.parentRunId && !releasedClaim) ||
       ["done", "cancelled"].includes(task.status) || !parent ||
@@ -922,7 +933,7 @@ export async function admitExplicitContinuationRetry(input: {
   if (!explicit || !z.string().guid().safeParse(explicit.previousRunId).success || explicit.failedRunId) return null;
   const authority = explicit.commentId === null
     ? await readTaskRetryRetryAuthority(db, { companyId, issueId, agentId, parentRunId: parent.id, explicit,
-      workspaceSelectionRenewable: shutdownInterrupted })
+      workspaceSelectionRenewable: shutdownInterrupted || workspaceStorageBootstrapFailed })
     : await readCommentRetryAuthority(db, { companyId, issueId, parentRunId: parent.id, explicit });
   if (!authority) return null;
   const [superseding] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startServiceWorkerUpdates } from "./service-worker-updates";
-import { hasPendingWrites, subscribePendingWrites, trackPendingWrite } from "./reload-safety";
+import { hasPendingWrites, notifyPageNavigation, subscribePageNavigation, subscribePendingWrites, trackPendingWrite } from "./reload-safety";
 
 type Listener = () => void;
 
@@ -123,6 +123,42 @@ describe("startServiceWorkerUpdates", () => {
 
     docState.emit("visibilitychange");
     expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads the new release when the user opens another page in a tab that stays visible", () => {
+    const { container, emit } = fakeContainer({ controlled: true });
+    const { doc } = fakeDocument("visible");
+    const reload = vi.fn();
+    const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, canReload: () => !hasPendingWrites(),
+      subscribeReloadSafety: subscribePendingWrites, subscribeNavigation: subscribePageNavigation });
+    const finish = trackPendingWrite();
+    try {
+      notifyPageNavigation();
+      emit("controllerchange");
+      notifyPageNavigation();
+      finish();
+      expect(reload).not.toHaveBeenCalled();
+      notifyPageNavigation();
+      notifyPageNavigation();
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      finish();
+      stop();
+    }
+  });
+
+  it("does not reload on a page change after it stops with an update waiting", () => {
+    const { container, emit } = fakeContainer({ controlled: true });
+    const { doc } = fakeDocument("visible");
+    const reload = vi.fn();
+    const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, subscribeNavigation: subscribePageNavigation });
+    try {
+      emit("controllerchange");
+    } finally {
+      stop();
+    }
+    notifyPageNavigation();
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it("reloads when a later deploy replaces the worker a first-visit tab installed", async () => {

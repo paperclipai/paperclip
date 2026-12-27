@@ -4,7 +4,7 @@ import { writeFile } from "node:fs/promises";
 import type { IssueQueuedCommentQueue } from "../../../packages/shared/src/types/issue.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { pollUntil } from "../api.js";
-import { submitTaskReply } from "../user-actions.js";
+import { holdAutomaticSteering, submitTaskReply } from "../user-actions.js";
 import { checks, hasLink, type Entity } from "./internal-support.js";
 import { probeAgentPermission, cleanupIdentityProbes, waitForTurnReplyLinks } from "./identity-support.js";
 import { busyRuntimeWorker, releaseRuntimeWorker } from "./runtime-busy-worker.js";
@@ -20,6 +20,7 @@ async function queue(ctx: ChatCatalogContext, state: State) { return ctx.input.a
 function taskUrl(ctx: ChatCatalogContext, state: State) { const task = state.task as Entity; return `/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`; }
 export async function humanQueuedRuntime(ctx: ChatCatalogContext, targetText = redText): Promise<State> {
   const state: State = await busyRuntimeWorker(ctx); const source = ctx.input.page.url();
+  await holdAutomaticSteering(ctx.input.page);
   await ctx.input.page.goto(taskUrl(ctx, state), { waitUntil: "domcontentloaded" });
   await submitTaskReply(ctx.input.page, otherText); await submitTaskReply(ctx.input.page, targetText);
   const before = await pollUntil({ label: "Two real user-owned messages saved behind Morgan's active turn", deadlineAt: Date.now() + 30_000,

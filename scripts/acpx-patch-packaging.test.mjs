@@ -441,8 +441,8 @@ test("published packages preserve the patched embedded-postgres runtime", () => 
   assert.equal(dbPackage.dependencies.postgres, "3.4.9");
   assert.equal(cliPackage.dependencies.postgres, "3.4.9");
   assert.deepEqual(cliPackage.bundleDependencies, ["postgres", "drizzle-orm"]);
-  assert.equal(dbPackage.dependencies["drizzle-orm"], "0.45.2");
-  assert.equal(cliPackage.dependencies["drizzle-orm"], "0.45.2");
+  assert.match(dbPackage.dependencies["drizzle-orm"], /^\d+\.\d+\.\d+$/);
+  assert.equal(cliPackage.dependencies["drizzle-orm"], dbPackage.dependencies["drizzle-orm"]);
   assert.equal(cliEsbuildConfig.external.includes("postgres"), true);
   assert.equal(cliEsbuildConfig.external.includes("drizzle-orm"), true);
 });

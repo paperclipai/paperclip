@@ -11,7 +11,6 @@ import { ApiError } from "@/api/client";
 import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "@/lib/connectivity";
 import { LogViewer } from "@/components/run-log/LogViewer";
 import { AuditFeed } from "./AuditFeed";
-import { AuditFeed as ProductionAuditFeed } from "./AuditFeed.production";
 
 const getCurrentBoardAccessMock = vi.hoisted(() => vi.fn());
 const listUserDirectoryMock = vi.hoisted(() => vi.fn());
@@ -199,10 +198,7 @@ describe("permission-gated AuditFeed and LogViewer", () => {
     ).toBe("unknown");
   });
 
-  it.each([
-    ["AuditFeed", AuditFeed],
-    ["AuditFeed.production", ProductionAuditFeed],
-  ] as const)("renders AuditUpsell on Agent Activity (%s) with zero 403 requests when audit:view_agent_actions is absent", async (_label, Component) => {
+  it("renders AuditUpsell on Agent Activity (AuditFeed) with zero 403 requests when audit:view_agent_actions is absent", async () => {
     getCurrentBoardAccessMock.mockResolvedValue({
       userId: "user-1",
       source: "session",
@@ -218,7 +214,7 @@ describe("permission-gated AuditFeed and LogViewer", () => {
       ],
     });
 
-    await renderWithProviders(<Component companyId="company-1" lockedAgentId="agent-1" hideHeader />);
+    await renderWithProviders(<AuditFeed companyId="company-1" lockedAgentId="agent-1" hideHeader />);
 
     expect(container.textContent).toContain("Agent audit is a Paperclip Enterprise view");
     expect(listAgentActionsMock).not.toHaveBeenCalled();

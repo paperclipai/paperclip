@@ -1,6 +1,8 @@
 import type { Issue, RunnerGoalProjection } from "@paperclipai/shared";
 
-type AutomaticGoalCommentSteeringPorts = {
+type SteeringActor = { actorType: "agent" | "user"; actorId: string };
+
+type AutomaticGoalCommentSteeringPorts<Actor extends SteeringActor> = {
   readGoal(
     companyId: string,
     issueId: string,
@@ -14,14 +16,22 @@ type AutomaticGoalCommentSteeringPorts = {
     payload: { text: string };
     commandId: string;
   }): { runId: string; completion: Promise<unknown> } | null;
+  recordDelivery(input: {
+    companyId: string;
+    issueId: string;
+    actor: Actor;
+    commentId: string;
+    runId: string;
+  }): Promise<void>;
   reportCommandFailure(details: { err: unknown; issueId: string; commentId: string; runId: string }): void;
+  reportRecordFailure(details: { err: unknown; issueId: string; commentId: string; runId: string }): void;
 };
 
 /** True only when the live runner acknowledges delivery of this saved comment. */
-export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSteeringPorts) {
+export function createAutomaticGoalCommentSteering<Actor extends SteeringActor>(ports: AutomaticGoalCommentSteeringPorts<Actor>) {
   return async function steerAutomaticGoalComment(
     issue: Pick<Issue, "id" | "companyId" | "assigneeAgentId" | "externalConversationState">,
-    actor: { actorType: "agent" | "user"; actorId: string },
+    actor: Actor,
     comment: { id: string; body: string },
   ): Promise<boolean> {
     const agentId = issue.assigneeAgentId;
@@ -45,10 +55,17 @@ export function createAutomaticGoalCommentSteering(ports: AutomaticGoalCommentSt
 
     try {
       await command.completion;
-      return true;
     } catch (err) {
       ports.reportCommandFailure({ err, issueId: issue.id, commentId: comment.id, runId: command.runId });
       return false;
     }
+    try {
+      await ports.recordDelivery({
+        companyId: issue.companyId, issueId: issue.id, actor, commentId: comment.id, runId: command.runId,
+      });
+    } catch (err) {
+      ports.reportRecordFailure({ err, issueId: issue.id, commentId: comment.id, runId: command.runId });
+    }
+    return true;
   };
 }

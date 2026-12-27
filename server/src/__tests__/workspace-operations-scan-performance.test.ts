@@ -307,6 +307,7 @@ describe("workspace_operations, execution_workspaces, and execution_workspace_sn
     try {
       await db.transaction(async (tx) => {
         await tx.execute(sql`DROP INDEX workspace_operations_active_or_uncertain_id_idx`);
+        await tx.execute(sql`DROP INDEX workspace_operations_active_status_id_idx`);
         await tx.execute(sql`DROP INDEX execution_workspaces_remote_dirty_id_idx`);
         const opRows = await tx.execute<{ "QUERY PLAN": string }>(sql`
           EXPLAIN (ANALYZE, BUFFERS)
@@ -355,7 +356,7 @@ describe("workspace_operations, execution_workspaces, and execution_workspace_sn
       ORDER BY id ASC
       LIMIT 201
     `);
-    expect(fixedWorkspaceOpsPlan).toContain("workspace_operations_active_or_uncertain_id_idx");
+    expect(fixedWorkspaceOpsPlan).toMatch(/workspace_operations_active_(status|or_uncertain)_id_idx/);
     expect(fixedWorkspaceOpsPlan).not.toContain("Rows Removed by Filter");
 
     const fixedDirtyWorkspacePlan = await explainAnalyze(sql`

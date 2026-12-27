@@ -87,6 +87,7 @@ test.describe("Chat launch after onboarding wizard", () => {
     const name = `E2E-Welcome-${Date.now()}`;
     let chatId = "";
     let companyId = "";
+    const cdp = await page.context().newCDPSession(page);
     await runOnboardingWizard(page, name, undefined, async () => {
       const response = await greeted;
       expect(response.ok()).toBe(true);
@@ -107,12 +108,13 @@ test.describe("Chat launch after onboarding wizard", () => {
       // (~200 ms at real speed). A CPU-starved CI renderer can paint only one
       // frame there, so slow CSS animations for the reveal. Typing runs on a
       // timer and is unaffected; the ordering and motion assertions are unchanged.
-      const cdp = await page.context().newCDPSession(page);
       await cdp.send("Animation.enable");
       await cdp.send("Animation.setPlaybackRate", { playbackRate: 0.25 });
     });
     await expect(page).toHaveURL(/\/chats\/[^/]+$/);
+    const history = page.locator('[data-testid="task-chat-history-content"]:not([inert])');
     const choices = page.getByTestId("task-chat-composer-takeover");
+    await expect(history).toBeVisible({ timeout: 30_000 });
     await expect(choices).toBeVisible();
     const readMotion = () => page.evaluate(() => {
       const trace = (window as typeof window & { welcomeTrace?: MotionTrace }).welcomeTrace;
@@ -123,6 +125,8 @@ test.describe("Chat launch after onboarding wizard", () => {
       "onboarding-welcome-animation:animationstart", "onboarding-welcome-animation:animationend",
       "onboarding-choices-animation:animationstart", "onboarding-choices-animation:animationend",
     ]);
+    await cdp.send("Animation.setPlaybackRate", { playbackRate: 1 });
+    await cdp.detach();
     const { frames, prefixes, firstChoiceText } = await readMotion();
     expect(firstChoiceText).toBe(welcomeFixtureText);
     expect(prefixes.at(-1)).toBe(welcomeFixtureText);
@@ -147,7 +151,11 @@ test.describe("Chat launch after onboarding wizard", () => {
     await page.screenshot({ path: test.info().outputPath("first-chat-02-welcome-and-choices.png"), fullPage: true });
     await assertOnlyChatExists(page, name);
     await page.setViewportSize({ width: 1440, height: 1100 });
-    await page.reload();
+    const reloadChat = async () => {
+      await page.reload();
+      await expect(history).toBeVisible({ timeout: 30_000 });
+    };
+    await reloadChat();
     await expect(choices).toBeVisible();
     await expect(page.getByTestId("onboarding-welcome-animation")).toHaveCount(0);
     await expect(page.locator("[data-onboarding-choices-animation]")).toHaveCount(0);
@@ -166,10 +174,10 @@ test.describe("Chat launch after onboarding wizard", () => {
     await expect(page.getByText(choiceReplies.interview, { exact: true })).toBeVisible({ timeout: 30_000 });
     expect(await runs()).toHaveLength(1);
     const transcript = page.getByTestId("task-chat-agent-bubble").or(page.getByTestId("task-chat-human-bubble"));
-    const expectedOrder = [welcomeFixtureText, "Interview me about my goals", choiceReplies.interview];
-    await expect(transcript).toContainText(expectedOrder);
-    await page.reload();
-    await expect(transcript).toContainText(expectedOrder);
+    const expectedOrder = [welcomeFixtureText, /Interview me about my goals/, choiceReplies.interview];
+    await expect(transcript).toHaveText(expectedOrder);
+    await reloadChat();
+    await expect(transcript).toHaveText(expectedOrder);
     await page.screenshot({ path: test.info().outputPath("first-chat-03-answer.png"), fullPage: true });
     const cards = await (await page.request.get(`/api/issues/${chatId}/interactions`)).json();
     expect(cards.filter((card: { kind: string }) => card.kind === "ask_user_questions")).toHaveLength(1);
@@ -178,8 +186,8 @@ test.describe("Chat launch after onboarding wizard", () => {
     await editor.fill("build a website");
     await page.getByTestId("task-chat-composer-send").click();
     await expect(page.getByText(typedFixtureReply, { exact: true })).toBeVisible({ timeout: 30_000 });
-    await page.reload();
-    await expect(transcript).toContainText([...expectedOrder, "build a website", typedFixtureReply]);
+    await reloadChat();
+    await expect(transcript).toHaveText([...expectedOrder, "build a website", typedFixtureReply]);
     await expect(page.getByText("Couldn’t finish this attempt.", { exact: false })).toHaveCount(0);
     await assertOnlyChatExists(page, name);
 
@@ -189,7 +197,7 @@ test.describe("Chat launch after onboarding wizard", () => {
         options: [{ id: "red", label: "Red" }, { id: "blue", label: "Blue" }] }] },
     } });
     expect(ordinary.ok(), await ordinary.text()).toBe(true);
-    await page.reload();
+    await reloadChat();
     await expect(choices.getByRole("radio", { name: "Blue" })).toBeVisible();
     expect(await questionCardLayout(page)).toEqual({
       ...welcomeLayout,

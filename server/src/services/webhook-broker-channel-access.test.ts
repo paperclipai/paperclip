@@ -240,7 +240,7 @@ describe("webhook-broker channel connector access", () => {
     ).toEqual({ acknowledged: 1, formReceipts: [{ deliveryId: formDeliveryId, receiptJws: "h.p.s" }] });
   });
 
-  it("switches Photon and Slack form identities cleanly from plugin (instance A) to legacy connector (instance B) when plugin is disabled", async () => {
+  it("fails closed for Photon and Slack form access when a company disables or stops the broker plugin, without falling back to legacy env vars", async () => {
     const state = {
       plugins: [{ id: "plug-managed", pluginKey: MANAGED_PLUGIN_KEY, status: "ready", manifestJson: makeManifest(MANAGED_PLUGIN_KEY) }],
       companySettings: [] as FakeCompanySettingRow[],
@@ -255,7 +255,7 @@ describe("webhook-broker channel connector access", () => {
       return { ok: true, channel: p.channel };
     });
 
-    // Mutable env object simulates legacy connector being re-enrolled as instance B
+    // Mutable env object includes retired legacy connector env vars to prove they are ignored.
     const env: NodeJS.ProcessEnv = managedEnv();
     const photonAccess = createPhotonConnectorAccess(db, { workerManager, env });
     const slackForms = createSlackFormConnectorAccess(db, { workerManager, env });
@@ -272,17 +272,16 @@ describe("webhook-broker channel connector access", () => {
       await slackForms.protocol({ subject: "user-1", companyId: COMPANY_A, operation: { kind: "enroll" } }),
     ).toEqual({ ok: true, channel: "slack-forms" });
 
-    // 2. Disable plugin for COMPANY_A while re-enrolling legacy connector as instance B
+    // 2. Disable plugin for COMPANY_A while legacy connector env vars are present
     state.companySettings.push({ pluginId: "plug-managed", companyId: COMPANY_A, enabled: false });
     Object.assign(env, makeLegacyConnectorEnv("inst_legacy_B", "production"));
 
-    // Company A immediately switches to legacy instance B; Company B still sees plugin instance A
-    const photonBForCompanyA = await photonAccess(COMPANY_A);
-    expect(photonBForCompanyA!.instanceIdentity()).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
+    // Company A fails closed (never falls back to legacy env); Company B still sees plugin instance A
+    expect(await photonAccess(COMPANY_A)).toBeUndefined();
     expect((await photonAccess(COMPANY_B))!.instanceIdentity()).toEqual({ instanceId: "inst_plugin_A", environment: "staging" });
 
-    expect(await slackForms.identity(COMPANY_A)).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
-    expect((await slackForms.connector(COMPANY_A))!.instanceIdentity()).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
+    expect(await slackForms.identity(COMPANY_A)).toBeNull();
+    expect(await slackForms.connector(COMPANY_A)).toBeNull();
     expect(await slackForms.identity(COMPANY_B)).toEqual({ instanceId: "inst_plugin_A", environment: "staging" });
 
     // A previously captured plugin handle for instance A fails closed if used after plugin disablement
@@ -290,9 +289,9 @@ describe("webhook-broker channel connector access", () => {
       photonA!.photonReceiverOperation({ subject: "user-1", companyId: COMPANY_A, operation: { kind: "status" } }),
     ).rejects.toThrow("Photon Cloud receiver connector is unavailable");
 
-    // 3. Stop the plugin worker globally: instance-level lookups also switch cleanly to legacy instance B
+    // 3. Stop the plugin worker globally: instance-level lookups also fail closed without legacy env fallback
     running.clear();
-    expect((await photonAccess())!.instanceIdentity()).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
-    expect(await slackForms.identity()).toEqual({ instanceId: "inst_legacy_B", environment: "production" });
+    expect(await photonAccess()).toBeUndefined();
+    expect(await slackForms.identity()).toBeNull();
   });
 });

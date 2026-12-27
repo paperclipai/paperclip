@@ -39,13 +39,7 @@ import {
   requestGitHubAppWebhookRedelivery,
 } from "./chat-github-webhook-config.js";
 import { githubChatManagementService } from "./chat-github-management.js";
-import {
-  createPaperclipCloudConnector,
-  paperclipCloudConnectorConfigFromEnv,
-  type PaperclipCloudConnector,
-} from "./paperclip-cloud-connector.js";
-import { resolveCompanyWebhookBrokerConnector } from "./webhook-broker-plugin.js";
-import { paperclipCloudConnectorEnrollmentStatus } from "./paperclip-cloud-connector-enrollment.js";
+import { resolveCompanyWebhookBrokerConnector, type WebhookBrokerConnector } from "./webhook-broker-plugin.js";
 import { pollGitHubBotCloudSetupEvents } from "./chat-github-cloud-ingress.js";
 
 /** Loopback aliases are equivalent locally, but Cloud requires the approved exact origin. */
@@ -81,7 +75,7 @@ export function githubChatWizardService(
   options: {
     origin: () => string | null;
     fetch?: typeof fetch;
-    connector?: () => PaperclipCloudConnector | null;
+    connector?: () => Pick<WebhookBrokerConnector, "githubAppsAvailable" | "githubApp" | "claimGitHubApp"> | null;
     startDirect: (
       endpointId: string,
       userId: string,
@@ -132,24 +126,15 @@ export function githubChatWizardService(
 ) {
   const fetchImpl = options.fetch ?? fetch;
   const management = githubChatManagementService(db, fetchImpl);
-  const connector =
-    options.connector ??
-    (() => {
-      const config = paperclipCloudConnectorConfigFromEnv();
-      return config
-        ? createPaperclipCloudConnector({ config, request: fetchImpl })
-        : null;
-    });
   async function resolveConnector(
     companyId: string,
-  ): Promise<Pick<PaperclipCloudConnector, "githubAppsAvailable" | "githubApp" | "claimGitHubApp"> | null> {
+  ): Promise<Pick<WebhookBrokerConnector, "githubAppsAvailable" | "githubApp" | "claimGitHubApp"> | null> {
     if (options.connector) return options.connector();
-    const pluginBroker = await resolveCompanyWebhookBrokerConnector(db, companyId, {
+    return resolveCompanyWebhookBrokerConnector(db, companyId, {
       channel: "github-app",
       method: "runChannelBrokerOperation",
       requireOperatorTrusted: true,
     });
-    return pluginBroker ?? connector();
   }
   const pending = new Map<string, Promise<GitHubAppWizardState>>();
   async function endpoint(id: string, userId: string): Promise<Endpoint> {
@@ -221,11 +206,7 @@ export function githubChatWizardService(
     return `${options.origin()}/${company!.prefix}/apps/chat/connect?provider=github&purpose=chat&resume=${bot.id}`;
   }
   function origin() {
-    const enrollment = paperclipCloudConnectorEnrollmentStatus();
-    const value = githubWizardBrowserOrigin(
-      options.origin(),
-      enrollment.status === "active" ? enrollment.origins : [],
-    );
+    const value = githubWizardBrowserOrigin(options.origin(), []);
     if (!value)
       throw badRequest(
         "Configure this instance's browser address before connecting GitHub",

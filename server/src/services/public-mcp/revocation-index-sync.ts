@@ -1,12 +1,7 @@
 import { getCloudRuntimeIdentity } from "../cloud-runtime-identity.js";
 import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { mcpOauthGrants as grants, mcpOauthTokens as tokens, type Db } from "@paperclipai/db";
-import {
-  cloudStackAuthConfigFromEnv,
-  CloudStackJwsError,
-  createCloudStackJwsClient,
-  type CloudStackAuthConfig,
-} from "../cloud-stack-jws.js";
+import { CloudStackJwsError } from "../cloud-stack-jws.js";
 import { inUuidArray, isCanonicalUuid } from "../../database-id-filter.js";
 import { isManagedPluginEnabledForCompany } from "../managed-plugin-worker-env.js";
 import {
@@ -47,22 +42,12 @@ type GrantPublisher =
       key: string;
       keyId: string;
       publish: (request: McpRevocationIndexRequest) => Promise<unknown>;
-    }
-  | {
-      kind: "legacy";
-      config: CloudStackAuthConfig;
-      key: string;
-      keyId: string;
-      publish: (request: McpRevocationIndexRequest) => Promise<unknown>;
     };
 
 type GrantPublisherResolution =
   | {
       status: "ready";
       publisher: GrantPublisher;
-      preferredPluginTransientFailure?: boolean;
-      preferredPluginRetryAtMs?: number;
-      preferredPluginError?: unknown;
     }
   | { status: "deferred" }
   | { status: "transient_error"; error: unknown; retryAtMs?: number };
@@ -114,8 +99,6 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
   const pageSize = Math.max(1, Math.trunc(input.pageSize ?? 20));
   const maxPagesPerPass = Math.max(1, Math.trunc(input.maxPagesPerPass ?? MAX_GRANT_SCAN_PAGES));
   const maxPublishPerPass = Math.max(1, Math.trunc(input.maxPublishPerPass ?? 20));
-  const startupConfig = cloudStackAuthConfigFromEnv();
-  const startupStackClient = startupConfig ? createCloudStackJwsClient({ config: startupConfig }) : undefined;
   const requested = new Set<string>(["*"]);
   const deferred = new Set<string>();
   let consecutiveFailures = 0;
@@ -129,7 +112,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
   let sweepSeenCompanies = new Set<string>();
   const companyRetryState = new Map<
     string,
-    { consecutiveFailures: number; retryAt: number; fallbackReady: boolean }
+    { consecutiveFailures: number; retryAt: number }
   >();
   let unsubscribeBrokerReady: (() => void) | undefined;
   const earliestCompanyRetryAt = (): number | null => {
@@ -207,7 +190,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
         let resolvePublisherForCompany: (companyId: string) => Promise<GrantPublisherResolution>;
 
         if (input.client) {
-          const { key, keyId } = deriveGrantKey(startupConfig?.instanceId);
+          const { key, keyId } = deriveGrantKey(undefined);
           uniformKeyId = keyId;
           const injectedPublisher: GrantPublisher = {
             kind: "injected",
@@ -217,130 +200,70 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
           };
           resolvePublisherForCompany = async () => ({ status: "ready", publisher: injectedPublisher });
         } else {
-          const currentEnvConfig = cloudStackAuthConfigFromEnv();
-          const legacyPublisher: GrantPublisher | null = currentEnvConfig
-            ? (() => {
-                const stackClient =
-                  startupStackClient
-                  && startupConfig
-                  && currentEnvConfig.instanceId === startupConfig.instanceId
-                  && currentEnvConfig.baseUrl === startupConfig.baseUrl
-                  && currentEnvConfig.environment === startupConfig.environment
-                  && currentEnvConfig.signPrivateKey === startupConfig.signPrivateKey
-                  && currentEnvConfig.sealPrivateKey === startupConfig.sealPrivateKey
-                    ? startupStackClient
-                    : createCloudStackJwsClient({ config: currentEnvConfig });
-                const { key, keyId } = deriveGrantKey(currentEnvConfig.instanceId);
-                return {
-                  kind: "legacy",
-                  config: currentEnvConfig,
-                  key,
-                  keyId,
-                  publish: (request: McpRevocationIndexRequest) =>
-                    stackClient.syncMcpRevocationIndex({
-                      subject: request.operatorId,
-                      companyId: request.companyId,
-                      serialized: JSON.stringify(request),
-                    }),
-                };
-              })()
-            : null;
-
           const brokerPass = await createMcpBrokerScopedResolver(db, {
             method: "syncMcpRevocationIndex",
             workerManager: input.workerManager,
           });
           disabledByPlugin = brokerPass.disabledCompaniesByPlugin;
-          if (!brokerPass.hasCandidatePlugins && !legacyPublisher) {
+          if (!brokerPass.hasCandidatePlugins) {
             deferAndReturn();
             return;
           }
 
-          if (!brokerPass.hasCandidatePlugins && legacyPublisher) {
-            companyRetryState.clear();
-            uniformKeyId = legacyPublisher.keyId;
-            resolvePublisherForCompany = async () => ({ status: "ready", publisher: legacyPublisher });
-          } else {
-            if (input.key !== undefined) {
-              uniformKeyId = mcpRevocationKeyId(input.key);
-            }
-            if (!legacyPublisher && brokerPass.allowedCompanyIds !== null) {
-              sqlCompanyIds = brokerPass.allowedCompanyIds.filter((id) => isCanonicalUuid(id.toLowerCase()));
-              if (sqlCompanyIds.length === 0) {
-                deferAndReturn();
-                return;
-              }
-            }
-            const publisherByCompany = new Map<string, Promise<GrantPublisherResolution>>();
-            resolvePublisherForCompany = (companyId: string) => {
-              const existing = publisherByCompany.get(companyId);
-              if (existing) return existing;
-              const promise = (async (): Promise<GrantPublisherResolution> => {
-                let pluginResolution: Awaited<ReturnType<typeof brokerPass.resolveClientForCompany>>;
-                try {
-                  pluginResolution = await brokerPass.resolveClientForCompany(companyId);
-                } catch (error) {
-                  if (legacyPublisher) {
-                    return {
-                      status: "ready",
-                      publisher: legacyPublisher,
-                      preferredPluginTransientFailure: true,
-                      preferredPluginError: error,
-                    };
-                  }
-                  return { status: "transient_error", error };
-                }
-                if (pluginResolution.client) {
-                  const pluginClient = pluginResolution.client;
-                  const { key, keyId } = deriveGrantKey(pluginClient.identity.instanceId);
-                  return {
-                    status: "ready",
-                    publisher: {
-                      kind: "plugin",
-                      client: pluginClient,
-                      key,
-                      keyId,
-                      publish: (request: McpRevocationIndexRequest) =>
-                        pluginClient.syncMcpRevocationIndex({
-                          subject: request.operatorId,
-                          companyId: request.companyId,
-                          serialized: JSON.stringify(request),
-                        }),
-                    },
-                  };
-                }
-                if (legacyPublisher) {
-                  return {
-                    status: "ready",
-                    publisher: legacyPublisher,
-                    ...(pluginResolution.transientFailure
-                      ? {
-                          preferredPluginTransientFailure: true,
-                          ...(pluginResolution.retryAtMs !== undefined
-                            ? { preferredPluginRetryAtMs: pluginResolution.retryAtMs }
-                            : {}),
-                          ...(pluginResolution.error !== undefined
-                            ? { preferredPluginError: pluginResolution.error }
-                            : {}),
-                        }
-                      : {}),
-                  };
-                }
-                if (pluginResolution.transientFailure) {
-                  return {
-                    status: "transient_error",
-                    error: pluginResolution.error instanceof Error
-                      ? pluginResolution.error
-                      : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE"),
-                    ...(pluginResolution.retryAtMs !== undefined ? { retryAtMs: pluginResolution.retryAtMs } : {}),
-                  };
-                }
-                return { status: "deferred" };
-              })();
-              publisherByCompany.set(companyId, promise);
-              return promise;
-            };
+          if (input.key !== undefined) {
+            uniformKeyId = mcpRevocationKeyId(input.key);
           }
+          if (brokerPass.allowedCompanyIds !== null) {
+            sqlCompanyIds = brokerPass.allowedCompanyIds.filter((id) => isCanonicalUuid(id.toLowerCase()));
+            if (sqlCompanyIds.length === 0) {
+              deferAndReturn();
+              return;
+            }
+          }
+          const publisherByCompany = new Map<string, Promise<GrantPublisherResolution>>();
+          resolvePublisherForCompany = (companyId: string) => {
+            const existing = publisherByCompany.get(companyId);
+            if (existing) return existing;
+            const promise = (async (): Promise<GrantPublisherResolution> => {
+              let pluginResolution: Awaited<ReturnType<typeof brokerPass.resolveClientForCompany>>;
+              try {
+                pluginResolution = await brokerPass.resolveClientForCompany(companyId);
+              } catch (error) {
+                return { status: "transient_error", error };
+              }
+              if (pluginResolution.client) {
+                const pluginClient = pluginResolution.client;
+                const { key, keyId } = deriveGrantKey(pluginClient.identity.instanceId);
+                return {
+                  status: "ready",
+                  publisher: {
+                    kind: "plugin",
+                    client: pluginClient,
+                    key,
+                    keyId,
+                    publish: (request: McpRevocationIndexRequest) =>
+                      pluginClient.syncMcpRevocationIndex({
+                        subject: request.operatorId,
+                        companyId: request.companyId,
+                        serialized: JSON.stringify(request),
+                      }),
+                  },
+                };
+              }
+              if (pluginResolution.transientFailure) {
+                return {
+                  status: "transient_error",
+                  error: pluginResolution.error instanceof Error
+                    ? pluginResolution.error
+                    : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE"),
+                  ...(pluginResolution.retryAtMs !== undefined ? { retryAtMs: pluginResolution.retryAtMs } : {}),
+                };
+              }
+              return { status: "deferred" };
+            })();
+            publisherByCompany.set(companyId, promise);
+            return promise;
+          };
         }
 
         const assertCurrentAuthority = (publisher: GrantPublisher, companyId: string) => {
@@ -362,13 +285,6 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
               companyStillAllowed = false;
             }
             if (!companyStillAllowed) {
-              throw new Error("MCP revocation index current authority changed");
-            }
-          } else if (publisher.kind === "legacy") {
-            const currentConfig = cloudStackAuthConfigFromEnv();
-            if (!currentConfig || currentConfig.instanceId !== publisher.config.instanceId || currentConfig.baseUrl !== publisher.config.baseUrl
-              || currentConfig.environment !== publisher.config.environment || currentConfig.signPrivateKey !== publisher.config.signPrivateKey
-              || currentConfig.sealPrivateKey !== publisher.config.sealPrivateKey) {
               throw new Error("MCP revocation index current authority changed");
             }
           }
@@ -417,7 +333,7 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
 
             const existingCompanyRetry = companyRetryState.get(grant.companyId);
             const nowMs = Date.now();
-            if (existingCompanyRetry && !existingCompanyRetry.fallbackReady && nowMs < existingCompanyRetry.retryAt) {
+            if (existingCompanyRetry && nowMs < existingCompanyRetry.retryAt) {
               cursorId = grant.id;
               continue;
             }
@@ -441,31 +357,13 @@ export function startMcpRevocationIndexSync(db: Db, coordinator: Pick<ReturnType
                 companyRetryState.set(grant.companyId, {
                   consecutiveFailures: nextFailures,
                   retryAt: effectiveRetryAt,
-                  fallbackReady: false,
                 });
               }
               cursorId = grant.id;
               continue;
             }
 
-            if (resolved.preferredPluginTransientFailure) {
-              if (!failedCompaniesThisPass.has(grant.companyId)) {
-                failedCompaniesThisPass.add(grant.companyId);
-                if (!(existingCompanyRetry && existingCompanyRetry.fallbackReady && nowMs < existingCompanyRetry.retryAt)) {
-                  const nextFailures = Math.min((existingCompanyRetry?.consecutiveFailures ?? 0) + 1, 9);
-                  const backoffAt = nextRevocationIndexRetryAt(nextFailures, resolved.preferredPluginError, nowMs);
-                  const effectiveRetryAt =
-                    resolved.preferredPluginRetryAtMs !== undefined && Number.isFinite(resolved.preferredPluginRetryAtMs)
-                      ? Math.min(nowMs + MAX_TRANSIENT_RETRY_MS, Math.max(backoffAt, resolved.preferredPluginRetryAtMs))
-                      : backoffAt;
-                  companyRetryState.set(grant.companyId, {
-                    consecutiveFailures: nextFailures,
-                    retryAt: effectiveRetryAt,
-                    fallbackReady: true,
-                  });
-                }
-              }
-            } else if (!resolvedCompaniesThisPass.has(grant.companyId)) {
+            if (!resolvedCompaniesThisPass.has(grant.companyId)) {
               resolvedCompaniesThisPass.add(grant.companyId);
               companyRetryState.delete(grant.companyId);
             }

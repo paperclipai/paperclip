@@ -1017,11 +1017,9 @@ for (const execution of executions) {
         await writeSanitizedJson(snapshotsDir, "chat-setup-credential.json", credential, secrets);
         if (!credential.recognized) throw new Error(`Setup-health credential prerequisite failed: ${credential.code}`);
       }
-      const nativeRolloutEnabled = execution.profile.provider !== "codex";
       const experimental = await api.patch<{
         enableNativeRunner: boolean;
       }>("/api/instance/settings/experimental", {
-        enableNativeRunner: nativeRolloutEnabled,
         ...(["warm_three_turn", "everyday_workflow"].includes(execution.task.flow)
           ? { enableIsolatedWorkspaces: true }
           : {}),
@@ -1030,7 +1028,7 @@ for (const execution of executions) {
           ? { enableRunnerPreviewIngress: true }
           : {}),
       });
-      expect(experimental.enableNativeRunner).toBe(nativeRolloutEnabled);
+      expect(experimental.enableNativeRunner).toBe(true);
 
       if (execution.suite.id === "extended-harnesses" && execution.profile.qualificationCandidate === "pi" && execution.task.id === "file-edit-validate") {
         piFileSeed = await seedPiFile(workspacePath, nonce);

@@ -75,6 +75,7 @@ import { traceparentFromContextToken } from "../instrumentation.ts";
 import { ROOT_CONTEXT, trace } from "@opentelemetry/api";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.ts";
 import { createNativeHarnessBackupStamp } from "../services/native-runtime/native-harness-backup-stamp.ts";
+import { registerAttachedTaskRunnerProbe } from "../services/native-runtime/attached-task-runners.js";
 import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "../services/native-runtime/native-active-runs.js";
@@ -1408,10 +1409,11 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     { name: "Antigravity where the driver declares it", adapterConfig: { ...antigravity, lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: true },
     { name: "OpenCode saved as warm", adapterConfig: { provider: "opencode", model: "openrouter/x/y", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["antigravity_runtime"], warm: false },
     { name: "Claude", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
+    { name: "Claude with its Runner still up", adapterConfig: { provider: "acpx", acpxAgent: "claude", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true, attached: true },
     { name: "Codex", adapterConfig: { provider: "codex", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: true },
     { name: "Grok", adapterConfig: { provider: "acpx", acpxAgent: "grok", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: undefined, warm: false },
     { name: "Copilot where the driver declares it", adapterConfig: { provider: "acpx", acpxAgent: "copilot", model: "gpt-5", lifecycleMode: "warm" }, environmentMode: undefined, warmAdapters: ["copilot_runtime"], warm: true },
-  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm }) => {
+  ])("resolves the plugin task lifecycle and any kept warm task for $name", async ({ adapterConfig, environmentMode, warmAdapters, warm, attached = false }) => {
     const pluginId = randomUUID(), pluginKey = "paperclip.test-driver-warm";
     const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks",
       ...(environmentMode ? { runnerLifecycleMode: environmentMode } : {}) } });
@@ -1443,8 +1445,15 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     await db.update(environmentLeases).set({ status: "retained" }).where(eq(environmentLeases.id, kept.lease.id));
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, keptRunId));
 
-    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId });
+    const unregister = registerAttachedTaskRunnerProbe(taskId => attached && taskId === "task-1");
+    const next = await orchestrator.acquireForRun({ ...input, heartbeatRunId: seeded.runId }).finally(unregister);
     expect(next.lease.metadata?.runnerTaskLifecyclePolicy).toEqual(policy);
+    expect(next.lease.metadata?.runnerTaskAttached).toBeUndefined();
+    if (warm) {
+      const resume = call.mock.calls.find(([, method]) => method === "environmentResumeLease")![2] as { leaseMetadata: Record<string, unknown> };
+      expect(resume.leaseMetadata).toMatchObject({ runnerTaskLifecyclePolicy: policy });
+      expect(resume.leaseMetadata.runnerTaskAttached).toBe(attached ? true : undefined);
+    }
     expect(call.mock.calls.map(([, method]) => method)).toEqual(warm
       ? ["environmentAcquireLease", "environmentResumeLease"]
       : ["environmentAcquireLease", "environmentReleaseLease", "environmentAcquireLease"]);

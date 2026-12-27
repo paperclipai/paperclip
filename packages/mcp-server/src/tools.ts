@@ -283,16 +283,16 @@ async function getIssueWorkspaceRuntime(client: PaperclipApiClient, issueId: str
 
 export interface CreateToolDefinitionsOptions {
   /**
-   * When true, exposes the experimental `paperclipRequestDecisionView` tool.
-   * Defaults to false so agents do not receive the tool unless the instance's
-   * `enableInteractiveDecisionViews` experimental flag is turned on.
+   * @deprecated Compatibility key only. Interactive decision views graduated
+   * from Experimental and `paperclipRequestDecisionView` is always exposed;
+   * this option is ignored.
    */
   enableInteractiveDecisionViews?: boolean;
 }
 
 export function createToolDefinitions(
   client: PaperclipApiClient,
-  options: CreateToolDefinitionsOptions = {},
+  _options: CreateToolDefinitionsOptions = {},
 ): ToolDefinition[] {
   const allTools: ToolDefinition[] = [
     makeTool(
@@ -716,17 +716,11 @@ export function createToolDefinitions(
       "paperclipApiRequest",
       "Make a JSON request to an existing Paperclip /api endpoint for unsupported operations",
       apiRequestSchema,
-      async ({ method, path, jsonBody }) => {
-        if (!path.startsWith("/") || path.includes("..")) {
-          throw new Error("path must start with / and be relative to /api, and must not contain '..'");
-        }
-        return client.requestJson(method, path, {
+      async ({ method, path, jsonBody }) =>
+        client.requestJson(method, path, {
           body: parseOptionalJson(jsonBody),
-        });
-      },
+        }),
     ),
   ];
-  return options.enableInteractiveDecisionViews === true
-    ? allTools
-    : allTools.filter((tool) => tool.name !== "paperclipRequestDecisionView");
+  return allTools;
 }
