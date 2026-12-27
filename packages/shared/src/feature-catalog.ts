@@ -370,7 +370,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePaperclipDeveloperMode: {
     title: "Paperclip Developer Mode",
     description:
-      "Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages.",
+      "Show internal Paperclip maintainer tools and observability links on run pages.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -450,7 +450,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCloudTrialInference: {
     title: "Cloud starter inference",
     description:
-      "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+      "Lets new workspaces start their first agent right away via an authorized starter-inference plugin before asking the user to connect a model provider.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

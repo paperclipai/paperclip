@@ -5,7 +5,6 @@ import { ArrowLeft, Check, ChevronDown, Plus, RotateCcw, Search, UserRound, X, Z
 import { aiRuntimeConnectionBindingSchema, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import { agentDisplayAdapterType, getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentsApi, type AdapterModel } from "@/api/agents";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
@@ -120,9 +119,8 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle();
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
-  const modelSupported = supportsComposerModel(agent) && (!cloud || Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig)));
+  const modelSupported = supportsComposerModel(agent) && Boolean(agent && harnessPolicy.isCloudHarnessAllowed(agent.adapterType, agent.adapterConfig));
   const view = (requestedView === "models" && !modelSupported) || (requestedView === "agents" && !allowAssigneeChange)
     ? "settings"
     : requestedView;

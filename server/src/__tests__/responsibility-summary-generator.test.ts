@@ -212,4 +212,25 @@ describe("responsibility summary model generator", () => {
     expect(reservations.find((row) => row.responsibilitySummaryInvocationId === stale!.id)).toMatchObject({ state: "held" });
     expect(f.provider).toHaveBeenCalledOnce();
   });
+
+  it("gates availability on company.connections.fastResponses hidden setting rather than cloud mode alone", async () => {
+    const f = await fixture();
+    const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    const prevHidden = process.env.PAPERCLIP_HIDDEN_SETTINGS;
+    try {
+      process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "cloud-tenant-token";
+      delete process.env.PAPERCLIP_HIDDEN_SETTINGS;
+      expect(await f.generator.availability({ companyId: f.companyId, actor: board("alice"), feature: "responsibilities.where_things_stand" })).toBe(true);
+
+      process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.connections.fastResponses";
+      expect(await f.generator.availability({ companyId: f.companyId, actor: board("alice"), feature: "responsibilities.where_things_stand" })).toBe(false);
+      expect(await f.generator.generate(f.request())).toEqual({ status: "unavailable", reason: "not_configured" });
+      expect(f.provider).not.toHaveBeenCalled();
+    } finally {
+      if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
+      if (prevHidden === undefined) delete process.env.PAPERCLIP_HIDDEN_SETTINGS;
+      else process.env.PAPERCLIP_HIDDEN_SETTINGS = prevHidden;
+    }
+  });
 });
