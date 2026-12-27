@@ -11,6 +11,7 @@ import { findNativeSessionResumeRun, isNativeSessionId, isUnusedNativeSessionBoo
 import { insertMigratedNativeRunnerCheckpoint, loadNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
+import { sameRunResumeClaimEvidence } from "./same-run-resume-disposition.js";
 import {
   NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
   NATIVE_PREPARATION_WAIT_CODES,
@@ -193,6 +194,11 @@ async function deferNativeRunForPreparationWait(db: Db, input: NativePreparation
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, [wait.counter]: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
+    // A same-run resume claim moved the failure's recovery evidence into its
+    // history entry and cleared the detail. This wait comes before any
+    // provider work, so that evidence still describes the run. Keep it, so the
+    // next claim can still continue an interrupted turn.
+    const claimed = owner.failureDetail ? {} : sameRunResumeClaimEvidence(owner.recoveryHistory);
     const bootstrapIncomplete = owner.recoveryState === "bootstrap_incomplete";
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
@@ -202,6 +208,7 @@ async function deferNativeRunForPreparationWait(db: Db, input: NativePreparation
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
+        ...claimed,
         ...detail,
         ...(bootstrapIncomplete ? { recoveryMode: "bootstrap_retry" } : {}),
         originalFailureCode: detail.originalFailureCode ?? wait.failureCode,

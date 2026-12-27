@@ -15,7 +15,10 @@ import { buildNativeExecutionInput } from "../services/native-runtime/native-exe
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { registerNativeRunnerCheckpoint } from "../services/native-runtime/native-runner-checkpoint.js";
 import { NATIVE_REVIEWED_CHAT_BINDING_WAIT } from "../services/native-runtime/native-controller-recovery.js";
-import { REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS } from "../services/heartbeat/reviewed-chat-binding-wait.js";
+import { deferResumedRunForReviewedChatBinding, REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS } from "../services/heartbeat/reviewed-chat-binding-wait.js";
+import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
+import { decideScheduledResumeContinuation } from "../services/native-runtime/scheduled-resume-continuation.js";
+import { currentControllerProcessStamp } from "../services/controller-process-identity.js";
 import { ReviewedChatBindingNotReadyError } from "../services/reviewed-chat-binding-diagnostics.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
@@ -211,4 +214,50 @@ describeEmbeddedPostgres("heartbeat native reviewed chat resume wait", () => {
       await arranged?.restore();
     }
   }, 90_000);
+  // A local native run whose provider turn was interrupted is claimed for a
+  // same-run resume. The claim moves its exact-checkpoint evidence into its
+  // claim history and clears the failure detail. When reviewed chat
+  // attestation then waits, the next claim must still be allowed to continue
+  // the interrupted turn (Greptile review).
+  it("keeps a local run's interrupted-turn resume evidence across a reviewed chat wait", async () => {
+    const f = await fixture.seedRun("REVIEWED-CHAT-LOCAL-RESUME");
+    const db = f.db;
+    const execution = buildNativeExecutionInput({ companyId, agentId, runId: f.runId,
+      issue: { id: f.issueId, identifier: "NRR-REVIEWED-CHAT-LOCAL-RESUME", title: "Continue the turn", description: null, workMode: "standard" },
+      taskPrompt: "Continue the interrupted turn.", provider: "codex",
+      workspace: { id: randomUUID(), cwd: path.join(runtimeRoot, f.runId), repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: f.native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
+      completionContract: { id: randomUUID(), sha256: `sha256:${"b".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Continue the turn", criteria: [{ id: "objective", requirement: "Finish" }] } } });
+    const identity = { companyId, issueId: f.issueId, runId: f.runId, agentId, sessionId: f.native.normalizedSessionId };
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...f.preparedProfile, nativeExecutionInput: execution,
+      sessionCheckpoint: { identity, providerSessionId: "interrupted-provider" } } }).where(eq(heartbeatRuns.id, f.runId));
+    const interrupted = { recoveryMode: "exact_checkpoint_resume", recoverable: true, providerSessionEstablished: true,
+      checkpointExists: true, originalFailureCode: "provider_turn_lost_on_restore" };
+    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt: 1, leaseOwner: null,
+      leaseExpiresAt: null, nextAttemptAt: null, failureCode: "provider_turn_lost_on_restore", failureDetail: interrupted })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    const continuation = (coordinator: typeof nativeRunFinalizations.$inferSelect) => decideScheduledResumeContinuation({
+      restartRecovery: false, targetKind: "local", coordinatorPhase: coordinator.phase, failureDetail: coordinator.failureDetail,
+      resumeClaim: (coordinator.recoveryHistory as Record<string, unknown>[]).at(-1) ?? null,
+      controllerBootId: currentControllerProcessStamp().bootId, admittedAttempt: 2, localStop: { processPid: null } });
+    const read = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.runId)))[0]!;
+
+    const [first] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId] });
+    expect(first).toBeDefined();
+    expect(continuation(await read())).toEqual({ allowed: true });
+    const schedule = vi.fn();
+    expect(await deferResumedRunForReviewedChatBinding(db, { run: { id: f.runId, companyId },
+      error: new ReviewedChatBindingNotReadyError(), leaseOwner: first!.leaseOwner, schedule,
+      record: async () => undefined })).toBe("deferred");
+    const [, retryAt] = schedule.mock.calls[0]! as [string, Date];
+    const waiting = await read();
+    expect(waiting).toMatchObject({ phase: "retryable_failure", failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+      failureDetail: expect.objectContaining({ recoveryMode: "exact_checkpoint_resume", recoverable: true,
+        providerSessionEstablished: true, checkpointExists: true }) });
+
+    const [second] = await claimNativeSessionResumptions({ db, runnerInstanceId: "fixture-runner", runIds: [f.runId], now: retryAt });
+    expect(second).toBeDefined();
+    expect(continuation(await read())).toEqual({ allowed: true });
+  }, 60_000);
 });
