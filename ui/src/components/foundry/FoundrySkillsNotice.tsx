@@ -1,4 +1,7 @@
-import { sanitizeMicrosoftFoundryPortalUrl } from "@paperclipai/shared";
+import {
+  sanitizeMicrosoftFoundryPortalUrl,
+  type MicrosoftFoundryProtocol,
+} from "@paperclipai/shared";
 import { Cloud, ExternalLink } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -6,6 +9,7 @@ import { Button } from "@/components/ui/button";
 export interface FoundrySkillsNoticeProps {
   foundryAgentName: string;
   foundryPortalUrl?: string | null;
+  foundryProtocol?: MicrosoftFoundryProtocol;
 }
 
 /**
@@ -15,6 +19,7 @@ export interface FoundrySkillsNoticeProps {
 export function FoundrySkillsNotice({
   foundryAgentName,
   foundryPortalUrl,
+  foundryProtocol = "responses",
 }: FoundrySkillsNoticeProps) {
   const portalUrl = sanitizeMicrosoftFoundryPortalUrl(foundryPortalUrl);
 
@@ -48,9 +53,10 @@ export function FoundrySkillsNotice({
           <span className="font-mono text-foreground">{foundryAgentName}</span>{" "}
           runs as a custom agent hosted in your Azure Foundry project. Paperclip
           skill bundles are not injected into external Foundry containers —
-          manage its capabilities and workflow code in Microsoft Foundry, or
-          enable Paperclip MCP Tools under Runtime so it can collaborate on
-          tasks and Record Databases.
+          manage its capabilities and workflow code in Microsoft Foundry.{" "}
+          {foundryProtocol === "a2a"
+            ? "Paperclip MCP tools require the OpenAI Responses protocol and are not available on A2A v1.0 runs."
+            : "Paperclip MCP tools are included automatically when using the OpenAI Responses protocol so it can collaborate on tasks and Record Databases."}
         </p>
       </div>
     </div>

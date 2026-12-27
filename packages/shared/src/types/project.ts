@@ -202,3 +202,41 @@ export interface ProjectRepositoryOptions {
   connectionCount: number;
   failedConnectionCount: number;
 }
+
+export const PROJECT_CONTEXT_ITEM_KINDS = ["file", "artifact", "chat"] as const;
+export type ProjectContextItemKind = (typeof PROJECT_CONTEXT_ITEM_KINDS)[number];
+export type ProjectContextArtifactSource = "document" | "attachment" | "work_product";
+
+export interface ProjectContextUploadResponse {
+  assetId: string;
+  originalFilename: string | null;
+  contentType: string;
+  byteSize: number;
+  sha256: string;
+  contentPath: string;
+}
+
+export interface ProjectContextItem {
+  id: string;
+  companyId: string;
+  projectId: string;
+  kind: ProjectContextItemKind;
+  title: string;
+  assetId: string | null;
+  relativePath: string | null;
+  contentType: string | null;
+  byteSize: number | null;
+  contentPath: string | null;
+  issueId: string | null;
+  issueIdentifier: string | null;
+  issueScope: string | null;
+  artifactSource: ProjectContextArtifactSource | null;
+  artifactSourceId: string | null;
+  mediaKind: string | null;
+  href: string | null;
+  metadata: Record<string, unknown> | null;
+  createdByUserId: string | null;
+  createdByAgentId: string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+}

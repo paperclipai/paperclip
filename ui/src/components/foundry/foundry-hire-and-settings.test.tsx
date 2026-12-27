@@ -186,6 +186,10 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
 
     const nameInput = document.body.querySelector<HTMLInputElement>("#foundry-hire-name");
     expect(nameInput?.value).toBe("Incident Triage Bot");
+    expect(
+      document.body.querySelector('[aria-label="Enable Paperclip MCP Tools"]'),
+    ).toBeNull();
+    expect(document.body.textContent ?? "").not.toContain("Enable Paperclip MCP Tools");
 
     // Click 2: hire agent
     const hireButton = Array.from(document.body.querySelectorAll("button")).find(
@@ -221,9 +225,129 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     });
   });
 
-  it("renders FoundryHiredAgentPanel with Foundry badge, portal link, protocol selector, and MCP toggle", async () => {
+  it("sends enablePaperclipMcp=false when hiring an A2A-only Foundry agent without rendering an MCP toggle", async () => {
+    vi.spyOn(microsoftFoundryApi, "listConnections").mockResolvedValue({
+      connections: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          grantId: "22222222-2222-4222-8222-222222222222",
+          companyId: "33333333-3333-4333-8333-333333333333",
+          name: "Contoso Foundry Prod",
+          ownership: "shared",
+          projectEndpoint: "https://contoso.services.ai.azure.com/api/projects/demo-proj",
+          openAiBaseUrl: "https://contoso.services.ai.azure.com/openai/v1",
+          projectName: "demo-proj",
+          accountName: "contoso",
+          authMode: "entra_service_principal",
+          portalUrl: "https://ai.azure.com/foundryProject/demo-proj",
+          status: "connected",
+          enabled: true,
+          hasAcr: false,
+          hasBlobStorage: false,
+          hasByoAks: false,
+          models: [],
+        },
+      ],
+    });
+    vi.spyOn(microsoftFoundryApi, "listAgents").mockResolvedValue({
+      connectionId: "11111111-1111-4111-8111-111111111111",
+      projectEndpoint: "https://contoso.services.ai.azure.com/api/projects/demo-proj",
+      portalUrl: "https://ai.azure.com/foundryProject/demo-proj",
+      connection: {
+        id: "11111111-1111-4111-8111-111111111111",
+        name: "Contoso Foundry Prod",
+        projectEndpoint: "https://contoso.services.ai.azure.com/api/projects/demo-proj",
+        projectName: "demo-proj",
+        accountName: "contoso",
+        authMode: "entra_service_principal",
+        portalUrl: "https://ai.azure.com/foundryProject/demo-proj",
+        status: "connected",
+        enabled: true,
+      },
+      agents: [
+        {
+          name: "a2a-only-bot",
+          displayName: "A2A Coordinator Bot",
+          description: "Speaks A2A v1.0 JSON-RPC.",
+          kind: "hosted",
+          activeVersion: "2",
+          protocols: ["a2a"],
+          portalUrl: "https://ai.azure.com/foundryProject/demo-proj/agents/a2a-only-bot",
+          skills: [],
+        },
+      ],
+    });
+    vi.spyOn(agentsApi, "list").mockResolvedValue([]);
+    const hireSpy = vi.spyOn(agentsApi, "hire").mockResolvedValue({
+      agent: makeFoundryAgent({ name: "A2A Coordinator Bot" }),
+      approval: null,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <HireFromFoundryDialog
+              open
+              companyId="company-1"
+              onClose={vi.fn()}
+              onHired={vi.fn()}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    for (let i = 0; i < 10; i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+      });
+      if ((document.body.textContent ?? "").includes("A2A Coordinator Bot")) break;
+    }
+
+    const agentRadio = document.body.querySelector<HTMLButtonElement>('[role="radio"]');
+    expect(agentRadio).not.toBeNull();
+    await act(async () => {
+      agentRadio!.click();
+    });
+
+    expect(
+      document.body.querySelector('[aria-label="Enable Paperclip MCP Tools"]'),
+    ).toBeNull();
+
+    const hireButton = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Hire agent",
+    );
+    expect(hireButton).toBeDefined();
+    await act(async () => {
+      hireButton!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(hireSpy).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({
+        adapterConfig: expect.objectContaining({
+          provider: "azure_foundry",
+          foundryAgentName: "a2a-only-bot",
+          foundryProtocol: "a2a",
+          enablePaperclipMcp: false,
+        }),
+      }),
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders FoundryHiredAgentPanel with Foundry badge, portal link, protocol selector, and no MCP toggle", async () => {
     const onProtocol = vi.fn();
-    const onMcp = vi.fn();
     const root = createRoot(container);
 
     await act(async () => {
@@ -232,12 +356,10 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
           foundryAgentName="triage-bot"
           foundryAgentVersion="4"
           foundryProtocol="responses"
-          enablePaperclipMcp={true}
           maxEstimatedSessionCostUsd={5}
           companyContextInstructions="Always cite issue IDs."
           foundryPortalUrl="https://ai.azure.com/foundryProject/demo-proj/agents/triage-bot"
           onChangeProtocol={onProtocol}
-          onChangeEnablePaperclipMcp={onMcp}
           onChangeMaxSessionCostUsd={vi.fn()}
           onChangeCompanyContextInstructions={vi.fn()}
         />,
@@ -247,6 +369,11 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     expect(container.textContent).toContain("Microsoft Foundry Hosted Agent");
     expect(container.textContent).toContain("triage-bot");
     expect(container.textContent).toContain("v4");
+    expect(container.textContent).toContain(
+      "Paperclip manages org role, tasks, budgets, company context, and Paperclip MCP tools.",
+    );
+    expect(container.querySelector('[aria-label="Paperclip MCP Tools"]')).toBeNull();
+    expect(container.textContent).not.toContain("Paperclip MCP Tools");
     const portalLink = container.querySelector<HTMLAnchorElement>('a[target="_blank"]');
     expect(portalLink?.href).toBe("https://ai.azure.com/foundryProject/demo-proj/agents/triage-bot");
     expect(portalLink?.textContent).toContain("Open in Microsoft Foundry");
@@ -275,9 +402,32 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     expect(container.querySelector('[data-testid="foundry-skills-notice"]')).not.toBeNull();
     expect(container.textContent).toContain("Skills are managed inside Microsoft Foundry");
     expect(container.textContent).toContain("Open in Microsoft Foundry");
-    // Inert Paperclip Skills controls must NOT render
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools are included automatically when using the OpenAI Responses protocol",
+    );
     expect(container.querySelector('input[placeholder="Search skills"]')).toBeNull();
     expect(container.textContent).not.toContain("Pinned (always-on)");
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <AgentSkillsTab
+              agent={makeFoundryAgent({
+                adapterConfig: {
+                  ...makeFoundryAgent().adapterConfig,
+                  foundryProtocol: "a2a",
+                },
+              })}
+              companyId="company-1"
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools require the OpenAI Responses protocol and are not available on A2A v1.0 runs.",
+    );
 
     await act(async () => {
       root.unmount();
@@ -295,6 +445,10 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
       );
     });
     expect(container.textContent).toContain("custom-copilot-agent");
+    expect(container.textContent).toContain(
+      "Paperclip MCP tools are included automatically when using the OpenAI Responses protocol",
+    );
+    expect(container.textContent).not.toContain("enable Paperclip MCP Tools under Runtime");
     expect(container.querySelector("a")?.href).toBe(
       "https://ai.azure.com/foundryProject/p1/agents/custom-copilot-agent",
     );
@@ -312,13 +466,11 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
             foundryAgentName="triage-bot"
             foundryAgentVersion="1"
             foundryProtocol="responses"
-            enablePaperclipMcp={false}
             maxEstimatedSessionCostUsd={5}
             companyContextInstructions=""
             foundryPortalUrl="javascript:alert(1)"
             projectEndpoint="https://contoso.services.ai.azure.com/api/projects/p1"
             onChangeProtocol={vi.fn()}
-            onChangeEnablePaperclipMcp={vi.fn()}
             onChangeMaxSessionCostUsd={vi.fn()}
             onChangeCompanyContextInstructions={vi.fn()}
           />
@@ -339,7 +491,7 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
     });
   });
 
-  it("disables and unchecks Paperclip MCP Tools when A2A protocol is selected", async () => {
+  it("renders A2A protocol badge on FoundryHiredAgentPanel without exposing any MCP toggle", async () => {
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -347,26 +499,23 @@ describe("Microsoft Foundry Layer 2 UI — Hire flow and honest settings surface
           foundryAgentName="a2a-bot"
           foundryAgentVersion="2"
           foundryProtocol="a2a"
-          enablePaperclipMcp={true}
           maxEstimatedSessionCostUsd={5}
           companyContextInstructions=""
           foundryPortalUrl="https://ai.azure.com/foundryProject/p1/agents/a2a-bot"
           onChangeProtocol={vi.fn()}
-          onChangeEnablePaperclipMcp={vi.fn()}
           onChangeMaxSessionCostUsd={vi.fn()}
           onChangeCompanyContextInstructions={vi.fn()}
         />,
       );
     });
+    expect(container.textContent).toContain("a2a");
     expect(container.textContent).toContain(
-      "Paperclip MCP tools require the Responses protocol.",
+      "Paperclip MCP tools require the OpenAI Responses protocol and are not available on A2A v1.0 runs.",
     );
-    const mcpToggle = container.querySelector<HTMLButtonElement>(
-      '[aria-label="Paperclip MCP Tools"]',
-    );
-    expect(mcpToggle).not.toBeNull();
-    expect(mcpToggle?.disabled).toBe(true);
-    expect(mcpToggle?.getAttribute("aria-checked")).toBe("false");
+    expect(
+      container.querySelector('[aria-label="Paperclip MCP Tools"]'),
+    ).toBeNull();
+    expect(container.textContent).not.toContain("Paperclip MCP Tools");
     await act(async () => {
       root.unmount();
     });

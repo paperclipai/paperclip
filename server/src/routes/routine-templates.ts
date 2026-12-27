@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
-import { installRoutineTemplateSchema } from "@paperclipai/shared";
+import { createRoutineTemplateSchema, installRoutineTemplateSchema } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService, logActivity, routineService } from "../services/index.js";
@@ -76,11 +76,55 @@ export function routineTemplateRoutes(
         category: firstQueryString(req.query.category),
         connection: firstQueryString(req.query.connection),
         role: firstQueryString(req.query.role),
+        creator: firstQueryString(req.query.creator),
       },
       await readOptions(req, companyId),
     );
     res.json(list);
   });
+
+  router.post(
+    "/companies/:companyId/routine-templates",
+    validate(createRoutineTemplateSchema),
+    async (req, res) => {
+      const companyId = req.params.companyId as string;
+      assertCompanyAccess(req, companyId);
+      if (req.actor.type === "agent") {
+        await assertAgentCanMutateRoutines(db, req, companyId);
+      } else {
+        await assertBoardCanAssignTasks(req, companyId);
+      }
+
+      const actorInfo = getActorInfo(req);
+      const created = await svc.createTemplate(companyId, req.body, {
+        userId: req.actor.type === "board" ? (req.actor.userId ?? "board") : null,
+        agentId: req.actor.type === "agent" ? (req.actor.agentId ?? null) : null,
+        agentCompanyId: req.actor.type === "agent" ? req.actor.companyId : undefined,
+        actorResponsibleUserId: req.actor.type === "agent" ? (req.actor.onBehalfOfUserId ?? null) : null,
+        runId: actorInfo.runId,
+      });
+
+      await logActivity(db, {
+        companyId,
+        actorType: actorInfo.actorType,
+        actorId: actorInfo.actorId,
+        agentId: actorInfo.agentId,
+        runId: actorInfo.runId,
+        agentApiKeyId: actorInfo.agentApiKeyId,
+        action: "routine_template.created",
+        entityType: "routine_template",
+        entityId: created.key,
+        details: {
+          slug: created.slug,
+          name: created.name,
+          category: created.category,
+          defaultCadenceLabel: created.defaultCadenceLabel,
+        },
+      });
+
+      res.status(201).json(created);
+    },
+  );
 
   router.get("/companies/:companyId/routine-templates/:ref", async (req, res) => {
     const companyId = req.params.companyId as string;

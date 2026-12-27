@@ -1,5 +1,5 @@
 {
-  "id": "c917b875-5847-4f20-a639-49dcedf1b71e",
+  "id": "815d02e8-c94f-44bc-b41a-ff1bf1da4000",
   "prevId": "5bdbfb93-333f-4b06-9289-56523cffebbe",
   "version": "7",
   "dialect": "postgresql",
@@ -46391,6 +46391,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "undone_at": {
+          "name": "undone_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "undone_run_id": {
+          "name": "undone_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "actor_profile": {
           "name": "actor_profile",
           "type": "text",
@@ -46705,6 +46717,28 @@
           ],
           "isUnique": false,
           "where": "\"issue_comments\".\"deleted_at\" IS NULL AND POSITION('](user://' IN \"issue_comments\".\"body\") > 0",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issue_comments_undone_issue_idx": {
+          "name": "issue_comments_undone_issue_idx",
+          "columns": [
+            {
+              "expression": "issue_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"issue_comments\".\"undone_at\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -65129,83 +65163,6 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.scoped_outage_brakes": {
-      "name": "scoped_outage_brakes",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "agent_id": {
-          "name": "agent_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "opened": {
-          "name": "opened",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
-        },
-        "next_probe_at": {
-          "name": "next_probe_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "clock_timestamp()"
-        },
-        "probe_token": {
-          "name": "probe_token",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "probe_run_id": {
-          "name": "probe_run_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "bound_run_id": {
-          "name": "bound_run_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "lease_until": {
-          "name": "lease_until",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "wake_at": {
-          "name": "wake_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {
-        "scoped_outage_brakes_company_id_agent_id_pk": {
-          "name": "scoped_outage_brakes_company_id_agent_id_pk",
-          "columns": [
-            "company_id",
-            "agent_id"
-          ]
-        }
-      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

@@ -13,7 +13,6 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -44,7 +43,6 @@ export function NewAgent() {
   const { selectedCompanyId } = useCompany();
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
 
@@ -104,7 +102,7 @@ export function NewAgent() {
   }
 
   if (
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("muse")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("muse") &&
     (paramAdapterType === "muse" || paramRunnerProvider === "muse")
   ) {
     return (

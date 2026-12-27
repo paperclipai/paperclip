@@ -312,6 +312,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
           ...(status.kind === "status" && typeof status.sessionStateAvailable === "boolean"
             ? { sessionStateAvailable: status.sessionStateAvailable }
             : {}),
+          ...(status.kind === "status" ? { phase: status.phase } : {}),
         });
       }
       if (resumeFrom !== await resolvePluginTaskResume(db, { companyId: input.companyId, leaseId: lease.id,

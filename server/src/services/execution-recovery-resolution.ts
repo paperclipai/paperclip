@@ -40,6 +40,8 @@ import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-retry-admission.js";
+import { continuedDispositionEpisode } from "./recovery/legacy-continuation.js";
+import { recoveryRunContextColumn } from "./recovery/run-context-read.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
@@ -691,6 +693,8 @@ export async function deliverReconciledExecutions(
           ? automaticFollowUpPacing(db).reserve(new Date()) : null;
         if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
         releasePace = pace?.release ?? null;
+        const [sourceRun] = await db.select({ contextSnapshot: recoveryRunContextColumn }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, decision.runId)));
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId }, action.returnOwnerAgentId, action.id);
         if (slot.heldUntil) { releasePace?.(); await deferContinuationDelivery(db, action, slot.heldUntil); continue; }
         let bound = !slot.requiresBinding;
@@ -716,6 +720,7 @@ export async function deliverReconciledExecutions(
             forceFreshSession: true,
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
+            ...continuedDispositionEpisode(sourceRun?.contextSnapshot),
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
           },

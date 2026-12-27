@@ -19,6 +19,7 @@ import { updateRoutineAction } from "./update-routine.js";
 import { searchRoutineTemplatesAction } from "./search-routine-templates.js";
 import { getRoutineTemplateAction } from "./get-routine-template.js";
 import { recommendRoutineTemplateAction } from "./recommend-routine-template.js";
+import { createRoutineTemplateAction } from "./create-routine-template.js";
 import { updateSkillDetailsAction } from "./update-skill-details.js";
 import {
   createAreaAction, createCoordinatedTasksAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction,
@@ -110,6 +111,7 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   searchRoutineTemplatesAction,
   getRoutineTemplateAction,
   recommendRoutineTemplateAction,
+  createRoutineTemplateAction,
   updateSkillDetailsAction,
   listRecordDatabasesAction,
   getRecordDatabaseAction,

@@ -10,6 +10,14 @@ import {
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
+  it("keeps the three-column inbox opt-in independent from sidebar visibility", () => {
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableThreeColumnDecisionInbox).toBe(false);
+    const enabled = applyExperimentalSettingsPatch({}, { enableThreeColumnDecisionInbox: true });
+    const saved = JSON.parse(JSON.stringify(enabled));
+    expect(applyExperimentalSettingsPatch(saved, { enableGoalsSidebarLink: false }).enableThreeColumnDecisionInbox).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableThreeColumnDecisionInbox: false }).enableThreeColumnDecisionInbox).toBe(false);
+  });
+
   it("retains the legacy composer preference through saved and unrelated settings updates", () => {
     expect(normalizeExperimentalSettings({}).enableLegacyComposerSubmit).toBe(false);
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
@@ -180,11 +188,13 @@ describe("instance settings service", () => {
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
+      enableDottasRightTask: false,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
       enableStatusCards: false,
       enableResponsibilities: false,
       enableRecords: false,
+      enableThreeColumnDecisionInbox: false,
       enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,
@@ -229,6 +239,14 @@ describe("instance settings service", () => {
     expect(
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
+    ).toBe(true);
+  });
+
+  it("defaults enableDottasRightTask to false and preserves explicit opt-in", () => {
+    expect(normalizeExperimentalSettings(undefined).enableDottasRightTask).toBe(false);
+    expect(normalizeExperimentalSettings({}).enableDottasRightTask).toBe(false);
+    expect(
+      normalizeExperimentalSettings({ enableDottasRightTask: true }).enableDottasRightTask,
     ).toBe(true);
   });
 

@@ -38,7 +38,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyContextUsage, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -286,6 +286,7 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
             usage: payload.usage,
           }),
           ...openCodeProxyUpstreamUsage(payload.usage),
+          ...openCodeProxyContextUsage(payload.usage),
         };
         send({
           method: "thread/tokenUsage/updated",
