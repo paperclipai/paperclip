@@ -135,6 +135,66 @@ describe("skills catalog manifest", () => {
     expect(result.manifest.skills[0]!.contentHash).toMatch(/^sha256:[a-f0-9]{64}$/);
   });
 
+  it("reuses only matching pinned helper hashes during a partial GitHub outage", async () => {
+    const packageDir = await createCatalogPackage();
+    const source = {
+      type: "github",
+      owner: "example",
+      repo: "remote-skill",
+      ref: "v1",
+      commit: "a".repeat(40),
+      path: "skills/remote-research",
+    };
+    const configure = (commit: string, tags: string[]) =>
+      writeReference(packageDir, "optional", "research", "remote-research", {
+        source: { ...source, commit },
+        files: ["SKILL.md", "scripts/**"],
+        tags,
+      });
+    await configure(source.commit, []);
+    const markdown = "---\nname: Remote\ndescription: Research a topic.\n---\n";
+    const script = "print(1)\n";
+    const helper = { path: source.path + "/scripts/run.py", type: "blob", size: Buffer.byteLength(script) };
+    const tree = [{ path: source.path + "/SKILL.md", type: "blob", size: Buffer.byteLength(markdown) }, helper];
+    let status = 200;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.includes("/git/trees/")) return Response.json({ tree });
+      if (url.endsWith("/SKILL.md")) return new Response(markdown);
+      return new Response(script, { status });
+    }));
+    const build = () => buildCatalogManifest({ packageDir });
+    const baseline = await build();
+    expect(baseline.errors).toEqual([]);
+    await fs.mkdir(path.join(packageDir, "generated"), { recursive: true });
+    const savedPath = path.join(packageDir, "generated/catalog.json");
+    await fs.writeFile(savedPath, formatCatalogManifest(baseline.manifest));
+
+    status = 503;
+    await configure(source.commit, ["updated"]);
+    const recovered = await build();
+    expect(recovered.errors).toEqual([]);
+    expect(recovered.manifest.skills).toEqual([{ ...baseline.manifest.skills[0], tags: ["updated"] }]);
+
+    status = 404;
+    expect((await build()).errors).toEqual([expect.stringContaining("run.py failed to fetch pinned GitHub file: HTTP 404")]);
+    status = 503;
+    const unavailable = expect.stringContaining("run.py failed to fetch pinned GitHub file: HTTP 503");
+    await configure("b".repeat(40), []);
+    expect((await build()).errors).toEqual([unavailable]);
+    await configure(source.commit, []);
+    helper.size++;
+    expect((await build()).errors).toEqual([unavailable]);
+    helper.size--;
+    helper.path = source.path + "/scripts/other.py";
+    expect((await build()).errors).toEqual([expect.stringContaining("other.py failed to fetch pinned GitHub file: HTTP 503")]);
+    helper.path = source.path + "/scripts/run.py";
+    baseline.manifest.skills[0]!.files[1]!.sha256 = "0".repeat(64);
+    await fs.writeFile(savedPath, formatCatalogManifest(baseline.manifest));
+    expect((await build()).errors).toEqual([unavailable]);
+    await fs.unlink(savedPath);
+    expect((await build()).errors).toEqual([unavailable]);
+  });
+
   it("reuses the existing manifest entry when a pinned GitHub reference is temporarily unavailable", async () => {
     const packageDir = await createCatalogPackage();
     await writeReference(packageDir, "optional", "research", "remote-research", {

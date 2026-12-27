@@ -355,7 +355,9 @@ async function buildReferencedCatalogSkill(
     : null;
   const errorStart = errors.length;
 
-  const files = await collectReferencedSkillFiles(source, descriptor.files ?? [SKILL_ENTRYPOINT], prefix, errors);
+  const files = await collectReferencedSkillFiles(
+    source, descriptor.files ?? [SKILL_ENTRYPOINT], prefix, errors, fallbackSkill,
+  );
   const skillMarkdown = await readReferencedFileText(source, SKILL_ENTRYPOINT, prefix, errors);
   if (!skillMarkdown) {
     const nextErrors = errors.slice(errorStart);
@@ -566,8 +568,17 @@ async function collectReferencedSkillFiles(
   includePatterns: string[],
   prefix: string,
   errors: string[],
+  fallbackSkill: CatalogSkill | null,
 ): Promise<CatalogSkillFile[]> {
   const tree = await fetchGitHubTree(source, prefix, errors);
+  const cached = new Map<string, CatalogSkillFile>();
+  if (
+    Array.isArray(fallbackSkill?.files) &&
+    fallbackSkill.files.every((file) => file && typeof file.path === "string" && /^[a-f0-9]{64}$/.test(file.sha256)) &&
+    buildContentHash(fallbackSkill.files) === fallbackSkill.contentHash
+  ) {
+    for (const file of fallbackSkill.files) cached.set(file.path, file);
+  }
   const sourceRoot = source.path ? `${source.path}/` : "";
   const normalizedPatterns: string[] = [];
   for (const pattern of includePatterns) {
@@ -590,8 +601,21 @@ async function collectReferencedSkillFiles(
       continue;
     }
 
-    const bytes = await fetchReferencedFileBytes(source, relativePath, prefix, errors);
-    if (!bytes) continue;
+    const fetchErrors: string[] = [];
+    const bytes = await fetchReferencedFileBytes(source, relativePath, prefix, fetchErrors);
+    if (!bytes) {
+      const previous = cached.get(relativePath);
+      if (
+        !previous || relativePath === SKILL_ENTRYPOINT ||
+        typeof entry.size !== "number" || entry.size !== previous.sizeBytes ||
+        fetchErrors.length !== 1 || !isRecoverableReferencedFetchError(fetchErrors[0]!)
+      ) {
+        errors.push(...fetchErrors);
+        continue;
+      }
+      files.push({ path: relativePath, kind: classifyCatalogFile(relativePath), sizeBytes: entry.size, sha256: previous.sha256 });
+      continue;
+    }
     files.push({
       path: relativePath,
       kind: classifyCatalogFile(relativePath),
