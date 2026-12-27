@@ -26,7 +26,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -708,6 +708,54 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       reserveMissingSpy.mockRestore();
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  it("scopes outage deadline reads to the notified company with indexed tenant and global plans", async () => {
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
+    await db.execute(sql`insert into scoped_outage_brakes(company_id, agent_id, opened, wake_at)
+      select ${otherCompanyId} || '-' || (n % 256), 'agent-' || n, false, statement_timestamp() - interval '1 hour'
+      from generate_series(1, 4096) n`);
+    await db.execute(sql`insert into scoped_outage_brakes(company_id, agent_id, opened, wake_at)
+      values (${companyId}, 'due', false, statement_timestamp() - interval '1 minute'),
+             (${companyId}, 'future', false, statement_timestamp() + interval '1 hour')`);
+    try {
+      await db.execute(sql`analyze scoped_outage_brakes`);
+      const tenant = await captureTransactionQueries(db, wrapped => automaticRetryWakeSource(wrapped).due({ companyId }));
+      expect(tenant.result).toHaveLength(1);
+      expect(tenant.result[0]).toMatchObject({ companyId, agentId: "due" });
+      const tenantNext = await captureClientQueries(db, () => automaticRetryWakeSource(db).next({ companyId }));
+      expect(tenantNext.result).toBe(tenant.result[0]!.wakeAt);
+      const global = await captureTransactionQueries(db, wrapped => automaticRetryWakeSource(wrapped).due());
+      expect(global.result).toHaveLength(256);
+      expect(global.result.every(row => row.companyId.startsWith(otherCompanyId + "-"))).toBe(true);
+      const globalNext = await captureClientQueries(db, () => automaticRetryWakeSource(db).next());
+      expect(globalNext.result).toBe(global.result[0]!.wakeAt);
+      for (const [capture, index] of [
+        [tenant, "scoped_outage_brakes_company_wake_idx"],
+        [tenantNext, "scoped_outage_brakes_company_wake_idx"],
+        [global, "scoped_outage_brakes_wake_idx"],
+        [globalNext, "scoped_outage_brakes_wake_idx"],
+      ] as const) {
+        const query = capture.queries.find(row => /select[\s\S]*from scoped_outage_brakes/i.test(row.query));
+        expect(query).toBeDefined();
+        const plan = flattenRawPlan(await explainGenericPlanTree(db, query!));
+        const scans = plan.filter(node => node["Index Name"]);
+        // PostgreSQL can use either composite index for a bounded company
+        // lookup, including an index skip scan. Require an index condition on
+        // company_id rather than pinning the optimizer to one valid plan.
+        expect(scans.length, JSON.stringify(plan)).toBeGreaterThan(0);
+        if (index === "scoped_outage_brakes_company_wake_idx") {
+          expect(scans.every(node => /company_id/.test(String(node["Index Cond"]))), JSON.stringify(plan)).toBe(true);
+        } else expect(scans.some(node => node["Index Name"] === index), JSON.stringify(plan)).toBe(true);
+        expect(plan.some(node => node["Node Type"] === "Seq Scan" || node["Node Type"] === "Sort")).toBe(false);
+        expect(plan.every(node => Number(node["Rows Removed by Filter"] ?? 0) === 0), JSON.stringify(plan)).toBe(true);
+      }
+      await automaticRetryWakeSource(db).acknowledge(tenant.result);
+      expect(await automaticRetryWakeSource(db).next({ companyId })).toBeGreaterThan(Date.now());
+      expect((await automaticRetryWakeSource(db).due()).every(row => row.companyId.startsWith(otherCompanyId + "-"))).toBe(true);
+    } finally {
+      await db.execute(sql`delete from scoped_outage_brakes where company_id=${companyId} or company_id like ${otherCompanyId + "-%"}`);
+    }
+  });
+
   it("acknowledges recovered microsecond deadlines in one batch and preserves replaced wakes", async () => {
     const companyId = randomUUID();
     const ids = Array.from({ length: 300 }, () => randomUUID());

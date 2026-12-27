@@ -4103,6 +4103,13 @@
       "when": 1798354258915,
       "tag": "0587_redundant_caretaker",
       "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1798365328694,
+      "tag": "0588_friendly_alice",
+      "breakpoints": true
     }
   ]
 }

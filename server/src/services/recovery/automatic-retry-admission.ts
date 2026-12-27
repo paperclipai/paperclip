@@ -98,13 +98,7 @@ const store: ScopedStore<Db> = {
     await notifyQueuedRunDispatch(tx, scope);
     await tx.execute(sql`select close_scoped_outage(${scope.companyId}, ${scope.agentId})`);
   },
-  async dueWakes(tx) {
-    const rows = [...await tx.execute<{ company_id: string; agent_id: string; wake_at: Date | string; wake_version: string }>(sql`
-      select company_id, agent_id, wake_at, wake_at::text as wake_version
-      from due_scoped_wakes(clock_timestamp()) limit 256`)];
-    return rows.map(row => ({ companyId: row.company_id, agentId: row.agent_id,
-      wakeAt: time(row.wake_at), wakeVersion: row.wake_version }));
-  },
+  dueWakes: tx => readDueWakes(tx),
 };
 const reservations = createCallSiteReservations<Db>({
   store, token: randomUUID, leaseMs: LEASE_MS, transaction,
@@ -126,9 +120,11 @@ export function reserveAutomaticRunStart(db: Db, run: RunRef & AutomaticRunFacts
 
 export function automaticRetryWakeSource(db: Db) {
   return {
-    due: () => transaction(db, tx => store.dueWakes(tx, Date.now())),
-    async next() {
-      const [row] = [...await db.execute<{ wake_at: Date | string | null }>(sql`select min(wake_at) as wake_at from scoped_outage_brakes`)];
+    due: (scope?: { companyId: string }) => transaction(db, tx => readDueWakes(tx, scope)),
+    async next(scope?: { companyId: string }) {
+      const [row] = [...await db.execute<{ wake_at: Date | string | null }>(sql`
+        select min(wake_at) as wake_at from scoped_outage_brakes
+        where wake_at is not null ${scope ? sql`and company_id=${scope.companyId}` : sql``}`)];
       return row?.wake_at == null ? null : time(row.wake_at);
     },
     async acknowledge(rows: WakeRow[]) {
@@ -140,4 +136,15 @@ export function automaticRetryWakeSource(db: Db) {
         where b.company_id=w.company_id and b.agent_id=w.agent_id and b.wake_at=w.wake_at`));
     },
   };
+}
+
+async function readDueWakes(tx: Db, scope?: { companyId: string }): Promise<WakeRow[]> {
+  const rows = [...await tx.execute<{ company_id: string; agent_id: string; wake_at: Date | string; wake_version: string }>(sql`
+    select company_id, agent_id, wake_at, wake_at::text as wake_version
+    from scoped_outage_brakes
+    where wake_at is not null and wake_at <= statement_timestamp()
+      ${scope ? sql`and company_id=${scope.companyId}` : sql``}
+    order by wake_at, company_id, agent_id limit 256`)];
+  return rows.map(row => ({ companyId: row.company_id, agentId: row.agent_id,
+    wakeAt: time(row.wake_at), wakeVersion: row.wake_version }));
 }
