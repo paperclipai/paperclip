@@ -848,10 +848,11 @@ export function createPostgresRunDispatchAdapter(
     const retryReasonKind = classifyRetryReasonKind(retryReason);
     // Dependency edges can change after scheduled promotion without changing
     // the displayed status. Read them again under the queued/final issue lock.
-    const replacementReadiness = issue && retryReasonKind === "native_safe_replacement"
+    const approvalExecutorContinuation = context.approvalExecutorContinuation === true;
+    const replacementReadiness = issue && (retryReasonKind === "native_safe_replacement" || approvalExecutorContinuation)
       ? (await issueService(dbOrTx).listDependencyReadiness(input.companyId, [issueId])).get(issueId)
       : null;
-    const readiness = replacementReadiness && !replacementReadiness.isDependencyReady && (
+    const readiness = !approvalExecutorContinuation && replacementReadiness && !replacementReadiness.isDependencyReady && (
       (context.blockerStall && await verifyBlockerStallWake(dbOrTx as unknown as Db, { companyId: input.companyId, issueId,
         contextSnapshot: context, requestedByActorType: null })) ||
       await verifyIssueMonitorWake(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, contextSnapshot: context })
@@ -882,12 +883,13 @@ export function createPostgresRunDispatchAdapter(
       runAgentId: input.agentId,
       issueId,
       retryReasonKind,
+      approvalExecutorContinuation,
       continuesNoWorkRunOnBlockedTask: continuesNoWorkRun,
-      dependenciesBlocked: readiness && !readiness.isDependencyReady && !continuesNoWorkRun ? {
+      dependenciesBlocked: readiness && !readiness.isDependencyReady && (approvalExecutorContinuation || !continuesNoWorkRun) ? {
         unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
-      pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
+      pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection" || approvalExecutorContinuation)
         ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
         : null,
       issueFound: issue !== null,

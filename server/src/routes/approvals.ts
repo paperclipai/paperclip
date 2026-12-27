@@ -29,6 +29,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import { connectionContinuationPendingResponse } from "../services/satisfied-connection-intents.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -80,27 +81,38 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
     linkedIssues: Awaited<ReturnType<typeof issueApprovalsSvc.listIssuesForApproval>>;
     lostIssueIds: Set<string>;
     alreadyWoken?: { agentId: string; issueId: string } | null;
+    executorContinuation?: boolean;
     requestedByUserId: string;
   }) {
     for (const issue of input.linkedIssues) {
-      if (!input.lostIssueIds.has(issue.id) || !issue.assigneeAgentId) continue;
-      if (
-        input.alreadyWoken?.agentId === issue.assigneeAgentId
-        && input.alreadyWoken.issueId === issue.id
-      ) continue;
-
+      if (!issue.assigneeAgentId || issue.assigneeUserId || issue.companyId !== input.companyId) continue;
+      if (input.alreadyWoken?.agentId === issue.assigneeAgentId && input.alreadyWoken.issueId === issue.id) continue;
+      const lostReview = input.lostIssueIds.has(issue.id);
+      const approvedExecutor = input.executorContinuation &&
+        (lostReview || ["todo", "in_progress", "blocked"].includes(issue.status));
+      if (!lostReview && !approvedExecutor) continue;
+      const context = lostReview ? approvalReviewPathContext(input.approvalId) : {};
+      const wakeKind = lostReview ? "review_path" : "executor";
       const wakeReason = `approval_${input.approvalStatus}`;
       try {
+        // A decision does not answer another question or clear another approval.
+        if (approvedExecutor && await connectionContinuationPendingResponse(db, issue, input.requestedByUserId)) continue;
         const wakeRun = await heartbeat.wakeup(issue.assigneeAgentId, {
           source: "automation",
           triggerDetail: "system",
           reason: wakeReason,
-          idempotencyKey: `approval-review-path:${input.approvalId}:${issue.id}:${input.approvalStatus}`,
+          ...(approvedExecutor ? { issueStateGuard: {
+            assigneeAgentId: issue.assigneeAgentId, statuses: [issue.status],
+          } } : {}),
+          idempotencyKey: approvedExecutor
+            ? `approval-executor:${input.approvalId}:${issue.id}:${issue.assigneeAgentId}:${input.approvalStatus}`
+            : `approval-review-path:${input.approvalId}:${issue.id}:${input.approvalStatus}`,
           payload: {
             approvalId: input.approvalId,
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
-            ...approvalReviewPathContext(input.approvalId),
+            ...(approvedExecutor ? { approvalExecutorContinuation: true } : {}),
+            ...context,
           },
           requestedByActorType: "user",
           requestedByActorId: input.requestedByUserId,
@@ -110,8 +122,9 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             taskId: issue.id,
+            ...(approvedExecutor ? { approvalExecutorContinuation: true } : {}),
             wakeReason,
-            ...approvalReviewPathContext(input.approvalId),
+            ...context,
           },
         });
 
@@ -119,7 +132,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
           companyId: input.companyId,
           actorType: "user",
           actorId: input.requestedByUserId,
-          action: "approval.review_path_wakeup_queued",
+          action: `approval.${wakeKind}_wakeup_queued`,
           entityType: "approval",
           entityId: input.approvalId,
           details: {
@@ -138,7 +151,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
           companyId: input.companyId,
           actorType: "user",
           actorId: input.requestedByUserId,
-          action: "approval.review_path_wakeup_failed",
+          action: `approval.${wakeKind}_wakeup_failed`,
           entityType: "approval",
           entityId: input.approvalId,
           details: {
@@ -508,11 +521,7 @@ export function approvalRoutes(
     if (applied) {
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const linkedIssueIds = linkedIssues.map((issue) => issue.id);
-      const primaryIssueId = linkedIssueIds[0] ?? null;
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
-      const primaryReviewPathContext = primaryIssueId && lostReviewIssueIds.has(primaryIssueId)
-        ? approvalReviewPathContext(approval.id)
-        : null;
 
       await logActivity(db, {
         companyId: approval.companyId,
@@ -529,19 +538,19 @@ export function approvalRoutes(
         },
       });
 
-      let primaryReviewPathWakeCovered = false;
+      // The persisted decision's applied flag fences retries/concurrent decisions.
+      // Notify the requester without claiming any linked executor's task.
       if (approval.requestedByAgentId) {
         try {
           const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
             source: "automation",
             triggerDetail: "system",
             reason: "approval_approved",
+            idempotencyKey: `approval-requester:${approval.id}:${approval.status}`,
             payload: {
               approvalId: approval.id,
               approvalStatus: approval.status,
-              issueId: primaryIssueId,
               issueIds: linkedIssueIds,
-              ...(primaryReviewPathContext ?? {}),
             },
             requestedByActorType: "user",
             requestedByActorId: req.actor.userId ?? "board",
@@ -549,14 +558,10 @@ export function approvalRoutes(
               source: "approval.approved",
               approvalId: approval.id,
               approvalStatus: approval.status,
-              issueId: primaryIssueId,
               issueIds: linkedIssueIds,
-              taskId: primaryIssueId,
               wakeReason: "approval_approved",
-              ...(primaryReviewPathContext ?? {}),
             },
           });
-          primaryReviewPathWakeCovered = Boolean(wakeRun && primaryReviewPathContext);
 
           await logActivity(db, {
             companyId: approval.companyId,
@@ -602,9 +607,7 @@ export function approvalRoutes(
         companyId: approval.companyId,
         linkedIssues,
         lostIssueIds: lostReviewIssueIds,
-        alreadyWoken: primaryReviewPathWakeCovered && approval.requestedByAgentId && primaryIssueId
-          ? { agentId: approval.requestedByAgentId, issueId: primaryIssueId }
-          : null,
+        executorContinuation: true,
         requestedByUserId: req.actor.userId ?? "board",
       });
     }

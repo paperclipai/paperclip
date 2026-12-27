@@ -307,6 +307,21 @@ describe("decideQueuedRunStaleness", () => {
       .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
   });
 
+  it("rechecks new real blockers for an approval executor without weakening ownership", () => {
+    const facts = { ...baseStalenessFacts(), approvalExecutorContinuation: true,
+      dependenciesBlocked: { unresolvedBlockerIssueIds: ["real-blocker"], unresolvedBlockerCount: 1 } };
+    expect(decideQueuedRunStaleness(facts, NOW)).toMatchObject({errorCode: "issue_dependencies_blocked"});
+    expect(decideQueuedRunStaleness({...facts, dependenciesBlocked: null}, NOW)).toEqual({stale: false});
+    expect(decideQueuedRunStaleness({...facts, continuesNoWorkRunOnBlockedTask: true}, NOW))
+      .toMatchObject({errorCode: "issue_dependencies_blocked"});
+    expect(decideQueuedRunStaleness({...facts, issueAssigneeAgentId: "new-owner"}, NOW))
+      .toMatchObject({errorCode: "issue_assignee_changed"});
+  });
+  it.each(["interaction", "approval"] as const)("keeps a later pending %s closed to approval continuation", pendingResponse => {
+    expect(decideQueuedRunStaleness({...baseStalenessFacts(), approvalExecutorContinuation: true, pendingResponse}, NOW))
+      .toMatchObject({errorCode: "issue_waiting_for_response"});
+  });
+
   it("is not stale when every rule passes", () => {
     expect(decideQueuedRunStaleness(baseStalenessFacts(), NOW)).toEqual({
       stale: false,

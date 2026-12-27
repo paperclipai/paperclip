@@ -28,12 +28,16 @@ const mockSecretService = vi.hoisted(() => ({
   normalizeHireApprovalPayloadForPersistence: vi.fn(),
 }));
 
+const mockPendingResponse = vi.hoisted(() => vi.fn());
 const mockLogActivity = vi.hoisted(() => vi.fn());
 const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
 
 function registerModuleMocks() {
+  vi.doMock("../services/satisfied-connection-intents.js", () => ({
+    connectionContinuationPendingResponse: mockPendingResponse,
+  }));
   vi.doMock("../services/authorization.js", async (importActual) => ({
     ...await importActual<typeof import("../services/authorization.js")>(),
     canActorReadApproval: async () => true,
@@ -114,9 +118,20 @@ async function createAgentApp(options: { runId?: string; contextSnapshot?: Recor
   return app;
 }
 
+function arrangeActiveDecision(status: string) {
+  const approval = {id:"approval-1",companyId:"company-1",requestedByAgentId:"agent-1",status,payload:{}};
+  mockApprovalService.getById.mockResolvedValue(approval);
+  mockApprovalService.approve.mockResolvedValue({approval,applied:true});
+  mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([
+    {id:"issue-1",companyId:"company-1",assigneeAgentId:"agent-1",status:"in_progress"},
+  ]);
+}
+
 describe("approval routes idempotent retries", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockPendingResponse.mockReset();
+    mockPendingResponse.mockResolvedValue(null);
     mockApprovalService.list.mockReset();
     mockApprovalService.getById.mockReset();
     mockApprovalService.create.mockReset();
@@ -141,6 +156,84 @@ describe("approval routes idempotent retries", () => {
     mockHeartbeatService.wakeup.mockResolvedValue({ id: "wake-1" });
     mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([{ id: "issue-1" }]);
     mockLogActivity.mockResolvedValue(undefined);
+  });
+
+  it("notifies and continues an approved requester through distinct wake scopes", async () => {
+    arrangeActiveDecision("approved");
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(2);
+    const [notification, execution] = mockHeartbeatService.wakeup.mock.calls;
+    expect(notification[0]).toBe("agent-1");
+    expect(notification[1].contextSnapshot).not.toHaveProperty("taskId");
+    expect(execution[0]).toBe("agent-1");
+    expect(execution[1].contextSnapshot).toMatchObject({taskId:"issue-1",approvalExecutorContinuation:true});
+  });
+
+  it("notifies a requester without taking the executor's blocked task, then continues the executor separately", async () => {
+    const approval = { id: "approval-1", companyId: "company-1", requestedByAgentId: "pdd",
+      status: "approved", payload: { executorAgentId: "untrusted-other-agent" } };
+    mockApprovalService.getById.mockResolvedValue(approval);
+    mockApprovalService.approve.mockResolvedValue({ approval, applied: true });
+    mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([
+      { id: "runtime-task", companyId: "company-1", assigneeAgentId: "runtime", status: "blocked" },
+    ]);
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(2);
+    const [notification, execution] = mockHeartbeatService.wakeup.mock.calls;
+    expect(notification[0]).toBe("pdd");
+    expect(notification[1].idempotencyKey).toBe("approval-requester:approval-1:approved");
+    for (const key of ["issueId", "taskId", "reviewPathLost"]) {
+      expect(notification[1].contextSnapshot).not.toHaveProperty(key);
+      expect(notification[1].payload).not.toHaveProperty(key);
+    }
+    expect(notification[1].contextSnapshot.issueIds).toEqual(["runtime-task"]);
+    expect(execution).toEqual(["runtime", expect.objectContaining({
+      idempotencyKey: "approval-executor:approval-1:runtime-task:runtime:approved",
+      issueStateGuard: { assigneeAgentId: "runtime", statuses: ["blocked"] },
+      contextSnapshot: expect.objectContaining({ taskId: "runtime-task", approvalExecutorContinuation: true }),
+    })]);
+    expect(execution[1].contextSnapshot).not.toHaveProperty("reviewPathLost");
+  });
+
+  it.each(["interaction", "approval"])("retains requester notification while another %s prevents execution", async pending => {
+    arrangeActiveDecision("approved");
+    mockPendingResponse.mockResolvedValue(pending);
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+    expect(mockHeartbeatService.wakeup.mock.calls[0][1].contextSnapshot).not.toHaveProperty("taskId");
+  });
+
+  it.each(["done", "cancelled", "backlog", "in_review"])("does not continue an ordinary linked executor in %s", async status => {
+    arrangeActiveDecision("approved");
+    mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([
+      { id: "issue-1", companyId: "company-1", assigneeAgentId: "agent-2", status },
+      { id: "foreign", companyId: "company-2", assigneeAgentId: "agent-3", status: "in_progress" },
+    ]);
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not continue human-assigned work", async () => {
+    arrangeActiveDecision("approved");
+    mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([
+      {id:"issue-1",companyId:"company-1",assigneeAgentId:"agent-2",assigneeUserId:"user-2",status:"in_progress"},
+    ]);
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not lose executor continuation when paused requester admission fails", async () => {
+    arrangeActiveDecision("approved");
+    mockHeartbeatService.wakeup.mockRejectedValueOnce(new Error("Agent is not invokable"));
+    const res = await request(await createApp()).post("/api/approvals/approval-1/approve").send({});
+    expect(res.status).toBe(200);
+    expect(mockHeartbeatService.wakeup).toHaveBeenCalledTimes(2);
+    expect(mockHeartbeatService.wakeup.mock.calls[1][1].contextSnapshot.taskId).toBe("issue-1");
   });
 
   it("does not emit duplicate approval side effects when approve is already resolved", async () => {
