@@ -89,6 +89,12 @@ describe("deferred receipt durable dispatch (part 3)", () => {
       await quiet();
     } finally { await settings.updateExperimental({ enableAgentChat: original.enableAgentChat }); }
   });
+  // A check saves its next deadline as it ends. Let it end, in small clock
+  // steps, before a test moves the clock past that deadline.
+  const settled = () => waitForReal(async () => {
+    await vi.advanceTimersByTimeAsync(100);
+    expect(idleWorkSnapshot().active).toBe(0);
+  }, { timeout: 5_000 });
   it("settles a processed chat receipt without restaging it until an actual eligibility commit", async () => {
     const f = await fixture();
     await ctx.heartbeat.registerDeferredReceiptWork(ctx.coordinator, () => !ctx.drain).ready;
@@ -233,14 +239,57 @@ describe("deferred receipt durable dispatch (part 3)", () => {
       source: "on_demand", status: "deferred_issue_execution", reason: "task_retry" });
     await registerDeferredReceiptWork(ctx.db, ctx.coordinator, { resume, settleTaskChat: async () => {}, createNativeBatch: () => async () => {},
       schedulingSuppressed: async () => false }, () => !ctx.drain).ready;
-    await waitForReal(() => expect(resume).toHaveBeenCalledTimes(1));
+    const checked = async (times: number) => {
+      await waitForReal(() => expect(resume).toHaveBeenCalledTimes(times));
+      await settled();
+    };
+    await checked(1);
     await vi.advanceTimersByTimeAsync(31_000);
-    await waitForReal(() => expect(resume).toHaveBeenCalledTimes(2));
+    await checked(2);
     busy = false;
     await vi.advanceTimersByTimeAsync(31_000);
     await waitForReal(() => expect(resume).toHaveBeenCalledTimes(3));
     await quiet();
     expect(resume).toHaveBeenCalledTimes(3);
+  });
+  it("rechecks a connected-conversation Retry waiting for a busy shared project folder through its parent receipt", async () => {
+    const f = await fixture();
+    const [application] = await ctx.db.insert(toolApplications).values({ companyId: f.companyId, name: "Busy folder chat", type: "mcp_http" }).returning();
+    const [connection] = await ctx.db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application.id,
+      uid: randomUUID(), name: "Busy folder chat", transport: "rest_api" }).returning();
+    const [endpoint] = await ctx.db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection.id,
+      provider: "slack", publicId: randomUUID(), assignedAgentId: f.agent.id }).returning();
+    const intentId = randomUUID(), actionId = randomUUID();
+    await ctx.db.insert(agentWakeupRequests).values([
+      { id: intentId, companyId: f.companyId, agentId: f.agent.id, source: "on_demand", reason: "task_retry",
+        status: "deferred_issue_execution", payload: { issueId: f.issue.id,
+          taskRetry: { schema: "paperclip.task-retry.v1", generationId: intentId, sourceRunId: f.source.id,
+            actorId: f.actorId, strategy: "evaluate", chatActionId: actionId } } },
+      { id: actionId, companyId: f.companyId, agentId: f.agent.id, source: "automation", status: "deferred_issue_execution",
+        payload: { issueId: f.issue.id, taskRetryRequestId: intentId, executionWait: { reason: SHARED_WORKSPACE_BUSY_WAIT } } },
+    ]);
+    await ctx.db.insert(chatActions).values({ id: actionId, companyId: f.companyId, endpointId: endpoint.id,
+      providerActionId: randomUUID(), kind: "failed_run_retry", status: "processed", updatedAt: new Date(),
+      payload: { issueId: f.issue.id, taskRetryIntentId: intentId, failedRunId: f.source.id } });
+    const status = async () => (await ctx.db.select().from(chatActions).where(eq(chatActions.id, actionId)))[0].status;
+    await ctx.heartbeat.registerDeferredReceiptWork(ctx.coordinator, () => !ctx.drain).ready;
+    // Startup checks the parent receipt once.
+    await waitForReal(async () => expect(await status()).toBe("issued"), { timeout: 5_000 });
+    for (let recheck = 0; recheck < 2; recheck++) {
+      // The chat worker found the folder still busy: the action is processed
+      // again and only the chat receipt records the wait.
+      await settled();
+      await ctx.db.update(chatActions).set({ status: "processed", updatedAt: new Date() }).where(eq(chatActions.id, actionId));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await status()).toBe("processed");
+      await vi.advanceTimersByTimeAsync(21_000);
+      await waitForReal(async () => expect(await status()).toBe("issued"), { timeout: 5_000 });
+    }
+    // Once the chat receipt has started, nothing polls any more.
+    await ctx.db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, actionId));
+    await vi.advanceTimersByTimeAsync(31_000);
+    await quiet();
   });
   it.each([false, true])("reactivates a saved Retry through ordinary restore cancelled task (held unrelated Retry: %s)", async heldFollowup => {
     const f = await fixture(), actor = { actorType: "user" as const, actorId: f.actorId, userId: f.actorId };
