@@ -81,6 +81,8 @@ describe("useLiveSteering", () => {
     await show(["a", "b"], live, queueOf(["a", "b"]));
     await show(["a"], live, queueOf(["a", "b"]));
     expect([...shown.keys()]).toEqual(["a"]);
+    await show([], live, { ...queueOf(["a", "b"]), targetRunId: null });
+    expect([...shown.keys()]).toEqual(["a"]);
     await show([], none, queueOf(["a", "b"]));
     expect([...shown.keys()]).toEqual(["a"]);
     await show([], none, null);

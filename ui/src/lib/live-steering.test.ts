@@ -113,6 +113,15 @@ describe("live steering", () => {
     expect(placed({ queue: queue("temporarily_unavailable"), graceExpired: true })).toEqual([]);
   });
 
+  it("keeps a message in place when the server queue names its run before the run lists do", () => {
+    const missing = { liveRunIds: none };
+    const waiting = queueOf([comment("a", 1)], { steeringDisposition: "temporarily_unavailable" });
+    expect(placed({ queue: queueOf([comment("a", 1)]), ...missing })).toEqual(["a"]);
+    expect(placed({ queue: waiting, ...missing })).toEqual(["a"]);
+    expect(placed({ queue: waiting, ...missing, expectsSteering: () => false })).toEqual([]);
+    expect(placed({ queue: waiting, ...missing, graceExpired: true })).toEqual([]);
+  });
+
   it("queues everything sent after a message that has to wait", () => {
     const later = comment("c", 3);
     const input = { queue: queueOf([comment("a", 1), comment("b", 2, { body: "/new" })]), comments: [later],
