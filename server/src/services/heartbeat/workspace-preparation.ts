@@ -476,19 +476,22 @@ async function prepareHeartbeatWorkspaceLocked(
   }
   const taskWorkspaceOwner = pluginTaskWorkspace ? { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
     pluginKey: pluginConfig.pluginKey ?? null, driverKey: pluginConfig.driverKey ?? null } : null;
-  const canReplaceTaskDirectory = issueRef && input.task.wasIssueAssignee && !issueRef.projectId && !issueRef.projectWorkspaceId
+  const canReplaceTaskDirectory = issueRef && !issueRef.projectId && !issueRef.projectWorkspaceId
     && !effectiveWorkspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
     && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
   let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
     if (!workspace) continue;
+    const workspaceOwnerAgentId = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner).agentId;
     const ownerDecision = evaluateRetainedPluginTaskWorkspaceOwnership({
       workspace,
       agentId: agent.id,
       adapterType: agent.adapterType,
       environment: selectedEnvironmentForConfig,
       allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
-      canReplaceTaskDirectory: Boolean(canReplaceTaskDirectory),
+      canReplaceTaskDirectory: Boolean(
+        canReplaceTaskDirectory && (input.task.wasIssueAssignee || workspaceOwnerAgentId !== agent.id),
+      ),
       issueId: issueRef?.id ?? null,
       issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
     });

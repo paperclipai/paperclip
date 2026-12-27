@@ -110,6 +110,12 @@ export interface ConnectionIntentSetupOptions {
     connection: import("../ai-connections.js").AiManagedConnectionSummary;
     canReconnect: boolean;
   };
+  /** Present when the agent's pinned AI connection is not shared with the addressed user. */
+  aiAccessMismatch?: {
+    configuredConnectionName?: string;
+    availableConnections: import("../ai-connections.js").AiManagedConnectionSummary[];
+    canSwitchToResponsibleUserDefault: boolean;
+  };
   version: 1;
   interaction: ConnectionIntentInteraction;
   service: ConnectionSearchResultItem;
