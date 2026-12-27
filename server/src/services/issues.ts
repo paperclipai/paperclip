@@ -2262,6 +2262,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   allowDuplicate?: boolean;
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
+  /** Runs only when no existing issue was reused, just before the insert. */
+  assertCanInsert?: (tx: DbTransaction) => Promise<void>;
 };
 type IssueChildCreateInput = IssueCreateInput & {
   acceptanceCriteria?: string[];
@@ -12491,27 +12493,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         await resolveNewTaskParent(childDb, parent.companyId, parent.id, data.parentDepthPolicy ?? "flatten"),
         data.expectedParentId,
       );
-      const [{ childCount }] = await childDb
-        .select({ childCount: sql<number>`count(*)::int` })
-        .from(issues)
-        .where(
-          and(
-            eq(issues.companyId, parent.companyId),
-            effectiveParentId === parent.id
-              ? eq(issues.parentId, parent.id)
-              : and(
-                  effectiveParentId ? eq(issues.parentId, effectiveParentId) : isNull(issues.parentId),
-                  eq(issues.privacyParentIssueId, parent.id),
-                ),
-            notInArray(issues.status, ["done", "cancelled"]),
-          ),
-        );
-      if (childCount >= MAX_CHILD_ISSUES_CREATED_BY_HELPER) {
-        throw unprocessable(
-          `Parent issue already has the maximum ${MAX_CHILD_ISSUES_CREATED_BY_HELPER} active child issues for this helper`,
-        );
-      }
-
       const {
         acceptanceCriteria,
         blockParentUntilDone,
@@ -12615,6 +12596,28 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         assertCanReuseIssue: async (existing) => {
           assertReusedChildBelongsToParent(existing, parent.id);
           await issueData.assertCanReuseIssue?.(existing);
+        },
+        assertCanInsert: async (tx) => {
+          const [{ childCount }] = await tx
+            .select({ childCount: sql<number>`count(*)::int` })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, parent.companyId),
+                effectiveParentId === parent.id
+                  ? eq(issues.parentId, parent.id)
+                  : and(
+                      effectiveParentId ? eq(issues.parentId, effectiveParentId) : isNull(issues.parentId),
+                      eq(issues.privacyParentIssueId, parent.id),
+                    ),
+                notInArray(issues.status, ["done", "cancelled"]),
+              ),
+            );
+          if (childCount >= MAX_CHILD_ISSUES_CREATED_BY_HELPER) {
+            throw unprocessable(
+              `Parent issue already has the maximum ${MAX_CHILD_ISSUES_CREATED_BY_HELPER} active child issues for this helper`,
+            );
+          }
         },
         projectId: childProjectId,
         projectWorkspaceId:
@@ -13136,6 +13139,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         allowDuplicate,
         assertCanReuseIssue,
         onDeduplicated,
+        assertCanInsert,
         parentDepthPolicy = "flatten",
         expectedParentId,
         titleNeedsGeneration: explicitTitleNeedsGeneration,
@@ -13342,6 +13346,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           );
           return withRelations;
         }
+
+        await assertCanInsert?.(tx);
 
         if (issueData.status === "done" && requiredQualityReview(issueData.executionPolicy)) {
           throw unprocessable("A new task with required quality review cannot start completed", { code: "required_quality_review_incomplete" });

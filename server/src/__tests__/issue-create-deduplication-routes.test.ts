@@ -22,6 +22,7 @@ import { issueRoutes } from "../routes/issues.js";
 import {
   ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS,
   issueService,
+  MAX_CHILD_ISSUES_CREATED_BY_HELPER,
 } from "../services/issues.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -450,6 +451,43 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
         deduplicationReason: "recent_open_title",
       });
       expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(1);
+    });
+
+    it("replays a title-matched child when the parent is at the active child limit", async () => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      await db.insert(issues).values(
+        Array.from({ length: MAX_CHILD_ISSUES_CREATED_BY_HELPER - 1 }, (_, index) => ({
+          companyId,
+          parentId: parent.id,
+          title: `Existing child ${index}`,
+          status: "todo" as const,
+          priority: "medium" as const,
+        })),
+      );
+      const app = createApp();
+
+      const last = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Last free slot" })
+        .expect(201);
+      const retry = await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "Last free slot" })
+        .expect(200);
+
+      expect(retry.body).toMatchObject({
+        id: last.body.id,
+        deduplicated: true,
+        deduplicationReason: "recent_open_title",
+      });
+      await request(app)
+        .post(`/api/issues/${parent.id}/children`)
+        .send({ title: "One too many" })
+        .expect(422);
+      expect(await db.select().from(issues).where(eq(issues.parentId, parent.id))).toHaveLength(
+        MAX_CHILD_ISSUES_CREATED_BY_HELPER,
+      );
     });
 
     it("creates a second child when allowDuplicate is true", async () => {
