@@ -121,6 +121,41 @@ TypeScript 7 is a native binary, so `NODE_OPTIONS=--max-old-space-size` does not
 limit `tsc`. Its peak memory depends on how much source one process checks and on
 the number of checkers, because each checker keeps its own copy of the types.
 
+Every `tsc` invocation that goes through `scripts/run-tsc.mjs` runs under a hard
+RSS cap: a watchdog worker polls `/proc` for the wrapper's direct children,
+picks the compiler by a per-run token in its environment (the token is a bare
+UUID; the worker matches the whole `PAPERCLIP_TSC_WATCHDOG_TOKEN=<uuid>` entry,
+failing back to the lone child when the environment cannot be read), and
+SIGKILLs it as soon as its resident memory passes the cap, then reports the
+breach and the remedy. It stores the peak and the trip flag before killing, so
+the wrapper always reports the breach once the killed process returns. If
+`/proc` cannot be listed, the worker marks the watchdog failed and the wrapper
+prints `memory cap not enforced` — enforcement is Linux-only; other platforms
+run without the backstop.
+
+It killed a real compiler at 4.01 GiB on the server `below` layer and measured
+that layer at ~4.1 GiB with 1 checker and ~9.2 GiB with 4 checkers, server
+declarations at ~6.5 GiB with 3 checkers, and the UI program at ~4.4 GiB.
+The default cap is 4 GiB. The cap resolves in this order: a valid
+`PAPERCLIP_TSC_MAX_RSS_BYTES` in the environment wins, then the wrapper's
+`--max-rss-bytes <n>` flag (stripped before spawning tsc), then the default;
+an invalid value falls back to the next source, it never disables the guard.
+Measured consumers opt up through package scripts (portable `--max-rss-bytes`
+flags, not `VAR=value` prefixes): UI typecheck at 6 GiB and the server build at
+12 GiB (`ui/package.json`, `server/package.json`). `scripts/typecheck-layers.mjs`
+and `scripts/typecheck-test-projects.mjs` derive their budgets from the checker
+count with `tscBudgetBytesForCheckers` in `scripts/run-tsc.mjs` — `(2.5 GiB +
+1.75 GiB × checkers) × 1.2` — unless the environment sets an explicit valid cap.
+The layer CLI defaults the effective checker count to 1 (or a valid `--checkers
+<n>`), so budget and compiler parallelism always match; the budget reaches
+`runTsc` as a `maxRssBytes` option, which an environment cap still overrides.
+The CI lane re-exports that helper as `serverTscBudgetBytes` and applies it to
+the server declarations and server layer tasks; `scripts/ci-typecheck-lane.mjs`
+spawns those tasks with the budget in the environment, and a valid
+`PAPERCLIP_TSC_MAX_RSS_BYTES` in the lane environment overrides every task
+budget (an empty or invalid value keeps the planned budgets). The release-verify
+warm-up runs `--checkers 4` at a 12 GiB budget.
+
 `pnpm --filter @paperclipai/server typecheck` does not check one program.
 `server/scripts/typecheck-layers.mjs` reads the import graph and runs one `tsc`
 process per layer. Each layer reads the earlier layers as declarations:

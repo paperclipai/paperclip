@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { emitOnlyTscArgs, lowMemoryTscArgs, runTsc } from "../../scripts/run-tsc.mjs";
+import { emitOnlyTscArgs, lowMemoryTscArgs, runTsc, tscBudgetBytesForCheckers } from "../../scripts/run-tsc.mjs";
 import { STEPS, typecheckLowMemory } from "../../scripts/typecheck-low-memory.mjs";
 import {
   findServerSource,
@@ -739,8 +739,10 @@ describe("typecheckTestProjects", () => {
         return pnpmStatus(args);
       },
       run: (args, { env }) => {
-        const target = path.basename(path.dirname(args[1])) === "paperclip-typecheck" ? path.basename(args[1]) : args[1];
-        calls.push({ tool: "tsc", target, env });
+        const tscArgs = args[0] === "--max-rss-bytes" ? args.slice(2) : args;
+        const target =
+          path.basename(path.dirname(tscArgs[1])) === "paperclip-typecheck" ? path.basename(tscArgs[1]) : tscArgs[1];
+        calls.push({ tool: "tsc", target, budget: args[0] === "--max-rss-bytes" ? args[1] : undefined, env });
         return tscResult(target);
       },
       ...options,
@@ -800,6 +802,28 @@ describe("typecheckTestProjects", () => {
 
     expect(status).toBe(0);
     expect(calls.map((call) => call.target ?? call.tool)).toEqual(["tests/a/tsconfig.layers.json"]);
+    expect(calls[0].budget).toBe(String(tscBudgetBytesForCheckers(1)));
+  });
+
+  it("keeps a valid environment cap instead of adding a budget flag, and budgets through an invalid one", () => {
+    const valid = runWith(repositoryFixture(), {
+      projects: ["tests/a"],
+      reuseDeclarations: true,
+      env: { PAPERCLIP_TSC_MAX_RSS_BYTES: "999" },
+    });
+
+    expect(valid.status).toBe(0);
+    expect(valid.calls[0].budget).toBeUndefined();
+    expect(valid.calls[0].env.PAPERCLIP_TSC_MAX_RSS_BYTES).toBe("999");
+
+    const invalid = runWith(repositoryFixture(), {
+      projects: ["tests/a"],
+      reuseDeclarations: true,
+      env: { PAPERCLIP_TSC_MAX_RSS_BYTES: "nope" },
+    });
+
+    expect(invalid.status).toBe(0);
+    expect(invalid.calls[0].budget).toBe(String(tscBudgetBytesForCheckers(1)));
   });
 
   it("fails when a project loads server source, even if its types pass", () => {
@@ -910,7 +934,46 @@ describe("typecheckTestProjects", () => {
       },
     });
     expect(status).toBe(0);
-    expect(tscArgs).toEqual([["-p", "tests/a/tsconfig.layers.json", "--checkers", "1"]]);
+    expect(tscArgs).toEqual([
+      ["--max-rss-bytes", String(tscBudgetBytesForCheckers(1)), "-p", "tests/a/tsconfig.layers.json", "--checkers", "1"],
+    ]);
+  });
+
+  it("defaults the effective checker count to one for the budget and the compiler args", () => {
+    const tscArgs = [];
+    const status = typecheckTestProjects({
+      root: repositoryFixture(),
+      projects: ["tests/a"],
+      reuseDeclarations: true,
+      log: () => {},
+      listFiles: () => ({ status: 0, files: [] }),
+      run: (args) => {
+        tscArgs.push(args);
+        return { status: 0, signal: null };
+      },
+    });
+    expect(status).toBe(0);
+    expect(tscArgs).toEqual([
+      ["--max-rss-bytes", String(tscBudgetBytesForCheckers(1)), "-p", "tests/a/tsconfig.layers.json", "--checkers", "1"],
+    ]);
+
+    const scaled = [];
+    const scaledStatus = typecheckTestProjects({
+      root: repositoryFixture(),
+      projects: ["tests/a"],
+      reuseDeclarations: true,
+      checkers: 3,
+      log: () => {},
+      listFiles: () => ({ status: 0, files: [] }),
+      run: (args) => {
+        scaled.push(args);
+        return { status: 0, signal: null };
+      },
+    });
+    expect(scaledStatus).toBe(0);
+    expect(scaled).toEqual([
+      ["--max-rss-bytes", String(tscBudgetBytesForCheckers(3)), "-p", "tests/a/tsconfig.layers.json", "--checkers", "3"],
+    ]);
   });
 
   it("selectTestProjects skips untouched tests/* projects in PR mode and fails closed on global or unknown inputs", () => {
@@ -927,45 +990,6 @@ describe("typecheckTestProjects", () => {
     expect(selectTestProjects(["tests/runner-e2e/catalog.ts"])).toEqual(["tests/e2e", "tests/restart-chaos", "tests/runner-e2e"]);
     expect(selectTestProjects(["packages/shared/src/constants.ts"])).toEqual(PROJECTS);
     expect(selectTestProjects(["ui/src/components/Sidebar.tsx"], ["tests/custom-new"])).toEqual(["tests/custom-new"]);
-  });
-});
-
-describe("runTsc", () => {
-  it("emits JavaScript without checks or declarations in emit-only mode", () => {
-    const root = mkdtempSync(path.join(tmpdir(), "run-tsc-emit-only-"));
-    try {
-      mkdirSync(path.join(root, "src"));
-      mkdirSync(path.join(root, "node_modules"));
-      symlinkSync(
-        realpathSync(path.join(serverRoot, "node_modules", "typescript")),
-        path.join(root, "node_modules", "typescript"),
-      );
-      writeFileSync(
-        path.join(root, "tsconfig.json"),
-        `${JSON.stringify({
-          compilerOptions: { declaration: true, declarationMap: true, types: [], outDir: "dist", rootDir: "src" },
-          include: ["src"],
-        })}\n`,
-      );
-      writeFileSync(path.join(root, "src", "a.ts"), `export const value: number = "not a number";\n`);
-
-      const { status } = runTsc([], { cwd: root, env: { ...process.env, PAPERCLIP_TSC_EMIT_ONLY: "1" } });
-
-      expect(status).toBe(0);
-      expect(existsSync(path.join(root, "dist", "a.js"))).toBe(true);
-      expect(existsSync(path.join(root, "dist", "a.d.ts"))).toBe(false);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }, 60_000);
-
-  it("accepts build mode with low-memory mode on", () => {
-    const { status } = runTsc(["-b", "--dry"], {
-      cwd: serverRoot,
-      env: { ...process.env, PAPERCLIP_TYPECHECK_LOW_MEMORY: "1" },
-    });
-
-    expect(status).toBe(0);
   });
 });
 

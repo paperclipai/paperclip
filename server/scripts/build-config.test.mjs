@@ -22,9 +22,12 @@ function compilerInputs(args) {
 it("omits co-located tests from the build while retaining source typecheck coverage", () => {
   const { scripts } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const command = scripts.build.split("&&").map((part) => part.trim())
-    .find((part) => part.startsWith("node ../scripts/run-tsc.mjs"));
+    .find((part) => part.includes("node ../scripts/run-tsc.mjs"));
   expect(command).toBeDefined();
-  const production = compilerInputs(command.split(/\s+/).slice(2));
+  const argv = command.split(/\s+/).filter(
+    (token) => !/^[A-Z_][A-Z0-9_]*=/.test(token) && !/^--max-rss-bytes(=|$)/.test(token) && !/^\d+$/.test(token),
+  );
+  const production = compilerInputs(argv.slice(2));
   const source = compilerInputs(["-p", "tsconfig.json"]);
   const isTest = (file) => /\.test\.tsx?$/.test(file);
 
