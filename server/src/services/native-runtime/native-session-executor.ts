@@ -15516,13 +15516,14 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStartupContextCleared = false;
   let mainTurnCompleted = false;
   let skipFallbackWarmRelease = false;
+  let detachingWarmEntry = false;
   const releaseLeakedWarmEntry = async () => {
     if (warmSessionId === null || lifecyclePolicy.mode !== "warm" || skipFallbackWarmRelease) return;
     const ownedWarm = warmNativeSessions.get(warmSessionId);
     if (!ownedWarm || ownedWarm.ownerToken !== warmSessionOwnerToken || !ownedWarm.busy || ownedWarm.finishRelease) {
       return;
     }
-    if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+    if (detachingWarmEntry || nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
       if (ownedWarm.idleTimer !== null) clearTimeout(ownedWarm.idleTimer);
       ownedWarm.idleTimer = null;
       ownedWarm.busy = false;
@@ -18173,6 +18174,7 @@ async function executePaperclipNativeSessionAttempt(
     // controller adopts the run through restart recovery.
     if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)
       || error instanceof LocalRuntimeApiListenerClosedError) {
+      detachingWarmEntry = true;
       await leaseRenewal.stop().catch(() => undefined);
       liveQuestions.close();
       activeNativeSessions.delete(input.execution.binding.runId);

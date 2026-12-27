@@ -15196,6 +15196,35 @@ describe("native warm session supervision", () => {
       })).resolves.toMatchObject({ exitCode: 0 });
     });
 
+    it("preserves retained warm Runner without closing when a follow-up detaches on LocalRuntimeApiListenerClosedError", async () => {
+      const f = await start("managed-followup-listener-closed-detach");
+      const brokenRun = { ...f.current, binding: { ...f.current.binding, runId: "managed-followup-listener-closed-detach-two" } };
+      state.execute.mockImplementationOnce(async () => {
+        throw new LocalRuntimeApiListenerClosedError();
+      });
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(brokenRun),
+        execution: brokenRun,
+        runnerInstanceId: "managed-followup-listener-closed-detach",
+        runnerExecutionTarget: f.target,
+        instructionWorkingCopy: { ...f.copy, runId: brokenRun.binding.runId },
+      })).rejects.toMatchObject({ name: "NativeControllerDetachedForRestartError" });
+      expect(f.close).not.toHaveBeenCalled();
+
+      const thirdRun = { ...f.current, binding: { ...f.current.binding, runId: "managed-followup-listener-closed-detach-three" } };
+      state.execute.mockImplementationOnce(async options => {
+        expect(options.existingSession).toBeUndefined();
+        return result;
+      });
+      await expect(executePaperclipNativeSession({
+        db: leaseDb(thirdRun),
+        execution: thirdRun,
+        runnerInstanceId: "managed-followup-listener-closed-detach",
+        runnerExecutionTarget: f.target,
+        instructionWorkingCopy: { ...f.copy, runId: thirdRun.binding.runId },
+      })).resolves.toMatchObject({ exitCode: 0 });
+    });
+
     it("waits for an in-flight closingWarmNativeSessions sweep on the same sandbox target", async () => {
       const name = "managed-same-sandbox-close-wait";
       let closeStarted!: () => void, finishClose!: () => void;
@@ -35753,7 +35782,7 @@ it("classifies underlying transport cause preserved on Plugin Runner operation f
     "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed",
   ))).toBe("provider_transport_failed");
 });
-it("preserves native_session_supervisor_busy in nativeSessionFailureSourceCode and keeps it retryable pre-session", () => {
+it("preserves native_session_supervisor_busy in nativeSessionFailureSourceCode and keeps it retryable pre-session", async () => {
   const code = nativeSessionFailureSourceCode(new Error("native_session_supervisor_busy"));
   expect(code).toBe("native_session_supervisor_busy");
   expect(nativeSessionFailureDisposition(1, new Date("2026-12-05T14:25:24Z"), code)).toMatchObject({
@@ -35764,6 +35793,45 @@ it("preserves native_session_supervisor_busy in nativeSessionFailureSourceCode a
     phase: "terminal_failure",
     failureCode: "native_session_retry_exhausted",
     nextAttemptAt: null,
+  });
+  const recoveryDb = (durableEventTypes: string[] = []) => ({
+    select: () => ({
+      from: (table: unknown) => ({
+        where: () => ({
+          limit: async () =>
+            table === heartbeatRuns
+              ? [{ id: "run-supervisor-busy", companyId: "company-1", nativeIssueId: "issue-1", nativeSessionId: "session-1", runnerInstanceId: "runner-1", createdAt: new Date(), runnerProfileJson: {} }]
+              : table === heartbeatRunEvents
+                ? durableEventTypes.map((eventType) => ({ eventType }))
+                : [],
+        }),
+      }),
+    }),
+  });
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: recoveryDb() as never,
+      runId: "run-supervisor-busy",
+      executionTargetKind: "remote",
+      sourceFailureCode: code,
+    }),
+  ).resolves.toEqual({
+    recoveryMode: "bootstrap_retry",
+    providerSessionEstablished: false,
+    providerEventsExist: false,
+    checkpointExists: false,
+  });
+  await expect(
+    nativeProviderRecoveryEvidence({
+      db: recoveryDb(["turn.started"]) as never,
+      runId: "run-supervisor-busy",
+      executionTargetKind: "remote",
+      sourceFailureCode: code,
+    }),
+  ).resolves.toMatchObject({
+    recoveryMode: "ambiguous_state",
+    providerEventsExist: true,
+    checkpointExists: false,
   });
 });
 it("classifies a startup session.open timeout as a bounded transient startup failure", () => {
