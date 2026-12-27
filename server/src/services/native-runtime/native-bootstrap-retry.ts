@@ -1,5 +1,6 @@
 import { and, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
+  environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
@@ -8,6 +9,11 @@ import {
   nativeRunResults,
   type Db,
 } from "@paperclipai/db";
+import {
+  hasRecoveredCleanupStopReceipt,
+  hasRemoteTerminationReceipt,
+  hasStoppedEphemeralPluginTaskCleanupReceipt,
+} from "../remote-execution-termination.js";
 import { inspectUnclaimedBootstrapState, parseNativeExecutionInput,
   type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-process-start-events.js";
@@ -112,11 +118,30 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
   });
 }
 
+function pluginBootstrapLeaseEndedSafely(
+  lease: typeof environmentLeases.$inferSelect,
+): boolean {
+  if (lease.metadata?.runnerTaskSessionRetained === true) return false;
+  if (lease.status === "active" || lease.releasedAt == null || lease.cleanupStatus === "failed") {
+    return false;
+  }
+  const neverDispatched =
+    lease.metadata?.runnerTaskDispatched !== true && !lease.metadata?.runnerTaskIdentity;
+  if (neverDispatched) return true;
+  return (
+    hasRemoteTerminationReceipt(lease) ||
+    hasStoppedEphemeralPluginTaskCleanupReceipt(lease) ||
+    hasRecoveredCleanupStopReceipt(lease) ||
+    lease.metadata?.runnerTaskExecutionStopped === true
+  );
+}
+
 export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstrapAdmission & {
   db: Db;
   leaseOwner: string;
   localStateContents: string;
   expectedEnvironmentLeaseId?: string | null;
+  pluginTaskLeaseId?: string | null;
 }): Promise<{ kind: "unauthenticated" | "pre_turn"; runnerInstanceId: string } | null> {
   if (Buffer.byteLength(input.localStateContents, "utf8") > 8 * 1024 * 1024) return null;
   let parsedState: unknown;
@@ -128,7 +153,13 @@ export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstra
   const localState = recordValue(parsedState);
   const localIdentity = recordValue(localState.identity);
   const { binding } = input.execution;
-  const environmentLeaseId = input.expectedEnvironmentLeaseId ?? binding.executionWorkspaceId;
+  const pluginTaskLeaseId = typeof input.pluginTaskLeaseId === "string" && input.pluginTaskLeaseId.trim().length > 0
+    ? input.pluginTaskLeaseId
+    : null;
+  const localLeaseId = typeof localIdentity.environmentLeaseId === "string" && localIdentity.environmentLeaseId.trim().length > 0
+    ? localIdentity.environmentLeaseId
+    : null;
+  const environmentLeaseId = pluginTaskLeaseId ? localLeaseId : (input.expectedEnvironmentLeaseId ?? binding.executionWorkspaceId);
   if (typeof environmentLeaseId !== "string" || environmentLeaseId.trim().length === 0) return null;
   return input.db.transaction(async tx => {
     await tx.execute(sql`select set_config('statement_timeout', '15000', true), set_config('lock_timeout', '1000', true)`);
@@ -139,6 +170,22 @@ export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstra
     });
     if (!verified) return null;
     const { run } = verified;
+    let unsubmittedPluginLeaseProof = false;
+    if (pluginTaskLeaseId) {
+      const runLeases = await tx.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, binding.companyId),
+        eq(environmentLeases.heartbeatRunId, binding.runId),
+      ));
+      const priorLease = runLeases.find(lease => lease.id === environmentLeaseId);
+      if (!priorLease || priorLease.metadata?.runnerTaskLease !== true) return null;
+      if (!pluginBootstrapLeaseEndedSafely(priorLease)) return null;
+      const otherPriorLeases = runLeases.filter(lease => lease.id !== pluginTaskLeaseId);
+      if (!otherPriorLeases.every(pluginBootstrapLeaseEndedSafely)) return null;
+      unsubmittedPluginLeaseProof =
+        priorLease.id !== pluginTaskLeaseId &&
+        priorLease.metadata?.runnerTaskDispatched !== true &&
+        !priorLease.metadata?.runnerTaskIdentity;
+    }
     const identity: DurableRecoveryIdentity = {
       runnerInstanceId: run.runnerInstanceId!,
       environmentLeaseId,
@@ -152,9 +199,20 @@ export async function admitPreProviderRemoteBootstrapRetry(input: NativeBootstra
     )) {
       return null;
     }
-    if (runnerdStateIsUnconnectedAuthority(localState, identity)
-      && await nativeRunnerNeverAuthenticated(tx, binding, identity)) {
-      return { kind: "unauthenticated", runnerInstanceId: run.runnerInstanceId! };
+    if (runnerdStateIsUnconnectedAuthority(localState, identity)) {
+      if (await nativeRunnerNeverAuthenticated(tx, binding, identity)) {
+        return { kind: "unauthenticated", runnerInstanceId: run.runnerInstanceId! };
+      }
+      if (unsubmittedPluginLeaseProof) {
+        const [existingCheckpoint] = await tx.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+          eq(nativeRunnerCheckpoints.issueId, binding.issueId),
+          eq(nativeRunnerCheckpoints.runId, binding.runId),
+        )).limit(1);
+        if (!existingCheckpoint) {
+          return { kind: "unauthenticated", runnerInstanceId: run.runnerInstanceId! };
+        }
+      }
     }
     if (runnerdStateHasNoProviderTurn(localState)) {
       const evidence = await nativeRunnerCheckpointRemoteBootstrapEvidence(tx, binding, run.nativeSessionId!);
