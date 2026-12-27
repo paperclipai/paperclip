@@ -189,7 +189,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
       if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Fixture cleanup failed");
     };
     let inspectedLive = false, resumeAttempts = 0, acquisitions = 0, evictRetained: (() => Promise<void>) | undefined;
-    const providerStarts = async () => (await readFile(calls, "utf8")).trim().split(/\r?\n/)
+    const providerStarts = async () => (await readFile(calls, "utf8")).split(/\r?\n/).slice(0, -1)
       .filter(line => harness === "codex" ? line === "process-start" : JSON.parse(line).processStart).length;
     const state = async (taskId: string = taskA) => JSON.parse(await readFile(join(runnerRoot(taskId), "runner-state.json"), "utf8"));
     const hostRestorable = (live: Record<string, unknown>) => live.lifecycle === "suspended" || isSettledReadyRunnerState(live);
