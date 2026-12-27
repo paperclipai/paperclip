@@ -4165,6 +4165,35 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_runner_never_received_commands" });
   });
 
+  // A restarted follow-up carries its previous turn's rebound checkpoint but
+  // never started its own runner. Its reviewed chat wait must keep the
+  // bootstrap claim's intent, so the next restart check restarts the bootstrap
+  // instead of trying to reattach a runner this run never had.
+  it("restarts a follow-up bootstrap again after its reviewed chat binding was not ready, with an inherited checkpoint", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("REVIEWED-CHAT-FOLLOW-UP",
+      { event: { eventType: "native.process_start_requested" } });
+    await reboundFollowUpCheckpoint(fixture);
+    const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 });
+    if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+    const schedule = vi.fn();
+    expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+      error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule,
+      record: async () => undefined })).toBe("deferred");
+    const [, retryAt] = schedule.mock.calls[0]! as [string, Date];
+    const [waiting] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(waiting).toMatchObject({ failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+      failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry" }) });
+    const [again] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId], now: retryAt });
+    expect(again).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 3 });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
+  });
+
   it.each([
     { label: "restarts", mode: "bootstrap" },
     { label: "keeps a provider session no settled earlier run saved held in", mode: "no_predecessor" },
