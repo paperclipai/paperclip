@@ -997,7 +997,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     testState.isMobile = isMobile;
     const origInnerHeight = window.innerHeight;
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 500 });
-    vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(2000);
+    const scrollHeightSpy = vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(2000);
 
     try {
       await act(async () => {
@@ -1046,6 +1046,7 @@ describe("IssueDetail & AgentChat mobile parity", () => {
       });
       expect(scroller!.scrollTop).toBe(1400);
     } finally {
+      scrollHeightSpy.mockRestore();
       Object.defineProperty(window, "innerHeight", { configurable: true, value: origInnerHeight });
     }
   });
