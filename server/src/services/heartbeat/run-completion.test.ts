@@ -4656,6 +4656,24 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         expectedCode: "runner_harness_state_mismatch",
         withExactResume: true,
       },
+      {
+        name: "runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate",
+        err: new Error("runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; warm_recovery_refused=journal_terminal_unsettled"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: true,
+      },
+      {
+        name: "prior_owner_terminal_state_indeterminate",
+        err: new Error("prior_owner_terminal_state_indeterminate"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: false,
+      },
+      {
+        name: "native_session_supervisor_busy",
+        err: new Error("wrapped", { cause: new Error("native_session_supervisor_busy") }),
+        expectedCode: "native_session_supervisor_busy",
+        withExactResume: false,
+      },
     ] as const;
 
     for (const scenario of cases) {

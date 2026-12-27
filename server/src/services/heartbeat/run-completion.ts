@@ -171,16 +171,27 @@ type TaskSession = Awaited<ReturnType<RunState["getTaskSession"]>> | null;
 function classifyPreExecutionNativePlatformErrorCode(
   error: unknown,
   depth = 0,
-): "runner_remote_process_identity_unavailable" | "native_log_source_coverage_unproven" | "runner_harness_state_mismatch" | null {
+):
+  | "runner_remote_process_identity_unavailable"
+  | "native_log_source_coverage_unproven"
+  | "runner_harness_state_mismatch"
+  | "native_session_supervisor_busy"
+  | null {
   if (!error || depth > 5) return null;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\bnative_session_supervisor_busy\b/.test(message)) {
+    return "native_session_supervisor_busy";
+  }
   if (/\brunner_remote_process_identity_unavailable\b/.test(message)) {
     return "runner_remote_process_identity_unavailable";
   }
   if (/\bnative_log_source_coverage_unproven\b/.test(message)) {
     return "native_log_source_coverage_unproven";
   }
-  if (/\brunner_state_identity_mismatch:\s*prior_attach_failed\b/.test(message)) {
+  if (
+    /\brunner_state_identity_mismatch:\s*(?:prior_attach_failed|prior_owner_terminal_state_indeterminate)\b/.test(message) ||
+    /\bprior_owner_terminal_state_indeterminate\b/.test(message)
+  ) {
     return "runner_harness_state_mismatch";
   }
   if (typeof error === "object") {
