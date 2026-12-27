@@ -497,6 +497,7 @@ import {
   nativeSessionWorkspaceScope,
   reserveWarmNativeInstructionDirectory,
   closeIdleWarmNativeSessionsForRestart,
+  parkIdleWarmNativeSessionsForShutdown,
   prepareIdleWarmNativeSessionsForSleep,
   warmRunnerParkDelayMs,
   LOCAL_WARM_IDLE_SESSION_LIMIT,
@@ -29997,6 +29998,7 @@ describe("runnerd provider runtime wiring", () => {
 
   it.each([
     ["idle timeout", undefined], ["early park", "50"], ["controller restart", undefined], ["tenant sleep", undefined], ["unconfirmed park", undefined], ["a follow-up ends", undefined],
+    ["shutdown start", undefined], ["restart during a park", "50"],
   ] as const)("keeps a settled warm Runner running until %s, then parks it", async (retirement, parkDelay) => {
     await closeIdleWarmNativeSessionsForRestart();
     vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", parkDelay);
@@ -30015,7 +30017,10 @@ describe("runnerd provider runtime wiring", () => {
       launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1, releaseResumeVersion: 1,
       runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } }));
     let settledRunId = source.runId;
+    let finishPark = () => {};
+    const parking = retirement === "restart during a park" ? new Promise<void>(resolve => { finishPark = resolve; }) : undefined;
     const release = vi.fn(async () => {
+      await parking;
       if (retirement === "unconfirmed park") throw new Error("fixture lost release reply");
       return { ...source, runId: settledRunId };
     });
@@ -30065,6 +30070,15 @@ describe("runnerd provider runtime wiring", () => {
       expect(hasAttachedTaskRunner("retained-task")).toBe(true);
       expect(hasAttachedTaskRunner("other-task")).toBe(false);
       if (retirement === "controller restart" || retirement === "a follow-up ends") expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
+      if (retirement === "shutdown start") expect(await parkIdleWarmNativeSessionsForShutdown()).toMatchObject({ closed: 1, failed: 0 });
+      if (retirement === "restart during a park") {
+        await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+        const sweep = closeIdleWarmNativeSessionsForRestart();
+        await new Promise(resolve => setTimeout(resolve, 50));
+        finishPark();
+        expect(await sweep).toMatchObject({ closed: 1, busy: 0, failed: 0 });
+        expect(release).toHaveBeenCalledOnce();
+      }
       if (retirement === "tenant sleep") expect(await prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true })).toMatchObject({ closed: 1, failed: 0 });
       if (retirement === "early park") {
         await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"));

@@ -261,6 +261,7 @@ import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoi
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   AdapterExecutionResult,
   AdapterRuntimeEvent,
@@ -2129,6 +2130,10 @@ export async function closeIdleWarmNativeSessionsForRestart(): Promise<WarmNativ
   });
 }
 
+export async function parkIdleWarmNativeSessionsForShutdown(): Promise<WarmNativeSessionCloseResult> {
+  return closeIdleWarmNativeSessions({ reason: "controller restart", detachReleased: true });
+}
+
 export async function prepareIdleWarmNativeSessionsForSleep(input: {
   canRetire: () => boolean;
 }): Promise<WarmNativeSessionCloseResult> {
@@ -2173,6 +2178,14 @@ async function closeIdleWarmNativeSessions(input: {
   const retryIdleCloseAfterSweep: [string, WarmNativeSession][] = [];
   let stopped = false;
   const closeEntry = async (sessionId: string, entry: WarmNativeSession) => {
+    const retiring = input.detachReleased && !entry.closeOnReleaseReason ? closingWarmNativeSessions.get(sessionId) : undefined;
+    if (retiring) {
+      await Promise.race([retiring.catch(() => undefined), delay(WARM_RUNNER_SWEEP_PARK_LIMIT_MS, undefined, { ref: false })]);
+      if (warmNativeSessions.get(sessionId) !== entry) {
+        closed += 1;
+        return;
+      }
+    }
     if (entry.busy || entry.preparingRunId || executingRunnerdSessionScopes.has(sessionId)
       || (input.canRetire && (entry.instructionPreparationRunId || closingWarmNativeSessions.has(sessionId)))) {
       // A busy turn can complete while another idle session is checkpointing.
