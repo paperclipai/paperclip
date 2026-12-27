@@ -1534,14 +1534,13 @@ export function omitProgressRepeatedByResponseAcrossSegments(
  * the latest progress messages make up the whole response, or its opening
  * lines, the response bubble owns them. Blank lines do not count, because an
  * agent that repeats its messages in the response can space them differently.
- * One backward walk, bounded by the
- * response length.
+ * One backward walk, bounded by the response length.
  */
 function omitProgressComposingResponse(
   segments: readonly (readonly TaskChatItem[])[],
   normalizedResponse: string,
 ): readonly (readonly TaskChatItem[])[] {
-  const lines = (text: string) => text.trim().replace(/\s*\n\s*/g, "\n");
+  const lines = (text: string) => text.trim().replace(/[ \t]*\n(?:[ \t]*\n)*/g, "\n");
   const response = lines(normalizedResponse);
   let composed = "";
   let matched = 0;
@@ -1557,7 +1556,7 @@ function omitProgressComposingResponse(
       if (composed.length > response.length) break walk;
       count += 1;
       omitted.push(`${segmentIndex}:${index}`);
-      if ((count > 1 && composed === response) || response.startsWith(`${composed}\n`)) matched = count;
+      if (composed === response || response.startsWith(`${composed}\n`)) matched = count;
     }
   }
   if (!matched) return segments;
