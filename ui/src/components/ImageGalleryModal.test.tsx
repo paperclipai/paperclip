@@ -391,4 +391,220 @@ describe("ImageGalleryModal zoom & pan", () => {
     expect(img.style.width).toBe("1600px");
     expect(img.style.height).toBe("1000px");
   });
+
+  it("supports two-finger pinch-to-zoom, full-res upgrade, smooth single-finger handoff, and does not dismiss on release", async () => {
+    const onOpenChange = vi.fn();
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const img = document.body.querySelector<HTMLImageElement>('img[alt="first.png"]')!;
+
+    vi.spyOn(stage, "getBoundingClientRect").mockReturnValue({
+      width: 400,
+      height: 600,
+      top: 0,
+      left: 0,
+      bottom: 600,
+      right: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue({
+      width: 360,
+      height: 240,
+      top: 180,
+      left: 20,
+      bottom: 420,
+      right: 380,
+      x: 20,
+      y: 180,
+      toJSON: () => ({}),
+    });
+
+    // Two fingers touch down 100px apart centered on stage (200, 300)
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 1,
+        pointerType: "touch",
+        button: 0,
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 2,
+        pointerType: "touch",
+        button: 0,
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    // Pinch out to 200px apart -> 2x zoom (200%)
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 100,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    expect(getResetButton().textContent).toBe("200%");
+    expect(getZoomCanvas().style.transform).toContain("scale(2)");
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content");
+    expect(img.style.width).toBe("360px");
+    expect(img.style.height).toBe("240px");
+
+    // Lift second finger and continue panning with the remaining finger without jumping
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 2,
+        pointerType: "touch",
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 130,
+        clientY: 320,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 1,
+        pointerType: "touch",
+        clientX: 130,
+        clientY: 320,
+        bubbles: true,
+      }));
+    });
+
+    expect(getZoomCanvas().style.transform).toBe("translate(30px, 20px) scale(2)");
+
+    // Trailing click after pinch must not dismiss the modal
+    await act(() => {
+      stage.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    // Pinch back in from 200px to 100px -> back to 100% and thumbnail preview
+    await act(() => {
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+        clientX: 100,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerdown", {
+        pointerId: 4,
+        pointerType: "touch",
+        button: 0,
+        clientX: 300,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointermove", {
+        pointerId: 4,
+        pointerType: "touch",
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 3,
+        pointerType: "touch",
+        clientX: 150,
+        clientY: 300,
+        bubbles: true,
+      }));
+      stage.dispatchEvent(new PointerEvent("pointerup", {
+        pointerId: 4,
+        pointerType: "touch",
+        clientX: 250,
+        clientY: 300,
+        bubbles: true,
+      }));
+    });
+
+    expect(getResetButton().textContent).toBe("100%");
+    expect(img.getAttribute("src")).toBe("/api/attachments/1/content?size=1600");
+  });
+
+  it("prevents Safari gesturestart and gesturechange defaults on the zoom stage", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const stage = getZoomStage();
+    const gestureStart = new Event("gesturestart", { bubbles: true, cancelable: true });
+    const gestureChange = new Event("gesturechange", { bubbles: true, cancelable: true });
+
+    await act(() => {
+      stage.dispatchEvent(gestureStart);
+      stage.dispatchEvent(gestureChange);
+    });
+
+    expect(gestureStart.defaultPrevented).toBe(true);
+    expect(gestureChange.defaultPrevented).toBe(true);
+  });
+
+  it("keeps the top bar uncluttered by placing zoom controls in the bottom bar", async () => {
+    await renderModal(
+      <ImageGalleryModal
+        items={SAMPLE_ITEMS}
+        initialIndex={0}
+        open
+        onOpenChange={vi.fn()}
+      />,
+    );
+
+    const topBar = document.body.querySelector<HTMLElement>("[data-gallery-top-bar]");
+    const bottomBar = document.body.querySelector<HTMLElement>("[data-gallery-bottom-bar]");
+    expect(topBar).not.toBeNull();
+    expect(bottomBar).not.toBeNull();
+
+    // Zoom controls live in the bottom bar so the top bar stays uncluttered on mobile
+    expect(topBar!.querySelector('[aria-label="Zoom controls"]')).toBeNull();
+    expect(bottomBar!.querySelector('[aria-label="Zoom controls"]')).not.toBeNull();
+
+    // Counter stays on a single line and never shrinks
+    const counter = topBar!.querySelector<HTMLElement>("[data-gallery-counter]");
+    expect(counter).not.toBeNull();
+    expect(counter!.textContent?.trim()).toBe("1 / 2");
+    expect(counter!.classList.contains("whitespace-nowrap")).toBe(true);
+    expect(counter!.classList.contains("shrink-0")).toBe(true);
+  });
 });
