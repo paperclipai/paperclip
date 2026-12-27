@@ -1296,7 +1296,8 @@ class OpenCodeHarnessSession implements HarnessSession {
 
   /**
    * An idle report can precede the response to a message that arrived as the
-   * turn ended. When none follows, ask for it once. A completed turn counts as
+   * turn ended. A busy report stops this timer, and the next idle report starts
+   * it again. When no response follows, ask for it once. A completed turn counts as
    * proof that its messages were read, so a turn with an unread one fails.
    */
   #awaitSteeredResponse(turnId: string): boolean {
@@ -1326,6 +1327,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     }, { turnId });
     this.#terminalTurns.set(turnId, canonicalJson({ status: "failed" }));
     this.#activeTurnId = null;
+    void api(this.#fetch, this.#runtime, `/session/${encodeURIComponent(this.#providerSessionId)}/abort`, { method: "POST" }, 3_000).catch(() => undefined);
   }
 
   #completeIdleTurn(turnId: string): void {
@@ -2386,6 +2388,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     }
     if (!isChildSession && turnId && type === "session.status") {
       const parsedStatus = parseOpenCodeSessionStatus(properties.status);
+      if (text(record(properties.status).type) !== "idle") this.#clearSteeredTurnTimer();
       if (parsedStatus?.type === "retry" && this.#liveness.onRetryStatus(turnId, parsedStatus)) {
         return;
       }
@@ -2612,6 +2615,11 @@ class OpenCodeHarnessSession implements HarnessSession {
         if (role === "assistant" && !isCompactionSummary)
           for (const part of pending)
             this.#emitAssistantPart(part, owningTurnId);
+        if (role === "user") {
+          this.#steeredMessages.observeUserMessage(messageId);
+          for (const part of pending)
+            if (part.type === "text") this.#steeredMessages.observeUserText(messageId, text(part.text));
+        }
       }
       if (role === "assistant") {
         this.#recordAssistantUsage(info, messageId, owningTurnId, isChildSession);

@@ -4,12 +4,15 @@ interface SteeredMessage { text: string; messageId: string | null; own: boolean 
  * Messages submitted into a running OpenCode turn.
  *
  * OpenCode adds such a message to the session and hands it to the next model
- * response, whose `parentID` names the newest user message in its input. One
- * that arrives as the turn ends makes OpenCode continue after an idle report.
+ * response, whose `parentID` names the newest user message in its input. After
+ * a compaction, that is a message OpenCode wrote itself. A message that arrives
+ * as the turn ends makes OpenCode continue after an idle report.
  */
 export class OpenCodeSteeredMessages {
   #waiting: SteeredMessage[] = [];
   #ownInputRead = false;
+  /** The user messages of the session in the order OpenCode reported them. */
+  #order = new Map<string, number>();
 
   reset(): void {
     this.#waiting = [];
@@ -25,6 +28,10 @@ export class OpenCodeSteeredMessages {
     return () => { this.#waiting = this.#waiting.filter((entry) => entry !== message); };
   }
 
+  observeUserMessage(messageId: string): void {
+    if (!this.#order.has(messageId)) this.#order.set(messageId, this.#order.size);
+  }
+
   /** OpenCode assigns the message id and reports it with the message's text. */
   observeUserText(messageId: string, text: string): void {
     if (this.#waiting.some((entry) => entry.messageId === messageId)) return;
@@ -36,8 +43,14 @@ export class OpenCodeSteeredMessages {
   observeResponse(parentId: string): Array<string | null> {
     const read: Array<string | null> = this.#ownInputRead ? [] : [null];
     this.#ownInputRead = true;
-    const newest = parentId ? this.#waiting.findIndex((entry) => entry.messageId === parentId) : -1;
-    if (newest >= 0) read.push(...this.#waiting.splice(0, newest + 1).filter((entry) => !entry.own).map((entry) => entry.messageId));
+    const newest = this.#order.get(parentId);
+    if (newest === undefined) return read;
+    this.#waiting = this.#waiting.filter((entry) => {
+      const position = entry.messageId === null ? undefined : this.#order.get(entry.messageId);
+      if (position === undefined || position > newest) return true;
+      if (!entry.own) read.push(entry.messageId);
+      return false;
+    });
     return read;
   }
 }

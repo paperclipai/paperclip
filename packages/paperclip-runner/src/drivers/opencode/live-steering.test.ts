@@ -60,7 +60,7 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     const opened = new Promise<void>((done) => { streamOpened = done; });
     let sessionID = "";
     const prompts: string[] = [];
-    const state = { refuse: false };
+    const state = { refuse: false, textFirst: false };
     const send = (type: string, properties: Record<string, unknown>) =>
       stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ type, properties: { sessionID, ...properties } })}\n\n`));
     const session = await new OpenCodeServerDriver({
@@ -76,8 +76,11 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
           sessionID = decodeURIComponent(url.pathname.split("/")[2]!);
           prompts.push(JSON.parse(String(init?.body)).parts[0].text);
           const id = `user-${prompts.length}`;
-          send("message.updated", { info: { id, sessionID, role: "user" } });
-          send("message.part.updated", { part: { id: `${id}-text`, messageID: id, sessionID, type: "text", text: prompts.at(-1) } });
+          const reports = [
+            () => send("message.updated", { info: { id, sessionID, role: "user" } }),
+            () => send("message.part.updated", { part: { id: `${id}-text`, messageID: id, sessionID, type: "text", text: prompts.at(-1) } }),
+          ];
+          for (const report of state.textFirst ? reports.reverse() : reports) report();
           return new Response(null, { status: 204 });
         }
         if (url.pathname.endsWith("/abort")) return Response.json(true);
@@ -100,7 +103,7 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     const { turnId } = await session.startTurn({ message: { role: "user", text: "First" } });
     await respond("answer-1", "user-1", "One");
     const steer = (text: string) => session.steer!({ turnId, message: { role: "user", text } });
-    return { session, events, prompts, state, turnId, respond, idle, steer, terminal: () => events.filter(isTerminal).map((event) => event.eventType) };
+    return { session, send, events, prompts, state, turnId, respond, idle, steer, terminal: () => events.filter(isTerminal).map((event) => event.eventType) };
   }
 
   it("keeps the turn open for the response that follows the idle report", async () => {
@@ -138,6 +141,32 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     expect(fixture.terminal()).toEqual(["turn.failed"]);
     expect(fixture.events.filter(isRead)).toHaveLength(1);
     expect(fixture.prompts).toHaveLength(3);
+  });
+
+  it("does not fail a turn that works again, also through a compaction", async () => {
+    const fixture = await controlled();
+    await fixture.steer("Second");
+    await fixture.idle();
+    await vi.advanceTimersByTimeAsync(10_001);
+    fixture.send("session.status", { status: { type: "busy" } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fixture.terminal()).toEqual([]);
+    // The first message after a compaction answers a message OpenCode wrote.
+    fixture.send("message.updated", { info: { id: "continue", role: "user" } });
+    await fixture.respond("answer-2", "continue", "Two");
+    expect(fixture.events.filter(isRead).map((event) => event.itemId)).toEqual([expect.stringMatching(/:input$/), "user-2"]);
+    await fixture.idle();
+    expect(fixture.terminal()).toEqual(["turn.completed"]);
+  });
+
+  it("recognizes a message whose text OpenCode reports first", async () => {
+    const fixture = await controlled();
+    fixture.state.textFirst = true;
+    await fixture.steer("Second");
+    await fixture.respond("answer-2", "user-2", "Two");
+    expect(fixture.events.filter(isRead)).toHaveLength(2);
+    await fixture.idle();
+    expect(fixture.terminal()).toEqual(["turn.completed"]);
   });
 
   it("stops an idle turn that waits for such a response", async () => {
