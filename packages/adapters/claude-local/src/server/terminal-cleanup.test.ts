@@ -61,10 +61,14 @@ describe.skipIf(process.platform === "win32")("Claude multi-turn terminal cleanu
     });
   });
 
-  it("does not mistake an init without assistant work for a new active turn", async () => {
-    const output = await syntheticRun([[30, result()], [90, init()]], true);
-    expect(output.signal).toBe("SIGTERM");
-    expect(output.terminalResultCleanup?.stopped).toBe(true);
+  it("survives a first assistant record later than the prior cleanup deadline", async () => {
+    const output = await syntheticRun([
+      [30, assistant()], [60, result()], [95, init()],
+      [135, noise()], [350, assistant()], [450, result("task-notification")],
+    ]);
+    expect(output.exitCode).toBe(0);
+    expect(output.signal).toBeNull();
+    expect(output.terminalResultCleanup).toBeNull();
   });
 
   it("does not disarm cleanup for assistant output without a new init", async () => {
@@ -78,8 +82,9 @@ describe.skipIf(process.platform === "win32")("Claude multi-turn terminal cleanu
   it("re-arms cleanup for a later completed notification turn", async () => {
     const output = await syntheticRun([
       [30, assistant()], [60, result()], [95, init()],
-      [135, assistant()], [440, result("task-notification", 2)],
+      [350, assistant()], [440, result("task-notification", 2)],
     ], true);
+    expect(output.stdout).toContain(JSON.stringify(result("task-notification", 2)));
     expect(output.signal).toBe("SIGTERM");
     expect(output.terminalResultCleanup).toMatchObject({
       stopped: true, terminalResultSeen: true, signal: "SIGTERM",

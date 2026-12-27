@@ -36,6 +36,20 @@ describe("createClaudeTerminalCleanupObserver", () => {
       origin: { kind: "task-notification" } }]), stderr: "" })).toEqual(["terminal_result"]);
   });
 
+  it("disarms prior cleanup as soon as a new init record is complete", () => {
+    const observe = createClaudeTerminalCleanupObserver();
+    const read = (stdout: string) => observe({ stdout, stderr: "" });
+    expect(read(push([{ type: "result", subtype: "success" }]))).toEqual(["terminal_result"]);
+
+    const init = push([{ type: "system", subtype: "init" }]);
+    expect(read(init.slice(0, -1))).toEqual([]);
+    expect(read(init.slice(-1))).toEqual(["turn_active"]);
+    expect(read(push([{ type: "system", subtype: "task_notification" }]))).toEqual([]);
+    expect(read(push([{ type: "assistant" }]))).toEqual([]);
+    expect(read(push([{ type: "result", subtype: "success",
+      origin: { kind: "task-notification" } }]))).toEqual(["terminal_result"]);
+  });
+
   it("preserves the order of a finished turn, new work and final result", () => {
     const observe = createClaudeTerminalCleanupObserver();
     const chunk = push([

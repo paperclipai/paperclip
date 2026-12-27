@@ -76,7 +76,6 @@ export function createClaudeTerminalCleanupObserver(): (
   let pending = "";
   let activeTurn = false;
   let terminalPending = false;
-  let newTurnInitialized = false;
   const maxPendingChars = 1024 * 1024;
   return ({ stdout }) => {
     const events: Array<"terminal_result" | "turn_active"> = [];
@@ -92,11 +91,6 @@ export function createClaudeTerminalCleanupObserver(): (
       const kind = asString(raw.type, "");
       if (kind === "assistant") {
         activeTurn = true;
-        if (terminalPending && newTurnInitialized) {
-          events.push("turn_active");
-          terminalPending = false;
-          newTurnInitialized = false;
-        }
       } else if (kind === "result") {
         const notification =
           asString(parseObject(raw.origin).kind, "") === "task-notification";
@@ -104,10 +98,14 @@ export function createClaudeTerminalCleanupObserver(): (
         events.push("terminal_result");
         activeTurn = false;
         terminalPending = true;
-        newTurnInitialized = false;
       } else if (kind === "system" && raw.subtype === "init") {
         activeTurn = false;
-        newTurnInitialized = terminalPending;
+        // A new turn can wait for its first assistant record beyond the prior
+        // turn's cleanup grace period. Init is enough to cancel that timer.
+        if (terminalPending) {
+          events.push("turn_active");
+          terminalPending = false;
+        }
       }
     }
     if (pending.length > maxPendingChars) pending = "";
