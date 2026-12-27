@@ -484,6 +484,11 @@ describe("issue validators", () => {
     "C:\\reports",
     "Read C:\\new\\running tests",
     "Move C:\\repo to D:\\new",
+    "C:\\n\\report.txt",
+    "Open C:\\r\\new report.txt",
+    "C:\\n\\reports",
+    "C:\\r\\new",
+    "Copy C:\\repo\\notes.txt to D:\\reports",
     "Open \\\\build-host\\reports\\nightly.txt",
   ])("preserves a literal Windows path through both validation passes: %s", (body) => {
     const comment = addIssueCommentSchema.parse({ body });
