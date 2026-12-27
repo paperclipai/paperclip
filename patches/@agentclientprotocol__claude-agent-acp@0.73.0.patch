@@ -1,5 +1,5 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 0214a50..6067456 100644
+index 0214a50..4648e38 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
 @@ -125,6 +125,10 @@ function parseAsyncTaskStopRequest(value) {
@@ -312,7 +312,7 @@ index 0214a50..6067456 100644
 +                        if (message.type === "user" && Array.isArray(message.message.content)) {
 +                            for (const item of message.message.content) {
 +                                if (item.type === "tool_result" && session.paperclipReportCalls?.delete(item.tool_use_id) &&
-+                                    item.is_error !== true && !/"(accepted|success)\\*":\s*false/.test(JSON.stringify(item.content)) && session.activeTurn)
++                                    item.is_error !== true && !/"(accepted|success)\\*"(\s|\\+[nrt])*:(\s|\\+[nrt])*false/.test(JSON.stringify(item.content)) && session.activeTurn)
 +                                    session.activeTurn.paperclipReported = true;
 +                            }
 +                        }

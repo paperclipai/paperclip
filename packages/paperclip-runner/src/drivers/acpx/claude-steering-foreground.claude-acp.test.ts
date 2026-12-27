@@ -146,6 +146,7 @@ it.each([
   { report: "an accepted", text: '{"success":true}', isError: false, last: "Answer to other." },
   { report: "a failed", text: "rejected", isError: true, last: "Answer to task-notification." },
   { report: "a declined", text: '{"success":false}', isError: false, last: "Answer to task-notification." },
+  { report: "a declined and formatted", text: '{\n  "accepted" :\n false\n}', isError: false, last: "Answer to task-notification." },
 ])("ends the turn after $report report only when nothing is left to wait for", async ({ text, isError, last }) => {
   const session = await claudeSession(await scriptedClaudeApi("Bash", true), await reportServer({ text, isError }));
   const turn = session.prompt("Start.").then(() => session.log.push("turn ended"));
