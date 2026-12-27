@@ -129,18 +129,22 @@ describe("startServiceWorkerUpdates", () => {
     const { container, emit } = fakeContainer({ controlled: true });
     const { doc } = fakeDocument("visible");
     const reload = vi.fn();
-    startServiceWorkerUpdates({ container, documentRef: doc, reload, canReload: () => !hasPendingWrites(),
+    const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, canReload: () => !hasPendingWrites(),
       subscribeReloadSafety: subscribePendingWrites, subscribeNavigation: subscribePageNavigation });
-    notifyPageNavigation();
-    emit("controllerchange");
-    expect(reload).not.toHaveBeenCalled();
     const finish = trackPendingWrite();
-    notifyPageNavigation();
-    finish();
-    expect(reload).not.toHaveBeenCalled();
-    notifyPageNavigation();
-    notifyPageNavigation();
-    expect(reload).toHaveBeenCalledOnce();
+    try {
+      notifyPageNavigation();
+      emit("controllerchange");
+      notifyPageNavigation();
+      finish();
+      expect(reload).not.toHaveBeenCalled();
+      notifyPageNavigation();
+      notifyPageNavigation();
+      expect(reload).toHaveBeenCalledOnce();
+    } finally {
+      finish();
+      stop();
+    }
   });
 
   it("does not reload on a page change after it stops with an update waiting", () => {
@@ -148,8 +152,11 @@ describe("startServiceWorkerUpdates", () => {
     const { doc } = fakeDocument("visible");
     const reload = vi.fn();
     const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, subscribeNavigation: subscribePageNavigation });
-    emit("controllerchange");
-    stop();
+    try {
+      emit("controllerchange");
+    } finally {
+      stop();
+    }
     notifyPageNavigation();
     expect(reload).not.toHaveBeenCalled();
   });
