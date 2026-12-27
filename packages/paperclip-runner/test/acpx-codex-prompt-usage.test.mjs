@@ -22,7 +22,7 @@ const notificationMethod = slice(
   "  async handleNotification(notification) {\n    if (notification.method === \"item/started\"",
   "\n  async flushPendingPlanUpdates() {",
 );
-const responseMethods = slice("  buildQuotaMeta(sessionState) {", "\n  async runWithProcessCheck(");
+const responseMethods = slice("  cancelledPromptResponse(sessionState) {", "\n  async runWithProcessCheck(");
 
 const SESSION = "thread-root";
 
@@ -81,6 +81,12 @@ function createSession({ threadHasHistory, history = null }) {
     },
     quotaTokenCount() {
       return handler.buildQuotaMeta(sessionState).quota.token_count;
+    },
+    cancelledResponse() {
+      return handler.cancelledPromptResponse(sessionState);
+    },
+    failureResponse() {
+      return handler.terminalFailurePromptResponse(sessionState, { getTerminalSessionFailureMeta: () => ({ failure: "provider" }) }, "turn");
     },
   };
 }
@@ -160,6 +166,20 @@ test("subagent threads do not feed the root prompt", async () => {
   await session.modelCall({ input: 10_000, cached: 0, output: 100 });
   await session.modelCall({ input: 99_000, cached: 0, output: 900 }, "thread-child");
   assert.equal(session.promptUsage().totalTokens, 10_100);
+});
+
+test("cancelled and failed prompts report the usage of every call so far", async () => {
+  const session = createSession({ threadHasHistory: false });
+  session.startPrompt();
+  await session.modelCall({ input: 10_000, cached: 8_000, output: 100 });
+  await session.modelCall({ input: 12_000, cached: 11_000, output: 200 });
+  for (const response of [session.cancelledResponse(), session.failureResponse()]) {
+    assert.equal(response.usage.totalTokens, 22_300);
+    assert.equal(response.usage.inputTokens, 3_000);
+    assert.equal(response._meta.quota.token_count.totalTokens, 22_300);
+  }
+  assert.equal(session.cancelledResponse().stopReason, "cancelled");
+  assert.equal(session.failureResponse()._meta.failure, "provider");
 });
 
 test("every prompt response reports the prompt's usage, not the last call", () => {
