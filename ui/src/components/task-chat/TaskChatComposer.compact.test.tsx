@@ -383,4 +383,66 @@ describe("TaskChatComposer compact single-line empty mode", () => {
     expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
     expect(container.textContent).toContain("Send /new to start a fresh session");
   });
+
+  it("keeps the expanded assignee trigger mounted and opens the picker when clicking assignee blurs the editor with null relatedTarget", () => {
+    renderCompact({ currentAssigneeValue: "" });
+
+    const inputWrap = container.querySelector<HTMLElement>('[data-testid="task-chat-composer-input"]')!;
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="mock-compact-editor"]')!;
+
+    act(() => {
+      inputWrap.click();
+      editor.focus();
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+    const assigneeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]')!;
+    expect(assigneeTrigger).not.toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-assignee-label"]')?.textContent).toBe("No assignee");
+
+    // Simulate Safari / Firefox on macOS where pressing a button blurs the
+    // focused editor with relatedTarget === null before mouseup/click fires.
+    act(() => {
+      assigneeTrigger.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      editor.dispatchEvent(new FocusEvent("blur", { bubbles: false, relatedTarget: null }));
+      editor.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: null }));
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+    expect(assigneeTrigger.isConnected).toBe(true);
+    expect(container.querySelector('[data-testid="task-chat-composer-assignee-label"]')?.textContent).toBe("No assignee");
+
+    act(() => {
+      assigneeTrigger.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+      assigneeTrigger.click();
+    });
+
+    const popover = document.body.querySelector('[data-testid="composer-model-popover"]');
+    expect(popover).not.toBeNull();
+
+    const mayerOption = Array.from(popover!.querySelectorAll<HTMLButtonElement>('[role="option"]'))
+      .find((option) => option.textContent?.includes("Mayer"));
+    expect(mayerOption).toBeTruthy();
+
+    act(() => {
+      mayerOption!.click();
+    });
+
+    expect(container.querySelector('[data-composer-compact="true"]')).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-assignee-label"]')?.textContent).toBe("Mayer");
+
+    // Clicking outside the expanded empty composer still collapses it back to compact.
+    act(() => {
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+  });
+
+  it("renders a visible unassigned icon inside the compact assignee trigger when the task has no assignee", () => {
+    renderCompact({ currentAssigneeValue: "" });
+
+    const assigneeTrigger = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-assignee"]');
+    expect(assigneeTrigger).not.toBeNull();
+    expect(assigneeTrigger?.querySelector("svg")).not.toBeNull();
+  });
 });
