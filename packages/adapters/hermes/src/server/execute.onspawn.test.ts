@@ -225,4 +225,33 @@ describe("hermes-local adapter onSpawn forwarding", () => {
       else process.env.PAPERCLIP_API_KEY = previousApiKey;
     }
   });
+
+  /** covers: AC-1, AC-2 (spec: SOL-20046 §Acceptance) */
+  it("AC_1_AC_2 drops ambient Langfuse credentials and preserves explicit bindings", async () => {
+    const previousSecret = process.env.LANGFUSE_SECRET_KEY;
+    const previousMixedCase = process.env.Langfuse_Host;
+    process.env.LANGFUSE_SECRET_KEY = "ambient-secret";
+    process.env.Langfuse_Host = "ambient-host";
+
+    try {
+      const { ctx } = makeCtx({
+        env: {
+          LANGFUSE_PUBLIC_KEY: "explicit-public-key",
+        },
+      });
+      await execute(ctx as any);
+
+      const opts = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![3] as {
+        env: Record<string, string>;
+      };
+      expect(opts.env).not.toHaveProperty("LANGFUSE_SECRET_KEY");
+      expect(opts.env).not.toHaveProperty("Langfuse_Host");
+      expect(opts.env.LANGFUSE_PUBLIC_KEY).toBe("explicit-public-key");
+    } finally {
+      if (previousSecret === undefined) delete process.env.LANGFUSE_SECRET_KEY;
+      else process.env.LANGFUSE_SECRET_KEY = previousSecret;
+      if (previousMixedCase === undefined) delete process.env.Langfuse_Host;
+      else process.env.Langfuse_Host = previousMixedCase;
+    }
+  });
 });

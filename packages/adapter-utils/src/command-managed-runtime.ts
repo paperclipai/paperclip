@@ -17,6 +17,7 @@ import {
   type WorkspaceDurableSeedPaths,
   type WorkspaceInboundMode,
 } from "./sandbox-managed-runtime.js";
+import { wrapPosixCommandWithAgentEnvIsolation } from "./agent-env-isolation.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import type { RunProcessResult } from "./server-utils.js";
 import type { RuntimeProgressSink, RuntimeStatusSink } from "./runtime-progress.js";
@@ -656,10 +657,19 @@ export async function prepareCommandManagedRuntime(input: {
         });
       }
     }
-    const result = await input.runner.execute({
+    // Third-party installers run under the same ambient-credential cleanup
+    // as the agent itself; the sandbox login profile must not hand them
+    // server observability credentials.
+    const isolatedInstall = wrapPosixCommandWithAgentEnvIsolation({
+      shell: shellCommand,
       command: shellCommand,
       args: shellCommandArgs(installCommand),
+    });
+    const result = await input.runner.execute({
+      command: isolatedInstall.command,
+      args: isolatedInstall.args,
       cwd: commandCwd,
+      env: { BASH_ENV: "", ENV: "" },
       timeoutMs,
     });
     // A failed install is not always fatal: the CLI may already be on PATH
