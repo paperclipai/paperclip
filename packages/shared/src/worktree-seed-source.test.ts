@@ -96,10 +96,12 @@ describe("resolveCanonicalWorktreeSeedSource", () => {
     })).toThrow(/Registered source Paperclip config does not exist/);
   });
 
-  it("fails closed when the declared config cannot be inspected", () => {
+  it.each(["file", "link to file"])("rejects a .paperclip %s before falling back to a named source", (kind) => {
     const baseCwd = makePlainCheckout();
-    // `.paperclip` as a regular file makes lstat report ENOTDIR, not ENOENT.
-    fs.writeFileSync(path.join(baseCwd, ".paperclip"), "not a directory\n");
+    const entry = path.join(baseCwd, ".paperclip");
+    const file = kind === "file" ? entry : path.join(baseCwd, "plain-file");
+    fs.writeFileSync(file, "not a directory\n");
+    if (file !== entry) fs.symlinkSync(file, entry);
     const source = makeInstanceRoot("default");
     const target = makeInstance("paperclip-seed-unreadable-target-", "target-instance");
 

@@ -81,15 +81,20 @@ export function baseWorkspaceDeclaresInstanceConfig(baseWorkspaceCwd: string): b
   // The probe above resolves `.paperclip` before it reaches the config, so a broken link
   // there also reports ENOENT. Only an absent or traversable `.paperclip` lets the caller
   // name another source; a link that hides whatever it points at is malformed, not empty.
-  const configDirEntry = inspectDeclaredEntry(configDir, configPath, " on its .paperclip entry");
+  let configDirEntry = inspectDeclaredEntry(configDir, configPath, " on its .paperclip entry");
   if (configDirEntry?.isSymbolicLink()) {
     try {
-      statSync(configDir);
+      configDirEntry = statSync(configDir);
     } catch (error) {
       throw new Error(
         `Registered base project workspace Paperclip config at ${configPath} cannot be inspected (${errorCode(error)} on its .paperclip symlink target).`,
       );
     }
+  }
+  // Windows can report ENOENT for a child of a regular file. In that case
+  // the parent is malformed and the caller must not switch to another source.
+  if (configDirEntry && !configDirEntry.isDirectory()) {
+    throw new Error(`Registered base project workspace Paperclip config at ${configPath} cannot be inspected (ENOTDIR).`);
   }
   return false;
 }
