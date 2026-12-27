@@ -889,7 +889,9 @@ function OnboardingWizardInner({
   const { data: trialConnections, isPending: trialConnectionsPending } = useQuery(
     aiConnectionsQueryOptions(createdCompanyId, { enabled: trialConnectionsQueryEnabled }),
   );
-  const hasModelProvider = Boolean(trialConnections?.connections.length);
+  const hasModelProvider = (trialConnections?.connections ?? []).some(
+    (connection) => connection.status !== "revoked",
+  );
   const cloudTrialStatusLoading =
     (cloudTrialStatusQueryEnabled && cloudTrialStatusPending) ||
     (trialConnectionsQueryEnabled && trialConnectionsPending);
