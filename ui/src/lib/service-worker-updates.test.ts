@@ -129,7 +129,7 @@ describe("startServiceWorkerUpdates", () => {
     const { container, emit } = fakeContainer({ controlled: true });
     const { doc } = fakeDocument("visible");
     const reload = vi.fn();
-    const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, canReload: () => !hasPendingWrites(),
+    startServiceWorkerUpdates({ container, documentRef: doc, reload, canReload: () => !hasPendingWrites(),
       subscribeReloadSafety: subscribePendingWrites, subscribeNavigation: subscribePageNavigation });
     notifyPageNavigation();
     emit("controllerchange");
@@ -141,9 +141,17 @@ describe("startServiceWorkerUpdates", () => {
     notifyPageNavigation();
     notifyPageNavigation();
     expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("does not reload on a page change after it stops with an update waiting", () => {
+    const { container, emit } = fakeContainer({ controlled: true });
+    const { doc } = fakeDocument("visible");
+    const reload = vi.fn();
+    const stop = startServiceWorkerUpdates({ container, documentRef: doc, reload, subscribeNavigation: subscribePageNavigation });
+    emit("controllerchange");
     stop();
     notifyPageNavigation();
-    expect(reload).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
   });
 
   it("reloads when a later deploy replaces the worker a first-visit tab installed", async () => {
