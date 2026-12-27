@@ -396,9 +396,9 @@ export function pluginJobStore(db: PluginJobDatabase) {
     async completeRun(
       runId: string,
       input: CompleteJobRunInput,
-    ): Promise<void> {
+    ): Promise<boolean> {
       return writePluginJobChange(db, async db => {
-        await db
+        const [completed] = await db
           .update(pluginJobRuns)
           .set({
             status: input.status,
@@ -406,7 +406,9 @@ export function pluginJobStore(db: PluginJobDatabase) {
             durationMs: input.durationMs ?? null,
             finishedAt: new Date(),
           })
-          .where(eq(pluginJobRuns.id, runId));
+          .where(and(eq(pluginJobRuns.id, runId), inArray(pluginJobRuns.status, ["pending", "queued", "running"])))
+          .returning({ id: pluginJobRuns.id });
+        return completed !== undefined;
       });
     },
 

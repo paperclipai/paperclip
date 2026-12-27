@@ -43,7 +43,9 @@ including a worker becoming available without a database mutation.
   persistence retries the retained settlement, not the plugin side effect.
   A concurrent schedule edit is preserved by the settlement check. Failed
   settlements do not prevent independent jobs from using available capacity.
-  The failed job stays excluded from admission until its exact result is saved.
+  The scheduler keeps the job reserved until it saves the result or finds
+  that another controller has already closed the run. In the latter case it
+  discards the late result and leaves the current deadline unchanged.
 - Stop rejects new admissions, detaches worker subscriptions, and waits for
   admitted work, then flushes retained completion results without another RPC.
   If persistence still fails, stop rejects and retains the result for another

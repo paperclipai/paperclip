@@ -176,11 +176,11 @@ export function createPluginJobScheduler(options: PluginJobSchedulerOptions): Pl
     pendingSettlements.set(job.id, { persist: () => db.transaction(async tx => {
       await tx.execute(sql`select set_config('statement_timeout', ${String(settlementTimeoutMs)}, true)`);
       const store = pluginJobStore(tx);
-      await store.completeRun(runId, {
+      const completed = await store.completeRun(runId, {
         status: error === undefined ? "succeeded" : "failed", error,
         durationMs: finishedAt.getTime() - startedAt,
       });
-      if (trigger === "schedule") {
+      if (completed && trigger === "schedule") {
         const [current] = await tx.select().from(pluginJobs).where(eq(pluginJobs.id, job.id)).for("update");
         if (current && current.schedule === job.schedule && current.nextRunAt?.getTime() === job.nextRunAt?.getTime()) {
           await store.updateRunTimestamps(job.id, finishedAt, nextCron(current.schedule, finishedAt));

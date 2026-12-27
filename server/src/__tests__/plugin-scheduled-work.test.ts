@@ -275,6 +275,45 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await quiet();
   });
 
+  it.each(["success", "failure"])("ignores a late %s when a peer recovers the run during settlement", async outcome => {
+    const row = await due();
+    const store = pluginJobStore(db);
+    const before = await store.getJobById(row.id);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    rpc.mockImplementationOnce(async () => {
+      await gate;
+      if (outcome === "failure") throw new Error("late plugin error");
+      return {};
+    });
+    try {
+      await start();
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledOnce());
+      draining = true;
+      await coordinator!.stop();
+      const [run] = await runs();
+      const recovered = await db.transaction(async tx => {
+        const [blocker] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        await pluginJobStore(tx).completeRun(run.id, {
+          status: "failed", error: "Plugin job owner terminated before completion", durationMs: 1234,
+        });
+        release();
+        await vi.waitFor(async () => {
+          const waits = await db.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+            and ${blocker.pid} = any(pg_blocking_pids(pid)) and query like 'update "plugin_job_runs"%'`);
+          expect(waits).toHaveLength(1);
+        }, { timeout: 5000 });
+        return pluginJobStore(tx).getRunById(run.id);
+      });
+      await scheduler!.stop();
+      expect.soft(await runs()).toEqual([recovered]);
+      expect(await store.getJobById(row.id)).toEqual(before);
+      expect(rpc).toHaveBeenCalledOnce();
+    } finally {
+      release();
+    }
+  });
+
   it("preserves a completion committed while unregister waits on the discovered run", async () => {
     const row = await job("finishing", "");
     const run = await pluginJobStore(db).createRun({ jobId: row.id, pluginId, trigger: "manual" });
