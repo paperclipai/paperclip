@@ -101,7 +101,7 @@ Daytona snapshot for future leases.
   value-changing writes via `PATCH /api/instance/settings/general`), plus the
   UI-only `instance.general.deploymentStatus` and `instance.general.signOut`.
 - Any experimental toggle: `instance.experimental.<flagKey>` (e.g.
-  `instance.experimental.enableSmokeLab`) — the card disappears and
+  `instance.experimental.enableIsolatedWorkspaces`) — the card disappears and
   value-changing writes are rejected.
 - All current and future experimental toggles: `instance.experimental.*`.
   Add `!instance.experimental.<flagKey>` entries to leave specific controls

@@ -558,7 +558,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     const priorProfile = (await read(run.id)).runnerProfileJson;
     const processStartedAt = new Date(Date.now() - 60_000);
     await db.update(heartbeatRuns).set({ status: "succeeded", nativeSessionId: sessionId,
-      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt } : {}),
+      ...(priorIdentity ? { processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" } : {}),
       runnerProfileJson: { ...priorProfile, nativeExecutionInput: priorInput, sessionCheckpoint: {
         backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-provider-thread",
         providerSessionId: "retained-provider-thread", identity: { ...priorInput.binding, sessionId },
@@ -573,7 +573,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     if (!selected.selected) throw new Error("Expected follow-up native selection");
     const saved = await read(nextRun!.id);
     if (priorIdentity) {
-      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356 });
+      expect(saved).toMatchObject({ processPid: 11_356, processGroupId: 11_356, processStartedAt, processHostHash: "prior-process-space" });
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBe(run.id);
       // Settled-process cleanup clears the predecessor before the follow-up's
       // accounting runs; the follow-up was refused before it launched.
@@ -592,6 +592,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
       expect(await db.select().from(costEvents).where(eq(costEvents.heartbeatRunId, nextRun!.id))).toEqual([]);
     } else {
       expect(saved.processPid).toBeNull();
+      expect(saved.processHostHash).toBeNull();
       expect(saved.runnerProfileJson?.inheritedProcessIdentityRunId).toBeUndefined();
     }
   });

@@ -1078,16 +1078,27 @@ export function ExecutionWorkspaceDetail() {
             </div>
             <h1 className="truncate text-xl font-semibold sm:text-2xl">{workspace.name}</h1>
           </div>
-          <WorkspaceServiceControlBar
-            services={serviceControlEntries}
-            onAction={(action, serviceKey) => {
-              runRuntimeControlRequests(
-                resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
-              );
-            }}
-            onViewLogs={() => handleTabChange("runtime_logs")}
-            onManageServices={() => handleTabChange("services")}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <WorkspaceServiceControlBar
+              services={serviceControlEntries}
+              onAction={(action, serviceKey) => {
+                runRuntimeControlRequests(
+                  resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
+                );
+              }}
+              onViewLogs={() => handleTabChange("runtime_logs")}
+              onManageServices={() => handleTabChange("services")}
+            />
+            {workspaceVisibilityLoaded && !workspaceIsolationControlsVisible && workspace.status !== "archived" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setCloseDialogOpen(true)}
+              >
+                {workspace.status === "cleanup_failed" ? "Retry close" : "Close workspace"}
+              </Button>
+            ) : null}
+          </div>
         </div>
         {runtimeActionErrorMessage ? <p className="text-sm text-destructive">{runtimeActionErrorMessage}</p> : null}
         {!runtimeActionErrorMessage && runtimeActionMessage ? <p className="text-sm text-muted-foreground">{runtimeActionMessage}</p> : null}

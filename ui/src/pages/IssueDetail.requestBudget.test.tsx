@@ -21,6 +21,7 @@ import { useIssueChatBinding } from "@/components/chat/ExternallyConnectedTaskBa
 import { useRunnerGoalControl } from "@/components/task-chat/RunnerGoalWidget";
 import { __liveUpdatesTestUtils } from "../context/LiveUpdatesProvider";
 import { IssueDetail, TaskDetailSurface } from "./IssueDetail";
+import "../adapters";
 
 const { CompanyLiveConnectionContext } = __liveUpdatesTestUtils;
 

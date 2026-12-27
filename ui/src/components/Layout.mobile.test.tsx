@@ -7,7 +7,6 @@ import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Layout } from "./Layout";
-import { Layout as ProductionLayout } from "./Layout.production";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
   accountSessionQueryOptions,
@@ -127,46 +126,6 @@ vi.mock("./Sidebar", () => ({
       </nav>
     );
   },
-}));
-
-vi.mock("./Sidebar.production", () => ({
-  Sidebar: () => (
-    <nav data-testid="global-workspace-sidebar">
-      <button type="button">Global Workspace Sidebar</button>
-    </nav>
-  ),
-}));
-
-vi.mock("./CompanySettingsSidebar.production", () => ({
-  CompanySettingsSidebar: () => <div data-testid="settings-sidebar">Settings Sidebar</div>,
-}));
-
-vi.mock("./AppsSidebar.production", () => ({
-  AppsSidebar: () => <div data-testid="apps-sidebar">Apps Sidebar</div>,
-}));
-
-vi.mock("./AppConnectionSidebar.production", () => ({
-  AppDetailSidebar: () => <div data-testid="app-detail-sidebar">App Detail Sidebar</div>,
-}));
-
-vi.mock("./SidebarShell.production", () => ({
-  SidebarShell: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-}));
-
-vi.mock("./SecondarySidebar.production", () => ({
-  SecondarySidebar: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
-}));
-
-vi.mock("./SidebarAccountMenu.production", () => ({
-  SidebarAccountMenu: () => <div data-testid="account-menu" />,
-}));
-
-vi.mock("./BreadcrumbBar.production", () => ({
-  BreadcrumbBar: () => (
-    <div data-testid="breadcrumb-bar">
-      <button type="button" aria-label="Open sidebar">Open sidebar</button>
-    </div>
-  ),
 }));
 
 vi.mock("./AgentContextualSidebar", () => ({
@@ -353,58 +312,6 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(container.querySelector('[data-testid="global-workspace-sidebar"]')).not.toBeNull();
   });
 
-  it("marks closed mobile drawer inert in ProductionLayout and returns focus to menu button when closed", () => {
-    function renderProductionAt(path: string) {
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      queryClient.setQueryData(queryKeys.health, { status: "ok", deploymentMode: "local_trusted" });
-      if (!root) root = createRoot(container);
-      flushSync(() => {
-        root!.render(
-          <QueryClientProvider client={queryClient}>
-            <MemoryRouter initialEntries={[path]}>
-              <Routes>
-                <Route path="/:companyPrefix" element={<ProductionLayout />}>
-                  <Route path="tasks" element={<div>Tasks Page</div>} />
-                </Route>
-              </Routes>
-            </MemoryRouter>
-          </QueryClientProvider>,
-        );
-      });
-    }
-
-    mockSidebarState.sidebarOpen = false;
-    renderProductionAt("/PAP/tasks");
-
-    const closedDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement | null;
-    expect(closedDrawer).not.toBeNull();
-    expect(closedDrawer?.hasAttribute("inert") || Boolean(closedDrawer?.inert)).toBe(true);
-
-    mockSidebarState.setSidebarOpen.mockImplementation((next: boolean) => {
-      mockSidebarState.sidebarOpen = next;
-      renderProductionAt("/PAP/tasks");
-    });
-
-    const menuButton = container.querySelector('button[aria-label="Open sidebar"]') as HTMLButtonElement;
-    expect(menuButton).not.toBeNull();
-
-    mockSidebarState.sidebarOpen = true;
-    renderProductionAt("/PAP/tasks");
-    const openDrawer = container.querySelector('[data-mobile-drawer="true"]') as HTMLDivElement;
-    expect(openDrawer.hasAttribute("inert")).toBe(false);
-
-    const drawerButton = openDrawer.querySelector("button") as HTMLButtonElement;
-    drawerButton.focus();
-    expect(document.activeElement).toBe(drawerButton);
-
-    const backdrop = container.querySelector('[data-slot="mobile-drawer-backdrop"]') as HTMLButtonElement;
-    expect(backdrop).not.toBeNull();
-    flushSync(() => {
-      backdrop.click();
-    });
-    expect(document.activeElement).toBe(menuButton);
-  });
-
   it("closes mobile drawer on Escape and restores focus to menu button in Layout", () => {
     mockSidebarState.setSidebarOpen.mockImplementation((next: boolean) => {
       mockSidebarState.sidebarOpen = next;
@@ -427,12 +334,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
     expect(document.activeElement).toBe(menuButton);
   });
 
-  it.each([
-    ["Layout", Layout],
-    ["ProductionLayout", ProductionLayout],
-  ] as const)(
-    "does not open the mobile sidebar on a left-edge swipe right in %s, while preserving swipe-left to close",
-    (_label, LayoutComponent) => {
+  it("does not open the mobile sidebar on a left-edge swipe right in Layout, while preserving swipe-left to close", () => {
       const dispatchTouch = (type: "touchstart" | "touchend" | "touchcancel", x: number, y: number) => {
         const event = new Event(type, { bubbles: true, cancelable: true }) as unknown as TouchEvent;
         const point = [{ clientX: x, clientY: y }];
@@ -450,7 +352,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
             <QueryClientProvider client={queryClient}>
               <MemoryRouter initialEntries={["/PAP/tasks"]}>
                 <Routes>
-                  <Route path="/:companyPrefix" element={<LayoutComponent />}>
+                  <Route path="/:companyPrefix" element={<Layout />}>
                     <Route path="tasks" element={<div>Task Page</div>} />
                   </Route>
                 </Routes>
@@ -487,15 +389,9 @@ describe("Layout mobile drawer & contextual navigation", () => {
       dispatchTouch("touchstart", 200, 200);
       dispatchTouch("touchend", 120, 205);
       expect(mockSidebarState.setSidebarOpen).toHaveBeenCalledWith(false);
-    },
-  );
+    });
 
-  it.each([
-    ["Layout", Layout, "/PAP/agents/codexcoder/overview", "agents/:agentId/:tab"],
-    ["ProductionLayout", ProductionLayout, "/PAP/tasks", "tasks"],
-  ] as const)(
-    "keeps %s health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation",
-    async (_label, LayoutComponent, initialPath, childPath) => {
+  it("keeps Layout health query fresh for 5 minutes when devServer is disabled while preserving devServer polling and explicit invalidation", async () => {
       vi.useFakeTimers();
       try {
         mockHealthGet.mockReset();
@@ -511,10 +407,10 @@ describe("Layout mobile drawer & contextual navigation", () => {
           flushSync(() => {
             root!.render(
               <QueryClientProvider client={queryClient}>
-                <MemoryRouter initialEntries={[initialPath]}>
+                <MemoryRouter initialEntries={["/PAP/agents/codexcoder/overview"]}>
                   <Routes>
-                    <Route path="/:companyPrefix" element={<LayoutComponent />}>
-                      <Route path={childPath} element={<div>Child Page</div>} />
+                    <Route path="/:companyPrefix" element={<Layout />}>
+                      <Route path="agents/:agentId/:tab" element={<div>Child Page</div>} />
                     </Route>
                   </Routes>
                 </MemoryRouter>
@@ -552,8 +448,7 @@ describe("Layout mobile drawer & contextual navigation", () => {
       } finally {
         vi.useRealTimers();
       }
-    },
-  );
+    });
 
   it("keeps Sidebar mounted and hides it with hidden/inert/aria-hidden across mobile drawer pane and route transitions", async () => {
     let navigateFn: ReturnType<typeof useNavigate> | null = null;

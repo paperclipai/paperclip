@@ -118,7 +118,6 @@ import {
   resolveOAuthBrokerAvailability,
   resolveOAuthBrokerMcpRelayConfig,
 } from "../services/oauth-broker-plugin.js";
-import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
 import { runtimeCanonicalOrigin } from "../services/cloud-runtime-identity.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import {
@@ -1031,7 +1030,7 @@ export function toolAccessRoutes(
     const vercelConnect = vercelConnectIntegrationStatus();
     const pluginApps = pluginCatalog.definitions.map(omitGalleryServerOnlyFields);
     const isPluginBroker = brokerAvailability.source === "plugin";
-    const googleSignInAvailable = isPluginBroker || paperclipGoogleSignInAvailable();
+    const googleSignInAvailable = isPluginBroker;
     res.json({
       ...(oauthCallbackUrl ? { oauthCallbackUrl } : {}),
       ...(mcpOAuthRelay ? { mcpOAuthCallbackUrl: mcpOAuthRelay.callbackUrl } : {}),

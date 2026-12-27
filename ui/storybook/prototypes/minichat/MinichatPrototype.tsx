@@ -78,8 +78,8 @@ export function MinichatPrototype({
     return map;
   }, [unreadCounts]);
 
-  const handleSendMessage = (body: string, attachContext: boolean) => {
-    const sentContext = attachContext ? scenario.context : null;
+  const handleSendMessage = (body: string) => {
+    const sentContext = scenario.context;
     const nowLabel = "Just now";
     const userMsg: MinichatMessage = {
       id: `user-${Date.now()}`,
@@ -200,7 +200,7 @@ export function MinichatPrototype({
             size="sm"
             className="h-7 text-xs"
             disabled={!open || minimized}
-            onClick={() => handleSendMessage(scenario.suggestedPrompt, true)}
+            onClick={() => handleSendMessage(scenario.suggestedPrompt)}
           >
             Simulate send + reply
           </Button>

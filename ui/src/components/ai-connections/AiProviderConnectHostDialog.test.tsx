@@ -16,6 +16,8 @@ const mockAgentsList = vi.fn();
 const mockAgentsUpdate = vi.fn();
 const mockAgentsResetSession = vi.fn();
 const mockAgentsAdapterModels = vi.fn();
+const mockIssuesListAll = vi.fn();
+const mockIssuesRetryTask = vi.fn();
 
 let mockIsCloud = false;
 const mockIsCloudHarnessAllowed = vi.fn(() => true);
@@ -39,6 +41,13 @@ vi.mock("@/api/agents", () => ({
     update: (...args: unknown[]) => mockAgentsUpdate(...args),
     resetSession: (...args: unknown[]) => mockAgentsResetSession(...args),
     adapterModels: (...args: unknown[]) => mockAgentsAdapterModels(...args),
+  },
+}));
+
+vi.mock("@/api/issues", () => ({
+  issuesApi: {
+    listAll: (...args: unknown[]) => mockIssuesListAll(...args),
+    retryTask: (...args: unknown[]) => mockIssuesRetryTask(...args),
   },
 }));
 
@@ -171,6 +180,13 @@ describe("AiProviderConnectHostDialog", () => {
     ]);
     mockAgentsUpdate.mockResolvedValue({ id: "agent-1" });
     mockAgentsResetSession.mockResolvedValue(undefined);
+    mockIssuesListAll.mockResolvedValue([]);
+    mockIssuesRetryTask.mockResolvedValue({
+      requestId: "req-1",
+      accepted: true,
+      stale: false,
+      presentation: null,
+    });
     mockAgentsAdapterModels.mockResolvedValue([
       { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
     ]);
