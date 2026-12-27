@@ -1,11 +1,5 @@
 export const TRANSCRIPT_REQUEST_TIMEOUT_MS = 15_000;
 
-/**
- * A history read that outlived `TRANSCRIPT_REQUEST_TIMEOUT_MS`. Like a 504 from
- * one slow endpoint, it carries the transient `TIMEOUT` code: callers retry and
- * then show readable copy with Retry, it does not mark the app offline, and it
- * is not a Sentry event. Server latency is observed in server traces instead.
- */
 export class TranscriptReadTimeoutError extends Error {
   readonly code = "TIMEOUT";
 

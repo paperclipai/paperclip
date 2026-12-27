@@ -53,8 +53,16 @@ describe("readTranscriptRequest", () => {
     const reportError = vi.fn();
     const connectivity = createConnectivityStore({ probe: async () => ({ reachable: true }), browserOnline: true });
     const client = createAppQueryClient({ connectivity, reportError });
-    const queryKey = runLogPageQueryKey("run-1", "log-ref", 1024, 0, 256_000);
+    const failure = new Error("Log store returned malformed content");
+    await expect(
+      fetchCachedTerminalRunRead(client, runLogPageQueryKey("run-1", "log-ref", 1024, 0, 1), new AbortController().signal, () =>
+        Promise.reject(failure),
+      ),
+    ).rejects.toBe(failure);
+    expect(reportError).toHaveBeenCalledTimes(1);
+    reportError.mockClear();
 
+    const queryKey = runLogPageQueryKey("run-1", "log-ref", 1024, 0, 256_000);
     const read = fetchCachedTerminalRunRead(client, queryKey, new AbortController().signal, (signal) =>
       readTranscriptRequest(never, signal),
     ).catch((error: unknown) => error);
