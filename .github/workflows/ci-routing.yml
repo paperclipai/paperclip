@@ -62,6 +62,11 @@ jobs:
 
           github_runner='ubuntu-latest'
           aws_runner='runs-on/fleet=paperclip-public-pr-x64/env=public-ci'
+          # First-party automation bots allowed to use AWS PR runners without
+          # CODEOWNERS status (still gated by AWS_CI_TRUSTED_USER_IDS and
+          # same-repository head checks):
+          # - 350064102: paperclip-lockfile-bot[bot]
+          trusted_bot_ids='[350064102]'
 
           fail_closed() {
             echo "runner=$github_runner" >> "$GITHUB_OUTPUT"
@@ -77,10 +82,15 @@ jobs:
             [[ "$1" =~ ^[0-9a-f]{40}$ ]]
           }
 
+          is_trusted_bot() {
+            local user_id="$1"
+            jq -e --argjson user_id "$user_id" 'index($user_id) != null' <<< "$trusted_bot_ids" >/dev/null
+          }
+
           is_allowed() {
             local user_id="$1"
-            jq -e --argjson user_id "$user_id" --argjson owners "$owner_ids" \
-              'index($user_id) != null and ($owners | index($user_id) != null)' \
+            jq -e --argjson user_id "$user_id" --argjson owners "$owner_ids" --argjson bots "$trusted_bot_ids" \
+              'index($user_id) != null and (($owners | index($user_id) != null) or ($bots | index($user_id) != null))' \
               <<< "$TRUSTED_USER_IDS" >/dev/null
           }
 
@@ -200,7 +210,7 @@ jobs:
 
           for user_id in "$EVENT_PR_AUTHOR_ID" "$EVENT_SENDER_ID"; do
             is_positive_integer "$user_id" || fail_closed 'event contains a malformed user ID'
-            is_allowed "$user_id" || fail_closed "GitHub user ID $user_id is not an allowlisted CI CODEOWNER"
+            is_allowed "$user_id" || fail_closed "GitHub user ID $user_id is not an allowlisted CI CODEOWNER or trusted bot"
           done
 
           for commit_sha in "$EVENT_BASE_SHA" "$EVENT_HEAD_SHA" "$EVENT_MERGE_SHA"; do
@@ -226,6 +236,11 @@ jobs:
               .head.sha == $head_sha
             ' <<< "$pr_json" >/dev/null 2>&1 \
             || fail_closed 'current pull request state does not match the triggering event'
+
+          if is_trusted_bot "$EVENT_PR_AUTHOR_ID"; then
+            jq -e --argjson repository_id 1170821064 '.head.repo.id == $repository_id' <<< "$pr_json" >/dev/null 2>&1 \
+              || fail_closed 'trusted bot pull request must come from the same repository'
+          fi
 
           base_ref_json="$(gh api \
             -H 'Accept: application/vnd.github+json' \
@@ -324,7 +339,7 @@ jobs:
 
           triggering_actor_id="$(jq -r '.triggering_actor.id // empty' <<< "$run_json")"
           is_positive_integer "$triggering_actor_id" || fail_closed 'workflow run has no valid triggering actor ID'
-          is_allowed "$triggering_actor_id" || fail_closed "triggering GitHub user ID $triggering_actor_id is not an allowlisted CI CODEOWNER"
+          is_allowed "$triggering_actor_id" || fail_closed "triggering GitHub user ID $triggering_actor_id is not an allowlisted CI CODEOWNER or trusted bot"
 
           jq -e \
             --argjson repository_id 1170821064 \
