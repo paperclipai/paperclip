@@ -9,7 +9,8 @@ use crate::acpx_provider_state::{
     PRP_COMPLETION_TOOL_NAME,
 };
 use crate::acpx_sidecar_transport::{
-    AcpxSidecarTransport, AcpxSidecarTransportConfig, ACPX_SIDECAR_MAX_FRAME_BYTES,
+    AcpxSidecarTransport, AcpxSidecarTransportConfig, ObservationOutcome,
+    ACPX_SIDECAR_MAX_FRAME_BYTES,
 };
 use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
@@ -428,6 +429,12 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
             ))
 }
 
+pub(crate) enum LiveRequestSnapshot {
+    Requests(std::collections::BTreeMap<String, String>),
+    TurnChanged,
+    TimedOut(LocalRunnerError),
+}
+
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
         config.validate()?;
@@ -631,23 +638,40 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
-        self.read_live_request_snapshot()?.ok_or_else(|| {
-            LocalRunnerError::invalid("ACPX request snapshot changed session or turn")
-        })
+        match self.read_live_request_snapshot(None)? {
+            LiveRequestSnapshot::Requests(requests) => Ok(requests),
+            LiveRequestSnapshot::TurnChanged => Err(LocalRunnerError::invalid(
+                "ACPX request snapshot changed session or turn",
+            )),
+            LiveRequestSnapshot::TimedOut(error) => Err(error),
+        }
     }
 
     pub(crate) fn read_live_request_snapshot(
         &mut self,
-    ) -> Result<Option<std::collections::BTreeMap<String, String>>, LocalRunnerError> {
+        deadline: Option<Instant>,
+    ) -> Result<LiveRequestSnapshot, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot requires a live provider",
             ));
         }
-        let snapshot = self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?;
+        let snapshot = match deadline {
+            Some(deadline) => match self
+                .transport
+                .observe_within(GeneratedAcpxSidecarCommand::SessionSnapshot, deadline)?
+            {
+                ObservationOutcome::Success(snapshot) => snapshot,
+                ObservationOutcome::Rejected(error) => return Err(error),
+                ObservationOutcome::TimedOut(error) => {
+                    return Ok(LiveRequestSnapshot::TimedOut(error))
+                }
+            },
+            None => self
+                .transport
+                .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?,
+        };
         let identity: AcpxProviderSessionIdentity =
             serde_json::from_value(snapshot["identity"].clone()).map_err(|_| {
                 LocalRunnerError::invalid("ACPX request snapshot identity is invalid")
@@ -660,13 +684,18 @@ impl AcpxProviderSession {
             ));
         }
         if snapshot["turnId"].as_str() != self.state.active_turn_id() {
-            return Ok(None);
+            return Ok(LiveRequestSnapshot::TurnChanged);
         }
-        live_snapshot_requests(&snapshot, self.state.active_turn_id()).map(Some)
+        live_snapshot_requests(&snapshot, self.state.active_turn_id())
+            .map(LiveRequestSnapshot::Requests)
     }
 
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
     }
 
     /// Session controls are independent of a prompt's receipt epoch.
@@ -684,6 +713,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }

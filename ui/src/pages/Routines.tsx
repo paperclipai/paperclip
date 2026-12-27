@@ -7,7 +7,7 @@ import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
@@ -67,6 +67,7 @@ import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecen
 import { experimentalSettingsQueryOptions } from "./records/records-queries";
 import { RoutinesViewSwitch } from "../components/routines/RoutinesViewSwitch";
 import { ConnectedRoutineTemplateStarterShelf } from "../components/routines/RoutineTemplateStarterShelf";
+import { MinichatTrigger } from "../components/minichat/MinichatTrigger";
 
 type RoutinesTab = "routines" | "runs";
 
@@ -224,6 +225,7 @@ export function Routines() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast } = useToastActions();
@@ -541,6 +543,44 @@ export function Routines() {
   const canShowFolderRail = routineViewState.groupBy === "folder" && hasRoutineFolders;
   const showFolderRail = canShowFolderRail && !routineViewState.folderRailCollapsed;
 
+  const activeFolderLabel = useMemo(() => {
+    if (folderSelection === "all") return null;
+    if (folderSelection === "unfiled") return "Unfiled";
+    return folderById.get(folderSelection)?.name ?? null;
+  }, [folderById, folderSelection]);
+
+  const minichatTrigger = useMemo(
+    () => (
+      <MinichatTrigger
+        context={{
+          kind: "routine",
+          kindLabel: "Routines",
+          entityTitle: "Routines",
+          pageUrl: `${location.pathname}${location.search}`,
+          params: [
+            {
+              label: "View",
+              value: activeTab === "runs" ? "Recent Runs" : "Routines overview",
+            },
+            { label: "Total", value: `${routines?.length ?? 0} routines` },
+            { label: "Showing", value: `${sortedRoutines.length} routines` },
+            ...(activeFolderLabel ? [{ label: "Folder", value: activeFolderLabel }] : []),
+            ...(query.trim() ? [{ label: "Search", value: query.trim() }] : []),
+          ],
+        }}
+      />
+    ),
+    [
+      activeFolderLabel,
+      activeTab,
+      location.pathname,
+      location.search,
+      query,
+      routines?.length,
+      sortedRoutines.length,
+    ],
+  );
+
   function setFolderSelection(selection: FolderSelection) {
     setSearchParams((current) => {
       const params = new URLSearchParams(current);
@@ -612,10 +652,13 @@ export function Routines() {
               Recurring work definitions that materialize into auditable execution tasks.
             </p>
           </div>
-          <Button onClick={openCreateRoutine}>
-            <Plus className="mr-2 h-4 w-4" />
-            Create routine
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button onClick={openCreateRoutine}>
+              <Plus className="mr-2 h-4 w-4" />
+              Create routine
+            </Button>
+            {minichatTrigger}
+          </div>
         </div>
         <Tabs value={activeTab} onValueChange={handleLegacyTabChange}>
           <PageTabBar
@@ -671,6 +714,7 @@ export function Routines() {
         folderRailCollapsed={routineViewState.folderRailCollapsed}
         onToggleFolderRail={canShowFolderRail ? () => updateRoutineView({ folderRailCollapsed: !routineViewState.folderRailCollapsed }) : undefined}
         tasksHref="/issues?view=all&originKind=routine_execution&sortField=created&sortDir=desc"
+        trailingAction={minichatTrigger}
       />
 
       {!streamlinedUiEnabled ? (

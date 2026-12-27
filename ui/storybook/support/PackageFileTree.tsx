@@ -1,5 +1,5 @@
-import { FileTree } from "./FileTree";
-import type { FileTreeProps } from "./FileTree";
+import { FileTree } from "@/components/FileTree";
+import type { FileTreeProps } from "@/components/FileTree";
 
 export function PackageFileTree({ wrapLabels = false, ...props }: FileTreeProps) {
   return <FileTree {...props} wrapLabels={wrapLabels} />;
@@ -11,7 +11,7 @@ export {
   collectAllPaths,
   countFiles,
   parseFrontmatter,
-} from "./FileTree";
+} from "@/components/FileTree";
 export type {
   FileTreeBadge,
   FileTreeBadgeVariant,
@@ -21,4 +21,4 @@ export type {
   FileTreeProps,
   FileTreeTone,
   FrontmatterData,
-} from "./FileTree";
+} from "@/components/FileTree";

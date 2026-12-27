@@ -6,7 +6,6 @@ import { MemoryRouter } from "react-router-dom";
 import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
-import { CompanySettingsSidebar as ProductionCompanySettingsSidebar } from "./CompanySettingsSidebar.production";
 import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
 import { pluginsApi } from "@/api/plugins";
 import { api } from "@/api/client";
@@ -90,10 +89,7 @@ describe("CompanySettingsSidebar", () => {
     container.remove();
   });
 
-  it.each([
-    ["Back to app", CompanySettingsSidebar],
-    ["Acme", ProductionCompanySettingsSidebar],
-  ] as const)("links %s to the current company's chat", async (label, SidebarComponent) => {
+  it("links Back to app to the current company's chat", async () => {
     vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
     const client = new QueryClient();
     root = createRoot(container);
@@ -101,20 +97,17 @@ describe("CompanySettingsSidebar", () => {
       root!.render(
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={["/ACME/company/settings/instance/experimental"]}>
-            <SidebarComponent />
+            <CompanySettingsSidebar />
           </MemoryRouter>
         </QueryClientProvider>,
       );
     });
 
-    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === label);
+    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === "Back to app");
     expect(back?.getAttribute("href")).toBe("/ACME/chats");
   });
 
-  it.each([
-    ["default", CompanySettingsSidebar],
-    ["production", ProductionCompanySettingsSidebar],
-  ] as const)("fetches ?scope=joins under a prefix-invalidatable query key (%s)", async (_variant, SidebarComponent) => {
+  it("fetches ?scope=joins under a prefix-invalidatable query key", async () => {
     const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
       inbox: 3,
       approvals: 0,
@@ -143,7 +136,7 @@ describe("CompanySettingsSidebar", () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={["/ACME/company/settings"]}>
-            <SidebarComponent />
+            <CompanySettingsSidebar />
           </MemoryRouter>
         </QueryClientProvider>,
       );
@@ -177,12 +170,7 @@ describe("CompanySettingsSidebar", () => {
     expect(apiGetSpy).toHaveBeenCalledTimes(2);
   });
 
-  it.each([
-    ["default", CompanySettingsSidebar],
-    ["production", ProductionCompanySettingsSidebar],
-  ] as const)(
-    "configures staleTime, focus-refetch suppression, and non-background polling on settings queries (%s)",
-    async (_variant, SidebarComponent) => {
+  it("configures staleTime, focus-refetch suppression, and non-background polling on settings queries", async () => {
       const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
         inbox: 0,
         approvals: 0,
@@ -205,7 +193,7 @@ describe("CompanySettingsSidebar", () => {
           root!.render(
             <QueryClientProvider client={queryClient}>
               <MemoryRouter initialEntries={["/ACME/company/settings"]}>
-                <SidebarComponent />
+                <CompanySettingsSidebar />
               </MemoryRouter>
             </QueryClientProvider>,
           );
@@ -258,13 +246,9 @@ describe("CompanySettingsSidebar", () => {
 
       expect(apiGetSpy).toHaveBeenCalledTimes(1);
       expect(pluginsListMock).toHaveBeenCalledTimes(1);
-    },
-  );
+    });
 
-  it.each([
-    ["default", CompanySettingsSidebar],
-    ["production", ProductionCompanySettingsSidebar],
-  ] as const)("hides the Import nav item when company.import is hidden (%s)", async (_variant, SidebarComponent) => {
+  it("hides the Import nav item when company.import is hidden", async () => {
     vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
     mockUseHiddenSettings.mockReturnValue({
       hidden: new Set(["company.import"]),
@@ -276,7 +260,7 @@ describe("CompanySettingsSidebar", () => {
       root!.render(
         <QueryClientProvider client={client}>
           <MemoryRouter initialEntries={["/ACME/company/settings"]}>
-            <SidebarComponent />
+            <CompanySettingsSidebar />
           </MemoryRouter>
         </QueryClientProvider>,
       );

@@ -202,7 +202,10 @@ export function ProjectDetail() {
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
       invalidateProject(updated);
-      if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (data.visibility !== undefined) {
+        queryClient.invalidateQueries({ queryKey: ["issues"] });
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
+      }
     },
   });
 
@@ -357,7 +360,10 @@ export function ProjectDetail() {
       const notice = configurationWarningMessages(updated);
       if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
       invalidateProject(updated);
-      if (data.visibility !== undefined) queryClient.invalidateQueries({ queryKey: ["issues"] });
+      if (data.visibility !== undefined) {
+        queryClient.invalidateQueries({ queryKey: ["issues"] });
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
+      }
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");
       scheduleFieldReset(field, 1800);

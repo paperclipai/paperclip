@@ -36,8 +36,8 @@ test("project creation and repository configuration persist on a short mobile vi
   expect(project.urlKey).toBeTruthy();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/configuration`);
   await expect(page.getByRole("tab", { name: "Overview", exact: true })).toHaveCount(0);
-  const created = page.getByText("Created", { exact: true });
-  await created.scrollIntoViewIfNeeded();
+  const archiveButton = page.getByRole("button", { name: "Archive project", exact: true });
+  await archiveButton.scrollIntoViewIfNeeded();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole("link", { name: "Context", exact: true }).click();
   await expect(page).toHaveURL((url) => url.pathname === `/${company.issuePrefix}/projects/${project.urlKey}/repositories`);
