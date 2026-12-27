@@ -2579,7 +2579,7 @@ export function createHeartbeatRunState(db: Db) {
         sql`${heartbeatRuns.status} = 'queued'`,
         isNull(heartbeatRuns.startedAt),
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`,
-        sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'issue_assigned'`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'wakeReason', '') <> 'issue_comment_mentioned'`,
       )).orderBy(asc(heartbeatRuns.createdAt)).limit(1);
       return run ?? null;
     },

@@ -122,6 +122,34 @@ describeEmbeddedPostgres("reassigning a task whose previous assignee's run has n
     });
   });
 
+  it("cancels the old assignee's never-started monitor run that does not hold the lock", async () => {
+    const f = await seed({ queuedRunHoldsLock: false });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason: "issue_monitor_due" } })
+      .where(eq(heartbeatRuns.id, f.queuedRunId));
+    await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
+      .send({ assigneeAgentId: f.morganId }).expect(200);
+
+    const [stale] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.queuedRunId));
+    expect(stale).toMatchObject({ status: "cancelled", errorCode: "issue_reassigned" });
+    await vi.waitFor(async () => {
+      const morganWakes = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.morganId)));
+      expect(morganWakes).toHaveLength(1);
+      expect(morganWakes[0]!.status).not.toBe("deferred_issue_execution");
+      expect(morganWakes[0]!.runId).toBeTruthy();
+    });
+  });
+
+  it("keeps the old assignee's queued mention run, which addresses the agent itself", async () => {
+    const f = await seed({ queuedRunHoldsLock: false });
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, wakeReason: "issue_comment_mentioned" } })
+      .where(eq(heartbeatRuns.id, f.queuedRunId));
+    await request(app(f.companyId)).patch(`/api/issues/${f.issueId}`)
+      .send({ assigneeAgentId: f.morganId }).expect(200);
+    const [mention] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.queuedRunId));
+    expect(mention.status).toBe("queued");
+  });
+
   it("leaves a queued lock holder that is not the outgoing assignee's run alone", async () => {
     const f = await seed();
     const otherRunId = randomUUID();
