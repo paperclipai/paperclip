@@ -1744,10 +1744,14 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
             callId: randomUUID(),
             arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
           });
+          let timer: ReturnType<typeof setTimeout> | undefined;
           const outcome = await Promise.race([
             callPromise.then(value => ({ status: "fulfilled" as const, value })),
-            new Promise<{ status: "blocked" }>(r => setTimeout(() => r({ status: "blocked" }), 2_000)),
-          ]);
+            // test-budget:allow-sleep: bounded deadline to fail fast if settlement blocks on the company advisory lock
+            new Promise<{ status: "blocked" }>(r => { timer = setTimeout(() => r({ status: "blocked" }), 2_000); }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
           releaseAdvisory();
           await holderPromise;
           if (outcome.status === "blocked") {
