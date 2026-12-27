@@ -9910,6 +9910,29 @@ function archivedRunnerStatePathForIdentity(
   return posix.join(sessionRoot, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json");
 }
 
+async function retainedRunnerStateUnavailableError(error: unknown, input: {
+  runner: CommandManagedRuntimeRunner;
+  stateDirectory: string;
+  archived: "unaddressable" | "unavailable";
+  movedAllocation: boolean;
+  leaseStatus: string;
+}): Promise<unknown> {
+  if (!(error instanceof Error) || !error.message.startsWith("runner_remote_state_unavailable:")) return error;
+  const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  const probe = await input.runner.execute({
+    command: "sh",
+    args: ["-c", `for p in ${quote(input.stateDirectory)} ${quote(posix.dirname(input.stateDirectory))}; do if test -d "$p"; then printf 1; else printf 0; fi; done`],
+    bypassSession: true,
+    timeoutMs: 10_000,
+  }).catch(() => null);
+  const bits = probe && probe.exitCode === 0 && !probe.timedOut ? probe.stdout.trim() : "";
+  const presence = (bit: string | undefined) => bit === "1" ? "present" : bit === "0" ? "absent" : "unknown";
+  return new Error(
+    `${error.message} source=retained_suspended_checkpoint archived=${input.archived} movedAllocation=${input.movedAllocation} leaseStatus=${input.leaseStatus} stateDirectory=${presence(bits[0])} sessionRoot=${presence(bits[1])}`,
+    { cause: error },
+  );
+}
+
 /** The controller checkpoint and Runner lifecycle have separate authorities.
  * Rehydrate a missing suspension receipt before choosing live warm adoption.
  * Exported for the provider-boundary regression only. */
@@ -9950,15 +9973,19 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
     const retained = await assertNativeRetainedSandboxBinding(input.db, { ...input.execution.binding, runId: prior.runId, target });
     movedAllocation = retained.remoteCwd !== target.remoteCwd;
     const stateDirectory = remoteRunnerStateDirectory(retained.remoteCwd, nativeSessionKey(input.execution));
+    const runner = target.runner;
     try {
-      state = await readRemoteRunnerState({ runner: target.runner, stateDirectory });
+      state = await readRemoteRunnerState({ runner, stateDirectory });
     } catch (error) {
+      const unavailable = (archived: "unaddressable" | "unavailable") => retainedRunnerStateUnavailableError(error, {
+        runner, stateDirectory, archived, movedAllocation, leaseStatus: retained.leaseStatus,
+      });
       const archivedStatePath = archivedRunnerStatePathForIdentity(posix.dirname(stateDirectory), prior);
-      if (!archivedStatePath) throw error;
+      if (!archivedStatePath) throw await unavailable("unaddressable");
       state = await readRemoteRunnerState({
-        runner: target.runner,
+        runner,
         stateDirectory: posix.dirname(archivedStatePath),
-      }).catch(() => { throw error; });
+      }).catch(async () => { throw await unavailable("unavailable"); });
     }
   }
   await reconcileControllerJournalWithRunner({ ...controllerProjectionInput(input, { runId: prior.runId, issueId: input.execution.binding.issueId }), runnerState: state });
