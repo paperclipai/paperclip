@@ -92,7 +92,7 @@ const hash = (value: Omit<TelegramCallbackReceipt, "sourceSha256">) =>
 export function telegramCallbackThreadId(
   value: TelegramCallbackReceipt,
 ): string {
-  return `telegram:${value.chatId}${value.messageThreadId === null ? "" : `:${value.messageThreadId}`}`;
+  return `telegram:${value.chatId}${value.messageThreadId === null || value.messageThreadId === 1 ? "" : `:${value.messageThreadId}`}`;
 }
 
 /** Pure stored-data validation; this does not confer credential or send authority. */
@@ -208,11 +208,16 @@ export function readTelegramCallbackProvenance(
   },
 ): TelegramCallbackReceipt | null {
   const value = record(proof) ? proofs.get(proof) : undefined;
+  const threadMatches =
+    value !== undefined &&
+    (telegramCallbackThreadId(value) === expected.threadId ||
+      (value.messageThreadId === 1 &&
+        `telegram:${value.chatId}:1` === expected.threadId));
   return value &&
     value.companyId === expected.companyId &&
     value.endpointId === expected.endpointId &&
     value.botUserId === expected.botUserId &&
-    telegramCallbackThreadId(value) === expected.threadId &&
+    threadMatches &&
     `${value.chatId}:${value.sourceMessageId}` === expected.messageId &&
     value.receiverUserId === expected.userId
     ? { ...value }

@@ -188,4 +188,23 @@ describe("AiConnectionField", () => {
     });
     expect(container.textContent).toContain("New tasks rotate. Existing tasks keep their account.");
   });
+
+  it("reports an incompatible connection once", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <AiConnectionField
+            companyId={companyId}
+            agentId={agentId}
+            agentName="Leela"
+            adapterType="antigravity_runtime"
+            value={{ mode: "shared", provider: "anthropic", method: "api_key", connectionId, grantId }}
+            onChange={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    const alerts = [...container.querySelectorAll('[role="alert"]')].map((alert) => alert.textContent?.replace(/\s+/g, " ").trim());
+    expect(alerts).toEqual(["This connection does not support the current harness and model. Choose a compatible connection."]);
+  });
 });

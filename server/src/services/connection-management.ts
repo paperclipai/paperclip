@@ -190,7 +190,7 @@ export function connectionManagementService(db: Db) {
       }
       const linkedGateways = await db.select({ id: toolMcpGateways.id }).from(toolMcpGateways).where(and(eq(toolMcpGateways.companyId, resource.companyId), eq(toolMcpGateways.profileId, profile.id)));
       for (const gateway of linkedGateways) await authorizeBindingTarget(actor, action, resource, { targetType: "gateway", targetId: gateway.id }, options);
-      const entries = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile.id));
+      const entries = await db.select().from(toolProfileEntries).where(and(eq(toolProfileEntries.companyId, resource.companyId), eq(toolProfileEntries.profileId, profile.id)));
       for (const entry of entries) if (entry.connectionId) referencedConnections.push(entry.connectionId);
       const applicationIds = new Set(entries.flatMap(entry => entry.selectorType === "application" && entry.applicationId ? [entry.applicationId] : []));
       const catalogIds = new Set(entries.flatMap(entry => entry.catalogEntryId ? [entry.catalogEntryId] : []));

@@ -16,9 +16,9 @@ import {
 import { parsePinnedOAuthBrokerId } from "./oauth-broker-plugin.js";
 import {
   PaperclipCloudConnectorError,
-  type PaperclipCloudConnector,
   type SealedConnectorEvents,
-} from "./paperclip-cloud-connector.js";
+} from "./oauth-broker-types.js";
+import type { WebhookBrokerConnector } from "./webhook-broker-plugin.js";
 import type { WebhookBrokerIdentity, WebhookBrokerIdentityResolution } from "./webhook-broker-identity.js";
 import type { WebhookBrokerChannel } from "@paperclipai/shared";
 import {
@@ -59,9 +59,12 @@ export {
 export type LeasedEvent = SealedConnectorEvents["events"][number];
 
 export type EventBrokerConnector = Pick<
-  PaperclipCloudConnector,
-  "leaseEvents" | "acknowledgeEvents" | "acknowledgeEventsWithReceipts" | "eventWakeVersion" | "instanceIdentity"
+  WebhookBrokerConnector,
+  "leaseEvents" | "acknowledgeEvents"
 > & {
+  acknowledgeEventsWithReceipts?: WebhookBrokerConnector["acknowledgeEventsWithReceipts"];
+  eventWakeVersion?: WebhookBrokerConnector["eventWakeVersion"];
+  instanceIdentity?: () => WebhookBrokerIdentity;
   ensureIdentity?: () => Promise<WebhookBrokerIdentity | null>;
   ensureIdentityStatus?: () => Promise<WebhookBrokerIdentityResolution>;
 };
@@ -696,7 +699,7 @@ export function createEventWakeNegotiator(deps: {
   isPluginCapable: () => boolean;
   explicitConnector: EventBrokerConnector | undefined;
   currentConnector: () => EventBrokerConnector | null;
-  currentLegacyConnector: () => EventBrokerConnector | null;
+  currentLegacyConnector?: () => EventBrokerConnector | null;
   getCachedCompanyConnector: (companyId: string, channel?: WebhookBrokerChannel) => EventBrokerConnector | null;
 }) {
   let passSequence = 0;
@@ -796,7 +799,7 @@ export function createEventWakeNegotiator(deps: {
           if (cachedCompany) {
             if (cachedCompany.eventWakeVersion?.() === 1) return confirmedEnrollment;
           } else if (!pluginCapable) {
-            const legacy = deps.currentLegacyConnector();
+            const legacy = deps.currentLegacyConnector?.() ?? null;
             if (!legacy) {
               return Promise.reject(new Error("Authenticated push enrollment is unavailable in polling fallback"));
             }

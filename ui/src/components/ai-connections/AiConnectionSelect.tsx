@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/select";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { Button } from "@/components/ui/button";
-import { aiConnectionDisplayLabel, aiConnectionProblem, isAiConnectionCompatibleForSelection, personalAiDefault } from "./model";
+import { aiConnectionDisplayLabel, aiConnectionProblem, aiConnectionRestrictedAudienceWarning, isAiConnectionCompatibleForSelection, personalAiDefault } from "./model";
 import { isHiddenManagedPluginConnection } from "./managed-harness";
 import type { AiConnectionPickerProps } from "./AiConnectionPicker";
 import type { AiConnectionSummary } from "./model";
@@ -118,8 +118,12 @@ export function AiConnectionSelect({
     adapterType,
     model,
   );
-  const incompatible =
-    selected && !compatible.some((c) => c.id === selected.id);
+  const listedIncompatible = selected && !compatible.some((c) => c.id === selected.id);
+  const incompatible = Boolean(listedIncompatible)
+    || Boolean(value && !unavailable && !loading && !error && !isAiConnectionCompatibleForSelection(selected ?? value, adapterType, model));
+  const restrictedWarning = !loading && !error && !unavailable && !incompatible && !(selected && aiConnectionProblem(selected))
+    ? aiConnectionRestrictedAudienceWarning(value, selected)
+    : null;
   const change = (id: string) => {
     if (id === "connect") return onConnect();
     if (id === "harness_auth") return onUseHarnessAuth?.();
@@ -168,7 +172,7 @@ export function AiConnectionSelect({
         </SelectTrigger>
         <SelectContent className={ANALYTICS_MASK_CLASS}>
           {onUseHarnessAuth && <SelectItem value="harness_auth">Use harness sign-in</SelectItem>}
-          {incompatible && selected && (
+          {listedIncompatible && selected && (
             <SelectItem value={selected.id} disabled>
               <ConnectionLabel connection={selected} pluginProvider={pluginProviderFor(selected)} label={`${aiConnectionDisplayLabel(selected)} · Incompatible with this harness and model`} wrap />
             </SelectItem>
@@ -220,12 +224,16 @@ export function AiConnectionSelect({
         </p>
       ) : incompatible ? (
         <p role="alert" className="text-sm text-destructive">
-          This connection does not support the selected harness. Choose a
-          compatible connection.
+          This connection does not support the current harness and model.
+          Choose a compatible connection.
         </p>
       ) : selected && aiConnectionProblem(selected) ? (
         <p role="alert" className="text-sm text-destructive">
           {aiConnectionProblem(selected)}
+        </p>
+      ) : restrictedWarning ? (
+        <p role="note" data-testid="ai-connection-restricted-audience-warning" className="text-xs text-warning">
+          {restrictedWarning}
         </p>
       ) : null}
     </div>

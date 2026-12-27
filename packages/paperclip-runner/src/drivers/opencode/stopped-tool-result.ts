@@ -6,6 +6,10 @@ export type OpenCodeToolStop =
   | { source: "dispatch"; receipt?: string }
   | { source: "provider"; receipt: string };
 
+export class OpenCodeFailedToolResult {
+  constructor(readonly content: unknown) {}
+}
+
 export class OpenCodeStoppedToolResult {
   readonly receipt = randomBytes(16).toString("hex");
   constructor(readonly content: unknown) {}

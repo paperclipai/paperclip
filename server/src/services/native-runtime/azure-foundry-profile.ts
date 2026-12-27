@@ -40,10 +40,64 @@ function optionalString(value: unknown): string | null {
     : null;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export function parseAzureFoundryProviderProfile(
   config: Record<string, unknown>,
   onError: (code: string, message: string) => never,
 ): AzureFoundryRunnerProviderProfile {
+  const unsupportedEnvironment = isPlainObject(config.env)
+    ? Object.keys(config.env)
+    : config.env !== undefined && config.env !== null
+      ? ["env"]
+      : [];
+  if (unsupportedEnvironment.length > 0) {
+    return onError(
+      "paperclip_runner_azure_foundry_config_invalid",
+      `Microsoft Foundry agents manage credentials through the saved Foundry connection instead of agent environment settings (${unsupportedEnvironment.join(", ")}).`,
+    );
+  }
+  const unsupported = [
+    "codexPermissionMode",
+    "opencodePermissionMode",
+    "acpxPermissionMode",
+    "acpxSessionMode",
+    "command",
+    "extraArgs",
+    "promptTemplate",
+    "bootstrapPromptTemplate",
+    "modelReasoningEffort",
+    "reasoningEffort",
+    "effort",
+    "modelParams",
+    "executionPlacement",
+    "providerApiPlacement",
+    "controllerPlacement",
+    "apiOnly",
+    "cwd",
+    "workspaceRuntime",
+    "workspaceStrategy",
+  ].filter(
+    (key) =>
+      !(key === "codexPermissionMode" && config[key] === "never") &&
+      config[key] !== undefined &&
+      config[key] !== "" &&
+      !(Array.isArray(config[key]) && config[key].length === 0),
+  );
+  if (config.lifecycleMode !== undefined && config.lifecycleMode !== "per_turn") {
+    unsupported.push("lifecycleMode");
+  }
+  if (config.homeMode === "preconfigured") {
+    unsupported.push("homeMode");
+  }
+  if (unsupported.length > 0) {
+    return onError(
+      "paperclip_runner_azure_foundry_config_invalid",
+      `Microsoft Foundry cannot honor these settings: ${unsupported.join(", ")}.`,
+    );
+  }
   const parsed = azureFoundryRunnerAgentConfigSchema.safeParse({
     provider: "azure_foundry",
     connectionId: config.connectionId,
@@ -84,10 +138,7 @@ export function parseAzureFoundryProviderProfile(
     foundryAgentName: parsed.data.foundryAgentName,
     foundryAgentVersion: parsed.data.foundryAgentVersion,
     foundryProtocol: parsed.data.foundryProtocol,
-    enablePaperclipMcp:
-      parsed.data.foundryProtocol === "responses"
-        ? parsed.data.enablePaperclipMcp
-        : false,
+    enablePaperclipMcp: parsed.data.foundryProtocol === "responses",
     foundryPortalUrl: parsed.data.foundryPortalUrl,
     companyContextInstructions: parsed.data.companyContextInstructions,
     maxEstimatedSessionCostUsd: parsed.data.maxEstimatedSessionCostUsd,
@@ -124,10 +175,7 @@ export function buildAzureFoundryNativeProviderInput(
           projectEndpoint: conn.projectEndpoint,
           agentName: profile.foundryAgentName,
         }),
-      enablePaperclipMcp:
-        profile.foundryProtocol === "responses"
-          ? profile.enablePaperclipMcp
-          : false,
+      enablePaperclipMcp: profile.foundryProtocol === "responses",
       ...(profile.companyContextInstructions
         ? { companyContextInstructions: profile.companyContextInstructions }
         : {}),

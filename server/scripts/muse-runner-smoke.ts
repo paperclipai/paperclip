@@ -4,11 +4,16 @@
  * pnpm --filter @paperclipai/server exec tsx scripts/muse-runner-smoke.ts --run --base http://127.0.0.1:3311 \
  *   --auth-file /private/path/operator.json --company <uuid> --agent <uuid> \
  *   --instance <instance-id> --server-source-sha <40-char-sha> --evidence-dir /private/path/evidence
+ * Add --bidirectional to start the same two-turn task at the receiver and
+ * verify an unassigned Todo and comment before board assignment.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { createInterface } from "node:readline";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -27,7 +32,7 @@ function option(name: string): string {
   return process.argv[index + 1];
 }
 if (process.argv.includes("--help")) {
-  console.log("Synthetic Muse smoke: --run --base <loopback-url> --auth-file <private-json> --company <uuid> --agent <uuid> --instance <instance-id> --server-source-sha <sha> --evidence-dir <private-dir>");
+  console.log("Synthetic Muse smoke: --run [--bidirectional] --base <loopback-url> --auth-file <private-json> --company <uuid> --agent <uuid> --instance <instance-id> --server-source-sha <sha> --evidence-dir <private-dir>");
   process.exit(0);
 }
 assert.ok(process.argv.includes("--run"), "Pass --run for this bounded synthetic smoke");
@@ -46,6 +51,7 @@ assert.equal(operator.base, base.origin, "The private operator session must belo
 assert.equal(operator.companyId, companyId, "Use the authorized isolated company");
 const startedAt = new Date().toISOString(), deadline = Date.now() + 5 * 60_000;
 const marker = `synthetic-muse-${randomUUID()}`;
+const workflowPickup = process.argv.includes("--bidirectional");
 const bindingPath = `/api/companies/${companyId}/agents/${agentId}/muse-binding`;
 const evidence: Json = {
   schema: "paperclip.synthetic-muse-smoke.v1", synthetic: true,
@@ -54,14 +60,68 @@ const evidence: Json = {
   scriptSha256: createHash("sha256").update(await readFile(fileURLToPath(import.meta.url))).digest("hex"),
   target: base.origin, companyId, agentId, marker, startedAt,
   worker: "scripted HTTP peer; no real Muse, model, or hooks installation",
-  profile: { provider: "muse", driver: "muse_external", bridgeRevision: "muse-v1", expectedTurns: 2 },
+  profile: { provider: "muse", driver: "muse_external", bridgeRevision: "muse-v1", expectedTurns: workflowPickup ? 3 : 2 },
   accounting: { providerCalls: 0, usage: null, cost: null, coverage: "unavailable" },
   assertions: [], steps: [], operations: [], cleanup: {},
 };
 let stage = "preflight", credentials: Json | undefined, detectorTimer: NodeJS.Timeout | undefined;
 let detectorRequests = 0, detectorError = false, issueId: string | undefined, createdBindingId: string | undefined;
+let directChatIssueId: string | undefined;
 let detectorFlight: Promise<void> | undefined, cleanupDeadline: number | undefined;
+let assignmentMailboxCursor = 0, assignmentMailboxStartCursor = 0, assignmentReadCount = 0, inlinePickupCount = 0;
+const pendingAssignmentItems: Array<{ item: Json; offer?: unknown; inlineEligible: boolean }> = [];
 const runIds: string[] = [], operationEvidence: Json[] = [];
+// The installed Python client owns the durable mailbox and operation journals.
+// Only this loopback HTTP peer sees the synthetic OAuth token. Its narrow pipe
+// carries the same request/response objects the worker exchanges with authd.
+const workerHome = workflowPickup ? await mkdtemp(join(tmpdir(), "muse-worker-")) : undefined;
+async function workerStep(stage: string, input: Json = {}): Promise<Json> {
+  assert.ok(workerHome && credentials && createdBindingId);
+  const child = spawn("python3", ["-I", "-B", fileURLToPath(new URL("muse-workflow-client.py", import.meta.url))], {
+    env: { PATH: process.env.PATH, HOME: workerHome }, stdio: ["pipe", "pipe", "inherit"],
+    timeout: Math.max(1, deadline - Date.now()),
+  });
+  const exited = once(child, "exit");
+  const lines = createInterface({ input: child.stdout });
+  let result: Json | undefined;
+  const commands: string[] = [];
+  try {
+    child.stdin.write(JSON.stringify({ stage, binding: createdBindingId, observed: operationEvidence.map(op => op.requestId), ...input }) + "\n");
+    for await (const line of lines) {
+      const message = object(JSON.parse(line));
+      if (message.result) { result = object(message.result); continue; }
+      const request = object(message.request);
+      assert.equal(request.version, 1);
+      const mutation = typeof request.command === "string";
+      if (mutation) {
+        assert.equal(request.assignmentId, input.assignmentId);
+        const expected = stage === "accept" ? ["accept"] : stage === "complete" ? ["tool", "finish"] : [];
+        assert.equal(request.command, expected[commands.length]);
+        if (request.command === "tool") assert.equal(request.name, "paperclip_finish");
+        commands.push(string(request.command));
+      } else {
+        assert.ok(["identify", "mailbox", "operation.receipt"].includes(string(request.query)));
+      }
+      const response = object(await http(mutation ? "/api/muse/v1/commands" : "/api/muse/v1/queries",
+        "POST", request, string(credentials.accessToken)));
+      if (mutation) operationEvidence.push({ requestId: request.requestId, command: request.command,
+        ...(request.name ? { tool: request.name } : {}), status: response.status });
+      if (request.query === "operation.receipt") {
+        const observed = operationEvidence.find(op => op.requestId === request.requestId);
+        if (observed) observed.status = response.status;
+      }
+      child.stdin.write(JSON.stringify(response) + "\n");
+    }
+    assert.equal((await exited)[0], 0, `Client 10 failed at ${stage}`);
+    assert.ok(result);
+    if (stage === "complete") assert.deepEqual(commands, ["tool", "finish"]);
+    return result;
+  } finally {
+    child.stdin.end();
+    if (child.exitCode === null) child.kill();
+    await exited;
+  }
+}
 function step(name: string, details: Json = {}) {
   stage = name; (evidence.steps as Json[]).push({ stage: name, at: new Date().toISOString(), ...details });
   console.log(JSON.stringify({ synthetic: true, stage: name, ...details }));
@@ -95,10 +155,10 @@ async function command(body: Json): Promise<Json> {
   evidence.operations = operationEvidence;
   return outcome;
 }
-async function until<T>(name: string, read: () => Promise<T>, predicate: (value: T) => boolean): Promise<T> {
+async function until<T>(name: string, read: () => Promise<T>, predicate: (value: T) => boolean, intervalMs = 250): Promise<T> {
   while (Date.now() < deadline) {
     const value = await read(); if (predicate(value)) return value;
-    await delay(250);
+    await delay(intervalMs);
   }
   throw new Error(`Deadline while waiting for ${name}`);
 }
@@ -107,11 +167,51 @@ async function signal() {
     { "X-Paperclip-Muse-Binding": string(credentials?.bindingId) });
   detectorRequests++;
 }
-async function assignment(): Promise<Json> {
+async function createTask() {
+  const title = `Synthetic Muse native smoke ${marker}`;
+  const description = "A deterministic two-turn operator smoke. Write the synthetic report, ask its native question, finish, then apply the synthetic follow-up.";
+  if (!process.argv.includes("--bidirectional")) {
+    const created = object(await board(`/api/companies/${companyId}/issues`, "POST", {
+      title, description, status: "todo", assigneeAgentId: agentId, responsibleUserId: operator.userId, reviewPolicy: null, priority: "low",
+    }));
+    return string(created.id);
+  }
+  step("receiver-intake");
+  const create = { command: "task.create", requestId: randomUUID(), title, description };
+  const receipt = await command(create);
+  assert.equal(receipt.status, "created");
+  assert.deepEqual(await command(create), receipt);
+  const id = string(receipt.issueId);
+  const comment = { command: "task.comment", requestId: randomUUID(), issueId: id, body: `Incoming note · ${marker} ✓` };
+  const posted = await command(comment);
+  assert.equal(posted.status, "commented");
+  assert.deepEqual(await command(comment), posted);
+  const task = object(await board(`/api/issues/${id}`));
+  assert.equal(task.title, title);
+  assert.equal(task.status, "todo");
+  assert.equal(task.assigneeAgentId, null);
+  assert.equal(task.assigneeUserId, null);
+  assert.equal(task.createdByAgentId, agentId);
+  assert.equal(task.responsibleUserId, operator.userId);
+  const comments = rows(await board(`/api/issues/${id}/comments`)).filter(row => row.body === comment.body);
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0]!.id, posted.commentId);
+  assert.equal(comments[0]!.authorAgentId, agentId);
+  const history = await query({ query: "task.history", issueId: id });
+  assert.equal(rows(history.comments).filter(row => row.id === posted.commentId && row.body === comment.body).length, 1);
+  step("receiver-intake-verified");
+  const assigned = object(await board(`/api/issues/${id}`, "PATCH", { assigneeAgentId: agentId }));
+  assert.equal(assigned.id, id);
+  assert.equal(assigned.assigneeAgentId, agentId);
+  return id;
+}
+async function assignment(forIssueId: string | undefined = issueId): Promise<Json> {
+  assert.ok(forIssueId, "An issue is required to find an assignment");
   return until<Json>("an offered assignment", async () => {
     const runs = rows(await board(`/api/companies/${companyId}/heartbeat-runs?agentId=${agentId}&limit=100`));
+    let pickupDirectReply: unknown, pickupDirectReplyBytes: unknown, pickupFullBytes: unknown, pickupBriefBytes: unknown;
     const terminal = runs.find(run => !runIds.includes(string(run.id))
-      && (run.issueId === issueId || run.nativeIssueId === issueId || object(run.contextSnapshot ?? {}).issueId === issueId)
+      && (run.issueId === forIssueId || run.nativeIssueId === forIssueId || object(run.contextSnapshot ?? {}).issueId === forIssueId)
       && ["failed", "cancelled", "timed_out"].includes(String(run.status)));
     if (terminal) {
       const run = object(await board(`/api/heartbeat-runs/${string(terminal.id)}`));
@@ -121,42 +221,141 @@ async function assignment(): Promise<Json> {
       step("native-startup-failed", { runId: run.id, status: run.status });
       throw new Error(`Native run ${string(run.id)} ended before an offered assignment; inspect nativeStartupFailure`);
     }
-    const mailbox = await query({ query: "mailbox", after: 0 });
-    const item = rows(mailbox.items).find(row => row.kind === "assignment" && !runIds.includes(string(object(row.references).runId)));
-    return item ? query({ query: "assignment.read", assignmentId: object(item.references).assignmentId }) : {};
+    if (pendingAssignmentItems.length === 0) {
+      const pickup = workflowPickup ? await workerStep("pickup") : null;
+      pickupFullBytes = pickup?.fullBytes;
+      pickupBriefBytes = pickup?.briefBytes;
+      const mailbox = pickup ? object(pickup.page) : await query({ query: "mailbox", after: assignmentMailboxCursor });
+      const items = rows(mailbox.items);
+      const nextCursor = mailbox.nextCursor;
+      assert.equal(typeof nextCursor, "number", "Mailbox must return its durable cursor");
+      assert.ok(Number.isSafeInteger(nextCursor) && (nextCursor as number) >= assignmentMailboxCursor, "Mailbox cursor must advance monotonically");
+      assignmentMailboxCursor = nextCursor as number;
+      const candidates = items.filter(row => row.kind === "assignment"
+        && !runIds.includes(string(object(row.references).runId)));
+      if (mailbox.offer !== undefined) {
+        assert.equal(items.length, 1, "Inline offer must not accompany a mixed mailbox batch");
+        assert.equal(candidates.length, 1, "Inline offer must identify the sole fresh assignment");
+        assert.ok(pickup && Number(pickup.briefBytes) < Number(pickup.fullBytes));
+        const directGuide = pickup?.directReply;
+        if (directGuide !== undefined) {
+          assert.ok(directGuide && typeof directGuide === "object" && !Array.isArray(directGuide));
+          const guide = object(directGuide);
+          for (const key of ["instructions", "accept", "complete"]) assert.ok(guide[key], `Direct reply guide is missing ${key}`);
+          pickupDirectReply = directGuide;
+          pickupDirectReplyBytes = pickup?.directReplyBytes;
+        }
+        step("client-pickup", { turn: runIds.length + 1, fullBytes: pickup.fullBytes, briefBytes: pickup.briefBytes,
+          ...(directGuide !== undefined ? { directReplyBytes: pickup.directReplyBytes } : {}) });
+      }
+      pendingAssignmentItems.push(...candidates.map(item => ({ item, offer: mailbox.offer,
+        inlineEligible: items.length === 1 && candidates.length === 1 })));
+    }
+    const pending = pendingAssignmentItems.shift();
+    if (!pending) return {};
+    const { item, offer: inline, inlineEligible } = pending;
+    const references = object(item.references);
+    const assignmentId = string(references.assignmentId);
+    if (workflowPickup && inlineEligible && inline !== undefined) {
+      const offer = object(inline);
+      verifyMailboxOffer(offer, item);
+      inlinePickupCount++;
+      return { ...offer, ...(pickupDirectReply !== undefined
+        ? { smokeDirectReply: pickupDirectReply, smokeDirectReplyBytes: pickupDirectReplyBytes,
+          smokePickupFullBytes: pickupFullBytes, smokePickupBriefBytes: pickupBriefBytes } : {}) };
+    }
+    assignmentReadCount++;
+    const read = object(await query({ query: "assignment.read", assignmentId }));
+    verifyMailboxOffer(read, item);
+    return read;
   }, value => typeof value.assignmentId === "string" && value.status === "offered");
 }
-async function accept(work: Json): Promise<void> {
+
+function verifyMailboxOffer(offer: Json, item: Json): void {
+  const references = object(item.references);
+  assert.equal(typeof offer.assignmentId, "string");
+  assert.equal(typeof offer.revision, "number");
+  assert.equal(typeof offer.status, "string");
+  assert.equal(offer.assignmentId, references.assignmentId);
+  assert.equal(offer.revision, references.revision);
+  assert.equal(string(item.assignmentId), offer.assignmentId);
+  assert.equal(string(references.runId), object(offer.binding).runId);
+  assert.equal(string(item.bindingId), credentials?.bindingId);
+  assert.equal(item.bindingGeneration, credentials?.generation);
+  assert.equal(string(item.companyId), companyId);
+  const binding = object(offer.binding);
+  assert.equal(binding.companyId, companyId);
+  assert.equal(binding.agentId, agentId);
+  assert.equal(binding.bindingId, credentials?.bindingId);
+  assert.equal(binding.bindingGeneration, credentials?.generation);
+  assert.equal(binding.assignmentRevision, offer.revision);
+}
+async function accept(work: Json, directReply?: unknown): Promise<unknown> {
   const ref = object(work.binding), runId = string(ref.runId);
-  runIds.push(runId); assert.ok(runIds.length <= 2, "Only two native turns are authorized");
-  await command({ command: "accept", assignmentId: work.assignmentId });
+  runIds.push(runId); assert.ok(runIds.length <= (workflowPickup ? 3 : 2), "Only the authorized native turns are allowed");
+  let completionToolBytes: unknown;
+  if (workflowPickup) {
+    const receipt = await workerStep("accept", { assignmentId: work.assignmentId, cursor: assignmentMailboxCursor,
+      ...(directReply ? { directReply } : {}) });
+    assert.equal(receipt.status, "accepted");
+    completionToolBytes = receipt.completionToolBytes;
+  } else await command({ command: "accept", assignmentId: work.assignmentId });
   const run = object(await board(`/api/heartbeat-runs/${runId}`));
   assert.equal(run.runtimeMode, "native"); assert.equal(run.driverKind, "muse_external");
   assert.equal(run.status, "running");
   const profile = object(object(run.runnerProfileJson).nativeExecutionInput);
   assert.equal(profile.schema, "paperclip.native-execution-input.v8");
   assert.equal(object(profile.workspace).access, "none");
-  step("native-accepted", { turn: runIds.length, runId });
+  step("native-accepted", { turn: runIds.length, runId,
+    ...(directReply ? { directReply: true, completionToolBytes } : {}) });
+  return completionToolBytes;
 }
-async function finish(work: Json, summary: string): Promise<void> {
+async function finish(work: Json, summary: string, directReply = false, targetIssueId = issueId): Promise<void> {
+  assert.ok(targetIssueId);
   const contract = object(work.completionContract);
   const result = { reportedWorkDisposition: "completed", summary,
     completionClaim: { contractRevision: string(contract.revision), objectiveSatisfied: true,
       criteria: (contract.criterionIds as unknown[]).map(id => ({ criterionId: string(id), status: "passed", evidenceRefs: [] })), remainingWork: [] },
-    evidence: [], verification: [{ commandOrCheck: "Independent board document readback", status: "pass" }] };
-  const receipt = await command({ command: "tool", assignmentId: work.assignmentId, name: "paperclip_finish", arguments: result });
-  const canonical = object(object(receipt.result).completionReport);
+    evidence: [], verification: [{ commandOrCheck: directReply ? "Independent arithmetic check: 17 + 25 = 42" : "Independent board document readback", status: "pass" }] };
+  const canonical = workflowPickup
+    ? object((await workerStep("complete", { assignmentId: work.assignmentId, arguments: result,
+        consumed: object(evidence.question).nativeRequestId, correction: object(evidence.followUp ?? {}).activeCommentId })).report)
+    : object(object((await command({ command: "tool", assignmentId: work.assignmentId, name: "paperclip_finish", arguments: result })).result).completionReport);
   assert.equal(canonical.schema, "paperclip.run_result.v1"); assert.equal(canonical.reportedWorkDisposition, "done");
-  await command({ command: "finish", assignmentId: work.assignmentId, result: canonical });
+  if (workflowPickup) {
+    assignmentMailboxCursor = Number((await workerStep("drain")).cursor);
+    step("client-completed", { turn: runIds.length, duplicateInvocationSentNoCommands: true });
+  } else await command({ command: "finish", assignmentId: work.assignmentId, result: canonical });
   const runId = string(object(work.binding).runId);
   const run = await until("server native finalization", async () => object(await board(`/api/heartbeat-runs/${runId}`)), value =>
     value.status === "succeeded" && object(value.resultJson).finalizationPhase === "committed");
-  const issue = object(await board(`/api/issues/${issueId}`)); assert.equal(issue.status, "done"); assert.equal(issue.executionRunId, null);
+  if (directReply || process.argv.includes("--bidirectional")) {
+    const events = rows(await board(`/api/heartbeat-runs/${runId}/events?view=conversation&afterSeq=0&limit=1000`));
+    const finals = events.filter(row => row.eventType === "item.completed")
+      .map(row => object(object(object(row.payload).prpEvent ?? {}).payload ?? {}))
+      .filter(item => item.kind === "agentMessage" && item.channel === "final");
+    assert.deepEqual(finals.map(item => item.text), [summary], "Expected exactly one readable final reply in the persisted event stream");
+    step("final-reply-verified", { turn: runIds.length, directReply, finalCount: finals.length });
+  }
+  if (directReply) {
+    // The board publishes the comment asynchronously after native commit.
+    const readbackStarted = Date.now();
+    const savedReplies = await until("same-chat reply publication",
+      async () => rows(await board(`/api/issues/${targetIssueId}/comments`)).filter(comment => comment.body === summary),
+      matches => matches.length > 0);
+    assert.equal(savedReplies.length, 1, "Expected exactly one persisted reply by this agent in the same chat");
+    const [reply] = savedReplies;
+    assert.ok(reply && reply.authorType === "agent" && reply.authorAgentId === agentId && reply.authorUserId === null);
+    evidence.directReplyReadbackMs = Date.now() - readbackStarted;
+    step("same-chat-agent-comment-reloaded", { turn: runIds.length, commentId: reply.id, elapsedMs: evidence.directReplyReadbackMs });
+  }
+  const issue = object(await board(`/api/issues/${targetIssueId}`));
+  if (!directReply) { assert.equal(issue.status, "done"); assert.equal(issue.executionRunId, null); }
   await until("released Muse assignment", async () => object(object(await board(bindingPath)).binding), value =>
     value.liveAssignments === 0 && value.uncertainOperations === 0 && object(value.stop).status === "none");
   (evidence.assertions as Json[]).push({ assertion: "native-server-finalization", runId, status: run.status,
     finishedAt: run.finishedAt, nativePhase: run.nativePhase, finalizationPhase: object(run.resultJson).finalizationPhase,
-    issueStatus: issue.status, canonicalReportSchema: canonical.schema });
+    issueStatus: issue.status, canonicalReportSchema: canonical.schema, ...(directReply ? { directReply: true } : {}) });
   step("server-finalized", { turn: runIds.length, runId });
 }
 try {
@@ -227,16 +426,36 @@ try {
   const ready = object(object(await board(bindingPath)).binding);
   assert.equal(ready.status, "ready"); assert.equal(ready.receiverDetected, true); assert.equal(ready.backgroundReplyVerified, true);
   step("synthetic-readiness-verified");
-  const created = object(await board(`/api/companies/${companyId}/issues`, "POST", {
-    title: `Synthetic Muse native smoke ${marker}`, description: "A deterministic two-turn operator smoke. Write the synthetic report, ask its native question, finish, then apply the synthetic follow-up.",
-    status: "todo", assigneeAgentId: agentId, responsibleUserId: operator.userId, reviewPolicy: null, priority: "low",
-  }));
-  issueId = string(created.id); evidence.issueId = issueId;
+  // The challenge commits a lifecycle recheck. A verified receiver may
+  // still be waiting on the hire before ordinary operator actions can run.
+  const active = await until("Muse agent setup", async () => object(await board(bindingPath)), value =>
+    value.agentLifecycleState === "ready" && value.agentStatus === "idle"
+      && value.canConfigureConnection === true && value.enabled === true, 1000);
+  const binding = object(active.binding);
+  assert.equal(binding.id, createdBindingId);
+  assert.equal(binding.generation, pairing.generation);
+  assert.equal(binding.status, "ready");
+  assert.equal(binding.credentialState, "active");
+  const workerStatus = await query({ query: "identify" });
+  assert.equal(workerStatus.bindingId, createdBindingId);
+  assert.equal(workerStatus.generation, pairing.generation);
+  assert.equal(workerStatus.backgroundReplyVerified, true);
+  assert.equal(workerStatus.setupComplete, true);
+  step("agent-ready", { status: active.agentStatus, lifecycleState: active.agentLifecycleState, workerConfirmed: true });
+  if (workflowPickup) {
+    const history = await workerStep("configure", { challenge: object(challenge.references).nonce,
+      scope: { companyId, agentId, companyName: "Disposable workflow", agentName: "Local Muse qualification" } });
+    assert.equal(typeof history.cursor, "number", "Mailbox baseline must return its durable cursor");
+    assignmentMailboxCursor = assignmentMailboxStartCursor = history.cursor as number;
+    evidence.worker = "Client 10 with scripted decisions and loopback HTTP transport. No real Muse, model or hooks.";
+    evidence.assignmentPickup = { startCursor: assignmentMailboxStartCursor, assignmentReads: 0, inlineOffers: 0 };
+  }
+  issueId = await createTask(); evidence.issueId = issueId;
   const first = await assignment(); await accept(first);
   const documentBody = `# Synthetic Muse report\n\nMarker: ${marker}\n\n17 + 25 = 42.\n`;
   await command({ command: "tool", assignmentId: first.assignmentId, name: "write_document", arguments: {
     key: "report", title: "Synthetic Muse report", body: documentBody, baseRevisionId: null, idempotencyKey: randomUUID() } });
-  const document = object(await board(`/api/issues/${issueId}/documents/report`)); assert.equal(document.body, documentBody.trim());
+  const document = object(await board(`/api/issues/${issueId}/documents/report`)); assert.equal(document.body, documentBody);
   step("native-document-written", { runId: runIds[0], canonicalBody: true });
   const nativeRequestId = `smoke-question-${randomUUID()}`;
   await command({ command: "request_user_input", assignmentId: first.assignmentId, nativeRequestId,
@@ -290,14 +509,59 @@ try {
   const revised = `${documentBody}\nFollow-up acknowledged.\n`;
   await command({ command: "tool", assignmentId: second.assignmentId, name: "write_document", arguments: {
     key: "report", title: "Synthetic Muse report", body: revised, baseRevisionId: latest.latestRevisionId, idempotencyKey: randomUUID() } });
-  assert.equal(object(await board(`/api/issues/${issueId}/documents/report`)).body, revised.trim());
+  assert.equal(object(await board(`/api/issues/${issueId}/documents/report`)).body, revised);
   evidence.followUp = { reopenCommentId: reopen.id, activeCommentId: followUp.id, mailboxReference: true, successfulHistoryReceipt: true, reportRevised: true };
   await finish(second, "Applied the synthetic follow-up to the report.");
+  if (workflowPickup) {
+    const directChat = object(await board(`/api/companies/${companyId}/chats/${agentId}`, "POST"));
+    const directChatId = string(directChat.id);
+    directChatIssueId = directChatId;
+    assert.equal(directChat.conversationAgentId, agentId);
+    assert.equal(directChat.conversationUserId, operator.userId);
+    step("direct-chat-opened", { issueId: directChatId });
+    const directPrompt = "What is 17 + 25? Reply with only the exact answer.";
+    const directMessage = object(await board(`/api/issues/${directChatId}/comments`, "POST", {
+      body: directPrompt, clientRequestId: randomUUID(),
+    }));
+    assert.equal(directMessage.authorUserId, operator.userId);
+    assert.equal(directMessage.body, directPrompt);
+    step("direct-chat-message-sent", { commentId: directMessage.id });
+    const directWork = await assignment(directChatId);
+    assert.ok(string(directWork.text).includes(directPrompt), "The entire operator question must reach the brief preview");
+    const directGuide = object(directWork.smokeDirectReply);
+    assert.ok(directGuide.instructions && directGuide.accept && directGuide.complete,
+      "A verified direct text chat must include its client reply guide");
+    assert.equal(object(directWork.directChatReply).sender, "pairing_operator");
+    assert.equal(object(directWork.directChatReply).destination, "same_paperclip_chat");
+    step("direct-chat-offer-verified", { assignmentId: directWork.assignmentId,
+      directReplyBytes: directWork.smokeDirectReplyBytes, fullBytes: directWork.smokePickupFullBytes,
+      briefBytes: directWork.smokePickupBriefBytes, mailboxCursor: assignmentMailboxCursor });
+    const completionToolBytes = await accept(directWork, directGuide);
+    await finish(directWork, "42", true, directChatId);
+    evidence.directChat = { issueId: directChatId, commentId: directMessage.id, prompt: directPrompt,
+      answer: "42", directReplyGuideBytes: directWork.smokeDirectReplyBytes,
+      pickupFullBytes: directWork.smokePickupFullBytes, pickupBriefBytes: directWork.smokePickupBriefBytes,
+      completionToolBytes, runId: object(directWork.binding).runId,
+      directOfferAcknowledgedDuringAcceptance: true, noIntermediateIncorporation: true,
+      completionReloadsPersistedFinalOnce: true };
+  }
   await delay(1500);
-  const runs = rows(await board(`/api/companies/${companyId}/heartbeat-runs?agentId=${agentId}&limit=100`)).filter(run =>
-    run.issueId === issueId || run.nativeIssueId === issueId || object(run.contextSnapshot ?? {}).issueId === issueId);
+  const allRuns = rows(await board(`/api/companies/${companyId}/heartbeat-runs?agentId=${agentId}&limit=100`));
+  const runsFor = (id: string) => allRuns.filter(run =>
+    run.issueId === id || run.nativeIssueId === id || object(run.contextSnapshot ?? {}).issueId === id);
+  const runs = runsFor(string(issueId));
+  const chatRuns = directChatIssueId ? runsFor(directChatIssueId) : [];
   assert.equal(runs.length, 2, "Unread follow-up must not create a third run"); assert.ok(runs.every(run => run.status === "succeeded"));
-  const completedRuns = await Promise.all(runs.map(async run => object(await board(`/api/heartbeat-runs/${string(run.id)}`))));
+  if (workflowPickup) {
+    assert.equal(chatRuns.length, 1, "One direct chat message must create exactly one native run");
+    assert.equal(chatRuns[0]!.status, "succeeded");
+    assert.equal(inlinePickupCount, 3, "Workflow must exercise both task pickups and one direct chat pickup");
+    evidence.assignmentPickup = { startCursor: assignmentMailboxStartCursor, endCursor: assignmentMailboxCursor, assignmentReads: assignmentReadCount,
+      inlineOffers: inlinePickupCount, totalPickups: runIds.length, assignmentReadsSkipped: inlinePickupCount };
+    (evidence.assertions as Json[]).push({ assertion: "one-direct-chat-run", issueId: directChatIssueId,
+      runId: chatRuns[0]!.id, count: chatRuns.length, status: chatRuns[0]!.status });
+  }
+  const completedRuns = await Promise.all([...runs, ...chatRuns].map(async run => object(await board(`/api/heartbeat-runs/${string(run.id)}`))));
   evidence.runs = completedRuns.map(run => ({ id: run.id, status: run.status, runtimeMode: run.runtimeMode, driverKind: run.driverKind,
     createdAt: run.createdAt, startedAt: run.startedAt, finishedAt: run.finishedAt,
     nativeInputSchema: object(object(run.runnerProfileJson).nativeExecutionInput).schema,
@@ -305,7 +569,7 @@ try {
   assert.equal(detectorError, false); evidence.detector = { syntheticContacts: detectorRequests, cadenceMs: 5000,
     signalMode: evidence.signalMode, secretUsed: false,
     realHooksInstalled: false, liveMuseCompatible: evidence.liveMuseDetectorCompatible };
-  evidence.passed = true; step("passed", { nativeTurns: 2 });
+  evidence.passed = true; step("passed", { nativeTurns: runIds.length, directChatReply: workflowPickup });
 } catch (error) {
   evidence.passed = false; evidence.failure = { stage, observed: error instanceof Error ? error.message : "Unknown failure", classification: "requires diagnosis" };
   process.exitCode = 1;
@@ -336,6 +600,7 @@ try {
       if (stop.status !== "none" || after.uncertainOperations !== 0) cleanup.requiresOperatorReview = true;
     }
   } catch { cleanup.completed = false; cleanup.requiresOperatorReview = true; }
+  if (workerHome) await rm(workerHome, { recursive: true, force: true });
   evidence.cleanup = cleanup; evidence.completedAt = new Date().toISOString();
   await writeFile(join(evidenceDirectory, "evidence.json"), JSON.stringify(evidence, null, 2), { mode: 0o600 });
   console.log(JSON.stringify({ synthetic: true, passed: evidence.passed === true, stage, evidence: join(evidenceDirectory, "evidence.json"), cleanup }));

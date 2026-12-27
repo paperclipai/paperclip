@@ -15,6 +15,7 @@ export const CACHE_INVALIDATION_SCOPES = [
   "tool_connections",
   "tool_profile_entries",
   "decisions",
+  "cost_events",
 ] as const;
 
 export type CacheInvalidationScope = (typeof CACHE_INVALIDATION_SCOPES)[number];

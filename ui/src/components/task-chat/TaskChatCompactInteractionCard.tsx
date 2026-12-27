@@ -36,8 +36,10 @@ import { InteractionPreparationNotice } from "@/components/InteractionPreparatio
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { DecisionViewCard } from "@/components/decision-view/DecisionViewCard";
 import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
+import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { ConnectedRoutineTemplateOfferCard } from "@/components/routines/ConnectedRoutineTemplateOfferCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
@@ -148,6 +150,11 @@ const KIND_COPY = {
   },
   suggest_routine: {
     fallbackTitle: "Routine offer",
+    label: "Routine",
+    icon: Repeat,
+  },
+  recommend_routine_template: {
+    fallbackTitle: "Routine recommendation",
     label: "Routine",
     icon: Repeat,
   },
@@ -624,6 +631,12 @@ function ReceiptDisclosure({
         Repeat {interaction.payload.title}: {interaction.payload.cadenceLabel}.
       </p>
     );
+  } else if (interaction.kind === "recommend_routine_template") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.recommendedTitle}: {interaction.payload.cadenceLabel}.
+      </p>
+    );
   } else if (interaction.kind === "propose_responsibility_bar") {
     request = (
       <p className="text-sm text-foreground">
@@ -672,8 +685,8 @@ function ReceiptDisclosure({
                 {interaction.payload.toolAction.previewMarkdown}
               </MarkdownBody>
             </div>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs", ANALYTICS_MASK_CLASS)}>
+              {formatBoundedJsonText(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </div>
@@ -905,8 +918,8 @@ function ConfirmationCard({
             <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
               Arguments
             </summary>
-            <pre className={cn("mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
-              {interaction.payload.toolAction.argumentsSummaryJson}
+            <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>
+              {formatBoundedJsonText(interaction.payload.toolAction.argumentsSummaryJson)}
             </pre>
             <ToolActionAuditHashCopy hash={interaction.payload.toolAction.argumentsHash} />
           </details>
@@ -1935,6 +1948,9 @@ export function TaskChatCompactInteractionCard({
   onCancelInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1994,6 +2010,7 @@ export function TaskChatCompactInteractionCard({
 
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
+    && interaction.kind !== "recommend_routine_template"
     && interaction.kind !== "request_item_verdicts"
     && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
@@ -2012,6 +2029,17 @@ export function TaskChatCompactInteractionCard({
 
   if (interaction.kind === "suggest_routine") {
     return <RoutineSuggestionCard interaction={interaction} />;
+  }
+
+  if (interaction.kind === "recommend_routine_template") {
+    return (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
+      />
+    );
   }
 
   if (interaction.kind === "propose_responsibility_bar") {

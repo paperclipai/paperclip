@@ -5,15 +5,12 @@ import {
   digest,
   fail,
   aad,
-  validDigest,
   receiptFor,
   manifestIdentity,
   launchRootIdentity,
   descriptorIdentity,
   fileDigest,
-  readDescriptor,
   artifactReference,
-  verifyMaterialized,
   capture,
   receive,
   type Descriptor,
@@ -28,12 +25,11 @@ export {
 } from "./native-provider-artifact-files.js";
 import {
   createCipheriv,
-  createDecipheriv,
   randomBytes,
   randomUUID,
 } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import { cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -48,10 +44,7 @@ import {
 } from "@paperclipai/db";
 import type { StorageService } from "../../storage/types.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
-import {
-  captureNativeHarnessArchive,
-  restoreNativeHarnessArchive,
-} from "./native-harness-backup-archive.js";
+import { captureNativeHarnessArchive } from "./native-harness-backup-archive.js";
 import {
   lockNativeRunnerCheckpointOwner,
   validateNativeRunnerCheckpointOwner,
@@ -62,6 +55,7 @@ import {
   type ProviderPackIdentity,
 } from "./remote-provider-pack-verification.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
+import { restoreProviderArtifacts, type RestoreNativeProviderArtifactsInput } from "./native-provider-artifact-restore.js";
 
 export const nativeProviderArtifactTransferBounds = {
   minimumBytesPerSecond: 256 * 1024,
@@ -584,143 +578,15 @@ export async function retainExistingNativeProviderArtifacts(input: {
   });
 }
 
-export async function restoreNativeProviderArtifacts(input: {
-  db: Db;
-  storage: StorageService;
-  companyId: string;
-  receipt: NativeProviderArtifactReceipt;
-  targetRoot: string;
-  signal?: AbortSignal;
-}) {
-  const receipt = input.receipt;
-  if (receipt?.schema !== schema || !validDigest(receipt.closureDigest))
-    fail("receipt_invalid");
-  manifestIdentity(receipt.manifest);
-  launchRootIdentity(receipt.launchRoot, receipt.manifest, receipt.accountUid);
-  if (receipt.providerPackDigest !== receipt.manifest.digest)
-    fail("receipt_invalid");
-  const [row] = await input.db
-    .select()
-    .from(nativeProviderArtifacts)
-    .where(
-      and(
-        eq(nativeProviderArtifacts.companyId, input.companyId),
-        eq(nativeProviderArtifacts.id, receipt.artifactId),
-        eq(nativeProviderArtifacts.closureDigest, receipt.closureDigest),
-        eq(nativeProviderArtifacts.status, "ready"),
-      ),
-    );
-  if (!row?.reference) fail("unavailable");
-  const reference = artifactReference(
-    row.reference!,
-    input.companyId,
-    row.id,
-    receipt.closureDigest,
-  );
-  const expectedDescriptor = row.descriptor as Descriptor;
-  if (
-    digest(canonicalProviderPackJson(expectedDescriptor)) !==
-    receipt.closureDigest
-  )
-    fail("descriptor_invalid");
-  descriptorIdentity(expectedDescriptor, receipt);
-  if (
-    await verifyMaterialized(input.targetRoot, expectedDescriptor, input.signal)
-  )
-    return;
-  const wrapped = JSON.parse(
-    createLocalEncryptedCipher("read").decrypt(reference.material),
-  );
-  if (
-    wrapped.schema !== schema ||
-    wrapped.companyId !== input.companyId ||
-    wrapped.artifactId !== row.id ||
-    wrapped.closureDigest !== receipt.closureDigest
-  )
-    fail("binding_mismatch");
-  const key = Buffer.from(wrapped.key, "base64");
-  const scratch = await mkdtemp(
-    join(tmpdir(), "pc-provider-artifacts-restore-"),
-  );
-  try {
-    if (key.length !== 32) fail("key_invalid");
-    const encrypted = join(scratch, "encrypted"),
-      archive = join(scratch, "archive"),
-      restored = join(scratch, "restored");
-    await boundedTransfer("download", reference.byteSize, input.signal, signal =>
-      receive(input.storage, reference, encrypted, signal));
-    const decipher = createDecipheriv(
-      "aes-256-gcm",
-      key,
-      Buffer.from(wrapped.iv, "base64"),
-    );
-    decipher.setAAD(aad(input.companyId, row.id, receipt.closureDigest));
-    decipher.setAuthTag(Buffer.from(wrapped.tag, "base64"));
-    await pipeline(
-      createReadStream(encrypted),
-      decipher,
-      createWriteStream(archive, { flags: "wx", mode: 0o600 }),
-      { signal: input.signal },
-    );
-    const actual = await fileDigest(archive, input.signal);
-    if (
-      actual.sha256 !== wrapped.plaintext?.sha256 ||
-      actual.byteSize !== wrapped.plaintext?.byteSize
-    )
-      fail("object_changed");
-    await restoreNativeHarnessArchive(archive, restored, input.signal);
-    const descriptor = await readDescriptor(join(restored, "manifest.json"));
-    if (
-      digest(canonicalProviderPackJson(descriptor)) !== receipt.closureDigest ||
-      canonicalProviderPackJson(descriptor) !==
-        canonicalProviderPackJson(row.descriptor)
-    )
-      fail("descriptor_invalid");
-    for (const entry of descriptor.entries) {
-      if (
-        !names.includes(entry.name) ||
-        entry.path !== receipt.manifest.payload.artifacts[entry.name]?.path ||
-        entry.sha256 !== receipt.manifest.payload.artifacts[entry.name]?.sha256
-      )
-        fail("descriptor_invalid");
-      const actual = await fileDigest(join(restored, entry.name), input.signal);
-      if (actual.sha256 !== entry.sha256 || actual.byteSize !== entry.byteSize)
-        fail("object_changed");
-    }
-    const staging = `${input.targetRoot}.${randomUUID()}.pending`;
-    try {
-      await cp(restored, staging, {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-      });
-      await verifyMaterialized(staging, expectedDescriptor, input.signal);
-      input.signal?.throwIfAborted();
-      try {
-        await rename(staging, input.targetRoot);
-      } catch (error) {
-        if (
-          !["EEXIST", "ENOTEMPTY"].includes(
-            (error as NodeJS.ErrnoException).code ?? "",
-          )
-        )
-          throw error;
-        if (
-          !(await verifyMaterialized(
-            input.targetRoot,
-            expectedDescriptor,
-            input.signal,
-          ))
-        )
-          throw error;
-      }
-    } finally {
-      await rm(staging, { recursive: true, force: true });
-    }
-  } finally {
-    key.fill(0);
-    await rm(scratch, { recursive: true, force: true });
-  }
+export function restoreNativeProviderArtifacts(input: RestoreNativeProviderArtifactsInput): Promise<void> {
+  return restoreProviderArtifacts(input, (reference, target, flightSignal) => {
+    const download = (storage: StorageService, signal?: AbortSignal) =>
+      boundedTransfer("download", reference.byteSize, signal, boundedSignal =>
+        receive(storage, reference, target, boundedSignal));
+    return input.artifactRestoreScope
+      ? input.artifactRestoreScope.runDownload(flightSignal, download)
+      : download(input.storage, flightSignal);
+  });
 }
 
 export async function pinNativeProviderArtifactsForBackup(

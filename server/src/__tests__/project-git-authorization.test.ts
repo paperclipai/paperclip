@@ -480,8 +480,20 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     it("never lends project consent to low-trust foreground preparation", async () => {
       const f = await projectAuthorizationFixture();
       await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
-      await db.update(issues).set({ sourceTrust: { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined", sourceIssueId: f.input.issueId } })
-        .where(eq(issues.id, f.input.issueId));
+      await db.update(agents).set({
+        permissions: {
+          trustPreset: LOW_TRUST_REVIEW_PRESET,
+          authorizationPolicy: {
+            trustPreset: LOW_TRUST_REVIEW_PRESET,
+            trustBoundary: {
+              mode: LOW_TRUST_REVIEW_PRESET,
+              companyId: f.input.companyId,
+              projectIds: [f.project.id],
+              allowedToolClasses: [],
+            },
+          },
+        },
+      }).where(eq(agents.id, f.input.agentId));
       vault.resolveUserSecretValue.mockClear();
       await expect(f.service.resolve(f.request, { ...f.scope, workspaceId: f.workspace.id, operation: "prepare", runId: f.input.runId, agentId: f.input.agentId })).rejects.toThrow("low-trust");
       await expect(f.service.resolve(f.request, { ...f.scope, runId: f.input.runId, agentId: f.input.agentId })).rejects.toThrow("low-trust");
