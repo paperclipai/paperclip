@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::acpx_event_payload::is_informational_display;
 use crate::attachment_download::{DOWNLOAD_COMMAND, DOWNLOAD_RESULT_EVENT};
 use crate::provider_bridge::{semantic_value_digest, MAX_COMPLETION_SUMMARY_CHARS};
 
@@ -637,11 +638,29 @@ impl DurableState {
         };
 
         let is_assignment = is_external_assignment(&event_type, &payload);
-        let sanitized_payload = preserve_bounded_display_content(
+        let preserved = preserve_bounded_display_content(
             event_type.as_str(),
             &payload,
             sanitize_event_payload(&payload, is_assignment),
-        )?;
+        );
+        let (event_type, payload, sanitized_payload) = if is_informational_display(&event_type)
+            && preserved.as_ref().map_or(true, |preserved| {
+                durable_semantics_changed_by_sanitization(&payload, preserved)
+            }) {
+            let diagnostic = json!({
+                "code": "display_activity_redaction_dropped",
+                "message": format!(
+                    "Dropped {event_type} display activity because it could not be stored in redacted form."
+                ),
+            });
+            (
+                "harness.diagnostic".to_owned(),
+                diagnostic.clone(),
+                diagnostic,
+            )
+        } else {
+            (event_type, payload, preserved?)
+        };
         let sanitized_payload = preserve_final_agent_message_text(
             event_type.as_str(),
             &payload,
@@ -2122,7 +2141,7 @@ fn preserve_bounded_display_content(
     mut sanitized: Value,
 ) -> Result<Value, DurableRunnerError> {
     use crate::acpx_event_payload::{
-        fit_redacted_display_to_length_bounds, has_bounded_rich_display_shape,
+        fit_redacted_display_to_length_bounds, has_bounded_rich_display_shape, omit_file_patches,
         validate_question_set,
     };
 
@@ -2132,6 +2151,9 @@ fn preserve_bounded_display_content(
     if has_bounded_rich_display_shape(event_type, original) {
         let mut preserved = sanitize_bounded_display_value(original);
         fit_redacted_display_to_length_bounds(event_type, &mut preserved);
+        if !has_bounded_rich_display_shape(event_type, &preserved) {
+            omit_file_patches(&mut preserved);
+        }
         if !has_bounded_rich_display_shape(event_type, &preserved) {
             return Err(DurableRunnerError::invalid(
                 "redacted display activity exceeds its schema bounds",
