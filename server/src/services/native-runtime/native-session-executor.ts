@@ -12082,8 +12082,9 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
   preRecoveryControlPlaneStateBytes: Buffer | null;
   rotateStartupContext: () => Promise<NativeExecutionContext | undefined>;
   activateRelaunch: (options: {
-    resumeFrom: string;
+    resumeFrom?: string;
     replacementDescription: PluginTaskDescription;
+    coldRelaunch?: boolean;
   }) => Promise<void>;
   createBackend: () => Promise<TBackend>;
   signal?: AbortSignal;
@@ -12141,10 +12142,14 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
   if (!retainedTaskId) {
     return unprovenResult();
   }
+  let sessionStateAvailable = true;
   try {
     const retired = await retireResumedPluginRunnerTask(runnerTask, {
       expectedTaskId: retainedTaskId,
-      requireRetainedSession: true,
+      requireRetainedSession: false,
+      onStoppedState: (state) => {
+        sessionStateAvailable = state.sessionStateAvailable !== false;
+      },
       signal: input.signal,
       pollMs: input.pollMs,
       stopTimeoutMs: input.stopTimeoutMs,
@@ -12189,10 +12194,25 @@ export async function retireAndRelaunchSettledWarmPluginTask<TBackend>(input: {
     } else {
       rmSync(input.controlPlaneStatePath, { force: true });
     }
+    if (!sessionStateAvailable) {
+      if (basename(dirname(input.controlPlaneStatePath)) === "control-plane") {
+        const stateRoot = dirname(dirname(input.controlPlaneStatePath));
+        if (existsSync(stateRoot)) {
+          const archivedAt = Date.now();
+          const archiveRoot = resolve(stateRoot, "continuity-breaks", `${archivedAt}-${randomUUID()}`);
+          mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
+          noteNativeRunnerEvidence(archivedAt);
+          moveNativeContinuityState(stateRoot, archiveRoot, ["plugin-runner-state.json"]);
+        }
+      } else {
+        rmSync(input.controlPlaneStatePath, { force: true });
+      }
+    }
   }
   await input.activateRelaunch({
-    resumeFrom: retainedTaskId,
+    resumeFrom: sessionStateAvailable ? retainedTaskId : undefined,
     replacementDescription: description,
+    coldRelaunch: !sessionStateAvailable,
   });
   return { kind: "relaunched", backend: await input.createBackend() };
 }
@@ -15698,7 +15718,7 @@ async function executePaperclipNativeSessionAttempt(
       }
     }
   }
-  const controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
+  let controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
   // Display data only; a failure never fails the run. The replay path repeats
   // it so a snapshot lost between the event commit and this write recovers.
   const recordRateLimits = async (event: unknown) => {
@@ -15798,11 +15818,12 @@ async function executePaperclipNativeSessionAttempt(
         payload: event.payload,
       },
     );
-  const liveQuestions = createLocalNativeQuestionBridge({
+  const createLiveQuestionsBridge = () => createLocalNativeQuestionBridge({
     db: input.db,
     binding: { ...input.execution.binding, normalizedSessionId: nativeSessionKey(input.execution), runnerSourceInstanceId: effectiveRunnerInstanceId },
     resolve: resolveNativeRuntimeRequest,
   });
+  let liveQuestions = createLiveQuestionsBridge();
   let observedAccountingUsage: Record<string, unknown> | null = null;
   let observedAccountingTurn: string | undefined;
   let nativeAccountingComplete = false;
@@ -15904,7 +15925,7 @@ async function executePaperclipNativeSessionAttempt(
     }
   };
   let completedConversationReply: PrpEvent | null = null;
-  const controlPlane = new PaperclipControlPlanePort(
+  const createControlPlanePort = () => new PaperclipControlPlanePort(
     input.db,
     {
       companyId: input.execution.binding.companyId,
@@ -16302,6 +16323,7 @@ async function executePaperclipNativeSessionAttempt(
       },
     },
   );
+  let controlPlane = createControlPlanePort();
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
   let releaseGoalController: (() => void) | null = null;
@@ -16720,6 +16742,7 @@ async function executePaperclipNativeSessionAttempt(
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     let settledWarmPluginTaskResumeFrom: string | undefined =
       replacedPluginTaskPriorId && persistedWarmSession ? replacedPluginTaskPriorId : undefined;
+    let settledWarmPluginTaskRelaunched = false;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
         companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId, agentId: input.execution.binding.agentId } });
@@ -16747,6 +16770,7 @@ async function executePaperclipNativeSessionAttempt(
       runnerInstanceId: effectiveRunnerInstanceId,
       pluginTaskDescription,
       settledWarmPluginTaskResumeFrom,
+      settledWarmPluginTaskRelaunched,
       retainedPluginTaskOwner: existingWarmSession ? pluginTaskSessionOwners.get(existingWarmSession) : relaunchReleased?.owner,
       relaunchReleased: relaunchReleased ? { source: relaunchReleased.source, runner: relaunchReleased.runner } : undefined,
       onPluginTaskOwner: owner => {
@@ -16766,8 +16790,9 @@ async function executePaperclipNativeSessionAttempt(
     });
     const activateSettledWarmPluginTaskRelaunch = async (options: {
       recovery: NonNullable<typeof remoteWarmRecovery>;
-      resumeFrom: string;
+      resumeFrom?: string;
       replacementDescription?: PluginTaskDescription;
+      coldRelaunch?: boolean;
     }) => {
       existingWarmSession = undefined;
       matchedWarmEntry = undefined;
@@ -16775,6 +16800,43 @@ async function executePaperclipNativeSessionAttempt(
       releasedRecoveryOwner = undefined;
       if (options.replacementDescription) {
         pluginTaskDescription = options.replacementDescription;
+      }
+      settledWarmPluginTaskRelaunched = true;
+      if (options.coldRelaunch) {
+        settledWarmPluginTaskResumeFrom = undefined;
+        await finishStartupContextForFallback();
+        persistedWarmSession = null;
+        retainedTransition = undefined;
+        durableRunnerBinding = null;
+        priorOwnerRetired = true;
+        const resetRunnerInstanceId = effectiveRunnerInstanceId !== input.runnerInstanceId;
+        effectiveRunnerInstanceId = input.runnerInstanceId;
+        if (resetRunnerInstanceId) {
+          await input.db
+            .update(heartbeatRuns)
+            .set({
+              runnerInstanceId: effectiveRunnerInstanceId,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(heartbeatRuns.id, input.execution.binding.runId),
+                eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+              ),
+            );
+          controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
+          liveQuestions.close();
+          liveQuestions = createLiveQuestionsBridge();
+          controlPlane = createControlPlanePort();
+          producerUsage = await initProducerUsage();
+        }
+        remoteWarmRecovery = undefined;
+        remoteWarmRecoveryPending = false;
+        await emitStartupReuse(input.onEvent, "runner", { state: "fresh", reason: "replacement" });
+        await emitStartupReuse(input.onEvent, "provider_session", { state: "fresh", reason: "replacement" });
+        trace.setBudgetStart("cold");
+        return;
       }
       settledWarmPluginTaskResumeFrom = options.resumeFrom;
       await finishStartupContextForFallback();
@@ -17305,11 +17367,12 @@ async function executePaperclipNativeSessionAttempt(
             controlPlaneStatePath,
             preRecoveryControlPlaneStateBytes,
             rotateStartupContext: rotateStartupContextForReplacement,
-            activateRelaunch: ({ resumeFrom, replacementDescription }) =>
+            activateRelaunch: ({ resumeFrom, replacementDescription, coldRelaunch }) =>
               activateSettledWarmPluginTaskRelaunch({
                 recovery,
                 resumeFrom,
                 replacementDescription,
+                coldRelaunch,
               }),
             createBackend: createExecutionBackend,
             signal: executionContext?.signal,
@@ -21934,6 +21997,7 @@ export async function createRunnerdBackend(input: {
   beginRetainedRunAttachment?: () => void;
   pluginTaskDescription?: PluginTaskDescription;
   settledWarmPluginTaskResumeFrom?: string;
+  settledWarmPluginTaskRelaunched?: boolean;
   onSpawn?: (meta: {
     pid: number;
     processGroupId: number | null;
@@ -22851,9 +22915,9 @@ async function createRunnerdBackendWithinSessionClaim(
       await assertPluginTaskReattachmentBinding(input, remoteTarget, durableBinding ? durableIdentity : null);
     }
     let priorDescription = !prefetched?.afterRejectedBootstrap &&
-      (input.settledWarmPluginTaskResumeFrom || input.pluginTaskDescription?.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId)
+      (input.settledWarmPluginTaskRelaunched || input.settledWarmPluginTaskResumeFrom || input.pluginTaskDescription?.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId)
       ? input.pluginTaskDescription : undefined;
-    if (!prefetched?.afterRejectedBootstrap && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed" && !durableBinding && !input.retainedPluginTaskOwner && !input.remoteWarmRecovery
+    if (!prefetched?.afterRejectedBootstrap && !input.settledWarmPluginTaskRelaunched && remoteTarget.sandboxLeaseAcquisition?.outcome === "resumed" && !durableBinding && !input.retainedPluginTaskOwner && !input.remoteWarmRecovery
       && !input.relaunchReleased) {
       if (!prefetched?.resumedStopApplied) {
         // A new logical session (including fresh retries) cannot inherit the old process authority.

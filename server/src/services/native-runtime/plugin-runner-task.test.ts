@@ -2995,6 +2995,32 @@ describe("retireResumedPluginRunnerTask", () => {
     expect(ops).toEqual(["stop", "status"]);
   });
 
+  it("completes and reports stoppedState when requireRetainedSession is false and sessionStateAvailable is false", async () => {
+    const ops: string[] = [];
+    let observedState: unknown;
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, {
+        expectedTaskId: "task-1",
+        requireRetainedSession: false,
+        onStoppedState: state => {
+          observedState = state;
+        },
+        pollMs: 1,
+      }),
+    ).resolves.toBe(true);
+    expect(ops).toEqual(["stop", "status", "complete"]);
+    expect(observedState).toMatchObject({ executionStopped: true, sessionStateAvailable: false });
+  });
+
   it("returns false and skips complete when aborted during polling", async () => {
     const ac = new AbortController();
     const ops: string[] = [];
