@@ -91,8 +91,6 @@ export function baseWorkspaceDeclaresInstanceConfig(baseWorkspaceCwd: string): b
       );
     }
   }
-  // Windows can report ENOENT for a child of a regular file. In that case
-  // the parent is malformed and the caller must not switch to another source.
   if (configDirEntry && !configDirEntry.isDirectory()) {
     throw new Error(`Registered base project workspace Paperclip config at ${configPath} cannot be inspected (ENOTDIR).`);
   }
