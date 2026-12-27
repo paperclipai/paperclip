@@ -1141,10 +1141,6 @@ fn run_durable_runner_session<E: CommandExecutor>(
         }
         let mut control_frame_consumed = false;
         let mut authority_rotated = false;
-        #[cfg(unix)]
-        let hosted = host_control.is_some();
-        #[cfg(not(unix))]
-        let hosted = false;
         let mut idle_preparation = IdlePreparation::default();
         let mut quiet_through_source_seq = replayed_through_source_seq;
         loop {
@@ -1264,7 +1260,7 @@ fn run_durable_runner_session<E: CommandExecutor>(
             )?;
             if polls_provider {
                 quiet_through_source_seq = source_seq_before_poll;
-                if !config.turn_scoped && !hosted {
+                if !config.turn_scoped {
                     idle_preparation.poll(&mut state, &store, &mut executor)?;
                 }
             }

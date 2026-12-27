@@ -84,7 +84,7 @@ export function TaskChatTurn({
   if (item.standaloneHeader) {
     const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
-    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
       history={item.workHistory} renderChild={renderChild} />;
     return (
       <div

@@ -38,7 +38,9 @@ describe("live steering", () => {
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx" } }, true],
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "pi" } }, true],
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "cursor" } }, false],
-    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode" } }, false],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode" } }, true],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } }, true],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "grok" } }, true],
     [{ adapterType: "claude_local", adapterConfig: {} }, false],
     [null, false],
   ])("knows which harnesses take messages mid-turn: %j", (agent, expected) => {
