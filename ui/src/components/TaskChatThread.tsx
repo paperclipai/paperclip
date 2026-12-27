@@ -103,6 +103,7 @@ import {
   reconcileSegmentRuntimeRequests,
   type SettledTurnMergeMeta,
 } from "@/components/task-chat/transcript-adapter";
+import { withNewestRuntime } from "@/components/task-chat/newest-runtime";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
 import {
   TaskChatLiveRunPill,
@@ -832,19 +833,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
   const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
-  const [liveRuns, activeRun] = useMemo(() => {
-    const native = new Set<string>();
-    for (const run of savedLinkedRuns ?? []) if (run.runtimeMode === "native") native.add(run.runId);
-    for (const run of reportedLiveRuns ?? []) if (run.runtimeMode === "native") native.add(run.id);
-    if (reportedActiveRun?.runtimeMode === "native") native.add(reportedActiveRun.id);
-    const outdated = (run: { id: string; runtimeMode?: string | null }) => run.runtimeMode !== "native" && native.has(run.id);
-    return [
-      reportedLiveRuns?.some(outdated)
-        ? reportedLiveRuns.map(run => outdated(run) ? { ...run, runtimeMode: "native" as const } : run) : reportedLiveRuns,
-      reportedActiveRun && outdated(reportedActiveRun)
-        ? { ...reportedActiveRun, runtimeMode: "native" as const } : reportedActiveRun,
-    ] as const;
-  }, [savedLinkedRuns, reportedLiveRuns, reportedActiveRun]);
+  const [liveRuns, activeRun] = useMemo(() => withNewestRuntime(savedLinkedRuns, reportedLiveRuns, reportedActiveRun),
+    [savedLinkedRuns, reportedLiveRuns, reportedActiveRun]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
