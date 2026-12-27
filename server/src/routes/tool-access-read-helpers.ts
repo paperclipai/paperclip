@@ -215,7 +215,6 @@ export async function loadConnectionGrantsPayload<
     : [];
   const visibleGrants = grants.filter((grant) =>
     grant.kind === "organization"
-    || (grant.kind === "agent" && capabilities.canConfigure)
     || capabilities.canViewOtherPersonalIdentities
     || (grantContext.userId !== null && grant.subjectUserId === grantContext.userId));
   return {
