@@ -236,4 +236,123 @@ describe("ConnectionIntentInteractionBody setup-options caching", () => {
       forceNewConnection: true,
     });
   });
+
+  it("renders access-mismatch copy and personal connection actions instead of a dead end", async () => {
+    const { connectionIntentsApi } = await import("@/api/connection-intents");
+    const { aiConnectionsApi } = await import("@/api/ai-connections");
+    const { agentsApi } = await import("@/api/agents");
+    const interaction: ConnectionIntentInteraction = {
+      ...buildInteraction(),
+      id: "intent-ai-mismatch",
+      title: "Connect Claude",
+      payload: {
+        version: 1,
+        serviceSlug: "anthropic",
+        serviceName: "Anthropic (Claude)",
+        purpose: "ai",
+        requestingAgentId: "agent-bug-bot",
+        requestingAgentName: "Bug Bot",
+        phase: "requested",
+      },
+    };
+    mocks.setupOptions.mockResolvedValue({
+      version: 1,
+      interaction,
+      service: {
+        service: "anthropic",
+        name: "Anthropic (Claude)",
+        description: null,
+        logoUrl: null,
+        methods: [],
+        source: "catalog",
+        state: "available",
+        connectionId: null,
+      },
+      existingConnections: [],
+      requestedAgentId: "agent-bug-bot",
+      aiConnection: {
+        provider: "anthropic",
+        method: "subscription",
+        mode: "shared",
+        connectionId: "conn-devin",
+        grantId: "grant-devin",
+      },
+      aiAccessMismatch: {
+        configuredConnectionName: "Devin Claude",
+        canSwitchToResponsibleUserDefault: true,
+        availableConnections: [
+          {
+            id: "conn-dotta",
+            grantId: "grant-dotta",
+            companyId: "company-1",
+            provider: "anthropic",
+            method: "subscription",
+            name: "My Claude subscription",
+            ownership: "personal",
+            ownerUserId: "user-1",
+            ownerName: "Dotta",
+            isDefault: false,
+            status: "connected",
+          },
+        ],
+      },
+    });
+    vi.mocked(aiConnectionsApi.setDefault).mockResolvedValue(undefined as never);
+    vi.mocked(connectionIntentsApi.complete).mockResolvedValue({
+      ...interaction,
+      status: "accepted",
+      result: { version: 1, outcome: "connected", connectionId: "conn-dotta" },
+    });
+    vi.mocked(agentsApi.get).mockResolvedValue({
+      id: "agent-bug-bot",
+      runtimeConfig: {
+        aiConnection: {
+          provider: "anthropic",
+          method: "subscription",
+          mode: "shared",
+          connectionId: "conn-devin",
+          grantId: "grant-devin",
+        },
+      },
+    } as never);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <ConnectionIntentInteractionBody interaction={interaction} currentUserId="user-1" addresseeLabel="Dotta" />
+        </QueryClientProvider>,
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("You don’t have access to Bug Bot’s");
+      expect(container.textContent).not.toContain("authentication required");
+    });
+
+    const openButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Use my") && button.textContent?.includes("connection"),
+    );
+    expect(openButton).toBeTruthy();
+    await act(async () => {
+      openButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Use My Claude subscription");
+      expect(container.textContent).toContain("Switch Bug Bot to Responsible user’s default");
+    });
+
+    const usePersonalButton = Array.from(container.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Use My Claude subscription"),
+    );
+    await act(async () => {
+      usePersonalButton!.click();
+    });
+
+    await vi.waitFor(() => {
+      expect(aiConnectionsApi.setDefault).toHaveBeenCalledWith("company-1", "grant-dotta");
+      expect(connectionIntentsApi.complete).toHaveBeenCalledWith("intent-ai-mismatch", "conn-dotta");
+    });
+  });
 });
