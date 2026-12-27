@@ -170,7 +170,11 @@ export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNo
 
 export const SANDBOX_PROVIDER_PLUGIN_NOT_READY_REASON = "sandbox_provider_plugin_not_ready";
 export const REMOTE_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this saved workspace, or change this agent's environment, then press Retry.";
-export const RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent in the environment that keeps its saved workspace, or change this agent's environment to that one, then press Retry.";
+// Only the owning agent continues a plugin workspace; another agent in that
+// environment detaches it and starts in a new workspace.
+export const RETAINED_WORKSPACE_OWNER_AGENT_NEXT_ACTION = "To continue the saved work, assign the task back to the agent that keeps its saved workspace, then press Retry. "
+  + "Another agent in that environment starts in a new workspace.";
+export const RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION = "To continue the saved work, change this agent's environment back to the one that keeps its saved workspace, then press Retry.";
 export const PROJECT_STORAGE_ENVIRONMENT_NEXT_ACTION = "Assign the task to an agent whose environment can use this project's workspace storage, or choose a workspace from a project for this agent's environment, then press Retry.";
 
 function readNonEmptyStringField(payload: Record<string, unknown> | null | undefined, key: string): string | null {
@@ -401,7 +405,9 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       title: "Saved workspace is in another environment",
       body: "The agent did not start because this task's saved workspace is kept in another environment, "
         + "and the agent's environment cannot use it. The saved workspace was not changed.",
-      nextAction: RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION,
+      nextAction: configurationIncomplete?.retainedByAnotherAgent === false
+        ? RETAINED_WORKSPACE_ENVIRONMENT_NEXT_ACTION
+        : RETAINED_WORKSPACE_OWNER_AGENT_NEXT_ACTION,
       tone: "danger",
     };
   }

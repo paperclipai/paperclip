@@ -397,9 +397,11 @@ different environment, such as a task in a project, cannot use the saved files. 
 can still assign the task to such an agent. An ordinary run on the task's saved
 workspace then stops before any workspace or environment work and ends
 `configuration_incomplete` (reason `retained_workspace_environment_incompatible`).
-The saved workspace and the task's binding to it are unchanged. The task notice
-asks the owner to assign the task to an agent in the environment that keeps the
-workspace, or to change the agent's environment. Run-failure reporting skips
+The saved workspace and the task's binding to it are unchanged. To continue the
+saved work, the task notice asks the owner to assign the task back to the agent
+that keeps the workspace. When that agent itself changed environment, the notice
+asks the owner to change it back. Another agent in the saved environment starts
+in a new workspace. Run-failure reporting skips
 this pre-dispatch outcome. An explicit workspace choice, a saved Retry, and a
 recovery bound to that workspace still fail with `plugin_workspace_owner_mismatch`.
 
