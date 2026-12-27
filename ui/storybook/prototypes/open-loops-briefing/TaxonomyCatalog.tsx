@@ -53,11 +53,11 @@ export function TaxonomyCatalog() {
                     0{idx + 1}
                   </span>
                   <LoopCategoryChip category={loop.category} />
-                  <Badge variant="outline" className="text-[11px]">
+                  <Badge variant="outline" className="text-xs">
                     {meta.doorType}
                   </Badge>
                 </div>
-                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground">
                   {meta.toolName}()
                 </code>
               </div>

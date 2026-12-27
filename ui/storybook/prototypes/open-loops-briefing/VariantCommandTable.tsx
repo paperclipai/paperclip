@@ -19,7 +19,7 @@ import {
   LoopTierDot,
 } from "./LoopActionControls";
 import { REAL_OPEN_LOOPS } from "./fixtures";
-import { TIER_META, type LoopResolution, type OpenLoopItem } from "./types";
+import { TIER_META, type LoopDraft, type LoopResolution, type OpenLoopItem } from "./types";
 
 export function VariantCommandTable({
   loops = REAL_OPEN_LOOPS,
@@ -32,6 +32,14 @@ export function VariantCommandTable({
 }) {
   const [expandedId, setExpandedId] = useState<string | null>(defaultExpandedId);
   const [resolutions, setResolutions] = useState<Record<string, LoopResolution>>({});
+  const [drafts, setDrafts] = useState<Record<string, LoopDraft>>({});
+
+  const updateDraft = (id: string, patch: Partial<LoopDraft>) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], ...patch },
+    }));
+  };
 
   const resolvedCount = Object.keys(resolutions).length;
 
@@ -184,6 +192,8 @@ export function VariantCommandTable({
                       <LoopInteractiveBody
                         loop={loop}
                         compact
+                        draft={drafts[loop.id]}
+                        onDraftChange={(patch) => updateDraft(loop.id, patch)}
                         onResolve={(summary) => resolveLoop(loop.id, summary)}
                       />
                     </div>

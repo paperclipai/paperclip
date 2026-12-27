@@ -60,6 +60,19 @@ export interface LoopResolution {
   timestamp: string;
 }
 
+export interface LoopDraft {
+  selectedInput?: string;
+  attachedFile?: string | null;
+  selectedFork?: string;
+  checkedSweepIds?: Record<string, boolean>;
+  editingNotesOpen?: boolean;
+  editNotes?: string;
+  askOpen?: boolean;
+  askDraft?: string;
+  askedQuestions?: string[];
+  activeFrameIdx?: number;
+}
+
 export const CATEGORY_META: Record<
   LoopCategory,
   {

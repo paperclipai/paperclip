@@ -25,6 +25,7 @@ import { ChatRecordSemanticChip } from "@/components/task-chat/ChatRecordTable";
 import {
   CATEGORY_META,
   type LoopCategory,
+  type LoopDraft,
   type LoopResolution,
   type OpenLoopItem,
 } from "./types";
@@ -113,38 +114,54 @@ export function ResolvedLoopReceipt({
   );
 }
 
+function defaultSweepMap(loop: OpenLoopItem): Record<string, boolean> {
+  const initial: Record<string, boolean> = {};
+  for (const item of loop.sweepItems ?? []) {
+    initial[item.id] = item.defaultChecked;
+  }
+  return initial;
+}
+
 export function LoopInteractiveBody({
   loop,
   compact = false,
+  draft,
+  onDraftChange,
   onResolve,
   onAsk,
 }: {
   loop: OpenLoopItem;
   compact?: boolean;
+  draft?: LoopDraft;
+  onDraftChange?: (patch: Partial<LoopDraft>) => void;
   onResolve: (summary: string) => void;
   onAsk?: (question: string) => void;
 }) {
-  const [selectedInput, setSelectedInput] = useState<string>(
-    loop.inputOptions?.[0]?.id ?? "",
-  );
-  const [attachedFile, setAttachedFile] = useState<string | null>(null);
-  const [selectedFork, setSelectedFork] = useState<string>(
-    loop.decisionOptions?.find((o) => o.recommended)?.id ??
-      loop.decisionOptions?.[0]?.id ??
-      "",
-  );
-  const [checkedSweepIds, setCheckedSweepIds] = useState<Record<string, boolean>>(() => {
-    const initial: Record<string, boolean> = {};
-    for (const item of loop.sweepItems ?? []) {
-      initial[item.id] = item.defaultChecked;
+  const [localDraft, setLocalDraft] = useState<LoopDraft>({});
+  const state = draft ?? localDraft;
+
+  const updateDraft = (patch: Partial<LoopDraft>) => {
+    if (onDraftChange) {
+      onDraftChange(patch);
+    } else {
+      setLocalDraft((prev) => ({ ...prev, ...patch }));
     }
-    return initial;
-  });
-  const [editingNotesOpen, setEditingNotesOpen] = useState(false);
-  const [editNotes, setEditNotes] = useState("");
-  const [askOpen, setAskOpen] = useState(false);
-  const [askDraft, setAskDraft] = useState("");
-  const [activeFrameIdx, setActiveFrameIdx] = useState(0);
+  };
+
+  const selectedInput = state.selectedInput ?? loop.inputOptions?.[0]?.id ?? "";
+  const attachedFile = state.attachedFile ?? null;
+  const selectedFork =
+    state.selectedFork ??
+    loop.decisionOptions?.find((o) => o.recommended)?.id ??
+    loop.decisionOptions?.[0]?.id ??
+    "";
+  const checkedSweepIds = state.checkedSweepIds ?? defaultSweepMap(loop);
+  const editingNotesOpen = Boolean(state.editingNotesOpen);
+  const editNotes = state.editNotes ?? "";
+  const askOpen = Boolean(state.askOpen);
+  const askDraft = state.askDraft ?? "";
+  const askedQuestions = state.askedQuestions ?? [];
+  const activeFrameIdx = state.activeFrameIdx ?? 0;
 
   const selectedSweepCount = (loop.sweepItems ?? []).filter(
     (item) => checkedSweepIds[item.id],
@@ -155,16 +172,37 @@ export function LoopInteractiveBody({
     if (!trimmed) return;
     if (onAsk) {
       onAsk(trimmed);
-    } else {
-      onResolve(`Asked Mayer: "${trimmed}"`);
     }
-    setAskDraft("");
-    setAskOpen(false);
+    updateDraft({
+      askedQuestions: [...askedQuestions, trimmed],
+      askDraft: "",
+      askOpen: false,
+    });
   };
 
   return (
     <div className={cn("space-y-3", compact && "space-y-2.5")}>
       <p className="text-sm leading-relaxed text-foreground/90">{loop.summary}</p>
+
+      {askedQuestions.length > 0 ? (
+        <div
+          className="space-y-1 rounded-md border border-border/80 bg-muted/35 px-2.5 py-2 text-xs"
+          data-testid={`loop-asked-${loop.id}`}
+        >
+          {askedQuestions.map((q, idx) => (
+            <div key={`${q}-${idx}`} className="flex items-start gap-1.5 text-foreground">
+              <MessageSquare
+                className="mt-0.5 size-3.5 shrink-0 text-info"
+                aria-hidden="true"
+              />
+              <span className="min-w-0">
+                <span className="font-medium text-muted-foreground">Asked Mayer: </span>
+                <span>{q}</span>
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
 
       {loop.guardrailNote ? (
         <div className="flex items-start gap-2 rounded-md border border-border/80 bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground">
@@ -180,9 +218,10 @@ export function LoopInteractiveBody({
               <button
                 type="button"
                 onClick={() =>
-                  setActiveFrameIdx(
-                    (idx) => (idx + 1) % (loop.mediaPreview?.frames.length ?? 1),
-                  )
+                  updateDraft({
+                    activeFrameIdx:
+                      (activeFrameIdx + 1) % (loop.mediaPreview?.frames.length ?? 1),
+                  })
                 }
                 className="flex size-9 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition-opacity hover:opacity-90"
                 aria-label="Play rough cut preview"
@@ -208,7 +247,7 @@ export function LoopInteractiveBody({
               <button
                 key={frame.time}
                 type="button"
-                onClick={() => setActiveFrameIdx(idx)}
+                onClick={() => updateDraft({ activeFrameIdx: idx })}
                 className={cn(
                   "rounded-md border px-2 py-1.5 text-left transition-colors",
                   idx === activeFrameIdx
@@ -216,7 +255,7 @@ export function LoopInteractiveBody({
                     : "border-border/70 bg-background/70 text-muted-foreground hover:bg-muted",
                 )}
               >
-                <div className="font-mono text-[11px]">{frame.time}</div>
+                <div className="font-mono text-xs">{frame.time}</div>
                 <div className="truncate text-xs font-medium">{frame.label}</div>
               </button>
             ))}
@@ -238,7 +277,7 @@ export function LoopInteractiveBody({
                   <button
                     key={option.id}
                     type="button"
-                    onClick={() => setSelectedInput(option.id)}
+                    onClick={() => updateDraft({ selectedInput: option.id })}
                     className={cn(
                       "flex items-start gap-2 rounded-md border px-2.5 py-2 text-left transition-colors",
                       selected
@@ -273,9 +312,11 @@ export function LoopInteractiveBody({
             <button
               type="button"
               onClick={() =>
-                setAttachedFile(
-                  attachedFile ? null : "ios-bottom-sheet-repro.mov (4.2 MB)",
-                )
+                updateDraft({
+                  attachedFile: attachedFile
+                    ? null
+                    : "ios-bottom-sheet-repro.mov (4.2 MB)",
+                })
               }
               className={cn(
                 "flex w-full items-center justify-between gap-2 rounded-md border border-dashed px-3 py-2 text-xs transition-colors",
@@ -306,7 +347,7 @@ export function LoopInteractiveBody({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setSelectedFork(opt.id)}
+                onClick={() => updateDraft({ selectedFork: opt.id })}
                 className={cn(
                   "flex w-full items-start gap-2.5 rounded-md border px-3 py-2 text-left transition-colors",
                   selected
@@ -330,7 +371,7 @@ export function LoopInteractiveBody({
                       {opt.label}
                     </span>
                     {opt.recommended ? (
-                      <Badge variant="secondary" className="text-[11px]">
+                      <Badge variant="secondary" className="text-xs">
                         Recommended
                       </Badge>
                     ) : null}
@@ -358,10 +399,12 @@ export function LoopInteractiveBody({
                   <Checkbox
                     checked={checked}
                     onCheckedChange={(val) =>
-                      setCheckedSweepIds((prev) => ({
-                        ...prev,
-                        [item.id]: Boolean(val),
-                      }))
+                      updateDraft({
+                        checkedSweepIds: {
+                          ...checkedSweepIds,
+                          [item.id]: Boolean(val),
+                        },
+                      })
                     }
                   />
                   <span
@@ -374,10 +417,10 @@ export function LoopInteractiveBody({
                   </span>
                 </span>
                 <span className="flex shrink-0 items-center gap-2">
-                  <span className="font-mono text-[11px] text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground">
                     {item.ageLabel}
                   </span>
-                  <Badge variant="outline" className="text-[11px]">
+                  <Badge variant="outline" className="text-xs">
                     {item.actionLabel}
                   </Badge>
                 </span>
@@ -391,17 +434,17 @@ export function LoopInteractiveBody({
         <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2.5">
           <textarea
             value={editNotes}
-            onChange={(e) => setEditNotes(e.target.value)}
+            onChange={(e) => updateDraft({ editNotes: e.target.value })}
             rows={2}
             placeholder="e.g. Trim 0:34–0:48 by 4 seconds and run Safari playback check before PR..."
-            className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="w-full resize-none rounded-md border border-input bg-background px-2.5 py-1.5 text-base text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:text-xs"
           />
           <div className="flex items-center justify-end gap-1.5">
             <Button
               type="button"
               variant="ghost"
               size="xs"
-              onClick={() => setEditingNotesOpen(false)}
+              onClick={() => updateDraft({ editingNotesOpen: false })}
             >
               Cancel
             </Button>
@@ -429,7 +472,7 @@ export function LoopInteractiveBody({
             variant="ghost"
             size="sm"
             className="h-8 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-            onClick={() => setAskOpen((prev) => !prev)}
+            onClick={() => updateDraft({ askOpen: !askOpen })}
           >
             <MessageSquare className="size-3.5" aria-hidden="true" />
             Ask Mayer
@@ -461,7 +504,7 @@ export function LoopInteractiveBody({
               className="h-8 text-xs"
               onClick={() => {
                 if (loop.category === "media_review") {
-                  setEditingNotesOpen((prev) => !prev);
+                  updateDraft({ editingNotesOpen: !editingNotesOpen });
                   return;
                 }
                 onResolve(`${loop.secondaryActionLabel} · recorded`);
@@ -524,17 +567,17 @@ export function LoopInteractiveBody({
             <input
               type="text"
               value={askDraft}
-              onChange={(e) => setAskDraft(e.target.value)}
+              onChange={(e) => updateDraft({ askDraft: e.target.value })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") submitAsk(askDraft);
               }}
               placeholder={`Ask Mayer about ${loop.title}...`}
-              className="h-8 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 text-base text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring sm:h-8 sm:text-xs"
             />
             <Button
               type="button"
               size="sm"
-              className="h-8 px-2.5 text-xs"
+              className="h-9 px-2.5 text-xs sm:h-8"
               disabled={!askDraft.trim()}
               onClick={() => submitAsk(askDraft)}
             >

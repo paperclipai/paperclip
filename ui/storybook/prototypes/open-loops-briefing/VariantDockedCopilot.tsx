@@ -22,7 +22,7 @@ import {
   LoopTierDot,
 } from "./LoopActionControls";
 import { REAL_OPEN_LOOPS } from "./fixtures";
-import { TIER_META, type LoopResolution, type OpenLoopItem } from "./types";
+import { TIER_META, type LoopDraft, type LoopResolution, type OpenLoopItem } from "./types";
 
 type FilterBucket = "all" | "needs_you" | "delegations" | "sweep";
 
@@ -45,6 +45,14 @@ export function VariantDockedCopilot({
     [],
   );
   const [resolutions, setResolutions] = useState<Record<string, LoopResolution>>({});
+  const [drafts, setDrafts] = useState<Record<string, LoopDraft>>({});
+
+  const updateDraft = (id: string, patch: Partial<LoopDraft>) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [id]: { ...prev[id], ...patch },
+    }));
+  };
 
   const filteredLoops = loops.filter((loop) => {
     if (filter === "all") return true;
@@ -158,7 +166,7 @@ export function VariantDockedCopilot({
                   )}
                 >
                   <span>{bucket.label}</span>
-                  <span className="font-mono text-[11px] opacity-75">{bucket.count}</span>
+                  <span className="font-mono text-xs opacity-75">{bucket.count}</span>
                 </button>
               ))}
             </div>
@@ -200,7 +208,7 @@ export function VariantDockedCopilot({
                       >
                         {loop.title}
                       </span>
-                      <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                      <span className="mt-0.5 block truncate text-xs text-muted-foreground">
                         {isDone ? resolutions[loop.id].summary : loop.ownerName}
                       </span>
                     </span>
@@ -254,6 +262,8 @@ export function VariantDockedCopilot({
                       key={activeLoop.id}
                       loop={activeLoop}
                       compact
+                      draft={drafts[activeLoop.id]}
+                      onDraftChange={(patch) => updateDraft(activeLoop.id, patch)}
                       onResolve={(summary) => resolveLoop(activeLoop.id, summary)}
                       onAsk={(question) => {
                         setQuotedLoopId(activeLoop.id);
@@ -309,7 +319,7 @@ export function VariantDockedCopilot({
                   ? `Ask Mayer about "${quotedLoop.title}"...`
                   : "Message Mayer or pick a loop above..."
               }
-              className="h-8 min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+              className="h-9 min-w-0 flex-1 bg-transparent text-base text-foreground placeholder:text-muted-foreground focus:outline-none sm:h-8 sm:text-sm"
             />
             <Button
               type="button"

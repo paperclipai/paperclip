@@ -103,6 +103,7 @@ export const VariantDDockedSheetAndComposer: Story = {
 
 export const MobileFiveAmFlow: Story = {
   name: "05 · Mobile 5 AM flow (390px)",
+  globals: { viewport: { value: "mobile", isRotated: false } },
   render: () => <VariantFocusDeck narrow initialIndex={0} />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
