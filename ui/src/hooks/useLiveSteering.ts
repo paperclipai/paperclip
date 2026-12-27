@@ -59,7 +59,7 @@ export function useTurnHandover(input: {
     }
     const queuedIds = new Set(queue?.entries.map((entry) => entry.comment.id));
     const handedOver = [...last.placements].filter(([id, placement]) => !placements.has(id) &&
-      (!liveRunIds.has(placement.targetRunId) || !queuedIds.has(id)));
+      (!liveRunIds.has(placement.targetRunId) || !queuedIds.has(id) || queue?.targetRunId !== placement.targetRunId));
     if (handedOver.length) setWaiting((current) => new Map([...current, ...handedOver]));
   }, [issueId, liveRunIds, placements, queue]);
   useEffect(() => {

@@ -10,7 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { LogOut, SlidersHorizontal } from "lucide-react";
 import { describeError } from "@/api/errors";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { healthApi } from "@/api/health";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
@@ -413,7 +413,7 @@ function StatusBox({ label, value }: { label: string; value: string }) {
 
 function GrokBotSetting() {
   const client = useQueryClient();
-  const query = useQuery({ ...experimentalSettingsQueryOptions, refetchOnWindowFocus: true });
+  const query = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const view = useQueryView(query);
   usePageContentReady(isQueryViewSettled(view.kind));
   const update = useMutation({
