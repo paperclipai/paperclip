@@ -666,6 +666,7 @@ function TaskChatBubbleContent({
             reactions={item.reactions}
             className="min-w-0 px-0"
           />
+          {actions}
         </div>
       ) : item.optimistic ? (
         <span className="flex min-h-7 items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">

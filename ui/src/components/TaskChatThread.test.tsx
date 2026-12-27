@@ -9273,6 +9273,24 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     return { run, linked, prompt, receipt, answer, props };
   }
 
+  it.each([true, false])("offers delete on every stored comment in a grouped reply (streamlined=%s)", (streamlined) => {
+    streamlinedState.enabled = streamlined;
+    const { linked, prompt, receipt, answer, props } = exchange();
+    const onDeleteComment = vi.fn();
+    render(<TaskChatThread {...props} comments={[prompt, receipt, answer]} linkedRuns={[linked]}
+      onDeleteComment={onDeleteComment} canDeleteAgentComments />);
+    expect(container.querySelectorAll("button[aria-label='Copy message']")).toHaveLength(1);
+    for (const id of [receipt.id, answer.id]) {
+      const trigger = container.querySelector<HTMLButtonElement>(`#comment-${id} button[aria-label='Delete comment']`);
+      expect(trigger, id).not.toBeNull();
+      flushSync(() => trigger!.click());
+      const confirm = Array.from(document.body.querySelectorAll("button"))
+        .find((button) => button.textContent === "Delete comment");
+      flushSync(() => confirm!.click());
+      expect(onDeleteComment).toHaveBeenLastCalledWith(id);
+    }
+  });
+
   it.each([true, false])("continues the fast reply through streaming, save and reload with activity last (streamlined=%s)", async (streamlined) => {
     streamlinedState.enabled = streamlined;
     const { run, linked, prompt, receipt, answer, props } = exchange();

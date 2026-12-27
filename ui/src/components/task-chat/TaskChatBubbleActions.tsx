@@ -38,7 +38,7 @@ export function TaskChatBubbleActions({
   fastResponse,
   onDelete,
 }: {
-  copyText: string;
+  copyText?: string;
   message?: Pick<TaskChatMessageItem, "id" | "text" | "authorName" | "isCurrentUser" | "reactions">;
   fastResponse?: boolean;
   onDelete?: () => void;
@@ -55,23 +55,25 @@ export function TaskChatBubbleActions({
           excerpt: messageExcerpt(message.text) || "Attachment" }} />
         <MessageReactButton messageId={message.id} reactions={message.reactions ?? []} />
       </> : null}
-      <button
-        type="button"
-        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        title={label}
-        aria-label={label}
-        onClick={() => {
-          void copy(copyText);
-        }}
-      >
-        {copied ? (
-          <Check className="h-3.5 w-3.5" />
-        ) : failed ? (
-          <X className="h-3.5 w-3.5 text-destructive" />
-        ) : (
-          <Copy className="h-3.5 w-3.5" />
-        )}
-      </button>
+      {copyText !== undefined ? (
+        <button
+          type="button"
+          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          title={label}
+          aria-label={label}
+          onClick={() => {
+            void copy(copyText);
+          }}
+        >
+          {copied ? (
+            <Check className="h-3.5 w-3.5" />
+          ) : failed ? (
+            <X className="h-3.5 w-3.5 text-destructive" />
+          ) : (
+            <Copy className="h-3.5 w-3.5" />
+          )}
+        </button>
+      ) : null}
       {message && isUuidLike(message.id) ? (
         <MessageCopyLinkButton messageId={message.id} />
       ) : null}

@@ -3806,17 +3806,18 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const stableOnDeleteComment = useStableEvent((commentId: string) => onDeleteComment?.(commentId));
   const renderMessageActions = useCallback(
     (item: TaskChatMessageItem) => {
-      if (item.author !== "agent" || item.optimistic || item.hasContinuation) return null;
+      if (item.author !== "agent" || item.optimistic) return null;
+      const onDelete = hasDeleteHandler && canDeleteAgentComments && item.agentAuthored
+        ? () => void Promise.resolve(stableOnDeleteComment?.(item.id)).catch(() => {})
+        : undefined;
+      // The last reply in a group copies and rates the whole group, but each stored comment is deleted on its own.
+      if (item.hasContinuation) return onDelete ? <TaskChatBubbleActions onDelete={onDelete} /> : null;
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
           message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
-          onDelete={
-            hasDeleteHandler && canDeleteAgentComments && item.agentAuthored
-              ? () => void Promise.resolve(stableOnDeleteComment?.(item.id)).catch(() => {})
-              : undefined
-          }
+          onDelete={onDelete}
           feedback={
             onVote && item.origin !== "fast_response"
               ? {
