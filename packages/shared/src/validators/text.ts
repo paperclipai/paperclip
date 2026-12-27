@@ -5,9 +5,12 @@ export function normalizeEscapedLineBreaks(value: string): string {
   // A real multiline body already has decoded transport newlines; decoding
   // it again corrupts literal escapes in JSON, code, paths and agent prompts.
   if (/[\r\n]/.test(value)) return value;
-  // Drive roots and UNC shares use the same backslashes as legacy escapes.
-  // Keep the whole value literal because paths can include spaces.
-  if (/\b[A-Za-z]:\\|\\\\[^\\/\s]+\\[^\\/\s]/.test(value)) return value;
+  if (/\\\\[^\\/\s]+\\[^\\/\s]/.test(value)) return value;
+  const drive = /\b[A-Za-z]:\\/.exec(value);
+  if (drive) {
+    const tail = value.slice(drive.index + 2);
+    if (/\\[^rn]/.test(tail) || /^\\\S+\.\w+/.test(tail)) return value;
+  }
   return value
     .replace(/\\r\\n/g, "\n")
     .replace(/\\n/g, "\n")

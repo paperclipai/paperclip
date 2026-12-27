@@ -478,6 +478,7 @@ describe("issue validators", () => {
   it.each([
     "Read C:\\Program Files\\runner\\native\\report.md",
     "Output: d:\\new\\results.txt",
+    "See E:\\repo\\build\\notes",
     "Open \\\\build-host\\reports\\nightly.txt",
   ])("preserves a literal Windows path through both validation passes: %s", (body) => {
     const comment = addIssueCommentSchema.parse({ body });
@@ -488,8 +489,8 @@ describe("issue validators", () => {
   });
 
   it("still decodes legacy line breaks immediately after a label", () => {
-    const body = "Results:\\nFirst\\r\\nRun 2:\\nSecond";
-    expect(addIssueCommentSchema.parse({ body }).body).toBe("Results:\nFirst\nRun 2:\nSecond");
+    const body = "Results:\\nOption A:\\nFirst\\nOption B:\\nSecond\\r\\nRun 2:\\nDone";
+    expect(addIssueCommentSchema.parse({ body }).body).toBe("Results:\nOption A:\nFirst\nOption B:\nSecond\nRun 2:\nDone");
   });
 
   it("accepts structured issue comment presentation and metadata", () => {
