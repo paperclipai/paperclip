@@ -12520,7 +12520,6 @@ function classifyNativeSessionFailure(
   if (/runner_remote_artifact_platform_mismatch/i.test(message)) {
     return "runner_remote_artifact_platform_mismatch";
   }
-  // A launcher or supervision failure may quote the probe in its diagnostics.
   if (message.startsWith("runner_remote_platform_probe_failed:") && !/\brunner_process_termination_unconfirmed\b/i.test(message)) {
     return "runner_remote_platform_probe_failed";
   }
