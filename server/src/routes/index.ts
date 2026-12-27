@@ -47,6 +47,7 @@ export { sidebarPreferenceRoutes } from "./sidebar-preferences.js";
 export { recentTaskRoutes } from "./recent-tasks.js";
 export { resourceMembershipRoutes } from "./resource-memberships.js";
 export { inboxDismissalRoutes } from "./inbox-dismissals.js";
+export { chatShareRoutes } from "./chat-shares.js";
 export { llmRoutes } from "./llms.js";
 export { accessRoutes } from "./access.js";
 export { instanceSettingsRoutes } from "./instance-settings.js";

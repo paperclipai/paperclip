@@ -3,6 +3,11 @@ import { z } from "zod";
 import * as sharedSchemas from "@paperclipai/shared";
 
 export const experimentalApiPaths: readonly [string, string, z.ZodTypeAny | undefined][] = [
+  ["post", "/api/companies/{companyId}/chat-shares/check-recipients", sharedSchemas.checkChatShareRecipientsSchema],
+  ["post", "/api/companies/{companyId}/chat-shares", sharedSchemas.createChatShareSchema],
+  ["get", "/api/companies/{companyId}/chat-shares/received", undefined],
+  ["get", "/api/companies/{companyId}/chat-shares/{shareId}", undefined],
+  ["post", "/api/companies/{companyId}/chat-shares/{shareId}/read", undefined],
   ["get", "/api/companies/{companyId}/responsibilities", undefined],
   ["post", "/api/companies/{companyId}/responsibilities", sharedSchemas.createResponsibilitySchema],
   ["get", "/api/responsibilities/{id}", undefined],
