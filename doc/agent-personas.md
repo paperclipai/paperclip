@@ -65,9 +65,9 @@ front-facing identity portraits minimize the difference from WebGL.
   `imageBase64: null` to restore the character. Terminated and
   pending-approval agents get a read-only avatar, and the header refuses a
   change while configuration edits are unsaved or saving. After a change,
-  every cached query for the agent or its company is marked stale, and the
-  ones on screen whose data mentions the agent refetch at once, so an open
-  timeline and other surfaces show the new image.
+  every cached query for the agent or its company is marked stale. The agent
+  itself, the agents list, the work timeline, live runs and cost reports
+  refetch at once when on screen, because their responses carry the avatar.
 - `AgentIdentity`: agent avatar and name. Human identities keep `Identity`.
 - `AgentCharacter`: lazy live hero with state and optional tracking-region
   props, plus an explicit `trackingScope="page"` for onboarding and agent headers. One live renderer per view; other instances keep their still image.

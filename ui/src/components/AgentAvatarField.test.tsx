@@ -135,9 +135,11 @@ it("shows the new avatar on a timeline that is already open when the upload fini
     window: { from: "2026-07-02T00:00:00Z", to: "2026-07-03T00:00:00Z", capped: false },
   }));
   const untouched = vi.fn(async () => ({ inbox: 3 }));
+  const mentionsAgent = vi.fn(async () => [{ id: "run-1", agentId: "agent-1" }]);
   function OpenTimeline() {
     const { data } = useQuery({ queryKey: [...queryKeys.workTimeline("company-1"), "2026-07-02", "2026-07-02", null], queryFn: timeline });
     useQuery({ queryKey: queryKeys.sidebarBadges("company-1"), queryFn: untouched });
+    useQuery({ queryKey: [...queryKeys.heartbeats("company-1", "agent-1"), "summary"], queryFn: mentionsAgent });
     return data ? <WorkTimelineChart zoom="hour" nowMs={Date.parse("2026-07-02T12:00:00Z")} data={data} /> : null;
   }
   const timelineContainer = document.createElement("div");
@@ -151,6 +153,7 @@ it("shows the new avatar on a timeline that is already open when the upload fini
     await vi.waitFor(() => expect(icon()).toMatch(new RegExp(`^/api/assets/${assetId}/content\\?size=\\d+$`)));
     expect(timeline).toHaveBeenCalledTimes(2);
     expect(untouched).toHaveBeenCalledTimes(1);
+    expect(mentionsAgent).toHaveBeenCalledTimes(1);
   } finally {
     await act(async () => timelineRoot.unmount());
   }
