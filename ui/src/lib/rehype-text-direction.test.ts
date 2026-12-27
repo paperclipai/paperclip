@@ -34,6 +34,12 @@ describe("detectTextDirection", () => {
     expect(detectTextDirection("Hello سلام")).toBe("ltr");
   });
 
+  it("returns rtl when a Latin name starts mostly right-to-left text", () => {
+    expect(detectTextDirection("Paperclip: هنوز روی نسخه قدیمی هستی.")).toBe("rtl");
+    expect(detectTextDirection("https://example.com/a/b/c این لینک را ببین")).toBe("rtl");
+    expect(detectTextDirection("The word سلام means hello")).toBe("ltr");
+  });
+
   it("skips digits, punctuation, and spaces before the first letter", () => {
     expect(detectTextDirection("  123. «سلام»")).toBe("rtl");
     expect(detectTextDirection("۱۲۳ hello")).toBe("ltr");
@@ -90,6 +96,24 @@ describe("rehypeTextDirection", () => {
       element("p", [element("code", [text("pnpm install")]), text(" را اجرا کنید.")]),
     ]);
     expect(paragraph.properties?.dir).toBe("rtl");
+  });
+
+  it("marks a right-to-left item inside a left-to-right list", () => {
+    const [list] = run([
+      element("ul", [element("li", [text("First item")]), element("li", [text("سلام")])]),
+    ]);
+    expect(list.properties).toEqual({});
+    expect(list.children?.[1].properties?.dir).toBe("rtl");
+  });
+
+  it("counts words across inline elements and sibling blocks", () => {
+    const [paragraph, quote] = run([
+      element("p", [element("strong", [text("Claude Code:")]), text(" الان به‌روز شد و درست کار می‌کند.")]),
+      element("blockquote", [element("p", [text("GitHub")]), element("p", [text("نقل قول فارسی")])]),
+    ]);
+    expect(paragraph.properties?.dir).toBe("rtl");
+    expect(quote.properties?.dir).toBe("rtl");
+    expect(quote.children?.[0].properties?.dir).toBe("ltr");
   });
 
   it("does not mark code blocks", () => {

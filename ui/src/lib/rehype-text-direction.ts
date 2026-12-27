@@ -27,22 +27,37 @@ const DIRECTION_NEUTRAL_TAGS = new Set(["pre", "code"]);
 const STRONG_CHARACTER = /\p{L}/u;
 const RTL_CHARACTER = /[֐-ࣿיִ-﷿ﹰ-ﻼ\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
 
-export function detectTextDirection(text: string): TextDirection | null {
-  for (const character of text) {
+function wordDirection(word: string): TextDirection | null {
+  for (const character of word) {
     if (!STRONG_CHARACTER.test(character)) continue;
     return RTL_CHARACTER.test(character) ? "rtl" : "ltr";
   }
   return null;
 }
 
-function firstStrongDirection(node: DirectionNode): TextDirection | null {
-  if (node.type === "text") return detectTextDirection(node.value ?? "");
-  if (node.tagName && DIRECTION_NEUTRAL_TAGS.has(node.tagName)) return null;
-  for (const child of node.children ?? []) {
-    const direction = firstStrongDirection(child);
-    if (direction) return direction;
+/**
+ * Text that starts with a right-to-left word is right-to-left. Text that starts
+ * with a left-to-right word (often a product name) is right-to-left only when
+ * most of its words are. A URL or path counts as one word.
+ */
+export function detectTextDirection(text: string): TextDirection | null {
+  let first: TextDirection | null = null;
+  let balance = 0;
+  for (const word of text.split(/\s+/)) {
+    const direction = wordDirection(word);
+    if (!direction) continue;
+    if (direction === "rtl" && !first) return "rtl";
+    first ??= direction;
+    balance += direction === "rtl" ? 1 : -1;
   }
-  return null;
+  return balance > 0 ? "rtl" : first;
+}
+
+function directionText(node: DirectionNode): string {
+  if (node.type === "text") return node.value ?? "";
+  if (node.tagName && DIRECTION_NEUTRAL_TAGS.has(node.tagName)) return " ";
+  const text = (node.children ?? []).map(directionText).join("");
+  return node.tagName && DIRECTION_BLOCK_TAGS.has(node.tagName) ? ` ${text} ` : text;
 }
 
 export function rehypeTextDirection() {
@@ -51,7 +66,7 @@ export function rehypeTextDirection() {
       if (node.tagName && DIRECTION_NEUTRAL_TAGS.has(node.tagName)) return;
       let current = inherited;
       if (node.tagName && DIRECTION_BLOCK_TAGS.has(node.tagName)) {
-        const detected = firstStrongDirection(node);
+        const detected = detectTextDirection(directionText(node));
         if (detected && detected !== inherited) {
           node.properties = { ...node.properties, dir: detected };
           current = detected;

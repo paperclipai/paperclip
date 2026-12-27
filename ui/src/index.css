@@ -3527,6 +3527,15 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
   padding-inline-start: 2.5rem;
 }
 
+/* A list that mixes directions puts markers on both sides, so both sides need room. */
+.paperclip-markdown ul:has(> li[dir]) {
+  padding-inline-end: 1.5rem;
+}
+
+.paperclip-markdown ol:has(> li[dir]) {
+  padding-inline-end: 2.5rem;
+}
+
 .paperclip-markdown li {
   margin: 0.14rem 0;
   padding-inline-start: 0.2rem;
@@ -3770,6 +3779,12 @@ a.paperclip-mention-chip[data-mention-kind="skill"]::before {
 
 .paperclip-markdown :where(pre, .paperclip-markdown-codeblock) {
   direction: ltr;
+}
+
+/* Keep paths and commands intact inside right-to-left sentences. */
+.paperclip-markdown :not(pre) > code {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .paperclip-mermaid {
