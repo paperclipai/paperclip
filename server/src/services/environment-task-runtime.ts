@@ -103,6 +103,11 @@ function isRetryableCredentialExportError(error: unknown): boolean {
   );
 }
 
+/**
+ * Retryable worker_error wrapper around `executeEnvironmentTask({ kind: "credentials" })`.
+ * Kept colocated with `executeEnvironmentTask` so both credential-handoff callers share
+ * the retry loop without introducing a circular module dependency.
+ */
 async function fetchPluginTaskCredentialSnapshot(
   db: Db,
   workers: Pick<PluginWorkerManager, "getWorker" | "call">,
