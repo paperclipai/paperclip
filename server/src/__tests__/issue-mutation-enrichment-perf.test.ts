@@ -24,6 +24,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { issueService } from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
+import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -355,7 +356,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     });
   });
 
-  it("loads externalConversationState before steering on POST comments and skips goal steering on active external conversations", async () => {
+  it.each(["external", "internal", "lookup failure"] as const)("checks goal steering on POST comments for %s", async (scenario) => {
     const { companyId, userId, actor: boardActor } = await seedCompanyWithBoardAccess(
       ctx.db,
       "External State Steering",
@@ -374,6 +375,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     const endpointId = randomUUID();
     const externalIssueId = randomUUID();
     const internalIssueId = randomUUID();
+    const externalKey = `${uniqueIssuePrefix("EXT")}-1`;
     await ctx.db.insert(agents).values({
       id: agentId,
       companyId,
@@ -386,7 +388,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: externalIssueId,
         companyId,
-        identifier: "EXT-1",
+        identifier: externalKey,
         title: "Slack Conversation Issue",
         status: "todo",
         priority: "medium",
@@ -396,7 +398,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: internalIssueId,
         companyId,
-        identifier: "INT-1",
+        identifier: `${uniqueIssuePrefix("INT")}-1`,
         title: "Internal Issue",
         status: "todo",
         priority: "medium",
@@ -447,52 +449,53 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       const baseExt = await svc.getBaseById(externalIssueId);
       expect((baseExt as Record<string, unknown>)?.externalConversationState).toBeUndefined();
 
-      await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
-        .send({ body: "Warmup board comment" })
-        .expect(201);
+      if (scenario === "internal") {
+        meter.startLog();
+        await request(boardApp)
+          .post(`/api/issues/${internalIssueId}/comments`)
+          .send({ body: "Please check internal goal" })
+          .expect(201);
+        const intLog = meter.stopLog();
+        expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
+        return;
+      }
 
-      meter.startLog();
-      const extBefore = meter.read();
-      const extRes = await request(boardApp)
-        .post(`/api/issues/${externalIssueId}/comments`)
-        .send({ body: "Please adjust the external thread response" })
-        .expect(201);
-      const extAfter = meter.read();
-      const extLog = meter.stopLog();
+      if (scenario === "external") {
+        meter.startLog();
+        const extBefore = meter.read();
+        const extRes = await request(boardApp)
+          .post(`/api/issues/${externalIssueId}/comments`)
+          .send({ body: "Please adjust the external thread response" })
+          .expect(201);
+        const extAfter = meter.read();
+        const extLog = meter.stopLog();
 
-      expect(extRes.status).toBe(201);
-      expect(extAfter.statements - extBefore.statements).toBeGreaterThan(0);
-      expect(extAfter.waits - extBefore.waits).toBeGreaterThan(0);
-      const extSql = extLog.map((entry) => entry.sql);
-      expect(extSql.some((s) => s.includes("chat_conversations"))).toBe(true);
-      expect(extSql.some((s) => s.includes('left join "agents"'))).toBe(false);
+        expect(extRes.status).toBe(201);
+        expect(extAfter.statements - extBefore.statements).toBeGreaterThan(0);
+        expect(extAfter.waits - extBefore.waits).toBeGreaterThan(0);
+        const extSql = extLog.map((entry) => entry.sql);
+        expect(extSql.some((s) => s.includes("chat_conversations"))).toBe(true);
+        expect(extSql.some((s) => s.includes('left join "agents"'))).toBe(false);
 
-      await vi.waitFor(async () => {
-        const [wakeRun] = await freshDb
-          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.companyId, companyId),
-              eq(heartbeatRuns.agentId, agentId),
-            ),
-          )
-          .orderBy(desc(heartbeatRuns.createdAt))
-          .limit(1);
-        expect(wakeRun?.contextSnapshot).toMatchObject({
-          issueId: externalIssueId,
-          taskKey: "EXT-1",
+        await vi.waitFor(async () => {
+          const [wakeRun] = await freshDb
+            .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                eq(heartbeatRuns.agentId, agentId),
+              ),
+            )
+            .orderBy(desc(heartbeatRuns.createdAt))
+            .limit(1);
+          expect(wakeRun?.contextSnapshot).toMatchObject({
+            issueId: externalIssueId,
+            taskKey: externalKey,
+          });
         });
-      });
-
-      meter.startLog();
-      await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
-        .send({ body: "Please check internal goal" })
-        .expect(201);
-      const intLog = meter.stopLog();
-      expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
+        return;
+      }
 
       const runsBeforeFault = await freshDb
         .select({ id: heartbeatRuns.id })
@@ -500,15 +503,14 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
       const session = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
       const origPrepare = session.prepareQuery;
+      const lookupFailure = vi.fn(async () => {
+        throw new Error("simulated chat_conversations lookup failure");
+      });
       session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
         const prepared = origPrepare.call(session, query, ...rest);
         const sqlText = (query as { sql?: string })?.sql ?? "";
         if (sqlText.includes("chat_conversations")) {
-          const origExec = prepared.execute.bind(prepared);
-          void origExec;
-          prepared.execute = async () => {
-            throw new Error("simulated chat_conversations lookup failure");
-          };
+          prepared.execute = lookupFailure;
         }
         return prepared;
       };
@@ -522,6 +524,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         session.prepareQuery = origPrepare;
       }
       const faultLog = meter.stopLog();
+      expect(lookupFailure).toHaveBeenCalled();
       expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 50));
       const runsAfterFault = await freshDb
