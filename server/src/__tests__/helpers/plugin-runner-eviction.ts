@@ -170,7 +170,7 @@ export function registerPluginRunnerEvictionSuite(harness: "codex" | "claude", e
     });
     await new Promise<void>(done => tls.listen(0, "127.0.0.1", done));
     const tlsAddress = tls.address(); if (!tlsAddress || typeof tlsAddress === "string") throw new Error("Fixture TLS unavailable");
-    const hosts = new Map([taskA, taskB, taskC].map(taskId => [taskId, createPrivateHostControlFixture()]));
+    const hosts = new Map<string, ReturnType<typeof createPrivateHostControlFixture>>([taskA, taskB, taskC].map(taskId => [taskId, createPrivateHostControlFixture()]));
     const binary = defaultCapabilityRunnerdBinary();
     const handles = new Map<string, RunnerProcessHandle>();
     const runnerRoot = (taskId: string) => join(root, taskId);
