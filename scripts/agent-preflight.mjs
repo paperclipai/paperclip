@@ -78,7 +78,6 @@ function stateDirectory(root) {
 
 // Existing pnpm installations (including Corepack shims) keep precedence.
 function resolvePnpm(root, env) {
-  // Windows needs cmd.exe for pnpm.cmd. Only pass the fixed pnpm arguments below.
   const windows = process.platform === "win32";
   const command = windows ? process.env.ComSpec || "cmd.exe" : "pnpm";
   const prefix = windows ? ["/d", "/c", "pnpm"] : [];
