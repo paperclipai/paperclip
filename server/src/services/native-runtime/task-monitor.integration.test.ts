@@ -1,4 +1,4 @@
-import { subscribeDatabaseWork } from "@paperclipai/db";
+import { databaseWorkPending, reconcileDatabaseWork, subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -6,6 +6,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
+import { unprocessable } from "../../errors.js";
+import * as activity from "../activity-log.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { buildIssueMonitorTriggeredPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
@@ -101,6 +103,28 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native task monitors", () =
       await expect(authority.execute(call(value.monitor))).rejects.toThrow();
       expect(events).toEqual(["intent", "settled"]);
     } finally { unsubscribe(); }
+  });
+
+  it("propagates an audit failure after a valid external monitor update and rolls the transaction back", async () => {
+    const value = await fixture();
+    const authority = new PaperclipRunnerToolAuthority(db, { ...value.binding, dotRuntime: true });
+    const call = () => authority.execute({
+      tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "audit", monitor: value.monitor },
+    });
+    const before = await value.read();
+    const failure = unprocessable("Audit write failed");
+    const audit = vi.spyOn(activity, "persistActivity").mockRejectedValueOnce(failure);
+    try {
+      await expect(call()).rejects.toBe(failure);
+      expect(audit).toHaveBeenCalledOnce();
+      expect(await value.read()).toEqual(before);
+    } finally {
+      audit.mockRestore();
+      await reconcileDatabaseWork(db, DELIVERY_QUEUES.issueMonitors);
+    }
+    expect(databaseWorkPending(db, DELIVERY_QUEUES.issueMonitors)).toBe(false);
+    await expect(call()).resolves.toMatchObject({ replayed: false });
+    await expect(call()).resolves.toMatchObject({ replayed: true });
   });
 
   it("notifies committed monitor changes for another owned task without replay or authorization wakeups", async () => {
