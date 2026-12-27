@@ -12,6 +12,10 @@ import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js"
 import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 import { listRoutinesAction } from "../protocol-actions/list-routines.js";
 import { updateRoutineAction } from "../protocol-actions/update-routine.js";
+import { searchRoutineTemplatesAction } from "../protocol-actions/search-routine-templates.js";
+import { getRoutineTemplateAction } from "../protocol-actions/get-routine-template.js";
+import { recommendRoutineTemplateAction } from "../protocol-actions/recommend-routine-template.js";
+import { createRoutineTemplateAction } from "../protocol-actions/create-routine-template.js";
 import { updateSkillDetailsAction } from "../protocol-actions/update-skill-details.js";
 import {
   createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
@@ -575,7 +579,9 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createAreaAction, updateAreaAction, deleteAreaAction,
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
-    listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+    listRoutinesAction, updateRoutineAction,
+    searchRoutineTemplatesAction, getRoutineTemplateAction, recommendRoutineTemplateAction, createRoutineTemplateAction,
+    updateSkillDetailsAction,
     listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
     queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
     attachRecordFileAction,

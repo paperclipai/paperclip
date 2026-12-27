@@ -174,13 +174,17 @@ export async function deferNativeRunForBusyAgentDirectory(db: Db, input: {
     await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
+    const bootstrapIncomplete = owner.recoveryState === "bootstrap_incomplete";
     await tx.update(nativeRunFinalizations).set({
       phase: "retryable_failure", leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-      nextAttemptAt: input.retryAt, recoveryState: "resuming_session", failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
+      nextAttemptAt: input.retryAt,
+      recoveryState: bootstrapIncomplete ? "bootstrap_incomplete" : "resuming_session",
+      failureCode: NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
       failureDetail: {
         recoveryMode: record(run.runnerProfileJson).sessionCheckpoint ? "same_session_resume" : "bootstrap_retry",
         providerSessionEstablished: false, providerEventsExist: false,
         ...detail,
+        ...(bootstrapIncomplete ? { recoveryMode: "bootstrap_retry" } : {}),
         originalFailureCode: detail.originalFailureCode ?? NATIVE_AGENT_DIRECTORY_BUSY_WAIT,
         message: "Waiting for another run of this agent to finish with its files.",
       },
@@ -218,7 +222,7 @@ const WORKSPACE_ALLOCATION = new RegExp(`^(${UUID})(?:-[1-9][0-9]*-${UUID})?$`);
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string }> {
+}): Promise<{ remoteCwd: string; leaseStatus: string }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -243,7 +247,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   if (owner.leaseOwner || owner.phase !== "committed") {
     throw new Error("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }
-  return { remoteCwd: recordedCwd };
+  return { remoteCwd: recordedCwd, leaseStatus: leases[0].status };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards

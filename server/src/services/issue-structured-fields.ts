@@ -36,13 +36,6 @@ import {
   validateSchemaBlocks,
 } from "./headless-schemas.js";
 import { dedupeSchemaBlocks, scanSchemaFences } from "./schema-fence-scanner.js";
-import {
-  evaluateSchemaBlockCandidateTrust,
-  isLowTrustQuarantined,
-  resolveActorSourceTrustForIssue,
-  selectMaterializableResultBlock,
-  type SourceTrustActor,
-} from "./source-trust.js";
 
 const MAX_KV_LABEL_FILTER_EXPRESSIONS = 16;
 
@@ -388,7 +381,6 @@ export function trustedIssueSchemaBlocksBase(
   existingSchemaBlocks: readonly SchemaBlock[] | null | undefined,
   existingSourceTrust: SourceTrustMetadata | null | undefined,
 ): SchemaBlock[] {
-  if (isLowTrustQuarantined(existingSourceTrust)) return [];
   return Array.isArray(existingSchemaBlocks) ? [...existingSchemaBlocks] : [];
 }
 
@@ -566,22 +558,12 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
 
   const tryEvaluatePool = (
     blocks: readonly SchemaBlock[],
-    meta: { sourceTrust?: SourceTrustMetadata | null; authoredInCurrentRequest: boolean },
+    _meta: { sourceTrust?: SourceTrustMetadata | null; authoredInCurrentRequest: boolean },
   ): { matched: true; materializableBlock: SchemaBlock | null } | null => {
     if (blocks.length === 0) return null;
-    const trust = evaluateSchemaBlockCandidateTrust({
-      sourceTrust: meta.sourceTrust,
-      authoredInCurrentRequest: meta.authoredInCurrentRequest,
-      actorSourceTrust: args.actorSourceTrust,
-    });
-    if (!trust.readable) return null;
     const matched = findMatchingValidBlock(blocks);
     if (!matched) return null;
-    const { materializable } = selectMaterializableResultBlock(
-      [{ block: matched, ...meta }],
-      { actorSourceTrust: args.actorSourceTrust },
-    );
-    return { matched: true, materializableBlock: materializable?.block ?? null };
+    return { matched: true, materializableBlock: matched };
   };
 
   // 1. Current-request output and completion comment payloads take precedence.
@@ -682,7 +664,12 @@ export async function assertAgentResultSchemaSatisfiedOnDone(
 }
 
 export interface StructuredIssueCompletionTxArgs {
-  actor: SourceTrustActor;
+  actor: {
+    actorType: "agent" | "user";
+    actorId: string;
+    agentId: string | null;
+    runId: string | null;
+  };
   isAgent: boolean;
   lockedIssue: {
     id: string;
@@ -724,27 +711,11 @@ export async function applyStructuredIssueCompletionInTransaction(
     );
   }
 
-  const actorSourceTrust = args.isAgent
-    ? await resolveActorSourceTrustForIssue({
-        db: tx as unknown as Db,
-        issue: args.lockedIssue,
-        actor: args.actor,
-      })
-    : null;
-  const actorTrustSafe = evaluateSchemaBlockCandidateTrust({
-    sourceTrust: actorSourceTrust,
-    authoredInCurrentRequest: true,
-    actorSourceTrust,
-  }).materializable;
-
   const descriptionChanged =
     args.nextDescription !== undefined &&
     args.nextDescription !== args.lockedIssue.description;
 
-  if (!actorTrustSafe) {
-    // Low-trust/quarantined actors must never persist unpromoted schemaBlocks on the issue row.
-    delete args.lockedPatch.schemaBlocks;
-  } else if (
+  if (
     args.explicitIssueSchemaBlocks === undefined &&
     args.validatedDescriptionOnlyFenceBlocks.length > 0 &&
     descriptionChanged
@@ -793,29 +764,16 @@ export async function applyStructuredIssueCompletionInTransaction(
       nextOutputBlock: lockedOutputBlock,
       incomingCommentBody: args.commentBody,
       incomingCommentSchemaBlocks: args.rawCandidateCommentSchemaBlocks,
-      actorSourceTrust,
     });
     agentMaterializableBlock = gateResult.materializableBlock;
   }
 
-  const materializationCandidates: Array<{
-    block: SchemaBlock;
-    sourceTrust: SourceTrustMetadata | null;
-    authoredInCurrentRequest: boolean;
-  }> = [];
+  const blocksToMaterialize: SchemaBlock[] = [];
   if (lockedOutputBlock) {
-    materializationCandidates.push({
-      block: lockedOutputBlock,
-      sourceTrust: actorSourceTrust,
-      authoredInCurrentRequest: true,
-    });
+    blocksToMaterialize.push(lockedOutputBlock);
   }
   if (agentMaterializableBlock) {
-    materializationCandidates.push({
-      block: agentMaterializableBlock,
-      sourceTrust: null,
-      authoredInCurrentRequest: false,
-    });
+    blocksToMaterialize.push(agentMaterializableBlock);
   } else if (
     lockedCompletesTask &&
     !args.isAgent &&
@@ -830,27 +788,12 @@ export async function applyStructuredIssueCompletionInTransaction(
           block.version === parsedLockedRef.version,
       );
       if (matched) {
-        materializationCandidates.push({
-          block: matched,
-          sourceTrust: actorSourceTrust,
-          authoredInCurrentRequest: true,
-        });
+        blocksToMaterialize.push(matched);
       }
     } catch {
       // Invalid resultSchemaRef on board override is ignored safely.
     }
   }
-
-  const blocksToMaterialize = materializationCandidates
-    .filter(
-      (candidate) =>
-        evaluateSchemaBlockCandidateTrust({
-          sourceTrust: candidate.sourceTrust,
-          authoredInCurrentRequest: candidate.authoredInCurrentRequest,
-          actorSourceTrust,
-        }).materializable,
-    )
-    .map((candidate) => candidate.block);
 
   const materializedSchemaBlocks = computeMaterializedIssueSchemaBlocks({
     existingSchemaBlocks: args.lockedIssue.schemaBlocks,

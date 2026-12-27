@@ -27,18 +27,31 @@ const oauthErrors: ErrorRequestHandler = (error, _req, res, next) => {
 };
 
 /** Bounded in-process abuse guard; public deployments must also rate limit at their edge. */
-function authRateLimit(): RequestHandler {
+export function authRateLimit(options?: { maxRequests?: number; windowMs?: number; maxEntries?: number; now?: () => number }): RequestHandler {
+  const maxRequests = options?.maxRequests ?? 60;
+  const windowMs = options?.windowMs ?? 60_000;
+  const maxEntries = options?.maxEntries ?? 10_000;
+  const clock = options?.now ?? Date.now;
+  const retryAfter = String(Math.ceil(windowMs / 1000));
   const windows = new Map<string, { count: number; until: number }>();
   return (req, res, next) => {
-    const now = Date.now();
+    const now = clock();
     for (const [key, value] of windows) if (value.until <= now) windows.delete(key);
     const key = req.ip ?? req.socket.remoteAddress ?? "unknown";
     let entry = windows.get(key);
-    if (!entry) {
-      if (windows.size >= 10000) { res.status(429).json({ error: "temporarily_unavailable" }); return; }
-      entry = { count: 0, until: now + 60_000 }; windows.set(key, entry);
+    if (entry) {
+      windows.delete(key);
+      windows.set(key, entry);
+    } else {
+      while (windows.size >= maxEntries) {
+        const oldest = windows.keys().next().value;
+        if (oldest === undefined) break;
+        windows.delete(oldest);
+      }
+      entry = { count: 0, until: now + windowMs };
+      windows.set(key, entry);
     }
-    if (++entry.count > 60) { res.setHeader("Retry-After", "60"); res.status(429).json({ error: "temporarily_unavailable" }); return; }
+    if (++entry.count > maxRequests) { res.setHeader("Retry-After", retryAfter); res.status(429).json({ error: "temporarily_unavailable" }); return; }
     next();
   };
 }
@@ -91,7 +104,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
     });
   }
   router.use(oauthPath, authRateLimit(), express.urlencoded({ extended: false, limit: "16kb" }));
-  router.post(oauthPath + "/register", async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
+  router.post(oauthPath + "/register", authRateLimit({ maxRequests: 10 }), async (req, res) => res.status(201).json(await oauth.register(req.body, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/device_authorization", async (req, res) => {
     try {
       const brokerInstanceId = agentConnection && typeof oauth.resolveBrokerInstanceId === "function"
@@ -111,7 +124,7 @@ export function publicMcpIngressRoutes(oauth: PublicMcpOAuth, execute: ReturnTyp
       throw error;
     }
   });
-  router.get(oauthPath + "/authorize", async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
+  router.get(oauthPath + "/authorize", authRateLimit({ maxRequests: 20 }), async (req, res) => res.redirect(303, await oauth.authorize(req.query, req.ip ?? req.socket.remoteAddress ?? "unknown")));
   router.post(oauthPath + "/token", async (req, res) => res.json(await oauth.token(req.body ?? {})));
   router.post(oauthPath + "/revoke", async (req, res) => {
     if (typeof req.body?.token !== "string" || typeof req.body?.client_id !== "string") throw new McpOAuthError("invalid_request", "A token and client_id are required.");

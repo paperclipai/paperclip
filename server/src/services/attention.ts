@@ -79,6 +79,7 @@ import type {
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -1064,7 +1065,9 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  * list nobody reads.
  */
 export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
-  const row = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const row = await retryIdempotentDatabaseOperation(() => db
     .select({
       issuePrefix: companies.issuePrefix,
       defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
@@ -1084,7 +1087,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
     })
     .from(companies)
     .where(eq(companies.id, companyId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
   return {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
@@ -1092,9 +1095,11 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   };
 }
 
-async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
+export async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
   if (!userId) return new Map<string, DismissalState>();
-  const rows = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       itemKey: inboxDismissals.itemKey,
       kind: inboxDismissals.kind,
@@ -1103,7 +1108,7 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
       fingerprint: inboxDismissals.fingerprint,
     })
     .from(inboxDismissals)
-    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId)));
+    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId))));
   return new Map(rows.map((row) => [row.itemKey, {
     kind: row.kind,
     dismissedAt: row.dismissedAt,

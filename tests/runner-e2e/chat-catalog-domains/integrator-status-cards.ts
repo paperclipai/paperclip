@@ -1,6 +1,6 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogNativePhaseRemainingBudget } from "../chat-catalog-contract.js";
 import { uploadFactualQueryAttachment, factualContextQueryAttachment } from "../chat-query-attachments.js";
-import type { StatusCard, StatusCardUpdate, StatusCardSummaryRevision } from "../../../packages/shared/src/validators/status-card.js";
+import type { StatusCard, StatusCardUpdate, StatusCardSummaryRevision } from "./status-card-types.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import { expect } from "@playwright/test";
 import { pollUntil } from "../api.js";

@@ -17,6 +17,7 @@ import {
   sameOpenCodeProxyCompletionContract,
 } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyCompactionNotification,
   openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
@@ -37,7 +38,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyContextUsage, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -234,10 +235,20 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
           turnId: event.turnId,
           payload,
         });
+    const compactionActivity = delegationActivity || toolActivity
+      ? null
+      : openCodeProxyCompactionNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
     if (delegationActivity) {
       send(delegationActivity);
     } else if (toolActivity) {
       send(toolActivity);
+    } else if (compactionActivity) {
+      send(compactionActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")
         announceTurnStarted(opened, event.turnId);
@@ -275,6 +286,7 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
             usage: payload.usage,
           }),
           ...openCodeProxyUpstreamUsage(payload.usage),
+          ...openCodeProxyContextUsage(payload.usage),
         };
         send({
           method: "thread/tokenUsage/updated",

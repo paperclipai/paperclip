@@ -126,11 +126,13 @@ export const Interactive: Story = {
   },
 };
 
-/** Reading back through the thread tucks the composer and navigation away. */
+/** Reading back through the thread tucks the composer and navigation away without resizing the scroller. */
 export const ReadingBack: Story = {
   name: "02 · Reading back hides composer and nav",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
+    const heightBefore = element.clientHeight;
+    const scrollHeightBefore = element.scrollHeight;
     await dragThread(element, -480);
     await waitFor(() => {
       const state = chromeState(canvasElement);
@@ -138,16 +140,20 @@ export const ReadingBack: Story = {
       expect(state.nav).toBe("false");
       expect(state.dockVisibility).toBe("hidden");
     });
+    expect(element.clientHeight).toBe(heightBefore);
+    expect(element.scrollHeight).toBe(scrollHeightBefore);
   },
 };
 
-/** Heading back toward the latest message brings both back. */
+/** Heading back toward the latest message brings both back without jumping the page. */
 export const HeadingBack: Story = {
   name: "03 · Heading back restores them",
   play: async ({ canvasElement }) => {
     const element = await settleAtLatest(canvasElement);
+    const heightBefore = element.clientHeight;
     await dragThread(element, -480);
     await waitFor(() => expect(chromeState(canvasElement).main).toBe("hidden"));
+    const scrollTopBeforeShow = element.scrollTop;
     await dragThread(element, 40);
     await waitFor(() => {
       const state = chromeState(canvasElement);
@@ -155,5 +161,8 @@ export const HeadingBack: Story = {
       expect(state.nav).toBe("true");
       expect(state.dockVisibility).toBe("visible");
     });
+    expect(element.clientHeight).toBe(heightBefore);
+    // Scroll position only moved by the 40px drag, never jumped by nav/composer height.
+    expect(Math.abs(element.scrollTop - (scrollTopBeforeShow + 40))).toBeLessThanOrEqual(2);
   },
 };

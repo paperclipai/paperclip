@@ -4,13 +4,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   areFeatureFlagsLoaded,
   captureProductAnalyticsEvent,
-  externalProductAnalyticsManagesReplayWorkContent,
   getFeatureFlag,
   getFeatureFlagPayload,
   hasProductAnalyticsClient,
   PRODUCT_ANALYTICS_CLIENT_EVENT,
-  REFRESH_SESSION_REPLAY_EVENT,
-  refreshSessionReplay,
   registerExternalProductAnalyticsClient,
   resetProductAnalyticsForTest,
   resetProductAnalyticsIdentity,
@@ -74,24 +71,6 @@ describe("product analytics", () => {
     } finally {
       localStorage.removeItem(scope.onceKey);
       localStorage.removeItem("paperclip.analyticsConsent");
-    }
-  });
-
-  it("dispatches the refresh event and isolates throwing window listeners on refreshSessionReplay", () => {
-    const events: string[] = [];
-    const onRefresh = (event: Event) => events.push(event.type);
-    window.addEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
-    try {
-      refreshSessionReplay();
-      expect(events).toEqual(["paperclip:refresh-session-replay"]);
-
-      vi.spyOn(window, "dispatchEvent").mockImplementationOnce(() => {
-        throw new Error("plugin window listener boom");
-      });
-      expect(() => refreshSessionReplay()).not.toThrow();
-    } finally {
-      window.removeEventListener(REFRESH_SESSION_REPLAY_EVENT, onRefresh);
-      vi.restoreAllMocks();
     }
   });
 
@@ -177,36 +156,29 @@ describe("product analytics", () => {
     expect(hasProductAnalyticsClient()).toBe(false);
   });
 
-  it("tracks managesReplayWorkContent on external analytics registrations and notifies subscribers", () => {
+  it("notifies external analytics client subscribers when registering or detaching", () => {
     const listener = vi.fn();
     const unsubscribe = subscribeExternalProductAnalyticsClient(listener);
 
-    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
-
-    registerExternalProductAnalyticsClient({
-      client: { reset: vi.fn(), managesReplayWorkContent: true },
-    });
-    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(true);
-    expect(listener).toHaveBeenCalledTimes(1);
+    expect(hasProductAnalyticsClient()).toBe(false);
 
     registerExternalProductAnalyticsClient({
       client: { reset: vi.fn() },
-      managesReplayWorkContent: false,
     });
-    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
-    expect(listener).toHaveBeenCalledTimes(2);
+    expect(hasProductAnalyticsClient()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
 
     window.dispatchEvent(
       new CustomEvent(PRODUCT_ANALYTICS_CLIENT_EVENT, {
-        detail: { client: { reset: vi.fn() }, managesReplayWorkContent: true },
+        detail: { client: { reset: vi.fn() } },
       }),
     );
-    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(true);
-    expect(listener).toHaveBeenCalledTimes(3);
+    expect(hasProductAnalyticsClient()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(2);
 
     registerExternalProductAnalyticsClient(null);
-    expect(externalProductAnalyticsManagesReplayWorkContent()).toBe(false);
-    expect(listener).toHaveBeenCalledTimes(4);
+    expect(hasProductAnalyticsClient()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(3);
 
     unsubscribe();
   });

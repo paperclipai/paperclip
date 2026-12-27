@@ -426,7 +426,65 @@ export interface PluginOnboardingStepBannerProps {
     dismissed: boolean;
     /** Notify the host when the user dismisses the banner. */
     onDismiss(): void;
+    /**
+     * Optional callback for the plugin banner to report whether it is actively
+     * presenting a handoff/blocking state for the current onboarding step.
+     */
+    onActiveChange?: (active: boolean) => void;
   };
+}
+
+/**
+ * Trial-blocked banner payload passed inside the `trialBlockedBanner` UI slot.
+ */
+export interface PluginTrialBlockedBannerProps {
+  companyId: string;
+  reason: "exhausted" | "work_requires_model" | string;
+  canMigrate: boolean;
+  onConnectModel: () => void;
+  className?: string;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialBlockedBanner` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialBlockedBannerSlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial-blocked banner state and callback provided by the host. */
+  trialBlockedBanner: PluginTrialBlockedBannerProps;
+}
+
+/**
+ * Trial gate overlay payload passed inside the `trialGateOverlay` UI slot.
+ */
+export interface PluginTrialGateOverlayProps {
+  companyId: string | null;
+  open: boolean;
+  reason: "exhausted" | "work_requires_model" | string | null;
+  canMigrate: boolean;
+  onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
+  onMigrated: () => void;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialGateOverlay` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialGateOverlaySlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial gate overlay state and callbacks provided by the host. */
+  trialGateOverlay: PluginTrialGateOverlayProps;
 }
 
 /**
@@ -447,6 +505,8 @@ export interface PluginSlotComponentPropsMap {
   sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
   chatSetupMethod: PluginChatSetupMethodProps;
   onboardingStepBanner: PluginOnboardingStepBannerProps;
+  trialBlockedBanner: PluginTrialBlockedBannerSlotProps;
+  trialGateOverlay: PluginTrialGateOverlaySlotProps;
   commentAnnotation: PluginCommentAnnotationProps;
   commentContextMenuItem: PluginCommentContextMenuItemProps;
   settingsPage: PluginSettingsPageProps;

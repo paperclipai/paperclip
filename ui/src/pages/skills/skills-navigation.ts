@@ -1,13 +1,15 @@
-export type SkillsNavigationView = "installed" | "discover" | "authored" | "sources";
+export type SkillsNavigationView = "installed" | "discover" | "review" | "authored" | "sources";
 
 export const SKILLS_NAVIGATION_HREFS: Record<SkillsNavigationView, string> = {
   sources: "/skills/sources",
   installed: "/skills",
   discover: "/skills?tab=discover",
+  review: "/skills?tab=review",
   authored: "/skills/studio",
 };
 
 export function resolveSkillsDiscoveryView(tabParam: string | null): Exclude<SkillsNavigationView, "authored" | "sources"> {
+  if (tabParam === "review") return "review";
   // Preserve old discovery links while presenting one canonical Discover view.
   return ["discover", "all", "catalog", "bundled"].includes(tabParam ?? "")
     ? "discover"
@@ -20,7 +22,7 @@ export function withSkillsDiscoveryView(
 ): URLSearchParams {
   const params = new URLSearchParams(current);
   if (view === "installed") params.delete("tab");
-  else params.set("tab", "discover");
+  else params.set("tab", view);
   params.delete("view");
   params.delete("category");
   if (view !== "installed") params.delete("folder");

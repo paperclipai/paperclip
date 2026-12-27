@@ -314,6 +314,7 @@ const PROVIDER_CATEGORY_CODES = new Set([
   "provider_session_open_rejected",
   "native_provider_startup_rejected",
   "paperclip_runner_provider_failed",
+  "remote_workspace_restore_failed",
 ]);
 
 export function agentRunFailureCause(input: {

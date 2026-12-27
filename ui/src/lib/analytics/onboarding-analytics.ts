@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   ONBOARDING_TELEMETRY_EVENTS,
+  aiProviderForAdapterType,
   onboardingTelemetryEventToPostHogProperties,
   type AgentChatSurface,
   type OnboardingAnalyticsOutcome,
@@ -14,6 +15,7 @@ import {
   type OnboardingTelemetryEventInput,
   type OnboardingWorkspaceSkipReason,
 } from "@paperclipai/shared";
+import { captureConnectionError } from "./connection-error-analytics";
 import { captureProductAnalyticsEvent } from "./product-analytics";
 
 export const ONBOARDING_ANALYTICS_EVENTS = ONBOARDING_TELEMETRY_EVENTS;
@@ -222,6 +224,22 @@ export function captureOnboardingStepFailed(input: {
     ...(adapterType ? { adapterType } : {}),
     ...(input.method ? { method: input.method } : {}),
   });
+  if (input.reason === "environment_test_failed") {
+    captureConnectionError({
+      companyId,
+      connectorKind: "ai_model",
+      connectorKey: provider ?? aiProviderForAdapterType(adapterType),
+      adapterType,
+      authMethod: input.method === "api_key"
+        ? "api_key"
+        : adapterType === "claude_local"
+          ? "setup_token"
+          : "device_login",
+      stage: "verify",
+      flow: "onboarding",
+      errorCode: input.reason,
+    });
+  }
 }
 
 export function captureOnboardingStepNavigated(input: {

@@ -36,9 +36,7 @@ export function createPaperclipMcpServer(
   });
 
   const client = new PaperclipApiClient(config);
-  const tools = createToolDefinitions(client, {
-    enableInteractiveDecisionViews: options.enableInteractiveDecisionViews === true,
-  });
+  const tools = createToolDefinitions(client, options);
   for (const tool of tools) {
     server.tool(tool.name, tool.description, tool.schema.shape, tool.execute);
   }
@@ -51,9 +49,7 @@ export function createPaperclipMcpServer(
 }
 
 export async function runServer(config: PaperclipMcpConfig = readConfigFromEnv()) {
-  const client = new PaperclipApiClient(config);
-  const enableInteractiveDecisionViews = await resolveEnableInteractiveDecisionViews(client);
-  const { server } = createPaperclipMcpServer(config, { enableInteractiveDecisionViews });
+  const { server } = createPaperclipMcpServer(config);
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

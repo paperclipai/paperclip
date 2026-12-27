@@ -1,5 +1,10 @@
 import { useId, useState, type ReactNode } from "react";
-import type { Issue, RoutineDetail, RoutineTrigger } from "@paperclipai/shared";
+import {
+  ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+  type Issue,
+  type RoutineDetail,
+  type RoutineTrigger,
+} from "@paperclipai/shared";
 import {
   ArrowLeft,
   CalendarClock,
@@ -466,6 +471,11 @@ export function RoutinePage({
       <div className="flex min-w-0 flex-col gap-6 lg:col-span-2">
         <div className="flex min-w-0 flex-col gap-1.5">
           <h1 className="text-xl font-semibold text-balance">{routine.title}</h1>
+          {routine.originKind === ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE && routine.originId ? (
+            <p className="text-xs text-muted-foreground" data-testid="routine-template-provenance">
+              Started from template
+            </p>
+          ) : null}
           {routine.managedByPlugin ? (
             <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />

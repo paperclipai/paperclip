@@ -5,7 +5,7 @@ import type { ManagedGoogleAccessRemoval, ManagedGoogleRevocationOutcome } from 
 import { logger } from "../../../middleware/logger.js";
 import { resolveConnectionGrantSecret } from "../../connection-credentials.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
-import type { PaperclipCloudConnector } from "../../paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID } from "../../oauth-broker-plugin.js";
 import { oauthConfig } from "../oauth/metadata.js";
 import {

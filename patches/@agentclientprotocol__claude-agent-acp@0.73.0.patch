@@ -1,8 +1,50 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 0214a50..a68121d 100644
+index 0214a50..3b7f89f 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
-@@ -2490,11 +2490,87 @@ export class ClaudeAcpAgent {
+@@ -125,6 +125,10 @@ function parseAsyncTaskStopRequest(value) {
+  *  ACP request and hiding the client's user-input card (IJAI-1191). */
+ const STEER_PRIORITY_NOW = "now";
+ const STEER_PRIORITY_LATER = "later";
++/** Paperclip patch: opt-in through `_meta.steering.priority`. `next` is how Claude
++ *  Code takes a message typed while it works: the running tool and generation
++ *  finish, and the model reads the message at its next step of the same turn. */
++const STEER_PRIORITY_NEXT = "next";
+ /** Validate raw JSON-RPC params into a {@link SteerRequest}. Kept minimal — the
+  *  content blocks are handed to `promptToClaude`, which tolerates unknown block
+  *  types — but `sessionId` and a non-empty `prompt` array are required. */
+@@ -146,6 +150,10 @@ function parseSteerRequest(params) {
+     if (idleBehavior !== undefined && idleBehavior !== "promptRequired") {
+         throw RequestError.invalidParams(undefined, "unsupported steering idleBehavior");
+     }
++    const steeringPriority = steering && typeof steering === "object" ? steering.priority : undefined;
++    if (steeringPriority !== undefined && steeringPriority !== STEER_PRIORITY_NEXT) {
++        throw RequestError.invalidParams(undefined, "unsupported steering priority");
++    }
+     return {
+         sessionId,
+         prompt: prompt,
+@@ -821,6 +829,9 @@ export class ClaudeAcpAgent {
+                     claudeCode: {
+                         promptQueueing: true,
+                     },
++                    // Paperclip patch: names a wrapper that honors steering priority
++                    // `next`. Without it a steer would abort the running generation.
++                    paperclipClaude: { version: 1, steering: true },
+                 },
+                 promptCapabilities: {
+                     image: true,
+@@ -1252,7 +1263,8 @@ export class ClaudeAcpAgent {
+         // Deliver into the running turn rather than queuing behind it as a fresh
+         // prompt would.
+         userMessage.priority =
+-            (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NOW;
++            params._meta?.steering?.priority === STEER_PRIORITY_NEXT ? STEER_PRIORITY_NEXT
++                : (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NOW;
+         // Mark before the push and in the same synchronous section as the in-flight
+         // check: the interrupt can have the CLI finalizing the aborted cycle by the
+         // time the consumer next runs, and an unmarked result would settle the turn
+@@ -2490,11 +2502,87 @@ export class ClaudeAcpAgent {
                                  break;
                              }
                              case "hook_started":
@@ -92,7 +134,7 @@ index 0214a50..a68121d 100644
                                  await asyncTasks.taskProgress({
                                      task_id: message.task_id,
                                      description: message.description,
-@@ -2503,6 +2580,7 @@ export class ClaudeAcpAgent {
+@@ -2503,6 +2591,7 @@ export class ClaudeAcpAgent {
                                      usage: message.usage,
                                  });
                                  break;
@@ -100,7 +142,7 @@ index 0214a50..a68121d 100644
                              case "task_started":
                                  // For subagent tasks `task_id` is the subagent's agent id (the
                                  // SDK keys its task registry by agent id) and `tool_use_id` is
-@@ -2550,6 +2628,7 @@ export class ClaudeAcpAgent {
+@@ -2550,6 +2639,7 @@ export class ClaudeAcpAgent {
                              case "task_notification":
                                  // The task settled — no further tool calls can originate
                                  // from it, so its registry entry can be dropped.
@@ -108,7 +150,7 @@ index 0214a50..a68121d 100644
                                  await subagents.finishTask(message.task_id, message.status, sendUpdate, message.tool_use_id);
                                  await asyncTasks.taskNotification({
                                      task_id: message.task_id,
-@@ -2571,6 +2650,7 @@ export class ClaudeAcpAgent {
+@@ -2571,6 +2661,7 @@ export class ClaudeAcpAgent {
                                  if (message.patch.status === "completed" ||
                                      message.patch.status === "failed" ||
                                      message.patch.status === "killed") {
@@ -116,7 +158,7 @@ index 0214a50..a68121d 100644
                                      await subagents.finishTask(message.task_id, message.patch.status, sendUpdate);
                                      session.liveBackgroundTasks.delete(message.task_id);
                                  }
-@@ -2794,7 +2874,9 @@ export class ClaudeAcpAgent {
+@@ -2794,7 +2885,9 @@ export class ClaudeAcpAgent {
                                      session.pendingGoalUpdate = undefined;
                                      const goalCommandFailed = message.is_error ||
                                          message.stop_reason === "refusal" ||
@@ -127,7 +169,7 @@ index 0214a50..a68121d 100644
                                      if (goalCommandFailed) {
                                          await this.publishGoal(params.sessionId, pendingGoalUpdate.previous ?? null);
                                      }
-@@ -2922,9 +3004,19 @@ export class ClaudeAcpAgent {
+@@ -2922,9 +3015,19 @@ export class ClaudeAcpAgent {
                                              amount: message.total_cost_usd,
                                              currency: "USD",
                                          },
@@ -150,7 +192,7 @@ index 0214a50..a68121d 100644
                                      },
                                  });
                              }
-@@ -3081,7 +3173,7 @@ export class ClaudeAcpAgent {
+@@ -3081,7 +3184,7 @@ export class ClaudeAcpAgent {
                              }
                              switch (message.subtype) {
                                  case "success": {
@@ -159,7 +201,7 @@ index 0214a50..a68121d 100644
                                          await failActiveWithSessionFailure("auth_required", RequestError.authRequired(), message.result);
                                          break;
                                      }
-@@ -4506,6 +4597,46 @@ export class ClaudeAcpAgent {
+@@ -4506,6 +4609,46 @@ export class ClaudeAcpAgent {
       *  `$/cancel_request`, and our local abort race settles even if the client
       *  ignores it. A `cancelled` outcome, request rejection, and local abort all
       *  surface the same "Tool use aborted" the callers already expect. */
@@ -206,7 +248,7 @@ index 0214a50..a68121d 100644
      async requestPermissionFromClient(params, toolName, signal, parentToolUseId, ownerSessionId = params.sessionId) {
          if (signal.aborted)
              throw new Error("Tool use aborted");
-@@ -5311,14 +5442,24 @@ export class ClaudeAcpAgent {
+@@ -5311,14 +5454,24 @@ export class ClaudeAcpAgent {
              settingSources: ["user", "project", "local"],
              ...(thinking !== undefined && { thinking }),
              ...userProvidedOptions,
@@ -232,7 +274,7 @@ index 0214a50..a68121d 100644
                  ...mcpServers,
                  ...(fileChangeAuditSupport
                      ? { [FILE_CHANGE_AUDIT_SERVER_NAME]: fileChangeAuditSupport.mcpServer }
-@@ -5329,6 +5473,16 @@ export class ClaudeAcpAgent {
+@@ -5329,6 +5482,16 @@ export class ClaudeAcpAgent {
              allowDangerouslySkipPermissions: ALLOW_BYPASS,
              permissionMode: initialPermissionMode,
              canUseTool: this.canUseTool(sessionId),

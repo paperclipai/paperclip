@@ -22,6 +22,8 @@ const mockEnvironmentService = vi.hoisted(() => ({
   getById: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
+  filterAccessibleEnvironments: vi.fn(),
+  canActorAccessEnvironment: vi.fn(),
 }));
 
 const mockEnvironmentCustomImageService = vi.hoisted(() => ({
@@ -183,6 +185,10 @@ describe("environment instance routes", () => {
     mockInstanceSettingsService.listCompanyIds.mockResolvedValue(["company-1", "company-2"]);
     mockEnvironmentService.list.mockResolvedValue([]);
     mockEnvironmentService.create.mockResolvedValue(createEnvironment());
+    mockEnvironmentService.filterAccessibleEnvironments.mockImplementation(
+      async (_companyId: string, rows: unknown[]) => rows,
+    );
+    mockEnvironmentService.canActorAccessEnvironment.mockResolvedValue(true);
     mockSecretService.normalizeEnvBindingsForPersistence.mockImplementation(async (_companyId, env) => env ?? {});
     mockSecretService.listBindingCompanyIdsForTarget.mockResolvedValue([]);
     mockSecretService.syncEnvBindingsForTarget.mockResolvedValue([]);

@@ -120,7 +120,7 @@ struct Operation {
     input: Value,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Receipt {
     operation: Operation,
@@ -133,7 +133,7 @@ impl Receipt {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RuntimeInput {
     request: Value,
@@ -141,7 +141,7 @@ struct RuntimeInput {
     input_digest: Option<String>,
     consumed: bool,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct State {
     schema: String,
@@ -422,8 +422,11 @@ impl State {
             "commentary"
         };
         // Core selects the final chat reply by kind and channel. Emit one
-        // canonical item for new Grok messages, preserving prior event receipts.
-        let payload = if self.codec()? == ExternalProviderCodec::Grok {
+        // canonical item for new Grok and Muse messages, preserving prior event receipts.
+        let payload = if matches!(
+            self.codec()?,
+            ExternalProviderCodec::Grok | ExternalProviderCodec::Muse
+        ) {
             json!({
                 "provider": self.descriptor.kind, "itemId": id, "kind": "agentMessage",
                 "status": "completed", "channel": if final_answer { "final" } else { "progress" },
@@ -1066,7 +1069,9 @@ impl CommandExecutor for ExternalCommandExecutor {
         self.restore()?;
         let prior = self.state.clone();
         let outcome = self.execute_inner(command).and_then(|result| {
-            self.save()?;
+            if self.state != prior {
+                self.save()?;
+            }
             Ok(CommandExecution::result(result))
         });
         if outcome.is_err() {
@@ -1483,6 +1488,56 @@ mod tests {
                 operation("late", "progress", json!({"text":"late"}))
             ))
             .is_err());
+    }
+    #[test]
+    fn muse_progress_and_final_messages_use_the_canonical_chat_shape() {
+        let dir = TestDirectory::new();
+        let mut executor = prepared_codec(dir.path(), ExternalProviderCodec::Muse);
+        accept(&mut executor);
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation(
+                "progress-1",
+                "progress",
+                json!({"text":"Synthetic Muse progress"}),
+            ),
+        );
+        let result = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"done","summary":"Synthetic Muse final",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":true,"criteria":[{"criterionId":"criterion-1","status":"satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[]});
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation(
+                "completion-1",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":result}),
+            ),
+        );
+        call(
+            &mut executor,
+            "semantic_tool.result",
+            json!({"callId":"completion-1","operationId":"paperclip_finish","result":{"accepted":true},"isError":false}),
+        );
+        call(
+            &mut executor,
+            "external_provider.operation",
+            operation("finish-1", "finish", json!({"result":result})),
+        );
+        let messages: Vec<_> = executor
+            .poll_events()
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.event_type == "item.completed")
+            .collect();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].payload["kind"], "agentMessage");
+        assert_eq!(messages[0].payload["channel"], "progress");
+        assert_eq!(messages[0].payload["text"], "Synthetic Muse progress");
+        assert_eq!(messages[1].payload["kind"], "agentMessage");
+        assert_eq!(messages[1].payload["channel"], "final");
+        assert_eq!(messages[1].payload["text"], "Synthetic Muse final");
     }
 
     #[test]
@@ -2162,6 +2217,26 @@ mod tests {
         assert!(dir.path().join(MUSE_PROVIDER_STATE_FILE).exists());
         assert!(!dir.path().join(DOT_PROVIDER_STATE_FILE).exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn muse_duplicate_operation_replay_does_not_rewrite_checkpoint() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TestDirectory::new();
+        let mut muse = prepared_codec(dir.path(), ExternalProviderCodec::Muse);
+        accept(&mut muse);
+        let operation = operation("accept-once", "progress", json!({"text":"Muse is working"}));
+        let first = call(&mut muse, "external_provider.operation", operation.clone());
+        let checkpoint = dir.path().join(MUSE_PROVIDER_STATE_FILE);
+        let checkpoint_inode = fs::metadata(&checkpoint).unwrap().ino();
+
+        let replay = call(&mut muse, "external_provider.operation", operation);
+
+        assert_eq!(replay, first);
+        assert_eq!(fs::metadata(checkpoint).unwrap().ino(), checkpoint_inode);
+    }
+
     #[test]
     fn dot_questions_stay_disabled_and_muse_fenced_answers_do_not_revive_authority() {
         let dot_dir = TestDirectory::new();
