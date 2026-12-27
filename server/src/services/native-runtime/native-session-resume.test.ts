@@ -57,6 +57,7 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  matchesRemoteWarmExecution,
   nativeControllerMigrationDescriptor,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -3964,5 +3965,33 @@ describe("buildNativeExecutionInput wake projection", () => {
     const persisted = JSON.parse(JSON.stringify(input));
     expect("directReply" in parseNativeExecutionInput(persisted)).toBe(expected);
     expect(() => parseNativeExecutionInput({ ...persisted, directReply: "yes" })).toThrow("input.directReply must be true");
+  });
+
+  it("resumes a session saved without the direct reply permission and keeps an in-flight run on its saved input", () => {
+    const saved = execution(previousRunId);
+    expect("directReply" in saved).toBe(false);
+    const recordedFingerprint = previousRun().runnerProfileJson.nativeToolContractFingerprint;
+    const restarted = parseNativeExecutionInput(JSON.parse(JSON.stringify(saved)));
+    expect(restarted).toEqual(saved);
+    expect(nativeControllerMigrationDescriptor(restarted, recordedFingerprint))
+      .toEqual(nativeControllerMigrationDescriptor(saved, recordedFingerprint));
+
+    const resume = (previous: typeof saved, currentHasPermission: boolean) => buildNativeExecutionWithCheckpoint({
+      previousRun: previousRun({ nativeExecutionInput: JSON.parse(JSON.stringify(previous)) }),
+      normalizedSessionId,
+      buildExecution: () => ({
+        ...execution(currentRunId), ...(currentHasPermission ? { directReply: true as const } : {}),
+      }) as typeof saved,
+    });
+    const withPermission = { ...saved, directReply: true as const } as typeof saved;
+    for (const [previous, currentHasPermission] of [[saved, true], [withPermission, false], [withPermission, true]] as const) {
+      const resumed = resume(previous, currentHasPermission);
+      expect(resumed.normalizedSessionId).toBe(normalizedSessionId);
+      expect(resumed.checkpoint).toMatchObject({
+        sessionId: "provider-thread-123", identity: { runId: currentRunId },
+      });
+      expect("directReply" in resumed.execution).toBe(currentHasPermission);
+      expect(matchesRemoteWarmExecution(previous, resumed.execution, { codeModeEnabled: false })).toBe(true);
+    }
   });
 });

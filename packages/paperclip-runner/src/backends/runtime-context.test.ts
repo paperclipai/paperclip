@@ -128,6 +128,21 @@ describe("native runtime context files", () => {
     expect(nativeTaskConstraints(base).join("\n")).not.toContain("without calling paperclip_finish");
   });
 
+  it.each(["codex", "acpx"])("asks %s to answer every message sent during the turn", (kind) => {
+    const constraints = nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind },
+    } as unknown as NativeExecutionInput);
+    const live = constraints.findIndex((constraint) => constraint.includes("Answer every new user message right away"));
+    expect(constraints[live]).toContain("when you then only wait for a running command");
+    expect(constraints[live]).toContain("needs no completion report");
+    expect(live).toBeLessThan(constraints.length - 1);
+    expect(nativeTaskConstraints({
+      ...runtimeInput("/bundle", "AGENTS.md"),
+      provider: { kind: "opencode" },
+    } as unknown as NativeExecutionInput).join("\n")).not.toContain("The user can send messages while you work.");
+  });
+
   it("allows on-demand skill discovery via search_skills and load_skill when runtimeContext is present", () => {
     const withRuntime = nativeTaskConstraints(runtimeInput("/bundle", "AGENTS.md")).join("\n");
     expect(withRuntime).not.toContain("Use only the assigned skills and provider-native tools.");

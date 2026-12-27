@@ -113,6 +113,9 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     : "";
   const finalResponseConstraint = directReplyConstraint +
     "Obtain one accepted result from paperclip_finish or paperclip_block before writing the complete user-facing final response. Follow that tool's reporting and final-response instructions. If blocked, explain why work cannot continue, name the owner and give the unblock action.";
+  const liveMessageConstraint = input.provider?.kind === "codex" || input.provider?.kind === "acpx"
+    ? "The user can send messages while you work. Answer every new user message right away with one short progress message that says what you understood or changed. Do this also when the message is only a detail or correction, when an earlier message got such an answer, and when you then only wait for a running command. Write it before your next tool call or wait, then continue the work. This progress message is not the final response and needs no completion report."
+    : null;
   const answeredQuestions = Array.isArray(input.interactionResponses)
     ? input.interactionResponses.flatMap((response, responseIndex) => {
         if (
@@ -184,6 +187,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
       "Do not discover or invoke skills.",
       "Do not call a control-plane API.",
       ...(answeredQuestionConstraint ? [answeredQuestionConstraint] : []),
+      ...(liveMessageConstraint ? [liveMessageConstraint] : []),
       finalResponseConstraint,
     ];
   }
@@ -199,6 +203,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     "Save requested plans and Paperclip documents directly with write_document. A saved Paperclip document is already a durable deliverable. Do not create a local file, compute file hashes, or call register_deliverable for it unless the user also requests a downloadable file. Cite the saved document in your completion evidence and include its returned documentHref as a clickable link in your final response.",
     "When the requested result is a file, use register_deliverable before paperclip_finish. Compute its exact byte size and SHA-256, register the file using a path allowed by the tool, cite deliverable:<attachmentId> from the receipt as completion evidence, and include /api/attachments/<attachmentId>/content as the download link in your answer. A bare workspace filename is not a delivered result. For repository edits, cite an accessible PR or registered work product. Preserve existing work; do not upload unrelated files. If file publication fails, fix it or report the concrete blocker instead of claiming the file is delivered.",
     ...(answeredQuestionConstraint ? [answeredQuestionConstraint] : []),
+    ...(liveMessageConstraint ? [liveMessageConstraint] : []),
     finalResponseConstraint,
   ];
 }
