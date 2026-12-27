@@ -149,6 +149,10 @@ jobs:
       - name: Initialize CI profile
         continue-on-error: true
         if: env.PAPERCLIP_CI_PROFILE == 'true'
+        env:
+          HONEYCOMB_TEAM: ${{ vars.HONEYCOMB_TEAM || 'paperclip' }}
+          HONEYCOMB_ENVIRONMENT: ${{ vars.HONEYCOMB_ENVIRONMENT || 'test' }}
+          HONEYCOMB_CI_DATASET: ${{ vars.HONEYCOMB_CI_DATASET || 'paperclip-ci' }}
         run: node scripts/ci-profile/initialize.mjs
 
       - name: Select compatible Node test command

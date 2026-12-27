@@ -79,6 +79,18 @@ describe("HiddenSettingsPageGate", () => {
     expect(container.querySelector('[data-testid="page-content"]')).not.toBeNull();
   });
 
+  it("redirects company.import to the settings root when operator-hidden", async () => {
+    await renderGate("company.import", {
+      status: "ok",
+      hiddenSettings: ["company.import"],
+    });
+
+    expect(container.querySelector('[data-testid="navigate"]')?.getAttribute("data-to")).toBe(
+      "/company/settings",
+    );
+    expect(container.querySelector('[data-testid="page-content"]')).toBeNull();
+  });
+
   it("renders nothing until health is cached", async () => {
     await renderGate("instance.plugins");
 

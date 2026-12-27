@@ -320,6 +320,8 @@ export async function enqueueIssueInteractionChatPublications(
     if (endpoint.assignedAgentId !== interaction.createdByAgentId) continue;
     // Routine offers are accepted in Paperclip only; chat actions cannot create routines.
     if (interaction.kind === "suggest_routine") continue;
+    // Routine template recommendations are accepted in Paperclip only; chat actions cannot install routines.
+    if (interaction.kind === "recommend_routine_template") continue;
     // Bar proposals are accepted in Paperclip only, by someone who may edit the responsibility.
     if (interaction.kind === "propose_responsibility_bar") continue;
     // Automation proposals are accepted in Paperclip only, by someone who may set up routines.

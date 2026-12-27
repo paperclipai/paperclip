@@ -370,6 +370,7 @@ export function createChatChannelHarness() {
         | "setupSecretFinalOwnershipBarrier"
         | "setupTestActivationBarrier"
         | "storage"
+        | "teamsFileUploadRequest"
         | "reachAuthorizationBarrier"
       >
     > & {
@@ -709,10 +710,18 @@ export function createChatChannelHarness() {
 
   async function configuredTeamsEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
-    overrides: Partial<
+    overrides: {
+      allowDirectMessages?: boolean;
+      allowGroupChats?: boolean;
+      allowUnlinkedPeople?: boolean;
+      clientId?: string;
+      tenantId?: string;
+      linkedBoardUser?: boolean | string;
+    } & Partial<
       Pick<
         ChatChannelServiceOptions,
         | "deferWebhookProcessing"
+        | "fetch"
         | "githubWebhookAuthenticationBarrier"
         | "githubWebhookResponseBudgetMs"
         | "scheduleDeferredWork"
@@ -721,13 +730,16 @@ export function createChatChannelHarness() {
       >
     > = {},
   ) {
+    const clientId = (overrides.clientId ?? randomUUID()).toLowerCase();
+    const tenantId = (overrides.tenantId ?? randomUUID()).toLowerCase();
     const context = createService(
       new FakeChatSdkRuntime(),
-      (async () =>
-        new Response(JSON.stringify({ access_token: "teams-test-access" }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        })) as typeof globalThis.fetch,
+      overrides.fetch ??
+        ((async () =>
+          new Response(JSON.stringify({ access_token: "teams-test-access" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          })) as typeof globalThis.fetch),
       overrides,
     );
     const endpoint = await context.service.create(
@@ -739,24 +751,72 @@ export function createChatChannelHarness() {
       },
       "owner-user",
     );
+    if (
+      overrides.allowDirectMessages !== undefined ||
+      overrides.allowGroupChats !== undefined ||
+      overrides.allowUnlinkedPeople !== undefined
+    ) {
+      await context.service.update(
+        endpoint.id,
+        {
+          ...(overrides.allowDirectMessages !== undefined
+            ? { allowDirectMessages: overrides.allowDirectMessages }
+            : {}),
+          ...(overrides.allowGroupChats !== undefined
+            ? { allowGroupChats: overrides.allowGroupChats }
+            : {}),
+          ...(overrides.allowUnlinkedPeople !== undefined
+            ? { allowUnlinkedPeople: overrides.allowUnlinkedPeople }
+            : {}),
+        },
+        "owner-user",
+      );
+    }
     await context.service.configure(
       endpoint.id,
       {
         action: "configure",
         credentials: {
-          clientId: randomUUID(),
-          tenantId: randomUUID(),
+          clientId,
+          tenantId,
           clientSecret: "teams-test-secret",
         },
       },
       "owner-user",
     );
+    if (overrides.linkedBoardUser) {
+      const aadObjectId =
+        typeof overrides.linkedBoardUser === "string"
+          ? overrides.linkedBoardUser.toLowerCase()
+          : randomUUID().toLowerCase();
+      const [principal] = await db
+        .insert(chatExternalPrincipals)
+        .values({
+          companyId: fixture.companyId,
+          provider: "microsoft-teams",
+          providerAccountId: tenantId,
+          externalId: aadObjectId,
+        })
+        .returning();
+      await db.insert(chatIdentityLinks).values({
+        companyId: fixture.companyId,
+        endpointId: endpoint.id,
+        principalId: principal.id,
+        paperclipUserId: "owner-user",
+        status: "linked",
+        confirmedAt: new Date(),
+      });
+    }
     const callbacks = context.runtime.configurations.get(
       endpoint.id,
     )?.callbacks;
     if (!callbacks)
       throw new Error("Fake runtime did not receive Teams callbacks");
-    return { ...context, endpoint, callbacks };
+    return {
+      ...context,
+      endpoint: await context.service.get(endpoint.id),
+      callbacks,
+    };
   }
 
   async function configuredTelegramEndpoint(

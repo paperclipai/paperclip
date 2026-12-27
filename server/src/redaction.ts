@@ -63,12 +63,15 @@ const AUDIT_COUNT_PAYLOAD_KEYS = new Set([
   "postTokens",
 ]);
 
+const NULLABLE_AUDIT_COUNT_PAYLOAD_KEYS = new Set([
+  "preTokens",
+  "postTokens",
+]);
+
 function isAuditCountField(key: string, value: unknown): boolean {
-  return (
-    AUDIT_COUNT_PAYLOAD_KEYS.has(key) &&
-    typeof value === "number" &&
-    Number.isFinite(value)
-  );
+  if (!AUDIT_COUNT_PAYLOAD_KEYS.has(key)) return false;
+  if (value === null && NULLABLE_AUDIT_COUNT_PAYLOAD_KEYS.has(key)) return true;
+  return typeof value === "number" && Number.isFinite(value);
 }
 const COMMAND_PAYLOAD_KEY_RE =
   /(^command$|^cmd$|command[-_]?line|resolved[-_]?command|PAPERCLIP_RESOLVED_COMMAND)/i;

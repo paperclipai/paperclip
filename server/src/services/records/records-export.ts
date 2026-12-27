@@ -39,7 +39,6 @@ import {
   selectExportColumns,
 } from "./records-export-formatters.js";
 import { queryRecords } from "./records-query.js";
-import { shouldRedactQuarantinedRecordForActor } from "./trust-policy.js";
 
 export {
   buildCsvString,
@@ -147,9 +146,7 @@ async function bundleRecordAttachments(params: {
   const exportNotes: string[] = [];
   let skippedAttachments = 0;
 
-  const eligibleRecordIds = allRecords
-    .filter((r) => !shouldRedactQuarantinedRecordForActor(r.sourceTrust, actor))
-    .map((r) => r.id);
+  const eligibleRecordIds = allRecords.map((r) => r.id);
 
   if (eligibleRecordIds.length === 0) {
     return {

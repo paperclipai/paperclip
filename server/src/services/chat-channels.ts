@@ -92,6 +92,7 @@ import { createGitHubInstallationLifecycle } from "./chat-channels/github/instal
 import { githubChatReviewService } from "./chat-github-reviews.js";
 import { createGitHubAppSetup } from "./chat-channels/github/app-setup.js";
 import { createSlackTaskAuthorityRegistration } from "./chat-channels/slack/task-authority.js";
+import { createMicrosoftTeamsTaskAuthorityRegistration } from "./chat-channels/microsoft-teams/task-authority.js";
 import { createGitHubPublicationPolicy } from "./chat-channels/github/publication-policy.js";
 import { createTelegramAttachmentFailure } from "./chat-channels/telegram/attachment-failure.js";
 import { createSlackCommands } from "./chat-channels/slack/commands.js";
@@ -1546,6 +1547,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     endpointRecord, runtimeContextForRecord, runtimeFor, runtimeContexts, localRuntimeEpoch, runtime,
     deriveTeamsFileTransferAuthority, publicationFiles, scheduleMessageProcessing, processPendingPublications,
     withCredentialMutationLease, teamsFileRetryAfter, isShuttingDown: () => shuttingDown,
+    fetchImpl,
     get teamsFileUploadRequest() { return options.teamsFileUploadRequest; },
   });
   const { enqueueInboundWakeupPublications, loadInboundWakeNoticeScopes, reconcileInboundWakeNotices, authorizeInboundWakePublication } = createInboundWakeNotices(db, { authorizeInboundWakeup, enqueueFailedChatRetryPublications, authorizeRetainedChatSourcePublication, isExternalActionAuthorizationChange, isShuttingDown: () => shuttingDown });
@@ -2518,6 +2520,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           const sessionGeneration = isLinear
             ? (latestConversation?.sessionGeneration ?? 0) + 1
             : 1;
+          const createRequiresReviewContainment =
+            !taskUserId ||
+            ((githubAutomatic || githubIssue) && !principalResolution.userId) ||
+            (taskEndpoint.provider === "github" &&
+              (await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint)));
           const issue = await issuesSvc.create(
             taskEndpoint.companyId,
             {
@@ -2534,13 +2541,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               originKind: "chat_channel",
               originId: `${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
               idempotencyKey: `chat:${taskEndpoint.id}:${thread.id}:${sessionGeneration}`,
-              ...(taskEndpoint.ownerTeamId ? { visibility: "private" as const } : {}),
+              ...(taskEndpoint.ownerTeamId || createRequiresReviewContainment
+                ? { visibility: "private" as const }
+                : {}),
               ...(executionDefaults.projectId !== undefined ? { projectId: executionDefaults.projectId } : {}),
               ...(executionDefaults.workspace ? { workspaceSelection: executionDefaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
             },
             taskTx,
           );
-          if (taskEndpoint.ownerTeamId) {
+          if (taskEndpoint.ownerTeamId && !createRequiresReviewContainment) {
             const existingTeamGrant = await taskTx
               .select({ id: issueAccessGrants.id })
               .from(issueAccessGrants)
@@ -2699,13 +2708,6 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 },
               ],
             },
-            sourceTrust: taskUserId
-              ? null
-              : {
-                  preset: LOW_TRUST_REVIEW_PRESET,
-                  disposition: "quarantined",
-                  sourceIssueId: conversation!.issueId,
-                },
           },
           taskTx,
         );
@@ -4113,6 +4115,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
   });
   const { publicationEligibility } = publicationQueue;
   const { unregisterSlackTaskAuthority } = createSlackTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
+  const { unregisterMicrosoftTeamsTaskAuthority } = createMicrosoftTeamsTaskAuthorityRegistration(db, { authorizeInboundWakeup, resolveCredentials });
 
   const { replayPublication, resolvePublication, resolveProviderEffect } = createChatPublicationResolution(db, { endpointRecord, withCredentialMutationLease, teamsTransferProtocol, commitTaskControlCompletion, processPendingPublications, processProviderEffect });
   const { prepareTeamsBoardSend } = createTeamsBoardSendPreparation(db, { endpointRecord, runtimeFor });
@@ -4227,6 +4230,7 @@ return {
       unregisterDeferredWakeOwner();
       unregisterFailedRetryAuthority();
       unregisterSlackTaskAuthority();
+      unregisterMicrosoftTeamsTaskAuthority();
       voice.unregisterAgentTools();
       unregisterGitHubCloudIngress();
       unregisterSlackCloudIngress();

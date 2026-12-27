@@ -93,8 +93,6 @@ export interface ResolveOAuthBrokerOptions {
   legacyConnector?: PaperclipCloudConnector | null;
   /** Optional lazy fallback connector seam (used in unit tests). */
   getLegacyConnector?: () => PaperclipCloudConnector | null;
-  /** Retained for test compatibility; env-based legacy fallback has been retired. */
-  skipEnvLegacyFallback?: boolean;
   env?: ManagedConfigEnv;
   now?: () => number;
 }
@@ -312,13 +310,12 @@ async function findAuthorizedOAuthBrokerPlugin(
 
     if (!workerManager.isRunning(plugin.id)) {
       // Do not silently skip a stopped/restarting authorized broker plugin and
-      // switch callers to another plugin or the legacy connector.
+      // switch callers to another plugin.
       return { id: plugin.id, pluginKey: plugin.pluginKey, managed: auth.managed, initialStatus: null };
     }
     if (!workerSupportsBrokerStatus(workerManager, plugin.id)) continue;
 
-    // Probe broker status so a bundled plugin that has not yet been provisioned
-    // with worker env credentials falls back cleanly to the legacy connector.
+    // Probe broker status so an unconfigured bundled plugin is skipped cleanly.
     try {
       const rawStatus = await workerManager.call(
         plugin.id,
@@ -426,9 +423,8 @@ function createPluginOAuthBrokerAdapter(input: {
   companyId?: string;
   workerManager: PluginWorkerManager;
   initialStatus: NormalizedBrokerStatus | null;
-  explicitLegacyConnector?: PaperclipCloudConnector | null;
 }): PaperclipCloudConnector {
-  const { db, pluginId, pluginKey, managed, companyId, workerManager, explicitLegacyConnector } = input;
+  const { db, pluginId, pluginKey, managed, companyId, workerManager } = input;
   let lastStatus: NormalizedBrokerStatus | null = input.initialStatus;
 
   async function callWorker<M extends Parameters<PluginWorkerManager["call"]>[1]>(
@@ -532,9 +528,7 @@ function createPluginOAuthBrokerAdapter(input: {
     brokerId: pluginOAuthBrokerId(pluginKey),
     ...(lastStatus?.instanceIdentity
       ? { instanceIdentity: () => lastStatus!.instanceIdentity! }
-      : explicitLegacyConnector?.instanceIdentity
-        ? { instanceIdentity: () => explicitLegacyConnector.instanceIdentity!() }
-        : {}),
+      : {}),
     async readCapabilities(): Promise<{ profiles: PaperclipCloudConnectorProfileId[]; confirmed: boolean }> {
       try {
         const status = await readLiveStatus();
@@ -756,7 +750,6 @@ export async function resolveOAuthBrokerConnector(
       companyId: options.companyId,
       workerManager: workerManager!,
       initialStatus: authorized.initialStatus,
-      explicitLegacyConnector: options.legacyConnector,
     });
   }
 
@@ -771,7 +764,6 @@ export async function resolveOAuthBrokerConnector(
         companyId: options.companyId,
         workerManager,
         initialStatus: authorized.initialStatus,
-        explicitLegacyConnector: options.legacyConnector,
       });
     }
   }

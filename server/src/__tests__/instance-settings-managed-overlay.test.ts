@@ -76,7 +76,7 @@ describe("applyManagedExperimentalOverlay", () => {
     // managed overlay > schema default
     expect(experimental.enableRecords).toBe(true);
     // unmanaged keys keep their stored/default values
-    expect(experimental.enableDecisions).toBe(false);
+    expect(experimental.enableGoalsSidebarLink).toBe(false);
     expect(managedKeys).toEqual({
       enableRecords: { managed: true, managedBy: "paperclip-cloud" },
     });
@@ -149,8 +149,7 @@ describe("instanceSettingsService managed overlay", () => {
         .filter(([key, entry]) =>
           entry.tier === "managed"
           && key !== "enableAgentChat"
-          && key !== "enableStatusCards"
-          && key !== "enableSummaries")
+          && key !== "enableStatusCards")
         .map(([key]) => [key, true]));
       const stored = Object.fromEntries(Object.keys(features).map((key) => [key, false]));
       const { db, persistedSets } = stubDb(settingsRow(stored));
@@ -173,9 +172,6 @@ describe("instanceSettingsService managed overlay", () => {
             && key !== "enableEnvironments"
             && key !== "enableNativeRunner"
             && key !== "enableAwsConnector"
-            && key !== "enableGitHubReviewBots"
-            && key !== "enableDreamdataConnector"
-            && key !== "enableMemoryConnectors"
             && key !== "enableExternalObjects"
             && key !== "enableFastResponses"
             && key !== "enableInteractiveDecisionViews")
@@ -186,9 +182,6 @@ describe("instanceSettingsService managed overlay", () => {
         && key !== "enableEnvironments"
         && key !== "enableNativeRunner"
         && key !== "enableAwsConnector"
-        && key !== "enableGitHubReviewBots"
-        && key !== "enableDreamdataConnector"
-        && key !== "enableMemoryConnectors"
         && key !== "enableExternalObjects"
         && key !== "enableFastResponses"
         && key !== "enableInteractiveDecisionViews")) {
@@ -213,11 +206,11 @@ describe("instanceSettingsService managed overlay", () => {
     expect(updated.experimental).toMatchObject({ enablePublicMcp: true, enablePaperclipNotebook: true });
   });
 
-  it("keeps sandbox policy enforced on staging after a tenant tries to disable it", async () => {
+  it("keeps sandbox policy enforced when visible experimental overrides are configured", async () => {
     const row = settingsRow({ enableManagedSandboxOnly: false });
     const { db, persistedSets } = stubDb(row);
     const runtimeEnv = {
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableChatConnectors,enableManagedSandboxOnly",
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
         features: { enableManagedSandboxOnly: true }, plugins: { autoInstall: [] },
@@ -239,7 +232,7 @@ describe("instanceSettingsService managed overlay", () => {
     }
   });
 
-  it("lets staging override disabled defaults while keeping Cloud-enabled features managed", async () => {
+  it("lets explicit visible experimental settings override disabled defaults while keeping enabled features managed", async () => {
     const row = settingsRow({});
     const { db, persistedSets } = stubDb(row);
     const runtimeEnv = {
@@ -248,7 +241,7 @@ describe("instanceSettingsService managed overlay", () => {
         features: { enableRecords: true, enableChatConnectors: false, enableIsolatedWorkspaces: true },
         plugins: { autoInstall: [] },
       })),
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableRecords,enableChatConnectors,enableIsolatedWorkspaces",
     };
     const service = instanceSettingsService(db, { runtimeEnv });
     const managedKeys = {
@@ -287,7 +280,7 @@ describe("instanceSettingsService managed overlay", () => {
       enableRecords: false, enableChatConnectors: true, enableIsolatedWorkspaces: true,
     });
 
-    const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_PRIMARY_HOST: "team.paperclip.app" } });
+    const production = instanceSettingsService(db, { runtimeEnv: { ...runtimeEnv, PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: undefined } });
     expect(await production.getExperimental()).toMatchObject({
       enableChatConnectors: false, enableIsolatedWorkspaces: true,
       managedKeys: { enableChatConnectors: { managed: true }, enableIsolatedWorkspaces: { managed: true } },
@@ -316,10 +309,10 @@ describe("instanceSettingsService managed overlay", () => {
     expect(updated.experimental.enableEnvironments).toBe(true);
   });
 
-  it("preserves Cloud owner access policy on staging", async () => {
+  it("preserves enabled owner access policy even when listed in visible experimental settings", async () => {
     const { db } = stubDb(settingsRow({ enableOwnerInstanceAdmin: false }));
     const service = instanceSettingsService(db, { runtimeEnv: {
-      PAPERCLIP_PRIMARY_HOST: "team.staging.paperclip.app",
+      PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS: "enableOwnerInstanceAdmin",
       ...managedEnv(JSON.stringify({
         v: 1, mode: "cloud", catalogVersion: "test",
         features: { enableOwnerInstanceAdmin: true }, plugins: { autoInstall: [] },
@@ -358,36 +351,6 @@ describe("instanceSettingsService managed overlay", () => {
       v: 1, mode: "cloud", catalogVersion: "test", features: { enableAwsConnector: true }, plugins: { autoInstall: [] },
     })) });
     expect(await service.updateExperimental({ enableAwsConnector: false })).toMatchObject({ experimental: { enableAwsConnector: true } });
-  });
-
-  it.each([{}, { enableDreamdataConnector: false, enableMemoryConnectors: false }])(
-    "keeps Dreamdata and memory connectors on with legacy stored and managed values: %j",
-    async (stored) => {
-      const { db } = stubDb(settingsRow(stored));
-      const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
-        v: 1, mode: "cloud", catalogVersion: "legacy",
-        features: { enableDreamdataConnector: false, enableMemoryConnectors: false },
-        plugins: { autoInstall: [] },
-      })) });
-      const experimental = await service.getExperimental();
-      expect(experimental.enableDreamdataConnector).toBe(true);
-      expect(experimental.enableMemoryConnectors).toBe(true);
-      expect(experimental.managedKeys).not.toHaveProperty("enableDreamdataConnector");
-      expect(experimental.managedKeys).not.toHaveProperty("enableMemoryConnectors");
-      expect(await service.updateExperimental({ enableDreamdataConnector: false, enableMemoryConnectors: false }))
-        .toMatchObject({ experimental: { enableDreamdataConnector: true, enableMemoryConnectors: true } });
-    },
-  );
-
-  it("accepts an old client's write of the retired Dreamdata and memory connector keys while Cloud lists them as on", async () => {
-    const { db } = stubDb(settingsRow({}));
-    const service = instanceSettingsService(db, { runtimeEnv: managedEnv(JSON.stringify({
-      v: 1, mode: "cloud", catalogVersion: "test",
-      features: { enableDreamdataConnector: true, enableMemoryConnectors: true },
-      plugins: { autoInstall: [] },
-    })) });
-    expect(await service.updateExperimental({ enableDreamdataConnector: false, enableMemoryConnectors: false }))
-      .toMatchObject({ experimental: { enableDreamdataConnector: true, enableMemoryConnectors: true } });
   });
 
   it.each([{}, { enableNativeRunner: false }])(
@@ -510,58 +473,30 @@ describe("instanceSettingsService managed overlay", () => {
     const { db, persistedSets } = stubDb(settingsRow({}));
     const svc = instanceSettingsService(db, { runtimeEnv: {} });
 
-    const updated = await svc.updateExperimental({ enableDecisions: true });
+    const updated = await svc.updateExperimental({ enableGoalsSidebarLink: true });
     expect(persistedSets).toHaveLength(1);
     expect(persistedSets[0]!.experimental).not.toHaveProperty("managedKeys");
     expect(Object.prototype.hasOwnProperty.call(updated.experimental, "managedKeys")).toBe(false);
   });
 
-  it("ignores Cloud-managed values for retired enableGitHubReviewBots and allows legacy off patches", async () => {
-    const managedOff = JSON.stringify({
-      v: 1,
-      mode: "cloud",
-      catalogVersion: "2026.720.0",
-      features: { enableGitHubReviewBots: false, enableStatusCards: true },
-      plugins: { autoInstall: [] },
-    });
+  it("ignores Cloud-managed values for retired enableStatusCards and accepts legacy patches", async () => {
     const managedOn = JSON.stringify({
       v: 1,
       mode: "cloud",
       catalogVersion: "2026.720.0",
-      features: { enableGitHubReviewBots: true },
+      features: { enableStatusCards: true, enableSummaries: true, enableGitHubReviewBots: false },
       plugins: { autoInstall: [] },
     });
-    const { db } = stubDb(settingsRow({ enableGitHubReviewBots: false }));
-    const offSvc = instanceSettingsService(db, { runtimeEnv: managedEnv(managedOff) });
-    const experimental = await offSvc.getExperimental();
-    expect(experimental.enableGitHubReviewBots).toBe(true);
-    expect(experimental.managedKeys?.enableGitHubReviewBots).toBeUndefined();
-
-    const onSvc = instanceSettingsService(db, { runtimeEnv: managedEnv(managedOn) });
-    const updated = await onSvc.updateExperimental({ enableGitHubReviewBots: false });
-    expect(updated.experimental.enableGitHubReviewBots).toBe(true);
-    expect(updated.experimental.managedKeys?.enableGitHubReviewBots).toBeUndefined();
-  });
-
-  it("ignores Cloud-managed values for retired enableStatusCards and enableSummaries and accepts legacy patches", async () => {
-    const managedOn = JSON.stringify({
-      v: 1,
-      mode: "cloud",
-      catalogVersion: "2026.720.0",
-      features: { enableStatusCards: true, enableSummaries: true },
-      plugins: { autoInstall: [] },
-    });
-    const { db } = stubDb(settingsRow({ enableStatusCards: true, enableSummaries: true }));
+    const { db } = stubDb(settingsRow({ enableStatusCards: true, enableSummaries: true, enableGitHubReviewBots: false }));
     const svc = instanceSettingsService(db, { runtimeEnv: managedEnv(managedOn) });
 
     const experimental = await svc.getExperimental();
     expect(experimental.enableStatusCards).toBe(false);
-    expect(experimental.enableSummaries).toBe(false);
     expect(experimental.managedKeys?.enableStatusCards).toBeUndefined();
-    expect(experimental.managedKeys?.enableSummaries).toBeUndefined();
+    expect(experimental).not.toHaveProperty("enableSummaries");
+    expect(experimental).not.toHaveProperty("enableGitHubReviewBots");
 
-    const updated = await svc.updateExperimental({ enableStatusCards: false, enableSummaries: false });
+    const updated = await svc.updateExperimental({ enableStatusCards: false });
     expect(updated.experimental.enableStatusCards).toBe(false);
-    expect(updated.experimental.enableSummaries).toBe(false);
   });
 });

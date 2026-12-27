@@ -994,16 +994,6 @@ describe("agent issue mutation checkout ownership", () => {
     ],
     ["work product update", (app: express.Express) => request(app).patch("/api/work-products/product-1").send({ title: "Blocked" })],
     [
-      "low-trust promotion",
-      (app: express.Express) =>
-        request(app).post(`/api/issues/${issueId}/low-trust/promotions`).send({
-          sourceArtifactKind: "comment",
-          sourceArtifactId: recoveryActionId,
-          title: "Promoted artifact",
-          summary: "Sanitized output",
-        }),
-    ],
-    [
       "attachment upload",
       (app: express.Express) =>
         request(app)
@@ -1442,17 +1432,6 @@ describe("agent issue mutation checkout ownership", () => {
     [
       "work product delete",
       (app: express.Express) => request(app).delete("/api/work-products/product-1"),
-      "Status-only recovery runs cannot update issue documents",
-    ],
-    [
-      "low-trust promotion",
-      (app: express.Express) =>
-        request(app).post(`/api/issues/${issueId}/low-trust/promotions`).send({
-          sourceArtifactKind: "comment",
-          sourceArtifactId: recoveryActionId,
-          title: "Promoted artifact",
-          summary: "Sanitized output",
-        }),
       "Status-only recovery runs cannot update issue documents",
     ],
     [

@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ChatCommunicationInstructions } from "@/pages/apps/chat/ChatCommunicationInstructions";
 import { Copy, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { SlackAvatarSettings } from "@/pages/apps/chat/SlackAvatarStep";
+import { SlackAvatarSettings } from "../../support/SlackAvatarStep";
 import { appearanceForPalette } from "@paperclipai/shared";
 import { agentAvatarUrl } from "@/lib/agent-avatar-url";
 

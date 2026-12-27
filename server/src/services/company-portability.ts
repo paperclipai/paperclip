@@ -79,7 +79,7 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { requireOpenCodeModelId } from "@paperclipai/adapter-opencode-local/server";
 import { findServerAdapter } from "../adapters/index.js";
-import { formatAttachmentSize, MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { formatAttachmentSize, MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { ghFetch, gitHubApiBase, readBoundedResponseBuffer, readBoundedResponseJson, readBoundedResponseText, resolveRawGitHubUrl } from "./github-fetch.js";
 import type { StorageService } from "../storage/types.js";
@@ -1949,10 +1949,24 @@ function bufferToPortableBinaryFile(buffer: Buffer, contentType: string | null):
   };
 }
 
-async function streamToBuffer(stream: NodeJS.ReadableStream) {
+async function streamToBuffer(
+  stream: NodeJS.ReadableStream,
+  maxBytes = MAX_BUFFERED_ATTACHMENT_BYTES,
+) {
   const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      if ("destroy" in stream && typeof stream.destroy === "function") {
+        stream.destroy();
+      }
+      throw new Error(
+        `exceeds the portable export size limit of ${formatAttachmentSize(maxBytes)}`,
+      );
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks);
 }
@@ -4161,10 +4175,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           warnings.push(`Skipped company logo ${company.logoAssetId} because the asset record was not found.`);
         } else if (await isRunnerApiResponseAsset(db, logoAsset)) {
           warnings.push("Skipped private API response snapshot used as a company logo.");
+        } else if (logoAsset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped company logo ${company.logoAssetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
         } else {
           try {
             const object = await storage.getObject(company.id, logoAsset.objectKey);
-            const body = await streamToBuffer(object.stream);
+            const body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
             companyLogoPath = `images/${COMPANY_LOGO_FILE_NAME}${resolveCompanyLogoExtension(logoAsset.contentType, logoAsset.originalFilename)}`;
             files[companyLogoPath] = bufferToPortableBinaryFile(body, logoAsset.contentType);
           } catch (err) {
@@ -4525,10 +4543,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         warnings.push(`Skipped ${attachmentRows.length} attachment${attachmentRows.length === 1 ? "" : "s"} on task ${taskSlug} because storage is unavailable.`);
       } else if (storage) {
         for (const attachment of attachmentRows) {
+          if (attachment.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+            warnings.push(
+              `Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+            );
+            continue;
+          }
           let body: Buffer;
           try {
             const object = await storage.getObject(companyId, attachment.objectKey);
-            body = await streamToBuffer(object.stream);
+            body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
           } catch (err) {
             warnings.push(`Skipped attachment ${attachment.originalFilename ?? attachment.sha256} on task ${taskSlug} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
             continue;
@@ -4713,10 +4737,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           unownedEmbeddedAssetRefCount += 1;
           continue;
         }
+        if (asset.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES) {
+          warnings.push(
+            `Skipped embedded image asset ${asset.originalFilename ?? assetId} because it exceeds the portable export size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`,
+          );
+          continue;
+        }
         let body: Buffer;
         try {
           const object = await storage.getObject(companyId, asset.objectKey);
-          body = await streamToBuffer(object.stream);
+          body = await streamToBuffer(object.stream, MAX_BUFFERED_ATTACHMENT_BYTES);
         } catch (err) {
           warnings.push(`Skipped embedded image asset ${asset.originalFilename ?? assetId} because its stored object could not be read: ${err instanceof Error ? err.message : String(err)}`);
           continue;
@@ -6377,8 +6407,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             if (sha256HexOfBytes(body) !== attachmentEntry.sha256) {
               throw unprocessable(`Attachment blob ${blobPath} does not match its declared sha256; the package is corrupted or was tampered with.`);
             }
-            if (body.length > MAX_ATTACHMENT_BYTES) {
-              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)}.`);
+            if (body.length > MAX_BUFFERED_ATTACHMENT_BYTES) {
+              warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} was skipped because it exceeds this deployment's attachment size limit of ${formatAttachmentSize(MAX_BUFFERED_ATTACHMENT_BYTES)}.`);
               continue;
             }
             let issueCommentId: string | null = null;

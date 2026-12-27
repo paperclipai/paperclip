@@ -11,7 +11,7 @@ import {
   CLOUD_RUNTIME_IDENTITY_ISSUER,
   cloudRuntimePublicKeyForKid,
 } from "./cloud-runtime-identity.js";
-import { cloudStackAuthConfigFromEnv, type CloudStackEnvironment } from "./cloud-stack-jws.js";
+import type { CloudStackEnvironment } from "./cloud-stack-jws.js";
 
 export const WEBHOOK_BROKER_EVENT_JWS_TYPE = "paperclip-webhook-broker-event+jwt";
 export const WEBHOOK_BROKER_EVENT_JWS_AUDIENCE = "paperclip-webhook-broker-event/v1";
@@ -208,22 +208,14 @@ function resolveHostPinnedInstanceIdentity(env: NodeJS.ProcessEnv): {
   instanceId: string | null;
   environment: CloudStackEnvironment | null;
 } {
-  let stackAuth: { instanceId: string; environment: CloudStackEnvironment } | null = null;
-  try {
-    const config = cloudStackAuthConfigFromEnv(env);
-    if (config) stackAuth = { instanceId: config.instanceId, environment: config.environment };
-  } catch {
-    stackAuth = null;
-  }
   const instanceId =
     nonEmpty(env[WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY])
     ?? nonEmpty(env.PAPERCLIP_CLOUD_STACK_ID)
-    ?? stackAuth?.instanceId
+    ?? nonEmpty(env.PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID)
     ?? null;
   const rawEnv =
     nonEmpty(env[WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY])
     ?? nonEmpty(env.PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT)
-    ?? stackAuth?.environment
     ?? null;
   const environment = rawEnv && VALID_ENVIRONMENTS.has(rawEnv as CloudStackEnvironment)
     ? (rawEnv as CloudStackEnvironment)

@@ -18,6 +18,7 @@ import { permittedWorkingFolderConfig } from "../managed-sandbox-host-floor.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
 import { AI_AUTH_ENV_KEYS, isAiConnectionBusy, prepareManagedAiRuntime, stripAiAuthBindings } from "../ai-connection-runtime.js";
+import { isAiProviderBudgetExhaustedError } from "../ai-provider-exhaustion-signal.js";
 import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../ai-billing-policy.js";
 import { getDefaultCloudTrialInferenceController } from "../cloud-trial-inference.js";
@@ -37,6 +38,7 @@ import { describeSkillVersion } from "../native-runtime/runtime-context.js";
 import { preparedSkillSource } from "../native-runtime/skill-asset-cache.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments, withConnectorResources } from "../connector-runtime.js";
 import { withSlackPreparationScope } from "../connectors/slack-authority.js";
+import { withMicrosoftTeamsPreparationScope } from "../connectors/microsoft-teams-authority.js";
 import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { resolveManagedGitHubIdentitySelection } from "../git-credentials.js";
 import { resolveAssignedConnectionInstructionsForRun, resolveMcpConnectionSkillsForRun } from "../native-runtime/assigned-mcp-tools.js";
@@ -434,6 +436,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
           }
           warmCache.invalidate(warmCacheKey);
           if (agentSnapshotKey) warmCache.invalidateAgentSnapshot(agentSnapshotKey);
+          if (isAiProviderBudgetExhaustedError(error)) {
+            throw error;
+          }
           if (responsibleUserId && issueId) {
             await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {
               logger.warn({ runId: run.id, agentId: agent.id }, "Could not attach AI connection request; runtime configuration action remains available");
@@ -807,7 +812,10 @@ async function prepareHeartbeatExecutionConfigurationInner(
     () => withSlackPreparationScope(
       db,
       { companyId: agent.companyId, agentId: agent.id, runId: run.id },
-      () => {
+      () => withMicrosoftTeamsPreparationScope(
+        db,
+        { companyId: agent.companyId, agentId: agent.id, runId: run.id },
+        () => {
         // Start the single skill selection before concurrent discovery can
         // occupy the pool and force it to open a new database connection.
         const skillsPreparation = (preconfiguredHome || storedVersionsInvalid ? Promise.resolve([])
@@ -852,6 +860,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           prepareMcpAppContext(),
         ]);
       },
+      ),
     ),
   );
   let aiConnectionSnapshotPatch: Record<string, unknown> | null = null;
@@ -865,6 +874,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
             isNonAssigneeWorkspaceBusyRetry(run.scheduledRetryReason, parseObject(run.contextSnapshot)));
         await finalizeAiConnectionBusyDeferral(run, error, !authorizedNonAssigneeWake);
         return { prepared: false as const };
+      }
+      if (isAiProviderBudgetExhaustedError(error)) {
+        throw error;
       }
       if (!isSyntheticPrewarm && responsibleUserId && issueId) {
         await connectionIntentService(db).request({ sub: agent.id, company_id: agent.companyId, run_id: run.id, responsible_user_id: responsibleUserId }, aiBinding.provider, { purpose: "ai" }).catch(() => {

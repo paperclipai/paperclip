@@ -4962,36 +4962,48 @@ describe("company portability", () => {
   });
 
   it("skips oversized and missing-blob attachments with warnings instead of failing", async () => {
-    // The deployment-level cap is read once when the service module loads, so
-    // this test re-imports the module under a 10-byte cap to reach the skip.
+    // Export the bundle under the default deployment cap so the 20-byte file
+    // is included in the package, then re-import the portability module under
+    // a 10-byte cap to exercise both export-side and import-side skip paths.
+    const storage = fakeAttachmentStorage();
+    const uncappedPortability = companyPortabilityService({} as any, storage as any);
+    mockAttachmentExportSources([
+      {
+        id: "attachment-3",
+        issueId: "issue-1",
+        issueCommentId: null,
+        provider: "local_disk",
+        objectKey: "issues/issue-1/big.bin",
+        contentType: "application/octet-stream",
+        byteSize: 20,
+        sha256: sha256Of("twenty-byte-payload!"),
+        originalFilename: "big.bin",
+        createdAt: new Date("2026-06-04T00:00:00.000Z"),
+      },
+    ]);
+    const sha = sha256Of("png-bytes");
+
+    const exported = await uncappedPortability.exportBundle("company-1", {
+      include: { company: true, agents: false, projects: false, issues: true },
+    });
+    delete exported.files[`blobs/${sha}`];
+
     const previousCap = process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES;
     process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES = "10";
     vi.resetModules();
     try {
       const { companyPortabilityService: cappedPortabilityService } =
         await import("../services/company-portability.js");
-      const storage = fakeAttachmentStorage();
       const portability = cappedPortabilityService({} as any, storage as any);
-      mockAttachmentExportSources([
-        {
-          id: "attachment-3",
-          issueId: "issue-1",
-          issueCommentId: null,
-          provider: "local_disk",
-          objectKey: "issues/issue-1/big.bin",
-          contentType: "application/octet-stream",
-          byteSize: 20,
-          sha256: sha256Of("twenty-byte-payload!"),
-          originalFilename: "big.bin",
-          createdAt: new Date("2026-06-04T00:00:00.000Z"),
-        },
-      ]);
-      const sha = sha256Of("png-bytes");
 
-      const exported = await portability.exportBundle("company-1", {
+      // Exporting under the 10-byte cap also skips the 20-byte attachment
+      // before buffering it into memory.
+      const cappedExport = await portability.exportBundle("company-1", {
         include: { company: true, agents: false, projects: false, issues: true },
       });
-      delete exported.files[`blobs/${sha}`];
+      expect(cappedExport.warnings).toContain(
+        "Skipped attachment big.bin on task pap-1 because it exceeds the portable export size limit of 10 bytes.",
+      );
 
       companySvc.create.mockResolvedValue({ id: "company-imported", name: "Imported" });
       companySvc.update.mockResolvedValue({ id: "company-imported", name: "Imported" });

@@ -672,6 +672,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "workspace_git_scan_failed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_git_scan_output_limit", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_remote_recovery_lease_mismatch", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_plugin_recovery_lease_mismatch", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_plugin_recovery_termination_unconfirmed", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_launch_unprepared", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_artifact_incompatible", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_provider_verification_unavailable", providerFailureCategory: null }, "platform_error"],

@@ -691,7 +691,13 @@ export function RecordRelationTableSection({
                 <span>Link</span>
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
+            <PopoverContent
+              align="end"
+              className={cn(
+                "w-64 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-2 overflow-y-auto p-2",
+                ANALYTICS_WORK_CONTENT_CLASS,
+              )}
+            >
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"
