@@ -1430,6 +1430,8 @@ type WarmNativeSession = {
   released?: boolean;
   controllerDetachedForRestart?: boolean;
   finishRelease?: () => Promise<void>;
+  parkRunner?: (limitMs?: number) => Promise<void>;
+  parkedIdleMs?: number;
   closeOnReleaseReason?: string;
   idleCloseRetries?: number;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -1714,6 +1716,13 @@ function forgetUnretiredOwnerOnOtherSandbox(scope: string, entry: WarmNativeSess
   return true;
 }
 
+const WARM_RUNNER_SWEEP_PARK_LIMIT_MS = 10_000;
+
+async function parkIdleWarmRunner(entry: WarmNativeSession, limitMs?: number): Promise<void> {
+  if (entry.released || entry.closeOnReleaseReason) return;
+  await entry.parkRunner?.(limitMs);
+}
+
 async function detachReleasedWarmNativeSession(entry: WarmNativeSession) {
   entry.controllerDetachedForRestart = true;
   if (!entry.session.detachControllerForRestart) throw new Error("native_session_released_detach_unavailable");
@@ -1779,6 +1788,13 @@ export function readNativeSessionIdleWork(): IdleLocalWork {
 registerIdleLocalWorkProbe(readNativeSessionIdleWork);
 
 export const WARM_HANDOFF_CLOSE_DELAY_MS = 1_000;
+
+export const WARM_RUNNER_PARK_DELAY_DEFAULT_MS = 300_000;
+
+export function warmRunnerParkDelayMs(idleTimeoutMs: number, configured = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS): number {
+  const delay = configured?.trim() ? Number(configured) : WARM_RUNNER_PARK_DELAY_DEFAULT_MS;
+  return Math.min(Number.isFinite(delay) && delay >= 0 ? delay : WARM_RUNNER_PARK_DELAY_DEFAULT_MS, idleTimeoutMs);
+}
 
 function warmIdleCloseDelay(idleTimeoutMs: number): number {
   return isLeavingRunStartsToReplacement() ? Math.min(idleTimeoutMs, WARM_HANDOFF_CLOSE_DELAY_MS) : idleTimeoutMs;
@@ -2164,15 +2180,26 @@ async function closeIdleWarmNativeSessions(input: {
     }
     // The host owns retention after release; a quiet local handle needs no retirement for sleep.
     if (input.canRetire && entry.released && !entry.closeOnReleaseReason) return;
-    const detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
+    const park = (input.detachReleased === true || input.canRetire !== undefined) && entry.parkRunner !== undefined
+      && !entry.released && !entry.closeOnReleaseReason;
+    let detach = input.detachReleased === true && entry.released === true && !entry.closeOnReleaseReason;
     if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
     // Keep a fenced owner until both retirement and stopped collection succeed.
     // Failure must not make a live directory eligible for a replacement owner.
     entry.busy = true;
-    if (!detach) entry.closeOnReleaseReason = input.reason;
+    if (!detach && !park) entry.closeOnReleaseReason = input.reason;
     let forcedStopFailure: unknown;
     const closing: Promise<void> = Promise.resolve().then(async () => {
       try {
+        if (park) {
+          await parkIdleWarmRunner(entry, WARM_RUNNER_SWEEP_PARK_LIMIT_MS);
+          if (warmNativeSessions.get(sessionId) !== entry) {
+            closed += 1;
+            return;
+          }
+          detach = entry.released === true && !entry.closeOnReleaseReason;
+          if (!detach) entry.closeOnReleaseReason ??= input.reason;
+        }
         await (detach ? detachReleasedWarmNativeSession(entry) : closeWarmNativeSession(entry, input.reason, input.forceStopUnsettled ? {
           discardUnsettledSession: true,
           onForcedStopFailed: error => { forcedStopFailure = error; },
@@ -11766,10 +11793,19 @@ function armWarmNativeSessionIdleTimer(
       return;
     }
     current.busy = true;
-    const released = current.released === true;
-    if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
-    const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!))
-      .then(() => { forgetWarmNativeSession(sessionId, current); })
+    const wasReleased = current.released === true;
+    let released = false;
+    const closing = parkIdleWarmRunner(current).then(async () => {
+      if (warmNativeSessions.get(sessionId) !== current) return;
+      released = current.released === true && (wasReleased || !current.closeOnReleaseReason);
+      if (released && !wasReleased && current.parkedIdleMs && !isLeavingRunStartsToReplacement()) {
+        armWarmNativeSessionIdleTimer(sessionId, current, current.parkedIdleMs);
+        return;
+      }
+      if (!released) current.closeOnReleaseReason ??= "warm native session idle timeout";
+      await (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!));
+      forgetWarmNativeSession(sessionId, current);
+    })
       .catch(error => {
         if (released) current.closeOnReleaseReason = "released Runner local detach is unconfirmed";
         if (!released && error instanceof AgentDirectoryOperationBusyError) {
@@ -16361,6 +16397,7 @@ async function executePaperclipNativeSessionAttempt(
         entry.instructionPreparationRunId = undefined;
         entry.instructionWorkingCopy = input.instructionWorkingCopy?.checkpointWarm ? undefined : input.instructionWorkingCopy;
         entry.busy = true;
+        entry.parkRunner = undefined;
         entry.ownerToken = warmSessionOwnerToken;
         reusingReleasedRunner = entry.released === true;
         entry.released = false;
@@ -18946,8 +18983,8 @@ async function executePaperclipNativeSessionAttempt(
       if (retainSession && ownedSession?.ownerToken === warmSessionOwnerToken && !ownedSession.closeOnReleaseReason
         && pluginTaskSessionOwners.get(ownedSession.session)?.driver.releaseResume) {
         const scope = warmSessionId, entry = ownedSession, token = warmSessionOwnerToken;
-        entry.finishRelease = async () => {
-          const current = () => warmNativeSessions.get(scope) === entry && entry.ownerToken === token;
+        const current = () => warmNativeSessions.get(scope) === entry && entry.ownerToken === token;
+        entry.parkRunner = async (limitMs = Number.POSITIVE_INFINITY) => {
           if (!current()) return;
           try {
             if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
@@ -18956,7 +18993,7 @@ async function executePaperclipNativeSessionAttempt(
               forgetWarmNativeSession(scope, entry);
               return;
             }
-            const deadline = Date.now() + Math.min(lifecyclePolicy.idleTimeoutMs,
+            const deadline = Date.now() + Math.min(limitMs, lifecyclePolicy.idleTimeoutMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind,
                 input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false));
             let released: DurableRecoveryIdentity | false | undefined;
@@ -19025,11 +19062,20 @@ async function executePaperclipNativeSessionAttempt(
           } catch {
             // The business turn already settled. An unknown release stays owned and active.
             logger.warn({ runId: input.execution.binding.runId }, "Retained Runner release remains unconfirmed");
+          }
+        };
+        entry.finishRelease = async () => {
+          if (!current()) return;
+          const parkDelayMs = warmRunnerParkDelayMs(lifecyclePolicy.idleTimeoutMs);
+          entry.parkedIdleMs = lifecyclePolicy.idleTimeoutMs - parkDelayMs;
+          try {
+            if (nativeSessionStartups.get(input.execution.binding.runId)?.stopRequested) entry.closeOnReleaseReason = "warm native session cancelled";
+            if (parkDelayMs === 0 || entry.closeOnReleaseReason) await entry.parkRunner?.();
           } finally {
             if (current()) {
               delete entry.finishRelease;
               entry.busy = false;
-              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(lifecyclePolicy.idleTimeoutMs));
+              armWarmNativeSessionIdleTimer(scope, entry, warmIdleCloseDelay(entry.released ? lifecyclePolicy.idleTimeoutMs : parkDelayMs));
             }
           }
         };
