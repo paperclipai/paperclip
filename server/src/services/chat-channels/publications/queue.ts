@@ -192,7 +192,12 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
 
   async function warnConversationsBlockedByUnknownDelivery() {
     if (Date.now() < nextBlockedConversationScanAt) {
-      blockedConversationScanDeferred = true;
+      const unknown = await db
+        .select({ id: chatPublications.id })
+        .from(chatPublications)
+        .where(eq(chatPublications.state, "delivery_unknown"))
+        .limit(1);
+      blockedConversationScanDeferred = unknown.length > 0;
       return;
     }
     blockedConversationScanDeferred = false;
