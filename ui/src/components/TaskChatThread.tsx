@@ -387,6 +387,10 @@ function isNativePaperclipRunnerRun(
   );
 }
 
+function endedRunStatus(entries: readonly TranscriptEntry[]) {
+  return entries.findLast(entry => entry.kind === "run_terminal")?.runState;
+}
+
 function acceptedSemanticResult(
   value: unknown,
 ): Record<string, unknown> | null {
@@ -764,8 +768,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     emptyMessage = "No messages yet.",
     companyId,
     linkedRuns: savedLinkedRuns,
-    liveRuns,
-    activeRun,
+    liveRuns: reportedLiveRuns,
+    activeRun: reportedActiveRun,
     onAttachImage,
     imageUploadHandler,
     mentions,
@@ -828,6 +832,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
   const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
+  const [liveRuns, activeRun] = useMemo(() => {
+    const native = new Set<string>();
+    for (const run of savedLinkedRuns ?? []) if (run.runtimeMode === "native") native.add(run.runId);
+    for (const run of reportedLiveRuns ?? []) if (run.runtimeMode === "native") native.add(run.id);
+    if (reportedActiveRun?.runtimeMode === "native") native.add(reportedActiveRun.id);
+    const outdated = (run: { id: string; runtimeMode?: string | null }) => run.runtimeMode !== "native" && native.has(run.id);
+    return [
+      reportedLiveRuns?.some(outdated)
+        ? reportedLiveRuns.map(run => outdated(run) ? { ...run, runtimeMode: "native" as const } : run) : reportedLiveRuns,
+      reportedActiveRun && outdated(reportedActiveRun)
+        ? { ...reportedActiveRun, runtimeMode: "native" as const } : reportedActiveRun,
+    ] as const;
+  }, [savedLinkedRuns, reportedLiveRuns, reportedActiveRun]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
@@ -1999,10 +2016,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // coalesce into one "Worked" row in the final pass (PAP-362).
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
-    for (const source of runs) {
+    for (const listedRun of runs) {
+      if (liveRun && listedRun.id === liveRun.id) continue;
+      const entries = transcriptByRun.get(listedRun.id) ?? [];
+      const source = isTerminalRunStatus(listedRun.status) || !liveRun
+        ? listedRun : { ...listedRun, status: endedRunStatus(entries) ?? listedRun.status };
       if (!isTerminalRunStatus(source.status)) continue;
-      if (liveRun && source.id === liveRun.id) continue;
-      const entries = transcriptByRun.get(source.id) ?? [];
       const meta = linkedRunMetaById.get(source.id);
       const credentialAccess = credentialAccessNotice(meta ? {
         ...meta,

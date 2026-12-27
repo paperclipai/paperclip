@@ -288,6 +288,14 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     expect(
       omitProgressRepeatedByResponseAcrossSegments([[work, answer]], "Two items need you: COM-2 and COM-1.\n\nAnswered above."),
     ).toEqual([[work]]);
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(
+        [[progress("start", "Bravo begins")], [progress("one", "Bravo step 1\n\n5 × 9 = 45."), progress("two", "Bravo step 2")]],
+        "Bravo begins\n\nBravo step 1\n5 × 9 = 45.\nBravo step 2\n\nBoth commands finished.",
+      ),
+    ).toEqual([[], []]);
+    const start = [[progress("start", "Bravo")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(start, "Bravo begins\nBravo ends")).toBe(start);
     // A long unrelated history is not hidden.
     const history = [Array.from({ length: 500 }, (_, index) => progress(`p${index}`, `Step ${index} of a long run.`))];
     expect(omitProgressRepeatedByResponseAcrossSegments(history, "Short reply.")).toBe(history);

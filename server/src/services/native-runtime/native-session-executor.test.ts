@@ -28,6 +28,7 @@ import {
   nativeStagedAttachmentRefusal,
   type NativeStagedAttachmentRefusal,
 } from "./native-staged-attachment-diagnostics.js";
+import { hasAttachedTaskRunner } from "./attached-task-runners.js";
 import * as pluginTaskRuntime from "./plugin-runner-task.js";
 import * as completionFeedback from "./native-completion-feedback.js";
 import { environmentTaskOperationSchema } from "@paperclipai/plugin-sdk";
@@ -30061,6 +30062,8 @@ describe("runnerd provider runtime wiring", () => {
       }
       expect(release).not.toHaveBeenCalled();
       expect(readNativeSessionIdleWork()).toBe("present");
+      expect(hasAttachedTaskRunner("retained-task")).toBe(true);
+      expect(hasAttachedTaskRunner("other-task")).toBe(false);
       if (retirement === "controller restart" || retirement === "a follow-up ends") expect(await closeIdleWarmNativeSessionsForRestart()).toMatchObject({ closed: 1, failed: 0 });
       if (retirement === "tenant sleep") expect(await prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true })).toMatchObject({ closed: 1, failed: 0 });
       if (retirement === "early park") {
@@ -30071,6 +30074,7 @@ describe("runnerd provider runtime wiring", () => {
       await vi.waitFor(() => expect(retired).toHaveBeenCalledOnce(), { timeout: 3_000 });
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"));
       expect(release).toHaveBeenCalled();
+      expect(hasAttachedTaskRunner("retained-task")).toBe(false);
       expect(retirement === "unconfirmed park" ? detachControllerForRestart : close).not.toHaveBeenCalled();
     } finally { await closeIdleWarmNativeSessionsForRestart(); }
   });
