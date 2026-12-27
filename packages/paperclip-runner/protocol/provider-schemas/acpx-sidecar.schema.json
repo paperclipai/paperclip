@@ -410,7 +410,7 @@
       "description": "ACPX agents that may negotiate each active-turn control. A listed agent still has to advertise the control in its live handshake.",
       "type": "object",
       "properties": {
-        "steering": { "enum": ["claude", "pi"] },
+        "steering": { "enum": ["antigravity", "claude", "grok", "pi"] },
         "queuedFollowUp": { "enum": ["pi"] }
       },
       "additionalProperties": false
