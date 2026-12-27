@@ -798,6 +798,12 @@
   --success-surface: #eaf4ed;
   --warning: #8a500c;
   --warning-surface: #fcf2dc;
+  /* Chat sharing: the stacked cards in the share step stay paper-white in both themes. */
+  --chat-share-paper: #ffffff;
+  --chat-share-ink: color-mix(in srgb, var(--foreground) 38%, transparent);
+  --chat-share-sheet-edge: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --chat-share-sheet-shadow: drop-shadow(0 2px 5px rgba(26, 26, 26, 0.12));
+  --chat-share-check-edge: color-mix(in srgb, var(--foreground) 32%, transparent);
   --review: #6841ad;
   --review-surface: #f2edfb;
   --destructive: #b62f38;
@@ -956,6 +962,9 @@
   --success-surface: #1c392d;
   --warning: #f2c379;
   --warning-surface: #403322;
+  --chat-share-paper: #f4f4f1;
+  --chat-share-ink: rgba(33, 34, 31, 0.45);
+  --chat-share-sheet-shadow: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.4));
   --review: #c7afff;
   --review-surface: #352e47;
   --destructive: #ff9b96;

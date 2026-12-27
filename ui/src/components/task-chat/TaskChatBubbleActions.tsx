@@ -6,6 +6,7 @@ import { useCopyAction } from "@/lib/use-copy-action";
 import { IssueChatFeedbackButtons } from "@/components/AgentBubbleActionRow";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Check, Copy, X, Info } from "lucide-react";
+import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 
 /** Feedback-vote wiring for an agent bubble, resolved per comment by the host. */
 export interface TaskChatBubbleFeedback {
@@ -30,8 +31,11 @@ export function TaskChatBubbleActions({
   copyText,
   feedback,
   fastResponse,
+  shareItemId,
 }: {
   copyText: string;
+  /** Thread row this cluster belongs to; adds the share icon when Chat sharing is on. */
+  shareItemId?: string;
   fastResponse?: boolean;
   feedback?: TaskChatBubbleFeedback | null;
 }) {
@@ -40,6 +44,7 @@ export function TaskChatBubbleActions({
 
   return (
     <div className="flex items-center gap-0.5" data-testid="task-chat-bubble-actions">
+      {shareItemId ? <ChatShareMessageButton itemId={shareItemId} /> : null}
       <button
         type="button"
         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"

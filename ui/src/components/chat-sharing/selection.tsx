@@ -1,0 +1,90 @@
+import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import type { TaskChatItem } from "../task-chat/task-chat-model";
+import { groupImageResources } from "../task-chat/image-resources";
+import { isShareable } from "./share-items";
+
+export type ChatShareStage = "rest" | "selecting" | "share";
+
+export interface ChatShareSelection {
+  stage: ChatShareStage;
+  /** Shareable thread rows, in thread order. */
+  rows: readonly TaskChatItem[];
+  picked: readonly TaskChatItem[];
+  count: number;
+  isSelected: (id: string) => boolean;
+  /** Enters selection. With an id, that row starts as the only one picked. */
+  begin: (id?: string) => void;
+  toggle: (id: string, range?: boolean) => void;
+  selectAll: () => void;
+  clear: () => void;
+  cancel: () => void;
+  setStage: (stage: ChatShareStage) => void;
+}
+
+const ChatShareSelectionContext = createContext<ChatShareSelection | null>(null);
+
+/** Null outside a provider, which is how the thread renders with Chat sharing off. */
+export function useChatShareSelection(): ChatShareSelection | null {
+  return useContext(ChatShareSelectionContext);
+}
+
+export function ChatShareSelectionProvider({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
+  const rows = useMemo(() => groupImageResources(items).filter(isShareable), [items]);
+  const ids = useMemo(() => rows.map((row) => row.id), [rows]);
+  const [stage, setStage] = useState<ChatShareStage>("rest");
+  const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const anchor = useRef<string | null>(null);
+
+  const toggle = useCallback(
+    (id: string, range = false) => {
+      const from = anchor.current ? ids.indexOf(anchor.current) : -1;
+      const to = ids.indexOf(id);
+      setSelected((current) => {
+        const next = new Set(current);
+        if (range && from >= 0 && to >= 0) {
+          for (let index = Math.min(from, to); index <= Math.max(from, to); index += 1) next.add(ids[index]!);
+        } else if (next.has(id)) {
+          next.delete(id);
+        } else {
+          next.add(id);
+        }
+        return next;
+      });
+      anchor.current = id;
+    },
+    [ids],
+  );
+  const begin = useCallback((id?: string) => {
+    setStage("selecting");
+    if (id) {
+      setSelected(new Set([id]));
+      anchor.current = id;
+    }
+  }, []);
+  const cancel = useCallback(() => {
+    setStage("rest");
+    setSelected(new Set());
+    anchor.current = null;
+  }, []);
+  const selectAll = useCallback(() => setSelected(new Set(ids)), [ids]);
+  const clear = useCallback(() => setSelected(new Set()), []);
+
+  const value = useMemo<ChatShareSelection>(() => {
+    const picked = rows.filter((row) => selected.has(row.id));
+    return {
+      stage,
+      rows,
+      picked,
+      count: picked.length,
+      isSelected: (id) => selected.has(id),
+      begin,
+      toggle,
+      selectAll,
+      clear,
+      cancel,
+      setStage,
+    };
+  }, [stage, rows, selected, begin, toggle, selectAll, clear, cancel]);
+
+  return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
+}

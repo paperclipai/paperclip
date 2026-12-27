@@ -1,4 +1,5 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { ChatShareRow, ChatShareSelectionHeader } from "../chat-sharing/ChatShareRows";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -643,7 +644,7 @@ export function TaskChatThreadView({
                   item.kind === "message" ? item.author : item.kind
                 }
               >
-                {content}
+                <ChatShareRow item={item}>{content}</ChatShareRow>
               </div>
             ))
           : visibleItems.map((item, index) => (
@@ -665,7 +666,7 @@ export function TaskChatThreadView({
                   replayClass(item),
                 )}
               >
-                {renderVisibleItem(item)}
+                <ChatShareRow item={item}>{renderVisibleItem(item)}</ChatShareRow>
               </div>
             ))}
       </>
@@ -686,6 +687,7 @@ export function TaskChatThreadView({
         className,
       )}
     >
+      <ChatShareSelectionHeader />
       {header ? (
         <div
           className={cn("flex flex-col gap-6", streamlined ? "pb-4" : "pb-2", replayMask && ANALYTICS_MASK_CLASS)}

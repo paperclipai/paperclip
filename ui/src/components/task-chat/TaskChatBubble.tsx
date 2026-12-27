@@ -505,7 +505,7 @@ function TaskChatBubbleContent({
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="flex items-center gap-0.5 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
             <UndoMessageButton messageId={item.id} />
-            <TaskChatBubbleActions copyText={item.text} />
+            <TaskChatBubbleActions copyText={item.text} shareItemId={item.id} />
           </div>
           {item.pageContext ? (
             <SentFromContextBadge context={item.pageContext} />

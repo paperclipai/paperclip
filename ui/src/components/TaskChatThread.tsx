@@ -1,4 +1,5 @@
 import { isReplyResult } from "@/lib/reply-result";
+import { ChatShareDockHost, ChatShareScope } from "./chat-sharing/ChatShareThread";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3458,6 +3459,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
+          shareItemId={item.id}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
           feedback={
             onVote && item.origin !== "fast_response"
@@ -4131,6 +4133,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         <TaskChatPresentationProvider
           mode={streamlinedUiEnabled ? "streamlined" : "production"}
         >
+          <ChatShareScope items={initialPaintItems}>
           <div
             className={cn(
               "relative flex min-h-0 flex-1 flex-col",
@@ -4361,6 +4364,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               </div>
             </div>
             {!noticeInDock && assigneeNotice}
+            <ChatShareDockHost mobile={isMobile} streamlined={streamlinedUiEnabled} companyId={companyId} issueId={issueId} currentUserId={currentUserId} attachments={attachments}>
             {showComposer ? (
               <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}>
                 {prepareInitialContent ? (
@@ -4445,7 +4449,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                 ) : null}
               </TaskChatComposerDock>
             ) : null}
+            </ChatShareDockHost>
           </div>
+          </ChatShareScope>
         </TaskChatPresentationProvider>
       </TaskChatScrollReady.Provider>
     </TaskChatExpansionState.Provider>

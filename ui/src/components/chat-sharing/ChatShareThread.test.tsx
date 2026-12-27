@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { TaskChatItem } from "../task-chat/task-chat-model";
+import { ChatShareMessageButton } from "./ChatShareMessageButton";
+import { ChatShareRow, ChatShareSelectionHeader } from "./ChatShareRows";
+import { ChatShareDock } from "./ChatShareThread";
+import { ChatShareSelectionProvider } from "./selection";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const id = (n: number) => `${String(n).repeat(8)}-1111-4111-8111-111111111111`;
+const ITEMS: TaskChatItem[] = [1, 2, 3].map((n) => ({ id: id(n), kind: "message", author: "agent", authorName: `Agent ${n}`, text: `Message ${n}` }));
+
+function Thread({ provider }: { provider: boolean }) {
+  const body = (
+    <>
+      <ChatShareSelectionHeader />
+      {ITEMS.map((item) => (
+        <ChatShareRow key={item.id} item={item}>
+          <p>{item.kind === "message" ? item.text : null}</p>
+          <ChatShareMessageButton itemId={item.id} />
+        </ChatShareRow>
+      ))}
+      <ChatShareDock companyId="c1" issueId="i1" currentUserId="u1" mobile={false} streamlined attachments={[]} />
+    </>
+  );
+  return provider ? <ChatShareSelectionProvider items={ITEMS}>{body}</ChatShareSelectionProvider> : body;
+}
+
+describe("chat share thread", () => {
+  let container: HTMLDivElement | null = null;
+  let root: ReturnType<typeof createRoot> | null = null;
+  const mount = (provider: boolean) => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => root!.render(<Thread provider={provider} />));
+    return container;
+  };
+  const click = (element: Element | null | undefined, init: MouseEventInit = {}) =>
+    act(() => {
+      element!.dispatchEvent(new MouseEvent("click", { bubbles: true, ...init }));
+    });
+  afterEach(() => {
+    act(() => root?.unmount());
+    container?.remove();
+    container = root = null;
+  });
+
+  it("adds nothing to the thread without the selection provider", () => {
+    const view = mount(false);
+    expect(view.querySelectorAll("button")).toHaveLength(0);
+    expect(view.querySelectorAll("[role=checkbox]")).toHaveLength(0);
+    expect(view.textContent).toBe("Message 1Message 2Message 3");
+  });
+
+  it("enters selection from a message's share icon with that message picked", () => {
+    const view = mount(true);
+    expect(view.querySelectorAll('button[aria-label="Share message"]')).toHaveLength(3);
+    expect(view.querySelector("[data-testid=chat-share-selection-header]")).toBeNull();
+
+    click(view.querySelectorAll('button[aria-label="Share message"]')[1]);
+    const boxes = () => [...view.querySelectorAll("[role=checkbox]")].map((box) => box.getAttribute("aria-checked"));
+    expect(boxes()).toEqual(["false", "true", "false"]);
+    expect(view.querySelector("[data-testid=chat-share-selection-header]")?.textContent).toContain("1 selected");
+    expect(view.querySelector('[role=toolbar][aria-label="Selected messages"]')?.textContent).toContain("1 message");
+
+    click(view.querySelectorAll("[role=checkbox]")[2]);
+    expect(boxes()).toEqual(["false", "true", "true"]);
+    click([...view.querySelectorAll("button")].find((button) => button.textContent === "Select all"));
+    expect(boxes()).toEqual(["true", "true", "true"]);
+    click([...view.querySelectorAll("button")].find((button) => button.textContent === "Cancel"));
+    expect(view.querySelectorAll("[role=checkbox]")).toHaveLength(0);
+  });
+
+  it("picks the range between two rows on shift-click and copies it as text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const view = mount(true);
+    click(view.querySelectorAll('button[aria-label="Share message"]')[0]);
+    click(view.querySelectorAll("[role=checkbox]")[2], { shiftKey: true });
+    expect([...view.querySelectorAll("[role=checkbox]")].map((box) => box.getAttribute("aria-checked"))).toEqual(["true", "true", "true"]);
+    await act(async () => {
+      [...view.querySelectorAll("button")].find((button) => button.textContent === "Copy")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(writeText).toHaveBeenCalledWith("**Agent 1**\n\nMessage 1\n\n---\n\n**Agent 2**\n\nMessage 2\n\n---\n\n**Agent 3**\n\nMessage 3");
+  });
+});
