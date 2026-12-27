@@ -194,6 +194,7 @@ export interface InstanceExperimentalSettings {
    * Core Teams APIs and security boundary enforcement remain active when hidden.
    */
   enableTeams: boolean;
+  enableChatSharing: boolean;
   /**
    * Server-managed cutoff recorded when worktree run execution is enabled in
    * this instance. Client PATCH payloads must not control this value.

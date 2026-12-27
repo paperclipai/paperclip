@@ -278,6 +278,7 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableInstallableRoutines === true;
   const enableRecords = experimentalQuery.data?.enableRecords === true;
   const enableTeams = experimentalQuery.data?.enableTeams === true;
+  const enableChatSharing = experimentalQuery.data?.enableChatSharing === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
   const enableServerInfoDebugView = experimentalQuery.data?.enableServerInfoDebugView === true;
@@ -623,6 +624,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableTeams"
           managed={managedKeys.enableTeams}
           ariaLabel="Toggle Teams experimental setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Chat sharing"
+          description="Select messages in a task or agent chat to copy them or share them with people and agents. People receive shares in their Inbox."
+          footnote="Turning this off hides sharing and received shares; shares already sent are kept."
+          checked={enableChatSharing}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableChatSharing: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableChatSharing"
+          managed={managedKeys.enableChatSharing}
+          ariaLabel="Toggle Chat sharing experimental setting"
         />
 
         <ExperimentalToggleCard
