@@ -93,8 +93,7 @@ export function liveSteeringPlacements(input: {
   const placements = new Map<string, LivePlacement>();
   const listed = queue?.queueId && queue.entries.length > 0 ? queue : null;
   const joins = (runId: string) => {
-    if (!input.liveRunIds.has(runId)) return false;
-    if (!listed || listed.targetRunId !== runId) return input.expectsSteering(runId);
+    if (!listed || listed.targetRunId !== runId) return input.liveRunIds.has(runId) && input.expectsSteering(runId);
     return listed.protocol === "paperclip_runner_v1" && (listed.steeringDisposition === "available" ||
       (listed.steeringDisposition === "temporarily_unavailable" && !input.graceExpired && input.expectsSteering(runId)));
   };

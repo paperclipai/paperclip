@@ -877,19 +877,32 @@ function OnboardingWizardInner({
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
     enabled: cloudTrialStatusQueryEnabled,
   });
-  const cloudTrialStatusLoading = cloudTrialStatusQueryEnabled && cloudTrialStatusPending;
-  const onboardingVariantPending =
-    (effectiveOnboardingOpen && onboardingSessionPending) ||
-    cloudTrialStatusLoading;
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
       ? getCloudTrialOnboardingVariant(cloudTrialStatus)
       : sessionOnboardingVariant ?? "baseline";
+  const trialConnectionsQueryEnabled =
+    cloudTrialStatusQueryEnabled &&
+    (cloudTrialInferenceEnabled ||
+      resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: trialConnections, isPending: trialConnectionsPending } = useQuery(
+    aiConnectionsQueryOptions(createdCompanyId, { enabled: trialConnectionsQueryEnabled }),
+  );
+  const hasModelProvider = (trialConnections?.connections ?? []).some(
+    (connection) => connection.status !== "revoked",
+  );
+  const cloudTrialStatusLoading =
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending) ||
+    (trialConnectionsQueryEnabled && trialConnectionsPending);
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    cloudTrialStatusLoading;
   const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
     !cloudTrialStatusError &&
+    !hasModelProvider &&
     (!cloudTrialStatusQueryEnabled ||
       cloudTrialStatusLoading ||
       (cloudTrialStatus != null &&
@@ -898,6 +911,8 @@ function OnboardingWizardInner({
         Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
+    !trialConnectionsPending &&
+    !hasModelProvider &&
     Boolean(cloudTrialStatus) &&
     Boolean(resolvedCloudTrialModel) &&
     (cloudTrialStatus?.status === "not_issued" || cloudTrialStatus?.status === "active");
