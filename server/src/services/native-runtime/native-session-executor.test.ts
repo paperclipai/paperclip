@@ -25970,7 +25970,7 @@ describe("runnerd provider runtime wiring", () => {
     });
     const error = await restoreRemoteSuspendedRunnerCheckpoint({
       db,
-      execution: { ...current, session: { ...current.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: null } } },
+      execution: { ...current, session: { ...current.session, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } } },
       runnerExecutionTarget: {
         kind: "remote" as const,
         transport: "sandbox" as const,
