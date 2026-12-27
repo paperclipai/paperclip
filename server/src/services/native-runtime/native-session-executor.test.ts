@@ -37447,6 +37447,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
           await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_candidate_missing_identity_mismatch)");
         }
       } finally {
+        vi.mocked(usageDeliveryModule.createNativeUsageDelivery).mockImplementation(originalCreateUsageDelivery);
         restoreSpy?.mockRestore();
         inspected.mockRestore();
         projection.mockRestore();
