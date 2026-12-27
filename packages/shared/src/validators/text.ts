@@ -9,7 +9,8 @@ export function normalizeEscapedLineBreaks(value: string): string {
   const drive = /\b[A-Za-z]:\\/.exec(value);
   if (drive) {
     const tail = value.slice(drive.index + 2);
-    if (/\\[^rn]/.test(tail) || /^\\\S+\.\w+/.test(tail)) return value;
+    const encodedLabel = /^\\r\\n|^\\[rn](?=\s|\\|$)/.test(tail) || /\\[rn][^\\]*\b[A-Za-z]:\\[rn]/.test(tail.slice(2));
+    if (!encodedLabel || /\\[^rn]/.test(tail)) return value;
   }
   return value
     .replace(/\\r\\n/g, "\n")
