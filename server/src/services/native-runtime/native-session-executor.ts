@@ -12965,6 +12965,20 @@ export function firstMeaningfulAgentEventKind(
   return text ? kind : null;
 }
 
+/**
+ * Whether a `session.reconciled` event confirms a turn is already in flight
+ * on the reattached provider session (no terminal turn settled yet).
+ */
+function reconciledActiveTurn(
+  event: Pick<PrpEvent, "eventType" | "payload">,
+): boolean {
+  if (event.eventType !== "session.reconciled") return false;
+  const payload = record(event.payload);
+  if (payload.terminalTurnId != null) return false;
+  const activeTurnId = payload.activeTurnId ?? payload.activeProviderTurnId;
+  return typeof activeTurnId === "string" && activeTurnId.trim().length > 0;
+}
+
 export type NativeSessionSteeringState = {
   disposition: "available" | "unsupported" | "temporarily_unavailable";
   activeTurnId: string | null;
@@ -16095,9 +16109,12 @@ async function executePaperclipNativeSessionAttempt(
             { deferRunLog: true },
           );
         }
-        // Agent output means the turn is under way, even for an attempt that
-        // reattached to a turn whose start was saved before a restart.
-        if (firstMeaningfulAgentEventKind(event)) endRunStartup(input.execution.binding.runId);
+        // Agent output or a reconciled in-flight turn means the turn is under
+        // way, even for an attempt that reattached past a restart without
+        // replaying turn.started.
+        if (firstMeaningfulAgentEventKind(event) || reconciledActiveTurn(event)) {
+          endRunStartup(input.execution.binding.runId);
+        }
         if (!firstAgentEventRecorded && turnStartedAtMs !== null) {
           const kind = firstMeaningfulAgentEventKind(event);
           if (kind) {
@@ -16246,9 +16263,15 @@ async function executePaperclipNativeSessionAttempt(
         );
       },
       onDuplicateEvent: async (event, cursor) => {
-        // A replayed turn start or agent output, after a restart, shows the
-        // turn was already under way, so the run is past startup.
-        if (event.eventType === "turn.submitted" || event.eventType === "turn.started" || firstMeaningfulAgentEventKind(event)) {
+        // A replayed turn start, reconciled in-flight turn, or agent output
+        // after a restart shows the turn was already under way, so the run is
+        // past startup.
+        if (
+          event.eventType === "turn.submitted" ||
+          event.eventType === "turn.started" ||
+          firstMeaningfulAgentEventKind(event) ||
+          reconciledActiveTurn(event)
+        ) {
           endRunStartup(input.execution.binding.runId);
         }
         await input.onPersistedNativeLog?.(cursor, formatNativeRunLogEvent(event));
