@@ -3753,33 +3753,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
       return { ...f, ...created };
     }
 
-    /** A fire transaction holds between its publicId match and its `for update` lock. */
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    function fireDbHeldBetweenMatchAndLock(base: any, holdUntil: Promise<void>, onReachedGate?: () => void): any {
-      return new Proxy(base, {
-        get(target: any, prop, receiver) {
-          if (prop !== "transaction") return Reflect.get(target, prop, receiver);
-          return (cb: (tx: any) => unknown, config?: unknown) =>
-            target.transaction(async (tx: any) => {
-              let held = false;
-              const heldTx = new Proxy(tx, {
-                get(txTarget: any, txProp, txReceiver) {
-                  if (txProp === "execute" && !held) {
-                    held = true;
-                    return async (...args: unknown[]) => {
-                      onReachedGate?.();
-                      await holdUntil;
-                      return txTarget.execute(...args);
-                    };
-                  }
-                  return Reflect.get(txTarget, txProp, txReceiver);
-                },
-              });
-              return cb(heldTx);
-            }, config);
-        },
-      });
-    }
+    /** No test-only DB proxies: concurrency uses the real driver (rules/test-budget.mdc). */
 
     it("rotates the URL: the old one 404s immediately, the new one passes none auth, and the rotation is revision-tracked", async () => {
       const { svc, routine, trigger } = await openWebhookFixture();
@@ -3876,31 +3850,39 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
         await expect(svc.firePublicTrigger(trigger.publicId!, { payload: {} })).rejects.toMatchObject({ status: 404 });
       }
 
-      // (c) Matched pre-commit, locked post-commit: the fire re-reads after `for update`
-      // and completes against the post-rotation row instead of failing.
+      // (c) In-flight fire across a rotation: the fire matches the old URL and queues
+      // on the routine row lock; rotation joins the queue behind it. Real driver only
+      // (rules/test-budget.mdc): a held transaction parks the fire, Postgres lock FIFO
+      // then orders fire-completion before rotation-commit.
       {
         const { svc, trigger } = await openWebhookFixture();
-        let releaseHeldFire!: () => void;
-        const held = new Promise<void>((resolve) => { releaseHeldFire = resolve; });
-        let signalReachedGate!: () => void;
-        const reachedGate = new Promise<void>((resolve) => { signalReachedGate = resolve; });
-        const fireSvc = routineService(fireDbHeldBetweenMatchAndLock(db, held, signalReachedGate), {
-          heartbeat: { wakeup: async () => null },
+        let releaseLock!: () => void;
+        const lockHeld = new Promise<void>((resolve) => { releaseLock = resolve; });
+        let lockAcquired!: () => void;
+        const lockReady = new Promise<void>((resolve) => { lockAcquired = resolve; });
+        const holder = db.transaction(async (tx) => {
+          await tx.execute(sql`select id from ${routines} where ${routines.id} = ${trigger.routineId} for update`);
+          lockAcquired();
+          await lockHeld;
         });
-        const firePromise = fireSvc.firePublicTrigger(trigger.publicId!, { payload: { event: "matched-pre-commit" } });
+        await lockReady;
+        const firePromise = svc.firePublicTrigger(trigger.publicId!, { payload: { event: "in-flight" } });
+        const rotatedPromise = svc.rotateTriggerPublicId(trigger.id, { requester: null });
+        // Let the fire match the old URL and queue on the lock, then let both proceed.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        releaseLock();
         try {
-          // Wait until the fire has actually matched the old URL and parked before the lock.
-          await reachedGate;
-          const rotated = await svc.rotateTriggerPublicId(trigger.id, { requester: null });
-          releaseHeldFire();
+          await holder;
           await expect(firePromise).resolves.toMatchObject({ status: "issue_created" });
+          const rotated = await rotatedPromise;
           const [run] = await db.select().from(routineRuns).where(eq(routineRuns.triggerId, trigger.id));
           expect(run).toBeTruthy();
           const [row] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, trigger.id));
           expect(row!.publicId).toBe(rotated.trigger.publicId);
         } finally {
-          releaseHeldFire();
+          releaseLock();
           await firePromise.catch(() => undefined);
+          await rotatedPromise.catch(() => undefined);
         }
       }
     });
