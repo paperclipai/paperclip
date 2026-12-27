@@ -26,7 +26,7 @@ import { resolveReusableLeaseChainLatest } from "./environment-lease-handoff.js"
 import { environmentLeases, executionWorkspaces, environments, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentTaskResult,
   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
-  type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
+  type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskCredential, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult } from "@paperclipai/plugin-sdk";
 import { workspaceProviderFailureMessage } from "./workspace-provider-failure.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -43,6 +43,7 @@ import { openPluginStartupWindow } from "./run-startup-stage.js";
 import {
   buildPluginTaskOperationError,
   hasClassifiedPluginTaskFailure,
+  isNonRetryablePluginTaskError,
   PLUGIN_TASK_ERROR_CAUSES,
   PLUGIN_TASK_OPERATION_FAILED_CODE,
   PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
@@ -88,6 +89,54 @@ export interface PluginTaskCleanupDiagnostic {
   pluginTaskError?: PluginTaskOperationErrorMetadata;
   credentialWritebackDiagnostic?: PluginTaskCredentialWritebackDiagnostic;
   recordedAt: string;
+}
+
+const CREDENTIAL_EXPORT_MAX_ATTEMPTS = 3;
+const CREDENTIAL_EXPORT_RETRY_DELAYS_MS = [100, 250] as const;
+
+function isRetryableCredentialExportError(error: unknown): boolean {
+  const taskError = readPluginTaskError(error);
+  return (
+    taskError !== null &&
+    taskError.rpcErrorCode === "worker_error" &&
+    !isNonRetryablePluginTaskError(taskError)
+  );
+}
+
+async function fetchPluginTaskCredentialSnapshot(
+  db: Db,
+  workers: Pick<PluginWorkerManager, "getWorker" | "call">,
+  input: {
+    companyId: string;
+    leaseId: string;
+    expectedTaskId?: string;
+    accountIdentity: string;
+    executionContext?: unknown;
+    ownershipSignal?: AbortSignal;
+  },
+): Promise<PluginEnvironmentTaskCredential | null> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const snapshot = await executeEnvironmentTask(db, workers, {
+        companyId: input.companyId,
+        leaseId: input.leaseId,
+        ...(input.expectedTaskId !== undefined ? { expectedTaskId: input.expectedTaskId } : {}),
+        ...(input.executionContext !== undefined ? { executionContext: input.executionContext } : {}),
+        ...(input.ownershipSignal !== undefined ? { ownershipSignal: input.ownershipSignal } : {}),
+        operation: { kind: "credentials", accountIdentity: input.accountIdentity },
+      });
+      if (snapshot.kind !== "credentials") {
+        throw new Error("Plugin Runner credential snapshot unavailable");
+      }
+      return snapshot.credential;
+    } catch (error) {
+      if (attempt >= CREDENTIAL_EXPORT_MAX_ATTEMPTS || !isRetryableCredentialExportError(error)) {
+        throw error;
+      }
+      const delayMs = CREDENTIAL_EXPORT_RETRY_DELAYS_MS[attempt - 1] ?? 250;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 export function isSettledReadyRunnerState(state: Record<string, unknown>): boolean {
@@ -658,11 +707,15 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       }
     }
     if (operation.kind === "complete") {
-      await settlePluginTaskCredentialHandoff(db, { companyId: input.companyId, leaseId: lease.id, expectedTaskId: taskId }, metadata, async accountIdentity => {
-        const snapshot = await executeEnvironmentTask(db, workers, { ...input, expectedTaskId: taskId, operation: { kind: "credentials", accountIdentity } });
-        if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
-        return snapshot.credential;
-      });
+      await settlePluginTaskCredentialHandoff(db, { companyId: input.companyId, leaseId: lease.id, expectedTaskId: taskId }, metadata, accountIdentity =>
+        fetchPluginTaskCredentialSnapshot(db, workers, {
+          companyId: input.companyId,
+          leaseId: lease.id,
+          expectedTaskId: taskId,
+          accountIdentity,
+          executionContext: input.executionContext,
+          ownershipSignal: input.ownershipSignal,
+        }));
     }
     if (operation.kind !== "describe") {
       defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, taskId);
@@ -945,12 +998,13 @@ export async function settleDispatchedEnvironmentTask(db: Db, workers: PluginWor
       try {
         await settlePluginTaskCredentialHandoff(db, {
           companyId: lease.companyId, leaseId: lease.id, expectedTaskId: current.taskId ?? undefined,
-        }, current.metadata, async accountIdentity => {
-          const snapshot = await executeEnvironmentTask(db, workers, { companyId: lease.companyId, leaseId: lease.id,
-            expectedTaskId: current.taskId ?? undefined, operation: { kind: "credentials", accountIdentity } });
-          if (snapshot.kind !== "credentials") throw new Error("Plugin Runner credential snapshot unavailable");
-          return snapshot.credential;
-        });
+        }, current.metadata, accountIdentity =>
+          fetchPluginTaskCredentialSnapshot(db, workers, {
+            companyId: lease.companyId,
+            leaseId: lease.id,
+            expectedTaskId: current.taskId ?? undefined,
+            accountIdentity,
+          }));
         if (current.metadata.runnerTaskCleanupDiagnostic !== undefined) {
           await db.update(environmentLeases).set({
             metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskCleanupDiagnostic'`,
