@@ -19,6 +19,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueQuestionResponseDeliveries,
+  issueRelations,
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
@@ -79,6 +80,7 @@ describeEmbeddedPostgres("question response delivery", () => {
     await db.delete(activityLog);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(issueRelations);
     await db.delete(issues);
     await db.delete(goals);
     await db.delete(agents);
@@ -621,6 +623,90 @@ describeEmbeddedPostgres("question response delivery", () => {
     expect(delivery).toMatchObject({
       status: "pending",
       attemptCount: 1,
+      lastErrorCode: "question_response_wake_skipped",
+    });
+  });
+
+  async function blockIssue(seeded: { companyId: string; issueId: string }, blockerStatus: string) {
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId: seeded.companyId,
+      title: "Blocker",
+      status: blockerStatus,
+      priority: "medium",
+    });
+    await db.insert(issueRelations).values({
+      companyId: seeded.companyId,
+      issueId: blockerId,
+      relatedIssueId: seeded.issueId,
+      type: "blocks",
+    });
+    return blockerId;
+  }
+
+  function dependencyBlockedWakeup(seeded: { companyId: string; agentId: string; issueId: string }) {
+    // Mirrors heartbeat admission: the dependency gate records a skipped
+    // receipt under the delivery's idempotency key and returns no run.
+    return vi.fn().mockImplementation(async (_agentId: string, opts: { idempotencyKey: string }) => {
+      await db.insert(agentWakeupRequests).values({
+        companyId: seeded.companyId,
+        agentId: seeded.agentId,
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_dependencies_blocked",
+        status: "skipped",
+        idempotencyKey: opts.idempotencyKey,
+        finishedAt: new Date(),
+        payload: { issueId: seeded.issueId, mutation: "interaction" },
+      });
+      return null;
+    });
+  }
+
+  it("settles a dependency-blocked answer on its skipped receipt instead of re-waking every sweep", async () => {
+    const seeded = await seed();
+    await blockIssue(seeded, "in_progress");
+    const wakeup = dependencyBlockedWakeup(seeded);
+    const service = questionResponseDeliveryService(db, {
+      heartbeat: { wakeup } as never,
+      steer: vi.fn(),
+    });
+
+    const outcome = await service.deliver(seeded.interaction.id);
+    expect(outcome).toMatchObject({
+      status: "fallback_queued",
+      mode: "wake_fallback",
+      targetRunId: null,
+    });
+    const [delivery] = await db.select().from(issueQuestionResponseDeliveries);
+    expect(delivery).toMatchObject({
+      status: "fallback_queued",
+      lastErrorCode: "issue_dependencies_blocked",
+    });
+    expect(delivery?.acknowledgedAt).not.toBeNull();
+
+    await expect(service.hasPending()).resolves.toBe(false);
+    await expect(service.sweepPending()).resolves.toMatchObject({ scanned: 0 });
+    await service.deliver(seeded.interaction.id);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    const receipts = await db.select().from(agentWakeupRequests);
+    expect(receipts).toHaveLength(1);
+  });
+
+  it("keeps a dependency skip retryable once the blockers are already resolved", async () => {
+    const seeded = await seed();
+    await blockIssue(seeded, "done");
+    const wakeup = dependencyBlockedWakeup(seeded);
+    const outcome = await questionResponseDeliveryService(db, {
+      heartbeat: { wakeup } as never,
+      steer: vi.fn(),
+    }).deliver(seeded.interaction.id);
+
+    expect(outcome).toBeNull();
+    const [delivery] = await db.select().from(issueQuestionResponseDeliveries);
+    expect(delivery).toMatchObject({
+      status: "pending",
       lastErrorCode: "question_response_wake_skipped",
     });
   });
