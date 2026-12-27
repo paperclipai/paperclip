@@ -127,6 +127,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -2425,11 +2426,11 @@ export class PaperclipRunnerToolAuthority {
         const storage = this.binding.storage ?? getStorageService();
         storageAttempted = true;
         const saved = await storage.putFile({ companyId: this.binding.companyId, namespace: "runner-api", originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
-        const asset = await this.db.transaction(async tx => {
+        const asset = await retryTransientLockContention(() => this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const [held] = await tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations).where(and(
             eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId),
-            isNull(runnerApiResponseReservations.assetId))).for("update");
+            isNull(runnerApiResponseReservations.assetId))).for("no key update");
           if (!held) {
             await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: null,
               reservedBytes: saved.byteSize, pendingDeleteObjectKey: saved.objectKey });
@@ -2438,12 +2439,12 @@ export class PaperclipRunnerToolAuthority {
           const asset = await assetService(tx as unknown as Db).create(this.binding.companyId, { ...saved, createdByAgentId: this.binding.agentId });
           await tx.update(runnerApiResponseReservations).set({ assetId: asset.id, reservedBytes: asset.byteSize }).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId)));
           return asset;
-        }).catch(async error => {
+        })).catch(async error => {
           // A failed commit acknowledgement can still leave a committed
           // asset. A locking read waits out that transaction before proving
           // the reservation is unlinked and safe to compensate.
           const reservation = await this.db.select({ assetId: runnerApiResponseReservations.assetId })
-            .from(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId))).for("update")
+            .from(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId))).for("no key update")
             .then(rows => rows[0]).catch(() => undefined);
           if (reservation?.assetId === null) {
             const removed = await storage.deleteObject(this.binding.companyId, saved.objectKey).then(() => true, () => false);
@@ -2481,29 +2482,32 @@ export class PaperclipRunnerToolAuthority {
         wait.signal.throwIfAborted();
       }
       for (let attempt = 0; id === undefined; attempt++) {
-        id = await this.db.transaction(async tx => {
-          await this.#lockApiCaptureCompany(tx as unknown as Db);
-          const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
-          const resultJson = record(locked.run.resultJson);
-          const used = resultJson.apiResponseCaptureBytes ?? 0;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-            || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
-            throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
-          }
-          const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
-          const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
-          if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
-            const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
-            if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
-            return undefined;
-          }
-          if (cleanupFailing && overBy > 0) {
-            throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company cannot be stored right now because file storage keeps failing to delete old ones. Paperclip keeps retrying the cleanup automatically. Read a saved response you already have, ask for less data, or try again later.");
-          }
-          if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
-            throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
-          }
-          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+        id = await retryTransientLockContention(() => {
+          wait?.signal.throwIfAborted();
+          return this.db.transaction(async tx => {
+            await this.#lockApiCaptureCompany(tx as unknown as Db);
+            const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+            const resultJson = record(locked.run.resultJson);
+            const used = resultJson.apiResponseCaptureBytes ?? 0;
+            if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
+              || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+              throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
+            }
+            const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
+            const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
+            if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
+              const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
+              if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+              return undefined;
+            }
+            if (cleanupFailing && overBy > 0) {
+              throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company cannot be stored right now because file storage keeps failing to delete old ones. Paperclip keeps retrying the cleanup automatically. Read a saved response you already have, ask for less data, or try again later.");
+            }
+            if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
+              throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
+            }
+            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          });
         });
         if (id === undefined) {
           const cleanup = await finishPendingRunnerApiCaptureDeletes(this.db, this.binding.storage ?? getStorageService(), this.binding.companyId);
@@ -2517,20 +2521,26 @@ export class PaperclipRunnerToolAuthority {
       if (settled) return;
       settled = true;
       try {
-        await this.db.transaction(async tx => {
-          await this.#lockApiCaptureCompany(tx as unknown as Db);
+        const reclaimReservation = Boolean(cleaned && !storageAttempted);
+        if (!reclaimReservation && completedBytes === undefined) return;
+        await retryTransientLockContention(() => this.db.transaction(async tx => {
+          if (reclaimReservation) {
+            await this.#lockApiCaptureCompany(tx as unknown as Db);
+          }
+          // Lock the run row before deleting the reservation so reserve and settle share heartbeat_runs -> reservation order.
+          const [run] = completedBytes !== undefined
+            ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update")
+            : [undefined];
           // Reclaim a handled pre-storage failure only after disk cleanup.
           // Crashes, failed cleanup, and ambiguous storage failures keep their
           // reservation until company admission reclaims it after the run ends.
-          if (cleaned && !storageAttempted) await tx.delete(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId), isNull(runnerApiResponseReservations.assetId)));
-          if (completedBytes === undefined) return;
-          const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update");
-          if (!run) return;
+          if (reclaimReservation) await tx.delete(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId), isNull(runnerApiResponseReservations.assetId)));
+          if (!run || completedBytes === undefined) return;
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
           await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
-        });
+        }));
       } finally { release(); }
     } };
   }

@@ -1609,6 +1609,173 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(RUNNER_API_RESPONSE_MAX_BYTES);
   });
 
+  it("retries a real PostgreSQL 40P01 deadlock during API response capture reservation", async () => {
+    const fixture = await server.fixture();
+    let runLocked!: () => void;
+    const runHold = new Promise<void>(resolve => { runLocked = resolve; });
+    let writerBlockedCapture = false;
+    const writer = server.db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '10s'`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId)).for("update");
+      const [pidRow] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      const writerPid = pidRow!.pid;
+      runLocked();
+      for (let poll = 0; poll < 1_000 && !writerBlockedCapture; poll++) {
+        const rows = (await server.db.execute(
+          sql`select 1 from pg_stat_activity where ${writerPid} = any(pg_blocking_pids(pid))`,
+        )) as unknown as Array<unknown>;
+        if (rows[0]) writerBlockedCapture = true;
+        else await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, fixture.issueId)).for("update");
+    });
+    await Promise.race([runHold, writer]);
+
+    const result: any = await fixture.authority.execute({
+      tool: "save_api_response",
+      callId: randomUUID(),
+      arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+    });
+    await writer;
+
+    expect(writerBlockedCapture).toBe(true);
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  }, 60_000);
+
+  it("retries a transient 40P01 deadlock during saveResponse without discarding the uploaded object", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const putFile = server.storage.putFile.bind(server.storage);
+    const transaction = server.db.transaction.bind(server.db);
+    let objectKey = "";
+    let transactionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const spy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+      const saved = await putFile(input);
+      objectKey = saved.objectKey;
+      transactionSpy = vi.spyOn(server.db, "transaction").mockImplementationOnce(async (fn, config) =>
+        transaction(async tx => {
+          await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'deadlock detected'; end $$`);
+          return fn(tx);
+        }, config),
+      );
+      return saved;
+    });
+    let result: any;
+    try {
+      result = await fixture.authority.execute({
+        tool: "call_api",
+        callId: randomUUID(),
+        arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+      });
+    } finally { spy.mockRestore(); transactionSpy?.mockRestore(); }
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    expect((await server.storage.headObject(fixture.companyId, objectKey)).exists).toBe(true);
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  });
+
+  it("retries a transient 40P01 deadlock during capture settlement and updates apiResponseCaptureBytes", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const putFile = server.storage.putFile.bind(server.storage);
+    const transaction = server.db.transaction.bind(server.db);
+    let transactionSpy: ReturnType<typeof vi.spyOn> | undefined;
+    const spy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+      const saved = await putFile(input);
+      let txCount = 0;
+      transactionSpy = vi.spyOn(server.db, "transaction").mockImplementation(async (fn, config) => {
+        txCount += 1;
+        if (txCount === 2) {
+          transactionSpy?.mockRestore();
+          return transaction(async tx => {
+            await tx.execute(sql`do $$ begin raise exception using errcode = '40P01', message = 'deadlock detected'; end $$`);
+            return fn(tx);
+          }, config);
+        }
+        return transaction(fn, config);
+      });
+      return saved;
+    });
+    let result: any;
+    try {
+      result = await fixture.authority.execute({
+        tool: "call_api",
+        callId: randomUUID(),
+        arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+      });
+    } finally { spy.mockRestore(); transactionSpy?.mockRestore(); }
+    expect(result).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String), byteSize: expect.any(Number) } });
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(result.artifact.byteSize);
+  });
+
+  it("settles a saved capture without waiting on the company capture advisory lock", async () => {
+    const fixture = await server.fixture();
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, fixture.projectId));
+    const transaction = server.db.transaction.bind(server.db);
+    let holdAdvisory!: () => void;
+    const advisoryHeld = new Promise<void>(resolve => { holdAdvisory = resolve; });
+    let releaseAdvisory!: () => void;
+    const advisoryReleased = new Promise<void>(resolve => { releaseAdvisory = resolve; });
+    const holder = new Promise<void>((resolve, reject) => {
+      void (async () => {
+        const putFile = server.storage.putFile.bind(server.storage);
+        let holderPromise: Promise<void> | undefined;
+        const putSpy = vi.spyOn(server.storage, "putFile").mockImplementationOnce(async input => {
+          const saved = await putFile(input);
+          const txSpy = vi.spyOn(server.db, "transaction").mockImplementationOnce(async (fn, config) => {
+            const asset = await transaction(fn, config);
+            txSpy.mockRestore();
+            holderPromise = server.db.transaction(async tx => {
+              await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${fixture.companyId}`}, 0))`);
+              holdAdvisory();
+              await advisoryReleased;
+            });
+            await advisoryHeld;
+            return asset;
+          });
+          return saved;
+        });
+        try {
+          const callPromise = fixture.authority.execute({
+            tool: "call_api",
+            callId: randomUUID(),
+            arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId } },
+          });
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const outcome = await Promise.race([
+            callPromise.then(value => ({ status: "fulfilled" as const, value })),
+            // test-budget:allow-sleep: bounded deadline to fail fast if settlement blocks on the company advisory lock
+            new Promise<{ status: "blocked" }>(r => { timer = setTimeout(() => r({ status: "blocked" }), 2_000); }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          releaseAdvisory();
+          await holderPromise;
+          if (outcome.status === "blocked") {
+            await callPromise;
+            reject(new Error("settlement blocked on company capture advisory lock"));
+            return;
+          }
+          expect(outcome.value).toMatchObject({ ok: true, artifact: { byteSize: expect.any(Number) } });
+          resolve();
+        } catch (error) {
+          releaseAdvisory();
+          await holderPromise?.catch(() => undefined);
+          reject(error);
+        } finally {
+          putSpy.mockRestore();
+        }
+      })();
+    });
+    await holder;
+    const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBeGreaterThan(0);
+    expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBeLessThan(RUNNER_API_RESPONSE_MAX_BYTES);
+  });
+
   it("persists and range-reads asset sizes above two GiB", async () => {
     const fixture = await server.fixture();
     const offsetBytes = 3 * 1024 * 1024 * 1024;
