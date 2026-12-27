@@ -11409,7 +11409,7 @@ function needsCoreGitHubAccess(input: Pick<Parameters<typeof executePaperclipNat
   return Boolean(input.managedGitHub && !(target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask));
 }
 
-function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0]): string | undefined {
+export function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSession>[0]): string | undefined {
   const environment = input.runnerEnvironment;
   if (!input.managedGitHub && environment?.PAPERCLIP_GITHUB_BROKER_TOKEN) return undefined;
   const schema = "paperclip.native-process-reuse.v2";
@@ -11426,6 +11426,9 @@ function nativeProcessReuseKey(input: Parameters<typeof executePaperclipNativeSe
       "PAPERCLIP_AI_PROVIDER_OPENROUTER",
       "PAPERCLIP_AI_PROXY_BASE_URL",
       "PAPERCLIP_OPENROUTER_PROXY_URL",
+      ...(input.execution.provider.kind === "opencode"
+        ? (["PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT"] as const)
+        : []),
     ] as const
   ).flatMap(key => environment?.[key]?.trim() ? [[key, environment[key]!.trim()]] : []);
   const routingEnvironment = routingCandidates.length > 0 ? Object.fromEntries(routingCandidates) : undefined;
