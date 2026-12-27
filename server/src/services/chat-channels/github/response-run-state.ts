@@ -115,6 +115,15 @@ export function runObjectiveCommentId(snapshot: Record<string, unknown> | null |
   const { kind, id } = source as { kind?: unknown; id?: unknown };
   return kind === "comment" && typeof id === "string" && id ? id : null;
 }
+
+/** Whether the run reached the comment only as its continuation objective,
+ * not by a wake comment. Such a request can be on another thread of the task
+ * than the run's reply. */
+export function runReachedOnlyAsObjective(snapshot: Record<string, unknown> | null | undefined, commentId: string | null) {
+  if (!commentId || runObjectiveCommentId(snapshot) !== commentId) return false;
+  const wakeIds = [snapshot?.wakeCommentId, ...(Array.isArray(snapshot?.wakeCommentIds) ? snapshot.wakeCommentIds : [])];
+  return !wakeIds.includes(commentId);
+}
 /** Whether the run woke for one of the request's inbound comments. */
 const wokeForRequest = (of: Of) => requestLink(of, commentId => wokeFor(sql`${heartbeatRuns.contextSnapshot}`, commentId));
 

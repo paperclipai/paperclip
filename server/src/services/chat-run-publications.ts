@@ -146,7 +146,9 @@ export async function githubLatestTaskResponseUrl(
 /** A missing receipt is not proof that a provider write never arrived. */
 export async function githubRunReplyState(
   db: Db,
-  input: { companyId: string; issueId: string; runId: string; endpointId: string; sourceCommentId?: string; requireSettled?: boolean },
+  input: { companyId: string; issueId: string; runId: string; endpointId: string; sourceCommentId?: string; requireSettled?: boolean;
+    /** Count only replies published in this conversation thread. */
+    threadId?: string },
 ): Promise<"none" | "unsettled" | "confirmed"> {
   const actions = await db
     .select({
@@ -165,6 +167,7 @@ export async function githubRunReplyState(
       eq(chatConversations.companyId, input.companyId),
       eq(chatConversations.endpointId, input.endpointId),
       eq(chatConversations.issueId, input.issueId),
+      input.threadId === undefined ? undefined : eq(chatConversations.externalThreadId, input.threadId),
     ))
     .innerJoin(chatEndpoints, and(
       eq(chatEndpoints.id, input.endpointId),

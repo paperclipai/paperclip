@@ -176,7 +176,7 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
     it("publishes a reply when the run's objective is a request on another thread of the task", async () => {
       // Inline finding threads share the review task, so a run for the main PR
       // thread can take a reply on an inline thread as its objective.
-      const f = await toolReplyFixture();
+      const f = await toolReplyFixture("github:paperclipai/paperclip:418");
       const inline = makeThread({ channelId: "paperclipai/paperclip", id: "github:paperclipai/paperclip:418:rc:4200" }).thread;
       await deliverMessage({ callbacks: f.callbacks, endpointId: f.endpoint.id, provider: "github", thread: inline,
         trigger: "mention", message: makeMessage({ id: "42001", text: "Is this finding right?", userId: "42", userName: "octocat", mentioned: true }) });
@@ -199,6 +199,22 @@ describeEmbeddedPostgres("chat channels: github review response maintenance", ()
       const [inlineResponse] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, reply!.deliveryId!),
         eq(chatActions.kind, "github_response_comment")));
       expect(inlineResponse?.result?.final).not.toBe(true);
+      // Once the run finishes, the inline request settles in its own thread
+      // with a visible notice, not silently as already answered.
+      await db.update(heartbeatRuns).set({ status: "succeeded", nativePhase: "committed", resultJson: {
+        presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "none", commentAction: "none" } } })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      const responses = githubResponseCommentService(db, f.providerFetch);
+      await responses.processPending();
+      await responses.processPending();
+      const [settled] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, reply!.deliveryId!),
+        eq(chatActions.kind, "github_response_comment")));
+      expect(settled?.result).toMatchObject({ final: true });
+      expect(settled?.result?.code).not.toBe("run_already_answered");
+      expect(f.responseComments.get(Number(settled!.result!.id))?.body).toContain("See the [latest response]");
+      const writes = f.responseWrites.length;
+      await responses.processPending();
+      expect(f.responseWrites).toHaveLength(writes);
     });
     it("reads again a GitHub follow-up parked by an earlier decision version, through the registered worker", async () => {
       const f = await toolReplyFixture("github:paperclipai/paperclip:418:rc:4100");

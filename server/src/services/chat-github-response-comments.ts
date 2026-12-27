@@ -422,7 +422,7 @@ export function githubResponseCommentService(db: Db, fetchImpl = fetch) {
     // A request reached only as the run's objective can be on another thread
     // of the task, such as a reply to an inline finding.
     const links = rows.map(row => ({ deliveryId: row.deliveryId,
-      objectiveOnly: row.commentId === objectiveId && !wokeIds.includes(row.commentId) }));
+      objectiveOnly: objectiveId !== null && row.commentId === objectiveId && !wokeIds.includes(objectiveId) }));
     return { run, links };
   }
   async function finishRun(input: { companyId: string; endpointId: string; issueId: string; runId: string; closePrimary?: boolean },
