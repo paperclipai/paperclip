@@ -749,12 +749,15 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
     }));
 
     const observedExistingSessions: unknown[] = [];
+    const observedConstraints: unknown[] = [];
     mockRunnerState.execute.mockReset().mockImplementation(async (options: {
       input: NativeExecutionInput;
       existingSession?: unknown;
+      backend: { preparedTaskConstraints?: readonly string[] };
       onSession?: (session: unknown) => Promise<void>;
     }) => {
       observedExistingSessions.push(options.existingSession);
+      observedConstraints.push(options.backend.preparedTaskConstraints);
       const stateRoot = scopedRunnerdStateRoot(options.input);
       await mkdir(join(stateRoot, "control-plane"), { recursive: true });
       const identity = {
@@ -872,6 +875,8 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
     // Shared MCP catalog must NOT have been closed when Turn 1's authority epoch was revoked
     expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
     expect(turn2Ms).toBeLessThan(200);
+    expect(observedConstraints[0]).toEqual(expect.arrayContaining([expect.stringContaining("Obtain one accepted result")]));
+    expect(observedConstraints[1]).toEqual(observedConstraints[0]);
 
     // Turn 3 (fail-closed fallback on refreshTools): runs full createRunnerdBackend again and releases old MCP handle
     await executePaperclipNativeSession({
