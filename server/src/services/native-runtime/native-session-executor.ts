@@ -12669,7 +12669,11 @@ function classifyNativeSessionFailure(
   // The runner reported a definite session.open outcome. That command runs
   // before any prompt, so provider work cannot have started. An indeterminate
   // outcome stays generic.
-  if (/\bPRP command session\.open (?:failed|rejected): /.test(message)) {
+  const isDefiniteSessionOpenRejection =
+    /\bPRP command session\.open (?:failed|rejected): /.test(message) ||
+    (/\bPRP command runner\.drain (?:failed|rejected): /.test(message) &&
+      /\bACPX sidecar command session\.open was (?:failed|rejected)\b/.test(message));
+  if (isDefiniteSessionOpenRejection) {
     // The sidecar's closed classification says the provider cannot run the
     // selected model. A same-run bootstrap retry would open the same session
     // and fail the same way, so this needs a model choice, not a retry.

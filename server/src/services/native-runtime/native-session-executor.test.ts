@@ -35557,6 +35557,27 @@ it("classifies only a definite session.open outcome as a bounded pre-session fai
   expect(nativeSessionFailureSourceCode(new Error(`PRP command session.open indeterminate: ${modelDetail}`)))
     .toBe("native_session_interrupted");
 });
+it("classifies runner.drain failures wrapping a definite ACPX session.open rejection", () => {
+  const detail = '{"result":{"code":"command_execution_failed","message":"failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=session_ensure_failed)"},"status":"failed"}';
+  for (const status of ["failed", "rejected"]) {
+    const code = nativeSessionFailureSourceCode(new Error(`PRP command runner.drain ${status}: ${detail}`));
+    expect(code).toBe("provider_session_open_rejected");
+    expect(nativeSessionFailureDisposition(2, new Date(), code)).toMatchObject({ phase: "retryable_failure" });
+    expect(nativeSessionFailureDisposition(3, new Date(), code)).toMatchObject({
+      phase: "terminal_failure", failureCode: "native_session_retry_exhausted", nextAttemptAt: null,
+    });
+  }
+  const modelDetail = detail.replace("classification=session_ensure_failed", "classification=requested_model_unsupported");
+  expect(nativeSessionFailureSourceCode(new Error(`PRP command runner.drain failed: ${modelDetail}`)))
+    .toBe("native_provider_model_rejected");
+  const invalidDetail = detail.replace("classification=session_ensure_failed", "classification=sidecar_request_invalid");
+  expect(nativeSessionFailureSourceCode(new Error(`PRP command runner.drain failed: ${invalidDetail}`)))
+    .toBe("native_provider_startup_rejected");
+  expect(nativeSessionFailureSourceCode(new Error(`PRP command runner.drain indeterminate: ${detail}`)))
+    .toBe("native_session_interrupted");
+  expect(nativeSessionFailureSourceCode(new Error('PRP command runner.drain failed: {"result":{"code":"command_execution_failed","message":"drain failed"},"status":"failed"}')))
+    .toBe("native_session_interrupted");
+});
 it("classifies a startup session.open timeout as a bounded transient startup failure", () => {
   for (const startupCode of ["runner_local_connect_failed", "runner_direct_wss_failed", "runner_ingress_unavailable"]) {
     const code = nativeSessionFailureSourceCode(new Error(`${startupCode}: PRP command session.open timed out`));
