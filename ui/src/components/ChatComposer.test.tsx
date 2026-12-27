@@ -44,6 +44,32 @@ describe("ChatComposer list editing", () => {
     container.remove();
   });
 
+  it("leaves plain Return to insert a line in mod-enter mode and sends with the button", () => {
+    const onSubmit = vi.fn();
+    const root = createRoot(container);
+    flushSync(() => {
+      root.render(<Harness initialValue="first line" submitKey="mod-enter" onSubmit={onSubmit} />);
+    });
+    const textarea = container.querySelector("textarea")!;
+    textarea.focus();
+    const key = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    flushSync(() => textarea.dispatchEvent(key));
+    expect(key.defaultPrevented).toBe(false);
+    expect(onSubmit).not.toHaveBeenCalled();
+    const modifiedKey = new KeyboardEvent("keydown", {
+      key: "Enter", ctrlKey: true, bubbles: true, cancelable: true,
+    });
+    flushSync(() => textarea.dispatchEvent(modifiedKey));
+    expect(modifiedKey.defaultPrevented).toBe(true);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    onSubmit.mockClear();
+    const send = container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
+    expect(send).not.toBeNull();
+    flushSync(() => send.click());
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    flushSync(() => root.unmount());
+  });
+
   it("supports adding, indenting, dedenting, and deleting bulleted and numbered lists in enter-to-submit mode", () => {
     const onSubmit = vi.fn();
     const root = createRoot(container);
