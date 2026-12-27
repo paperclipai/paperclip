@@ -14,6 +14,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { bindAcpxAgentFiles } from "../drivers/acpx/agent-files-binding.js";
 import { resolveRunnerProviderAssetsRoot } from "../drivers/acpx/provider-assets-root.js";
+import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
+import { GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_STEERING_AGENTS } from "../drivers/acpx/generated-sidecar-contract.js";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -43,6 +45,7 @@ import {
   probeNativeRunnerEnvironment,
   NativeEnvironmentProbeCleanupError,
   parseAcpxTurnControlCapabilities,
+  runnerdDescriptorAcpxAgent,
   authorizedToolSetForProvider,
   createCapabilityRunnerdCodexTransport,
   createCapabilityRunnerdProviderEnvironment,
@@ -6543,6 +6546,22 @@ it("admits only exact live turn controls of agents that declare them", () => {
   expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "claude")).toThrow("cannot advertise");
   for (const agent of ["cursor", "copilot", "codex", undefined]) {
     expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, agent)).toThrow("cannot advertise");
+  }
+});
+
+it("records every qualified ACPX agent so its live turn controls are checked against its own profile", () => {
+  for (const agent of Object.keys(ACPX_CAPABILITY_PROFILES)) {
+    expect(runnerdDescriptorAcpxAgent(agent)).toBe(agent);
+  }
+  for (const agent of [undefined, null, "", "opencode", "toString", 3]) {
+    expect(runnerdDescriptorAcpxAgent(agent)).toBeNull();
+  }
+  // A Grok session advertises steering. The capability update that follows its
+  // turn start is checked against the recorded agent, so Grok must be recorded.
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, runnerdDescriptorAcpxAgent("grok")))
+    .toEqual({ steering: true, queuedFollowUp: false });
+  for (const agent of new Set([...GENERATED_ACPX_STEERING_AGENTS, ...GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS])) {
+    expect(runnerdDescriptorAcpxAgent(agent)).toBe(agent);
   }
 });
 

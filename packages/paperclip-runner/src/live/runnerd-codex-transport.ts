@@ -4600,6 +4600,11 @@ export function unwrapToolResponse(response: Record<string, unknown>, preserveEn
   };
 }
 
+/** The qualified ACPX agent a provider descriptor names, or null. Later capability updates are checked against it. */
+export function runnerdDescriptorAcpxAgent(agent: unknown): QualifiedAcpxAgent | null {
+  return typeof agent === "string" && Object.hasOwn(ACPX_CAPABILITY_PROFILES, agent) ? agent as QualifiedAcpxAgent : null;
+}
+
 /** Only a live session of an agent admitted for a control can enable it. */
 export function parseAcpxTurnControlCapabilities(
   value: unknown,
@@ -10096,15 +10101,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.#evidence.providerDriver = descriptor.driver;
     if (typeof descriptor.providerVersion === "string")
       this.#evidence.providerVersion = descriptor.providerVersion;
-    if (
-      descriptor.agent === "pi" ||
-      descriptor.agent === "claude" ||
-      descriptor.agent === "codex" ||
-      descriptor.agent === "cursor" ||
-      descriptor.agent === "copilot" ||
-      descriptor.agent === "antigravity"
-    )
-      this.#evidence.acpxAgent = descriptor.agent;
+    const acpxAgent = runnerdDescriptorAcpxAgent(descriptor.agent);
+    if (acpxAgent !== null) this.#evidence.acpxAgent = acpxAgent;
     if (typeof descriptor.agentServerVersion === "string")
       this.#evidence.agentServerVersion = descriptor.agentServerVersion;
     if (typeof descriptor.agentRuntimeVersion === "string")
