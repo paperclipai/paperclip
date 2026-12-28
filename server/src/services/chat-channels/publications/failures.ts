@@ -39,7 +39,7 @@ import {
 import { projectSafeChatPublication } from "../../chat-publication-projection.js";
 import { safeChatTaskUrl } from "../../chat-task-url.js";
 
-import { classifyChatPublicationError } from "../../chat-publication-errors.js";
+import { chatPublicationNetworkErrorFields, classifyChatPublicationError } from "../../chat-publication-errors.js";
 
 import { ATTACHMENT_FAILURE_NOTICE_PREFIX, definiteAttachmentProviderRejection, attachmentFailureKind } from "./policy.js";
 import { abortTelegramPublicationDraftAttempt } from "../telegram/publication-drafts.js";
@@ -387,7 +387,7 @@ export function createChatPublicationFailures(db: Db, options: PublicationFailur
                     error instanceof Error ? error.message : String(error),
                   ).slice(0, MAX_ERROR_TEXT),
                 }
-              : {}),
+              : chatPublicationNetworkErrorFields(error)),
           },
           "chat publication failed",
         );

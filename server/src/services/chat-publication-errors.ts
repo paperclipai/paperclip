@@ -136,6 +136,24 @@ function structuredProviderErrors(error: unknown): StructuredProviderError[] {
   return records;
 }
 
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "ENOTFOUND", "EAI_AGAIN",
+  "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID", "DEPTH_ZERO_SELF_SIGNED_CERT", "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+]);
+
+export function chatPublicationNetworkErrorFields(error: unknown) {
+  for (const { code } of structuredProviderErrors(error)) {
+    if (typeof code === "string" && NETWORK_ERROR_CODES.has(code)) {
+      return { networkErrorCode: code };
+    }
+  }
+  return {};
+}
+
 /**
  * Classify a provider send failure by whether an external side effect could
  * already have happened. Only ambiguous network failures stop automatic

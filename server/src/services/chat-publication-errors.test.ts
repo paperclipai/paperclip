@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { forbidden, HttpError, unauthorized } from "../errors.js";
-import { classifyChatPublicationError } from "./chat-publication-errors.js";
+import { chatPublicationNetworkErrorFields, classifyChatPublicationError } from "./chat-publication-errors.js";
 
 function providerError(
   name: string,
@@ -9,6 +9,27 @@ function providerError(
 ) {
   return Object.assign(new Error(`${name} test`), { name, code, ...extra });
 }
+
+describe("chat publication network diagnostics", () => {
+  it.each(["ECONNRESET", "UND_ERR_SOCKET", "ENOTFOUND", "CERT_HAS_EXPIRED"])(
+    "reports only the wrapped transport code %s",
+    (code) => {
+      const cause = Object.assign(new Error("private provider detail"), { code, name: "PrivateName" });
+      const error = providerError("NetworkError", "NETWORK_ERROR", {
+        originalError: new TypeError("fetch failed", { cause }),
+      });
+
+      expect(chatPublicationNetworkErrorFields(error)).toEqual({ networkErrorCode: code });
+    },
+  );
+
+  it("ignores unrecognized codes and free-form text in cyclic errors", () => {
+    const error = providerError("NetworkError", "NETWORK_ERROR");
+    error.cause = { code: "UND_ERR_PRIVATE_VALUE", message: "ECONNRESET", original: error };
+
+    expect(chatPublicationNetworkErrorFields(error)).toEqual({});
+  });
+});
 
 describe("chat publication error classification", () => {
   it("honors provider rate-limit timing", () => {
