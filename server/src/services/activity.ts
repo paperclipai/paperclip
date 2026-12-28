@@ -1,6 +1,6 @@
 import { queryWorkPreviewsForRuns, type WorkMark } from "./heartbeat/run-work-preview.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
-import { directChatActivityCondition } from "./direct-chat-writes.js";
+import { isPrivateChatActivity, privateChatActivityCondition } from "./chat-share-activity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { executionProjectionsForRuns, type ExecutionProjectionRunInput } from "./execution-projection.js";
@@ -549,8 +549,8 @@ export function activityService(db: Db) {
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
       ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
       ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
-      // A conversation between two people is theirs alone, whoever asks for the company's activity.
-      ...(!filters.entityType || filters.entityType === "direct_chat" ? [directChatActivityCondition(filters.dashboardUserId)] : []),
+      // A share is between its sender and its recipients, whoever asks for the company's activity.
+      ...(!filters.entityType || isPrivateChatActivity(filters.entityType) ? [privateChatActivityCondition(filters.dashboardUserId)] : []),
     ];
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));

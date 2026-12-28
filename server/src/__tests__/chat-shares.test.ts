@@ -168,6 +168,16 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(reads).toHaveLength(1);
     expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient, ctx.sender] });
 
+    // The company's activity feed returns share entries to its sender and recipients only.
+    const feed = (viewer: string | null, entityType?: string) =>
+      activityService(db).list({ companyId: ctx.companyId, entityType, dashboardUserId: viewer })
+        .then((rows) => rows.filter((row) => row.entityType === "chat_share").length);
+    expect(await feed(ctx.sender, "chat_share")).toBeGreaterThan(0);
+    expect(await feed(ctx.recipient)).toBeGreaterThan(0);
+    expect(await feed("user-bystander", "chat_share")).toBe(0);
+    expect(await feed("user-bystander")).toBe(0);
+    expect(await feed(null, "chat_share")).toBe(0);
+
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);
   });

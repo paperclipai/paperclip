@@ -28,7 +28,7 @@ import {
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
-import { loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
+import { loadUnreadSidebarChatShares, loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -705,7 +705,10 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     const issueId = randomUUID();
     await ctx.db.insert(issues).values({ id: issueId, companyId, title: "Shared from", createdByUserId: "sender" });
     const t0 = new Date("2026-10-01T00:00:00.000Z");
-    const shareIds = { unread: randomUUID(), read: randomUUID(), dismissed: randomUUID(), other: randomUUID() };
+    const shareIds = {
+      unread: randomUUID(), read: randomUUID(), dismissed: randomUUID(), other: randomUUID(),
+      snoozed: randomUUID(), woken: randomUUID(),
+    };
     await ctx.db.insert(chatShares).values(
       Object.values(shareIds).map((id) => ({ id, companyId, issueId, createdByUserId: "sender", createdAt: t0 })),
     );
@@ -714,6 +717,13 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       { companyId, shareId: shareIds.read, subjectType: "user", subjectId: userId, createdAt: t0, readAt: t0 },
       { companyId, shareId: shareIds.dismissed, subjectType: "user", subjectId: userId, createdAt: t0 },
       { companyId, shareId: shareIds.other, subjectType: "user", subjectId: "someone-else", createdAt: t0 },
+      { companyId, shareId: shareIds.snoozed, subjectType: "user", subjectId: userId, createdAt: t0 },
+      { companyId, shareId: shareIds.woken, subjectType: "user", subjectId: userId, createdAt: t0 },
+    ]);
+    // A snooze hides a share only until it ends; the statement leaves hidden shares out before its limit.
+    await ctx.db.insert(inboxDismissals).values([
+      { companyId, userId, itemKey: `share:${shareIds.snoozed}`, kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() + 3_600_000) },
+      { companyId, userId, itemKey: `share:${shareIds.woken}`, kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() - 3_600_000) },
     ]);
     await ctx.db.insert(inboxDismissals).values({
       companyId,
@@ -743,6 +753,9 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     ]);
     expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId).sort()).toEqual(["woken", "writer"]);
 
+    expect((await loadUnreadSidebarChatShares(ctx.db, companyId, userId)).map((row) => row.shareId).sort())
+      .toEqual([shareIds.unread, shareIds.woken].sort());
+
     const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
     const url = `/api/companies/${companyId}/sidebar-badges`;
 
@@ -762,7 +775,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     await settings.updateExperimental({ enableChatSharing: true });
     try {
       const warm = await request(app).get(url).expect(200);
-      expect(warm.body).toEqual({ inbox: 3, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, directChats: 2, unreadIssueIds: [] });
+      expect(warm.body).toEqual({ inbox: 4, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 2, directChats: 2, unreadIssueIds: [] });
 
       const onQueries: string[] = [];
       const concurrency = { active: 0, max: 0 };

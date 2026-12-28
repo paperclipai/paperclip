@@ -42,6 +42,10 @@ export type SidebarUnreadChatShare = { shareId: string; createdAt: Date | string
  * still open each source task, so the badge can briefly count a share the list
  * hides after the user loses access to its task. That keeps the badge to one
  * indexed statement.
+ *
+ * A share archived since it arrived, or snoozed until a time still ahead, is
+ * left out in the statement, before the limit, so hidden shares never push a
+ * live one out of the count. It is the rule the route applies to every kind.
  */
 export function loadUnreadSidebarChatShares(
   db: Db,
@@ -51,12 +55,23 @@ export function loadUnreadSidebarChatShares(
   return db
     .select({ shareId: chatShareRecipients.shareId, createdAt: chatShareRecipients.createdAt })
     .from(chatShareRecipients)
+    .leftJoin(
+      inboxDismissals,
+      and(
+        eq(inboxDismissals.companyId, companyId),
+        eq(inboxDismissals.userId, userId),
+        sql`${inboxDismissals.itemKey} = 'share:' || ${chatShareRecipients.shareId}::text`,
+      ),
+    )
     .where(
       and(
         eq(chatShareRecipients.companyId, companyId),
         eq(chatShareRecipients.subjectType, "user"),
         eq(chatShareRecipients.subjectId, userId),
         isNull(chatShareRecipients.readAt),
+        sql`(${inboxDismissals.dismissedAt} is null or case when ${inboxDismissals.kind} = 'snooze'
+          then ${inboxDismissals.snoozedUntil} is null or ${inboxDismissals.snoozedUntil} <= now()
+          else ${chatShareRecipients.createdAt} > ${inboxDismissals.dismissedAt} end)`,
       ),
     )
     .orderBy(desc(chatShareRecipients.createdAt))
