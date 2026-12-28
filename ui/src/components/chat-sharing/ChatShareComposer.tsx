@@ -143,7 +143,15 @@ export function ChatShareComposer({
   // failure sends only what is still owed. Each agent keeps one request id,
   // which the chat route uses to drop a repeat of the same message.
   // `recorded` holds everyone already named on a share record, people and agents.
-  const delivered = useRef({ recorded: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
+  // `messages` holds, for each recorded agent, the message as it was when the
+  // record was saved: a retry sends that text, so the agent reads the note the
+  // record shows, whatever the sender has typed since.
+  const delivered = useRef({
+    recorded: new Set<string>(),
+    agents: new Set<string>(),
+    requestIds: new Map<string, string>(),
+    messages: new Map<string, string>(),
+  });
 
   const send = useMutation({
     mutationFn: async () => {
@@ -161,6 +169,11 @@ export function ChatShareComposer({
       // reads the share as the message posted to its chat below.
       const toRecord = reachable.filter((person) => !done.recorded.has(person.id));
       const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
+      const quoted = selectionText()
+        .split("\n")
+        .map((line) => (line ? `> ${line}` : ">"))
+        .join("\n");
+      const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
       if (toRecord.length) {
         await chatSharesApi.create(companyId, {
           issueId,
@@ -168,19 +181,16 @@ export function ChatShareComposer({
           recipients: toRecord.map((person) => ({ type: person.kind, id: person.id })),
           note: note.trim() || null,
         });
-        for (const person of toRecord) done.recorded.add(person.id);
+        for (const person of toRecord) {
+          done.recorded.add(person.id);
+          if (person.kind === "agent") done.messages.set(person.id, body);
+        }
       }
-      if (!toAgents.length) return;
-      const quoted = selectionText()
-        .split("\n")
-        .map((line) => (line ? `> ${line}` : ">"))
-        .join("\n");
-      const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
       for (const agent of toAgents) {
         const requestId = done.requestIds.get(agent.id) ?? crypto.randomUUID();
         done.requestIds.set(agent.id, requestId);
         const chat = await agentChatsApi.ensure(companyId, agent.id);
-        await issuesApi.addComment(chat.id, body, undefined, undefined, undefined, requestId);
+        await issuesApi.addComment(chat.id, done.messages.get(agent.id) ?? body, undefined, undefined, undefined, requestId);
         done.agents.add(agent.id);
       }
     },
