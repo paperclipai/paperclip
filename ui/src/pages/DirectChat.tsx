@@ -3,9 +3,8 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { DirectChatMessage } from "@paperclipai/shared";
 import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "@paperclipai/shared";
 import { MessageSquareShare, SendHorizontal } from "lucide-react";
-import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { experimentalSettingsQueryOptions, useAccountSessionQuery } from "@/api/companies-query";
 import { directChatsApi } from "@/api/directChats";
 import { ChatShareItems, chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
 import { Identity } from "@/components/Identity";
@@ -27,11 +26,11 @@ import { cn } from "@/lib/utils";
 function SharedInChat({
   message,
   users,
-  agents,
+  agentById,
 }: {
   message: DirectChatMessage;
   users: ReadonlyMap<string, CompanyUserProfile>;
-  agents: ReadonlyArray<{ id: string; name: string }>;
+  agentById: ReadonlyMap<string, { id: string; name: string }>;
 }) {
   const share = message.share;
   if (!share) {
@@ -58,7 +57,7 @@ function SharedInChat({
         </Link>
       </div>
       {note ? <p className={cn("whitespace-pre-wrap break-words text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p> : null}
-      <ChatShareItems items={share.items} users={users} agents={agents} />
+      <ChatShareItems items={share.items} users={users} agentById={agentById} />
     </div>
   );
 }
@@ -83,7 +82,7 @@ function DirectChatConversation() {
   const settingsSettled = settingsQuery.data !== undefined || settingsQuery.isError;
   const enabled = settingsQuery.data?.enableChatSharing === true && !!selectedCompanyId && !!otherUserId;
 
-  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
@@ -111,6 +110,8 @@ function DirectChatConversation() {
   }, [thread.data]);
   const needsAgents = messages.some((message) => message.share?.items.some((item) => item.snapshot.authorAgentId));
   const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: enabled && needsAgents });
+  // One lookup for the thread; the composer re-renders the page on each key press.
+  const agentById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Chat", href: "/chats" }, { label: otherName }]);
@@ -273,7 +274,7 @@ function DirectChatConversation() {
               </span>
               {message.shareId ? (
                 <div className="w-full max-w-(--pct-85)">
-                  <SharedInChat message={message} users={users} agents={agents ?? []} />
+                  <SharedInChat message={message} users={users} agentById={agentById} />
                 </div>
               ) : null}
               {body ? (

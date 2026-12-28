@@ -19,11 +19,12 @@ export function chatShareSourceTaskPath(share: Pick<ChatShare, "issueId" | "issu
 function SharedComment({
   item,
   users,
-  agents,
+  agentById,
 }: {
   item: ChatShareItem;
   users: ReadonlyMap<string, CompanyUserProfile>;
-  agents: ReadonlyArray<ChatShareAgentRef>;
+  /** Agents by id: one lookup for the whole thread, not a scan for each shared comment. */
+  agentById: ReadonlyMap<string, ChatShareAgentRef>;
 }) {
   const { snapshot } = item;
   const agentId = snapshot.authorAgentId;
@@ -32,7 +33,7 @@ function SharedComment({
     <div className="border border-border/60 rounded-md p-3" data-chat-share-item={item.type}>
       <div className="flex items-center justify-between gap-2 mb-1">
         {agentId ? (
-          <AgentIdentity agent={agents.find((agent) => agent.id === agentId) ?? { id: agentId, name: "Agent" }} size="sm" />
+          <AgentIdentity agent={agentById.get(agentId) ?? { id: agentId, name: "Agent" }} size="sm" />
         ) : (
           <Identity name={user?.label ?? "User"} avatarUrl={user?.image} size="sm" />
         )}
@@ -71,17 +72,18 @@ function SharedArtifact({ item }: { item: ChatShareItem }) {
 export function ChatShareItems({
   items,
   users,
-  agents,
+  agentById,
 }: {
   items: readonly ChatShareItem[];
   users: ReadonlyMap<string, CompanyUserProfile>;
-  agents: ReadonlyArray<ChatShareAgentRef>;
+  /** Agents by id: one lookup for the whole thread, not a scan for each shared comment. */
+  agentById: ReadonlyMap<string, ChatShareAgentRef>;
 }) {
   return (
     <div className="space-y-2">
       {items.map((item) =>
         item.type === "comment" ? (
-          <SharedComment key={item.id} item={item} users={users} agents={agents} />
+          <SharedComment key={item.id} item={item} users={users} agentById={agentById} />
         ) : (
           <SharedArtifact key={item.id} item={item} />
         ),
