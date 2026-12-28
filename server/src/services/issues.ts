@@ -1245,7 +1245,8 @@ const chatOriginRunLineageStatement = preparedStatement<any, Db>((db) =>
           (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
            from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
            where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
-                               'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
+                               'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId',
+                               'wakeReason', 'chatConversationId', 'completedChildIssueId'))
         else ${heartbeatRuns.contextSnapshot} end`,
     })
     .from(heartbeatRuns)
@@ -1598,6 +1599,60 @@ export async function resolveChatOriginPublicationBindings(
       if (promptBindings.length > 0) return promptBindings;
       originRunId = sourceRunId;
       continue;
+    }
+    if (contextSource === "issue.children_completed" ||
+        (contextSource === "native_status_decision" &&
+          readStringFromRecord(snapshot, "wakeReason") === "issue_children_completed")) {
+      // The children-completed wake carries the parent issue's active
+      // automatic chat conversation (#27570). Validate that exact
+      // conversation against the issue, agent and endpoint before it
+      // grants publication authority; copied context alone is not proof.
+      if (readStringFromRecord(snapshot, "wakeReason") !== "issue_children_completed") return [];
+      const conversationId = readStringFromRecord(snapshot, "chatConversationId");
+      if (!conversationId || !isUuidLike(conversationId)) return [];
+      const completedChildIssueId = readStringFromRecord(snapshot, "completedChildIssueId");
+      if (!completedChildIssueId || !isUuidLike(completedChildIssueId)) return [];
+      // Durable receipt: a real children-completed wake for this run must
+      // carry the same conversation and completed child. Copied snapshot
+      // strings alone never grant publication authority.
+      const [wakeReceipt] = await dbOrTx.select({ id: agentWakeupRequests.id })
+        .from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.agentId, lineageAgentId!),
+          eq(agentWakeupRequests.runId, originRunId),
+          eq(agentWakeupRequests.reason, "issue_children_completed"),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+          sql`${agentWakeupRequests.payload}->>'completedChildIssueId' = ${completedChildIssueId}`,
+          sql`coalesce(${agentWakeupRequests.payload}->>'chatConversationId', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'chatConversationId') = ${conversationId}`,
+        )).limit(1);
+      if (!wakeReceipt) return [];
+      const bindings = await dbOrTx
+        .select({
+          companyId: chatConversations.companyId,
+          conversationId: chatConversations.id,
+          endpointId: chatConversations.endpointId,
+        })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.publicationMode, "automatic"),
+            eq(chatEndpoints.assignedAgentId, lineageAgentId!),
+            inArray(chatEndpoints.status, ["active", "verifying"]),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, companyId),
+            eq(chatConversations.id, conversationId),
+            eq(chatConversations.issueId, issueId),
+            inArray(chatConversations.state, ["active", "waiting"]),
+          ),
+        )
+        .limit(1);
+      return bindings;
     }
     if (contextSource === "issue.monitor") {
       const sourceRunId = await readNativeMonitorSource(dbOrTx, { companyId, issueId, runId: originRunId });
@@ -11782,10 +11837,42 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         };
       });
 
+      // Preserve the external chat lineage across the children-completed
+      // wake. Without it the woken run has no chatConversationId, so its
+      // final summary is saved on the issue but never published back to
+      // the originating Slack/Discord thread (#27570). Only an active
+      // automatic-publication conversation bound to this parent and
+      // assigned to the parent's agent qualifies.
+      const chatConversationsFound = await db
+        .select({ id: chatConversations.id })
+        .from(chatConversations)
+        .innerJoin(
+          chatEndpoints,
+          and(
+            eq(chatEndpoints.companyId, chatConversations.companyId),
+            eq(chatEndpoints.id, chatConversations.endpointId),
+            eq(chatEndpoints.publicationMode, "automatic"),
+            eq(chatEndpoints.assignedAgentId, parent.assigneeAgentId),
+            inArray(chatEndpoints.status, ["active", "verifying"]),
+          ),
+        )
+        .where(
+          and(
+            eq(chatConversations.companyId, parent.companyId),
+            eq(chatConversations.issueId, parent.id),
+            inArray(chatConversations.state, ["active", "waiting"]),
+          ),
+        )
+        .limit(2);
+      // Fail closed when more than one conversation qualifies: guessing by
+      // recency could publish to the wrong external audience.
+      const chatConversation = chatConversationsFound.length === 1 ? chatConversationsFound[0] : null;
+
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
         id: parent.id,
         assigneeAgentId: parent.assigneeAgentId,
+        chatConversationId: chatConversation?.id ?? null,
         childIssueIds: children.map((child) => child.id),
         childIssueSummaries,
         childIssueSummaryTruncated:

@@ -19500,6 +19500,7 @@ export function issueRoutes(
               reason: "issue_children_completed",
               payload: {
                 issueId: parent.id,
+                ...(parent.chatConversationId ? { chatConversationId: parent.chatConversationId } : {}),
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
                 childIssueSummaries: parent.childIssueSummaries,
@@ -19513,6 +19514,9 @@ export function issueRoutes(
                 taskId: parent.id,
                 wakeReason: "issue_children_completed",
                 source: "issue.children_completed",
+                ...(parent.chatConversationId
+                  ? { chatConversationId: parent.chatConversationId }
+                  : {}),
                 completedChildIssueId: issue.id,
                 childIssueIds: parent.childIssueIds,
                 childIssueSummaries: parent.childIssueSummaries,
@@ -23614,6 +23618,7 @@ export function issueRoutes(
               reason: "issue_children_completed",
               payload: {
                 issueId: parent.id,
+                ...(parent.chatConversationId ? { chatConversationId: parent.chatConversationId } : {}),
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
                 childIssueSummaries: parent.childIssueSummaries,
@@ -23627,6 +23632,9 @@ export function issueRoutes(
                 taskId: parent.id,
                 wakeReason: "issue_children_completed",
                 source: "issue.children_completed",
+                ...(parent.chatConversationId
+                  ? { chatConversationId: parent.chatConversationId }
+                  : {}),
                 completedChildIssueId: currentIssue.id,
                 childIssueIds: parent.childIssueIds,
                 childIssueSummaries: parent.childIssueSummaries,

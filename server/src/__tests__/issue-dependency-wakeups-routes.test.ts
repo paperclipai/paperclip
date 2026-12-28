@@ -398,6 +398,7 @@ describe("issue dependency wakeups in issue routes", () => {
     mockIssueService.getWakeableParentAfterChildCompletion.mockResolvedValue({
       id: "parent-1",
       assigneeAgentId: "agent-9",
+      chatConversationId: "conversation-1",
       childIssueIds: ["child-0", "child-1"],
       childIssueSummaries: [
         {
@@ -441,6 +442,7 @@ describe("issue dependency wakeups in issue routes", () => {
             ]),
           }),
           contextSnapshot: expect.objectContaining({
+            chatConversationId: "conversation-1",
             childIssueSummaries: expect.arrayContaining([
               expect.objectContaining({ identifier: "PAP-100", summary: "First child finished." }),
             ]),
