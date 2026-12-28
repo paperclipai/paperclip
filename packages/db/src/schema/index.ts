@@ -307,6 +307,8 @@ export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./h
 export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
 export {
   recordDatabases,
+  recordDatabaseNamespaces,
+  recordDatabaseNamespacePermissions,
   recordColumns,
   records,
   recordRelations,
@@ -317,6 +319,10 @@ export {
   recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
+  type RecordDatabaseNamespaceRow,
+  type NewRecordDatabaseNamespaceRow,
+  type RecordDatabaseNamespacePermissionRow,
+  type NewRecordDatabaseNamespacePermissionRow,
   type RecordColumnRow,
   type NewRecordColumnRow,
   type CompanyRecordRow,
