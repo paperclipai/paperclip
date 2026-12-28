@@ -371,14 +371,11 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if (controls.steering && !GENERATED_ACPX_STEERING_AGENTS.contains(&agent))
-        || (controls.queued_follow_up && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent))
-    {
-        return Err(LocalRunnerError::invalid(
-            "ACPX profile cannot advertise these turn controls",
-        ));
-    }
-    Ok(controls)
+    Ok(AcpxTurnControlCapabilities {
+        steering: controls.steering && GENERATED_ACPX_STEERING_AGENTS.contains(&agent),
+        queued_follow_up: controls.queued_follow_up
+            && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent),
+    })
 }
 
 pub struct AcpxProviderSession {
