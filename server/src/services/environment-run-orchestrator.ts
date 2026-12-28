@@ -27,7 +27,8 @@ import { EnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailu
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
+import { findPluginRunnerTaskCleanupPendingError, isRetryablePluginTaskCleanupReason } from "./plugin-runner-task-cleanup-pending-error.js";
+import { isNonRetryablePluginTaskError, readPluginTaskError } from "./plugin-task-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
@@ -478,9 +479,19 @@ export function environmentRunOrchestrator(
         throw Object.assign(new Error(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH), { code: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH });
       }
       const errors: unknown[] = [];
-      const failedLeaseIds = new Set<string>();
+      const nonRetryableFailedLeaseIds = new Set<string>();
       await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (leaseId, error) => {
-        failedLeaseIds.add(leaseId);
+        const diagnostic = (error as { cleanupDiagnostic?: Record<string, unknown> } | null)?.cleanupDiagnostic;
+        const reason = typeof diagnostic?.reason === "string" ? diagnostic.reason : null;
+        const pluginTaskError = readPluginTaskError(error);
+        const nonRetryable =
+          reason === "termination_unconfirmed" ||
+          reason === "cleanup_failed" ||
+          (reason !== null && !isRetryablePluginTaskCleanupReason(reason)) ||
+          (pluginTaskError !== null && isNonRetryablePluginTaskError(pluginTaskError));
+        if (nonRetryable) {
+          nonRetryableFailedLeaseIds.add(leaseId);
+        }
         errors.push(error);
       });
       const currentLeases = prior.length > 0
@@ -489,7 +500,7 @@ export function environmentRunOrchestrator(
           ))
         : [];
       const pendingLeaseIds = currentLeases
-        .filter(lease => lease.status === "pending_cleanup" && !failedLeaseIds.has(lease.id))
+        .filter(lease => lease.status === "pending_cleanup" && !nonRetryableFailedLeaseIds.has(lease.id))
         .map(lease => lease.id);
       if (pendingLeaseIds.length > 0) {
         await environmentRuntime.settleRunPendingCleanup?.({
