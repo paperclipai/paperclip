@@ -239,6 +239,21 @@ describe("Home-company agent permission grants", () => {
     expect(await grants(f)).toEqual(before);
   });
 
+  it("denies self administration for canonical UUID representations", async () => {
+    const f = await seed(), actor = await administrator(f), api = app(actor);
+    const before = await db.select().from(principalPermissionGrants);
+    const membershipsBefore = await db.select().from(companyMemberships);
+    for (const id of [actor.agentId.toLowerCase(), actor.agentId.toUpperCase()]) {
+      expect((await request(api).get(`/agents/${id}/permission-grants/${grant.permissionKey}`)).status).toBe(403);
+      for (const enabled of [true, false]) {
+        expect((await request(api).patch(`/agents/${id}/permission-grants`).send({ ...grant, enabled })).status).toBe(403);
+      }
+    }
+    expect(await db.select().from(principalPermissionGrants)).toEqual(before);
+    expect(await db.select().from(companyMemberships)).toEqual(membershipsBefore);
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, actor.agentId))).toEqual([]);
+  });
+
   it("denies a role administrator after its management grant is revoked", async () => {
     const f = await seed(), actor = await administrator(f), api = app(actor);
     await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.principalId, actor.agentId));

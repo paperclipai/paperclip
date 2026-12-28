@@ -16,7 +16,7 @@ export function agentPermissionGrantRoutes(db: Db) {
   async function authorize(req: Request, txDb: Db, id: string) {
     assertAuthenticated(req);
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
-    if (req.actor.type === "agent" && (req.actor.agentId === id || (req.actor.keyScope && req.actor.keyScope.kind !== "standard"))) {
+    if (req.actor.type === "agent" && (req.actor.agentId?.toLowerCase() === id.toLowerCase() || (req.actor.keyScope && req.actor.keyScope.kind !== "standard"))) {
       throw forbidden("Self administration and scoped credentials cannot manage permission grants");
     }
     const agent = await txDb.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
