@@ -51,12 +51,12 @@ export function RunEfficiency({ groups }: { groups: RunEfficiencyGroup[] }) {
           return (
             <details key={group.reason} className="group">
               <summary className="cursor-pointer list-none rounded-lg px-4 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring">
-                <span className="grid grid-cols-[1fr_auto] items-center gap-x-4 gap-y-2 md:grid-cols-[10rem_1fr_12rem]">
+                <span className="grid grid-cols-2 items-center gap-x-4 gap-y-2 md:grid-cols-4">
                   <span className="font-medium">
                     <span aria-hidden className="mr-2 inline-block group-open:rotate-90">›</span>
                     {labels[group.reason]}
                   </span>
-                  <span className="col-span-2 row-start-2 flex items-center gap-3 md:col-span-1 md:col-start-2 md:row-start-1">
+                  <span className="col-span-2 row-start-2 flex items-center gap-3 md:col-start-2 md:row-start-1">
                     <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted" aria-hidden>
                       <span className="block h-full bg-primary" style={{ width: `${share * 100}%` }} />
                     </span>

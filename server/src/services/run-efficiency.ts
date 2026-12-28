@@ -31,8 +31,8 @@ export async function runEfficiencyReport(
         nullif(heartbeat_runs.session_id_before, '') is not null as prior_session,
         nullif(heartbeat_runs.session_id_after, '') is not null as end_session,
         case
-          when heartbeat_runs.retry_of_run_id is not null then 'retry'
-          when w.reason in ('issue_comment_added', 'issue_comment_mentioned') then 'comment'
+          when heartbeat_runs.retry_of_run_id is not null or w.reason = 'task_retry' then 'retry'
+          when w.reason in ('issue_commented', 'issue_reopened_via_comment', 'issue_comment_added', 'issue_comment_mentioned') then 'comment'
           when w.reason = 'issue_assigned' then 'assignment'
           when w.reason = 'heartbeat_timer' then 'timer'
           when heartbeat_runs.invocation_source in ('assignment','automation','on_demand','timer')

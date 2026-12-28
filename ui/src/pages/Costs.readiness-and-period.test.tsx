@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BudgetOverview, SubscriptionCostReport } from "@paperclipai/shared";
 import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
+import { ApiError } from "../api/api-error";
 import * as CostsModule from "./Costs";
 import { AuditHub } from "./audit/AuditHub";
 
@@ -266,6 +267,44 @@ describe("Costs readiness, period switches, and skipped subscription refresh", (
       });
       expect(container.textContent).toContain("$0.40 potential savings");
       expect(mockEfficiency).toHaveBeenCalledTimes(1);
+      const refresh = () => client.refetchQueries({ predicate: query => query.queryKey.at(-1) === "efficiency" });
+      mockEfficiency.mockRejectedValueOnce(new Error("offline"));
+      await act(async () => { await refresh(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Showing the last loaded report"));
+      expect(container.textContent).toContain("$0.40 potential savings");
+      mockEfficiency.mockRejectedValueOnce(new ApiError("denied", 403, {}));
+      await act(async () => { await refresh(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Could not load run efficiency"));
+      expect(container.textContent).not.toContain("Builder");
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+    }
+  });
+
+  it("keeps the last efficiency report visible until the selected period loads", async () => {
+    mockState.searchParams = new URLSearchParams("tab=efficiency");
+    const row = { reason: "timer", runCount: 2, repeatedRuns: 0, repeatedMeteredCents: 0,
+      inputTokens: 700, cachedInputTokens: 0, outputTokens: 0, costCents: 42, estimatedEventCount: 0,
+      unpricedEventCount: 0, priorSessionRuns: 0, sessionKnownRuns: 0, runs: [] };
+    let finish!: (value: typeof row[]) => void;
+    mockEfficiency.mockResolvedValueOnce([row]).mockImplementationOnce(() =>
+      new Promise<typeof row[]>(resolve => { finish = resolve; }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<QueryClientProvider client={client}><CostsModule.Costs /></QueryClientProvider>);
+      });
+      await vi.waitFor(() => expect(container.textContent).toContain("700 tokens"));
+      const week = Array.from(container.querySelectorAll("button")).find(button => button.textContent?.trim() === "7 Days")!;
+      await act(async () => week.click());
+      await vi.waitFor(() => expect(mockEfficiency).toHaveBeenCalledTimes(2));
+      expect(container.textContent).toContain("Updating figures for the selected period");
+      expect(container.textContent).toContain("700 tokens");
+      await act(async () => finish([{ ...row, inputTokens: 345 }]));
+      await vi.waitFor(() => expect(container.textContent).toContain("345 tokens"));
+      expect(container.textContent).not.toContain("Updating figures for the selected period");
     } finally {
       await act(async () => root.unmount());
       client.clear();

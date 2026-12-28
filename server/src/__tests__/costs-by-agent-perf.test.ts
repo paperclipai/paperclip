@@ -58,16 +58,20 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
     await db.insert(issues).values({ companyId, id: issueId, title: "Private work" });
     const at = (minute: number) => new Date(Date.UTC(2026, 2, 1, 0, minute));
     const base = { companyId, agentId, issueId, scopeKind: "issue" as const, status: "succeeded" };
-    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId,
-      source: "automation", reason: "issue_assigned" }).returning();
+    const [wake, comment, retryWake] = await db.insert(agentWakeupRequests).values([
+      { companyId, agentId, source: "automation", reason: "issue_assigned" },
+      { companyId, agentId, source: "automation", reason: "issue_commented" },
+      { companyId, agentId, source: "on_demand", reason: "task_retry" },
+    ]).returning();
     const [first] = await db.insert(heartbeatRuns).values({ ...base, createdAt: at(0),
       invocationSource: "automation", wakeupRequestId: wake.id, sessionIdAfter: "private-session" }).returning();
     const runs = await db.insert(heartbeatRuns).values([
       { ...base, createdAt: at(5), invocationSource: "assignment", sessionIdBefore: "private-session" },
       { ...base, createdAt: at(11), invocationSource: "assignment" },
       { ...base, createdAt: at(12), retryOfRunId: first.id },
-      { ...base, createdAt: at(72), retryOfRunId: first.id },
+      { ...base, createdAt: at(72), wakeupRequestId: retryWake.id },
       { ...base, createdAt: at(133), retryOfRunId: first.id },
+      { ...base, createdAt: at(73), invocationSource: "automation", wakeupRequestId: comment.id },
       ...Array.from({ length: 7 }, (_, i) => ({ companyId, agentId, createdAt: at(i), invocationSource: "timer" })),
       { companyId: other, agentId: otherAgent, invocationSource: "timer" },
     ]).returning();
@@ -85,7 +89,8 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
     const { result, queries } = await captureClientQueries(db, () =>
       runEfficiencyReport(db, companyId, sql<boolean>`true`, range));
     expect(queries).toHaveLength(1);
-    expect(result).toHaveLength(3);
+    expect(result).toHaveLength(4);
+    expect(result.find(row => row.reason === "comment")).toMatchObject({ runCount: 1, repeatedRuns: 0, costCents: 10 });
     expect(result.find(row => row.reason === "assignment")).toMatchObject({
       runCount: 3, repeatedRuns: 1, costCents: 30, repeatedMeteredCents: 10, unpricedEventCount: 0,
       priorSessionRuns: 1, sessionKnownRuns: 2, inputTokens: 340, cachedInputTokens: 80, outputTokens: 20,
