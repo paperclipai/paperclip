@@ -67,6 +67,57 @@ describe("DirectChatPeopleNav", () => {
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps a conversation with someone who has left the company", async () => {
+    api.directory.mockResolvedValue(people(1));
+    api.list.mockResolvedValue([{
+      id: "chat-gone", companyId: "company-1", userId: "user-gone", lastMessageAt: "2026-12-01T10:00:00.000Z",
+      lastMessage: { authorUserId: "user-gone", body: "Bye for now", shareId: null, createdAt: "2026-12-01T10:00:00.000Z" }, unreadCount: 0,
+    }]);
+    await render(<DirectChatPeopleNav companyId="company-1" />);
+
+    const rows = [...container.querySelectorAll("a")];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.getAttribute("href")).toBe("/chats/people/user-gone");
+    expect(rows[0]!.textContent).toContain("Former teammate");
+    expect(rows[0]!.textContent).toContain("Bye for now");
+  });
+
+  it("keeps the work for a company of hundreds linear through search and Show more", async () => {
+    const count = 400;
+    api.directory.mockResolvedValue(people(count));
+    api.list.mockResolvedValue(Array.from({ length: 50 }, (_unused, index) => ({
+      id: `chat-${index}`, companyId: "company-1", userId: `user-${index * 7 + 1}`,
+      lastMessageAt: new Date(1_800_000_000_000 - index * 60_000).toISOString(), lastMessage: null, unreadCount: 0,
+    })));
+    // Each change of data or search sorts the list once: about n log n
+    // comparisons. The counter throws if a re-render that changes nothing
+    // sorts again, or if the work grows with the square of the list.
+    const WORK_LIMIT = count * 60;
+    let comparisons = 0;
+    const realCompare = String.prototype.localeCompare;
+    const compareSpy = vi.spyOn(String.prototype, "localeCompare").mockImplementation(function (this: string, ...args) {
+      if (++comparisons > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realCompare.apply(this, args as Parameters<typeof realCompare>);
+    });
+    try {
+      const view = (search: string) => <DirectChatPeopleNav companyId="company-1" search={search} batchSize={8} />;
+      await render(view(""));
+      // Batching: 8 rows of 400, the people with conversations first and newest first.
+      expect(container.querySelectorAll("a")).toHaveLength(8);
+      expect(container.querySelector("a")!.getAttribute("href")).toBe("/chats/people/user-1");
+      const more = () => [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("Show 8 more"))!;
+      await act(async () => more().click());
+      await act(async () => more().click());
+      expect(container.querySelectorAll("a")).toHaveLength(24);
+      // Search: "Person 39" matches 390 to 399 and 39.
+      await render(view("person 39"));
+      expect(container.querySelectorAll("a")).toHaveLength(11);
+      expect(comparisons).toBeGreaterThan(0);
+    } finally {
+      compareSpy.mockRestore();
+    }
+  });
+
   it("keeps the people it has and shows the failure when conversations fail to load", async () => {
     api.directory.mockResolvedValue(people(2));
     api.list.mockRejectedValue(new Error("boom"));

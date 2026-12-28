@@ -24,6 +24,7 @@ import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { activityService } from "../services/activity.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -426,6 +427,11 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
     expect(await db.select().from(directChats)).toHaveLength(1);
 
+    // Reading up to a message on screen leaves a later one unread.
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/read`).send({ through: first.body.createdAt })).status).toBe(200);
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ unreadCount: 1 });
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/read`).send({ through: "yesterday" })).status).toBeGreaterThanOrEqual(400);
+
     // One message at a time reaches the oldest and repeats none.
     const paged: string[] = [];
     let before: string | null = null;
@@ -454,6 +460,16 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const agentApp = appFor(db, { type: "agent", agentId: randomUUID(), companyId: ctx.companyId, source: "agent_key" });
     expect((await request(agentApp).get(chats)).status).toBe(403);
+
+    // The company's activity feed returns these entries to the two people only.
+    const feed = (viewer: string | null, entityType?: string) =>
+      activityService(db).list({ companyId: ctx.companyId, entityType, dashboardUserId: viewer })
+        .then((rows) => rows.filter((row) => row.entityType === "direct_chat").length);
+    expect(await feed(ctx.sender, "direct_chat")).toBeGreaterThan(0);
+    expect(await feed(ctx.recipient)).toBeGreaterThan(0);
+    expect(await feed(third, "direct_chat")).toBe(0);
+    expect(await feed(third)).toBe(0);
+    expect(await feed(null, "direct_chat")).toBe(0);
 
     const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
     expect(logged).toHaveLength(2);
