@@ -12,13 +12,15 @@ import {
 const support = await getEmbeddedPostgresTestSupport();
 const cjsPostgres = createRequire(import.meta.url)("postgres") as typeof esmPostgres;
 
-/** Records the message types of each chunk that the client sends. */
+/** Records the types of the messages up to each Flush, Sync or simple Query, where the client waits for a reply. */
 async function startRecordingProxy(databasePort: number) {
   const flights: string[] = [];
   const sockets = new Set<net.Socket>();
   const server = net.createServer(client => {
     const upstream = net.connect(databasePort, "127.0.0.1");
     let started = false;
+    let types = "";
+    let pending = Buffer.alloc(0);
     for (const socket of [client, upstream]) {
       sockets.add(socket);
       socket.setNoDelay();
@@ -28,14 +30,21 @@ async function startRecordingProxy(databasePort: number) {
     upstream.on("close", () => client.destroy());
     upstream.pipe(client);
     client.on("data", chunk => {
-      let offset = 0;
-      if (!started) { offset = chunk.readInt32BE(0); started = true; }
-      let types = "";
-      while (offset + 5 <= chunk.length) {
-        types += String.fromCharCode(chunk[offset]!);
-        offset += 1 + chunk.readInt32BE(offset + 1);
+      pending = Buffer.concat([pending, chunk]);
+      for (;;) {
+        const tagLength = started ? 1 : 0;
+        if (pending.length < tagLength + 4) break;
+        const end = tagLength + pending.readInt32BE(tagLength);
+        if (pending.length < end) break;
+        const type = started ? String.fromCharCode(pending[0]!) : "";
+        started = true;
+        pending = pending.subarray(end);
+        if (type !== "p") types += type;
+        if (["H", "S", "Q"].includes(type)) {
+          flights.push(types);
+          types = "";
+        }
       }
-      if (types && !/^p+$/.test(types)) flights.push(types);
       upstream.write(chunk);
     });
   });
