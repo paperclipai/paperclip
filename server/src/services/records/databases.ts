@@ -54,6 +54,7 @@ import { hydrateDatabaseSummariesInTx, listDatabases } from "./databases-list.js
 import {
   findNearestNamespacePolicyInTx,
   renameNamespacePoliciesInTx,
+  tightenMovedDatabasesToDestinationNamespacesInTx,
 } from "./namespaces.js";
 
 export { listDatabases };
@@ -315,6 +316,7 @@ export async function createDatabase(
 
     let resolvedAccessMode = input.accessMode;
     const ownerTeamId = input.ownerTeamId ?? null;
+    let ownerTeamDefaultVisibility: string | null = null;
     if (ownerTeamId) {
       const [ownerTeam] = await tx
         .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
@@ -338,20 +340,22 @@ export async function createDatabase(
           target: { resourceType: "record_database", via: "owner_team" },
         });
       }
-      if (resolvedAccessMode === undefined) {
-        resolvedAccessMode =
-          ownerTeam.defaultResourceVisibility === "team_private"
-            ? "restricted"
-            : "company_open";
-      }
+      ownerTeamDefaultVisibility = ownerTeam.defaultResourceVisibility;
     }
 
+    // Resolve nearest ancestor namespace policy before falling back to team defaults,
+    // so creating a team-owned database inside a private namespace without an explicit
+    // accessMode override inherits the namespace's privacy policy and grants.
     const inheritedNamespacePolicy =
       resolvedAccessMode === undefined
         ? await findNearestNamespacePolicyInTx(tx, companyId, input.path)
         : null;
     if (resolvedAccessMode === undefined && inheritedNamespacePolicy) {
       resolvedAccessMode = inheritedNamespacePolicy.namespace.accessMode;
+    }
+    if (resolvedAccessMode === undefined && ownerTeamDefaultVisibility !== null) {
+      resolvedAccessMode =
+        ownerTeamDefaultVisibility === "team_private" ? "restricted" : "company_open";
     }
 
     const now = new Date();
@@ -617,10 +621,12 @@ export async function updateDatabase(
       }
     }
 
-    // If moving an open database into a private namespace without an explicit
-    // accessMode override, tighten it to match the target namespace policy.
+    // If moving an open database into a private namespace (or restoring an archived
+    // open database into a private namespace) without an explicit accessMode override,
+    // tighten it to match the target namespace policy.
+    const isRestoring = existing.archivedAt !== null && input.archived === false;
     const targetNamespacePolicy =
-      nextPath !== existing.path &&
+      (nextPath !== existing.path || isRestoring) &&
       input.accessMode === undefined &&
       existing.accessMode === "company_open"
         ? await findNearestNamespacePolicyInTx(tx, companyId, nextPath)
@@ -843,9 +849,16 @@ export async function renameFolder(
     }
 
     await renameNamespacePoliciesInTx(tx, companyId, input.fromPrefix, input.toPrefix, now);
+    const tightenedRows = await tightenMovedDatabasesToDestinationNamespacesInTx(
+      tx,
+      companyId,
+      updatedRows,
+      actor,
+      now,
+    );
 
-    updatedRows.sort((a, b) => a.path.localeCompare(b.path));
-    const databases = await hydrateDatabaseSummariesInTx(tx, companyId, updatedRows);
+    tightenedRows.sort((a, b) => a.path.localeCompare(b.path));
+    const databases = await hydrateDatabaseSummariesInTx(tx, companyId, tightenedRows);
 
     return {
       fromPrefix: input.fromPrefix,

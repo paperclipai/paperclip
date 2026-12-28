@@ -2337,6 +2337,120 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       .get(`/api/companies/${companyId}/record-databases/${companiesDbId}`)
       .set("authorization", `Bearer ${qaAgentToken}`)
       .expect(200);
+
+    // 9. Empty / future private namespace authorization: non-privileged actor cannot
+    // pre-create or overwrite an empty namespace policy, and cannot read an empty private one.
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({
+        prefix: "future_secret",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(403);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "future_secret",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/folders/permissions?prefix=future_secret`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({
+        prefix: "future_secret",
+        accessMode: "company_open",
+        permissions: [],
+      })
+      .expect(403);
+
+    // 10. Renaming an open folder into a private namespace tightens its databases
+    const openFolderDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "public_import/items", name: "Public Items" })
+      .expect(201);
+    expect(openFolderDbRes.body.accessMode).toBe("company_open");
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ fromPrefix: "public_import", toPrefix: "future_secret/imported" })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${openFolderDbRes.body.id}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 11. Restoring an archived open database inside a private namespace tightens it
+    const archivedDbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "restore_ns/legacy", name: "Legacy DB" })
+      .expect(201);
+    await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: true })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({
+        prefix: "restore_ns",
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(200);
+    const restoredDbRes = await request(app)
+      .patch(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ archived: false })
+      .expect(200);
+    expect(restoredDbRes.body.accessMode).toBe("restricted");
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${archivedDbRes.body.id}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .expect(403);
+
+    // 12. Renaming overlapping nested namespace policies into a descendant succeeds cleanly
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "nest/root_db", name: "Nest Root DB" })
+      .expect(201);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "nest/sub/leaf_db", name: "Nest Leaf DB" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "nest", accessMode: "restricted", permissions: [] })
+      .expect(200);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "nest/sub", accessMode: "company_open", permissions: [] })
+      .expect(200);
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ fromPrefix: "nest", toPrefix: "nest/sub" })
+      .expect(200);
   });
 });
 

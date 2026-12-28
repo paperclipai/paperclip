@@ -7,9 +7,9 @@ import type {
   RecordDatabasePermissionGrantDto,
 } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
-import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { recordsApi } from "@/api/records";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import {
   renderAccessIdentity,
   type AccessSelectOption,
@@ -113,8 +113,7 @@ export function NamespaceShareDialog({
     enabled: Boolean(open && companyId),
   });
   const agentsQuery = useQuery({
-    queryKey: queryKeys.agents.list(companyId || "__none__"),
-    queryFn: () => agentsApi.list(companyId),
+    ...companyAgentsQuery(companyId || "__none__"),
     enabled: Boolean(open && companyId),
   });
   const teamsQuery = useQuery({
@@ -141,7 +140,6 @@ export function NamespaceShareDialog({
   const permissions = permissionsQuery.data?.permissions ?? [];
   const managedDatabaseCount = permissionsQuery.data?.managedDatabaseCount ?? 0;
   const customDatabaseCount = permissionsQuery.data?.customDatabaseCount ?? 0;
-  const ownerUserId = permissionsQuery.data?.createdByUserId ?? null;
 
   const usersById = useMemo(() => {
     const map = new Map<
@@ -176,15 +174,13 @@ export function NamespaceShareDialog({
     return map;
   }, [teamsQuery.data?.teams]);
 
-  const activePrincipalKeys = useMemo(() => {
-    const keys = new Set(
-      permissions.map((perm) => `${perm.principalType}:${perm.principalId}`),
-    );
-    if (ownerUserId) {
-      keys.add(`user:${ownerUserId}`);
-    }
-    return keys;
-  }, [ownerUserId, permissions]);
+  const activePrincipalKeys = useMemo(
+    () =>
+      new Set(
+        permissions.map((perm) => `${perm.principalType}:${perm.principalId}`),
+      ),
+    [permissions],
+  );
 
   const pickerGroups = useMemo<
     SearchableSelectGroup<string, AccessSelectOption>[]
@@ -427,12 +423,6 @@ export function NamespaceShareDialog({
     });
   };
 
-  const ownerUser = ownerUserId ? usersById.get(ownerUserId) : undefined;
-  const ownerDisplayName = ownerUser?.name ?? "Workspace owner";
-  const nonOwnerPermissions = permissions.filter(
-    (perm) => !(perm.principalType === "user" && perm.principalId === ownerUserId),
-  );
-
   const directoryLoading = [
     directoryView.kind,
     agentsView.kind,
@@ -520,6 +510,26 @@ export function NamespaceShareDialog({
                 )
               ) : null}
             </div>
+
+            {permissionsWaiting ? (
+              <p className="text-xs text-muted-foreground">
+                Loading namespace access…
+              </p>
+            ) : null}
+
+            {permissionsView.kind === "error" ? (
+              <div className="flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+                <span>Couldn&apos;t load namespace access.</span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => permissionsView.retry()}
+                >
+                  Retry
+                </Button>
+              </div>
+            ) : null}
 
             {permissionsReady && customDatabaseCount > 0 ? (
               <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
@@ -635,20 +645,13 @@ export function NamespaceShareDialog({
                   aria-label="Namespace access members"
                   className="divide-y divide-border/60"
                 >
-                  <div className="flex items-center justify-between gap-3 py-2">
-                    <div className="min-w-0 flex-1">
-                      <Identity
-                        name={ownerDisplayName}
-                        avatarUrl={ownerUser?.image ?? null}
-                        size="sm"
-                      />
-                    </div>
-                    <span className="shrink-0 text-xs text-muted-foreground">
-                      Owner
-                    </span>
-                  </div>
+                  {permissions.length === 0 && permissionsReady ? (
+                    <p className="py-2.5 text-xs text-muted-foreground">
+                      Only company owners and admins have access until you add members.
+                    </p>
+                  ) : null}
 
-                  {nonOwnerPermissions.map((perm) => {
+                  {permissions.map((perm) => {
                     const level = permissionToShareLevel(perm);
                     const user =
                       perm.principalType === "user"
@@ -762,18 +765,6 @@ export function NamespaceShareDialog({
                       </div>
                     );
                   })}
-
-                  {permissionsWaiting ? (
-                    <p className="py-2.5 text-xs text-muted-foreground">
-                      Loading access…
-                    </p>
-                  ) : null}
-
-                  {permissionsView.kind === "error" ? (
-                    <p className="py-2.5 text-xs text-destructive">
-                      Couldn&apos;t load namespace access.
-                    </p>
-                  ) : null}
                 </div>
               </div>
             ) : null}

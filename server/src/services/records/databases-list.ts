@@ -283,17 +283,13 @@ export async function listDatabases(
 
   let allRows: RecordDatabaseRow[];
   let permRows: RecordDatabasePermissionRow[];
-  let namespaceRows: RecordDatabaseNamespaceRow[];
+  let namespaceRows: RecordDatabaseNamespaceRow[] = [];
   let preloadedActiveColRows: RecordColumnRow[] | null = null;
   let preloadedViewRows: RecordViewRow[] | null = null;
   let preloadedCountRows: Array<{ databaseId: string; cnt: number }> | null = null;
 
   if (hasFilter) {
-    [allRows, permRows, namespaceRows] = await Promise.all([
-      databasesQuery,
-      permissionsQuery,
-      namespacesQuery,
-    ]);
+    [allRows, permRows] = await Promise.all([databasesQuery, permissionsQuery]);
   } else {
     [
       allRows,
@@ -424,13 +420,16 @@ export async function listDatabases(
       },
     );
   } else {
-    databases = await hydrateDatabaseSummariesInTx(
-      db,
-      companyId,
-      filteredRows,
-      actor ? effectivePermsByDbId : undefined,
-      preloadedTargetDbById,
-    );
+    [databases, namespaceRows] = await Promise.all([
+      hydrateDatabaseSummariesInTx(
+        db,
+        companyId,
+        filteredRows,
+        actor ? effectivePermsByDbId : undefined,
+        preloadedTargetDbById,
+      ),
+      namespacesQuery,
+    ]);
   }
   const folders = annotateFolderNodesWithNamespaceAccess(
     deriveRecordDatabaseFolders(databases),

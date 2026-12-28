@@ -1,5 +1,6 @@
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
+  agents,
   recordDatabaseNamespacePermissions,
   recordDatabaseNamespaces,
   recordDatabasePermissions,
@@ -24,17 +25,28 @@ import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js"
 import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
-  assertDatabasePermission,
-  computeLowTrustWriteLockWarning,
+  computeHasStandardTrustReadersByDatabaseId,
   evaluateEffectivePermissions,
-  evaluateEffectivePermissionsForActor,
   loadDatabasePermissionRowsByDatabaseIds,
   toAuthorizationActorForRecords,
   type DbOrTx,
   type EvaluableRecordDatabasePermission,
   type RecordServiceActor,
 } from "./common.js";
+import { areAgentsPositivelyLowTrust } from "../low-trust-privacy.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
+
+const PERMISSION_INSERT_BATCH_SIZE = 500;
+
+function isPrivilegedCompanyActor(actor?: RecordServiceActor): boolean {
+  return (
+    !actor ||
+    (actor.actorType === "user" &&
+      (Boolean(actor.isLocalImplicit) ||
+        Boolean(actor.isInstanceAdmin) ||
+        actor.membershipRole === "owner"))
+  );
+}
 
 export interface ResolvedNamespacePolicy {
   namespace: RecordDatabaseNamespaceRow;
@@ -145,22 +157,222 @@ export async function renameNamespacePoliciesInTx(
     allNamespaces.filter((ns) => !movingIds.has(ns.id)).map((ns) => ns.path),
   );
 
+  const toDeleteIds: string[] = [];
+  const toRename: Array<{ id: string; nextPath: string }> = [];
   for (const ns of moving) {
     const suffix = ns.path.slice(fromPrefix.length);
     const nextPath = `${toPrefix}${suffix}`;
     if (staticPaths.has(nextPath)) {
       // Destination folder already has its own explicit namespace policy; drop the moved duplicate.
-      await tx
-        .delete(recordDatabaseNamespaces)
-        .where(eq(recordDatabaseNamespaces.id, ns.id));
+      toDeleteIds.push(ns.id);
       continue;
     }
-    await tx
-      .update(recordDatabaseNamespaces)
-      .set({ path: nextPath, updatedAt: now })
-      .where(eq(recordDatabaseNamespaces.id, ns.id));
+    toRename.push({ id: ns.id, nextPath });
     staticPaths.add(nextPath);
   }
+
+  if (toDeleteIds.length > 0) {
+    await tx
+      .delete(recordDatabaseNamespaces)
+      .where(
+        and(
+          eq(recordDatabaseNamespaces.companyId, companyId),
+          inArray(recordDatabaseNamespaces.id, toDeleteIds),
+        ),
+      );
+  }
+
+  if (toRename.length > 0) {
+    const renameIds = toRename.map((item) => item.id);
+    // Two-phase batched update avoids unique (company_id, path) collisions when
+    // moving a namespace tree into a descendant prefix (e.g. `a` + `a/b` -> `a/b` + `a/b/b`).
+    await tx
+      .update(recordDatabaseNamespaces)
+      .set({
+        path: sql`'z-tmp-rename-' || ${recordDatabaseNamespaces.id}::text`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(recordDatabaseNamespaces.companyId, companyId),
+          inArray(recordDatabaseNamespaces.id, renameIds),
+        ),
+      );
+
+    const caseWhenClauses = toRename.map(
+      (item) =>
+        sql`WHEN ${recordDatabaseNamespaces.id} = ${item.id}::uuid THEN ${item.nextPath}::text`,
+    );
+    await tx
+      .update(recordDatabaseNamespaces)
+      .set({
+        path: sql`CASE ${sql.join(caseWhenClauses, sql` `)} ELSE ${recordDatabaseNamespaces.path} END`,
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(recordDatabaseNamespaces.companyId, companyId),
+          inArray(recordDatabaseNamespaces.id, renameIds),
+        ),
+      );
+  }
+}
+
+/**
+ * After renaming a folder prefix and moving any source namespace policies,
+ * tightens moved `company_open` databases whose nearest ancestor namespace
+ * policy at the destination is `restricted`.
+ */
+export async function tightenMovedDatabasesToDestinationNamespacesInTx(
+  tx: DbOrTx,
+  companyId: string,
+  movedRows: RecordDatabaseRow[],
+  actor: RecordServiceActor | undefined,
+  now: Date,
+): Promise<RecordDatabaseRow[]> {
+  const openMoved = movedRows.filter((row) => row.accessMode === "company_open");
+  if (openMoved.length === 0) return movedRows;
+
+  const allAncestorPrefixes = new Set<string>();
+  for (const row of openMoved) {
+    for (const prefix of getAncestorFolderPrefixes(row.path)) {
+      allAncestorPrefixes.add(prefix);
+    }
+  }
+  if (allAncestorPrefixes.size === 0) return movedRows;
+
+  const matchingNamespaces = await tx
+    .select()
+    .from(recordDatabaseNamespaces)
+    .where(
+      and(
+        eq(recordDatabaseNamespaces.companyId, companyId),
+        inArray(recordDatabaseNamespaces.path, [...allAncestorPrefixes]),
+      ),
+    );
+  if (matchingNamespaces.length === 0) return movedRows;
+
+  const nsByPath = new Map(matchingNamespaces.map((ns) => [ns.path, ns]));
+  const tightenByDbId = new Map<string, RecordDatabaseNamespaceRow>();
+  const neededNsIds = new Set<string>();
+  for (const row of openMoved) {
+    for (const prefix of getAncestorFolderPrefixes(row.path)) {
+      const found = nsByPath.get(prefix);
+      if (found) {
+        if (found.accessMode === "restricted") {
+          tightenByDbId.set(row.id, found);
+          neededNsIds.add(found.id);
+        }
+        break;
+      }
+    }
+  }
+  if (tightenByDbId.size === 0) return movedRows;
+
+  const tightenDbIds = [...tightenByDbId.keys()];
+  const nsPermRows = await tx
+    .select()
+    .from(recordDatabaseNamespacePermissions)
+    .where(
+      and(
+        eq(recordDatabaseNamespacePermissions.companyId, companyId),
+        inArray(recordDatabaseNamespacePermissions.namespaceId, [...neededNsIds]),
+      ),
+    );
+  const permsByNsId = new Map<string, RecordDatabaseNamespacePermissionRow[]>();
+  for (const perm of nsPermRows) {
+    const list = permsByNsId.get(perm.namespaceId);
+    if (list) list.push(perm);
+    else permsByNsId.set(perm.namespaceId, [perm]);
+  }
+
+  await tx
+    .update(recordDatabases)
+    .set({ accessMode: "restricted", updatedAt: now })
+    .where(
+      and(
+        eq(recordDatabases.companyId, companyId),
+        inArray(recordDatabases.id, tightenDbIds),
+      ),
+    );
+
+  await tx
+    .delete(recordDatabasePermissions)
+    .where(
+      and(
+        eq(recordDatabasePermissions.companyId, companyId),
+        inArray(recordDatabasePermissions.databaseId, tightenDbIds),
+      ),
+    );
+
+  const dbGrantRows: Array<typeof recordDatabasePermissions.$inferInsert> = [];
+  for (const [databaseId, nsRow] of tightenByDbId.entries()) {
+    const grants = permsByNsId.get(nsRow.id) ?? [];
+    const seen = new Set<string>();
+    for (const grant of grants) {
+      seen.add(`${grant.principalType}:${grant.principalId}`);
+      dbGrantRows.push({
+        companyId,
+        databaseId,
+        principalType: grant.principalType,
+        principalId: grant.principalId,
+        canRead: grant.canRead,
+        canCreate: grant.canCreate,
+        canUpdate: grant.canUpdate,
+        canDelete: grant.canDelete,
+        canManageSchema: grant.canManageSchema,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    if (actor?.actorType === "agent" && actor.agentId && !seen.has(`agent:${actor.agentId}`)) {
+      dbGrantRows.push({
+        companyId,
+        databaseId,
+        principalType: "agent",
+        principalId: actor.agentId,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+    } else if (
+      actor?.actorType === "user" &&
+      actor.userId &&
+      !isPrivilegedCompanyActor(actor) &&
+      !seen.has(`user:${actor.userId}`)
+    ) {
+      dbGrantRows.push({
+        companyId,
+        databaseId,
+        principalType: "user",
+        principalId: actor.userId,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+  }
+
+  for (let i = 0; i < dbGrantRows.length; i += PERMISSION_INSERT_BATCH_SIZE) {
+    await tx
+      .insert(recordDatabasePermissions)
+      .values(dbGrantRows.slice(i, i + PERMISSION_INSERT_BATCH_SIZE))
+      .onConflictDoNothing();
+  }
+
+  return movedRows.map((row) =>
+    tightenByDbId.has(row.id)
+      ? { ...row, accessMode: "restricted" as const, updatedAt: now }
+      : row,
+  );
 }
 
 function findManagedDatabasesForNamespace(
@@ -215,7 +427,8 @@ function countCustomDatabases(
 
 async function aggregateLowTrustWriteLockWarning(
   tx: DbOrTx,
-  managedDbs: readonly Pick<RecordDatabaseRow, "id" | "companyId" | "accessMode">[],
+  companyId: string,
+  managedDbs: readonly Pick<RecordDatabaseRow, "id" | "companyId" | "accessMode" | "ownerTeamId">[],
   permsByDbId: ReadonlyMap<string, readonly EvaluableRecordDatabasePermission[]>,
 ): Promise<RecordDatabaseLowTrustWriteLockWarning> {
   if (managedDbs.length === 0) {
@@ -225,27 +438,68 @@ async function aggregateLowTrustWriteLockWarning(
       blockedByStandardTrustReaders: false,
     };
   }
-  const warnings = await Promise.all(
-    managedDbs.map((dbRow) =>
-      computeLowTrustWriteLockWarning(tx, dbRow, permsByDbId.get(dbRow.id) ?? []),
-    ),
-  );
-  const idToName = new Map<string, string>();
-  let blockedByStandardTrustReaders = false;
-  for (const warning of warnings) {
-    if (warning.blockedByStandardTrustReaders) {
-      blockedByStandardTrustReaders = true;
-    }
-    warning.affectedLowTrustAgentIds.forEach((id, idx) => {
-      if (!idToName.has(id)) {
-        idToName.set(id, warning.affectedLowTrustAgentNames[idx] ?? id);
+
+  const writerAgentIdsByDbId = new Map<string, string[]>();
+  const allWriterAgentIds = new Set<string>();
+  for (const dbRow of managedDbs) {
+    const perms = permsByDbId.get(dbRow.id) ?? [];
+    const writers: string[] = [];
+    for (const perm of perms) {
+      if (
+        perm.principalType === "agent" &&
+        (perm.canCreate || perm.canUpdate || perm.canDelete)
+      ) {
+        writers.push(perm.principalId);
+        allWriterAgentIds.add(perm.principalId);
       }
-    });
+    }
+    if (writers.length > 0) {
+      writerAgentIdsByDbId.set(dbRow.id, writers);
+    }
   }
-  const affectedLowTrustAgentIds = [...idToName.keys()];
-  const affectedLowTrustAgentNames = affectedLowTrustAgentIds.map(
-    (id) => idToName.get(id) ?? id,
+
+  if (allWriterAgentIds.size === 0) {
+    return {
+      affectedLowTrustAgentIds: [],
+      affectedLowTrustAgentNames: [],
+      blockedByStandardTrustReaders: false,
+    };
+  }
+
+  const lowTrustMap = await areAgentsPositivelyLowTrust(tx, companyId, [...allWriterAgentIds]);
+  const affectedLowTrustAgentIds = [...allWriterAgentIds].filter(
+    (agentId) => lowTrustMap.get(agentId) === true,
   );
+  if (affectedLowTrustAgentIds.length === 0) {
+    return {
+      affectedLowTrustAgentIds: [],
+      affectedLowTrustAgentNames: [],
+      blockedByStandardTrustReaders: false,
+    };
+  }
+
+  const lowTrustAgentSet = new Set(affectedLowTrustAgentIds);
+  const affectedDbs = managedDbs.filter((dbRow) => {
+    const writers = writerAgentIdsByDbId.get(dbRow.id);
+    return Boolean(writers && writers.some((id) => lowTrustAgentSet.has(id)));
+  });
+
+  const [agentRows, hasStdReadersByDbId] = await Promise.all([
+    tx
+      .select({ id: agents.id, name: agents.name })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, affectedLowTrustAgentIds))),
+    computeHasStandardTrustReadersByDatabaseId(tx, companyId, affectedDbs, permsByDbId),
+  ]);
+
+  const nameById = new Map(agentRows.map((row) => [row.id, row.name]));
+  const affectedLowTrustAgentNames = affectedLowTrustAgentIds.map(
+    (agentId) => nameById.get(agentId) ?? agentId,
+  );
+  const blockedByStandardTrustReaders = affectedDbs.some(
+    (dbRow) => hasStdReadersByDbId.get(dbRow.id) === true,
+  );
+
   return {
     affectedLowTrustAgentIds,
     affectedLowTrustAgentNames,
@@ -318,33 +572,38 @@ export async function getFolderPermissions(
 
   const effectivePermsByDbId = new Map<string, Record<RecordPermissionAction, boolean>>();
   if (actor && subtreeDbs.length > 0) {
-    const evals = await Promise.all(
-      subtreeDbs.map(async (dbRow) => ({
-        id: dbRow.id,
-        perms: await evaluateEffectivePermissionsForActor(
-          db,
-          actor,
-          dbRow,
-          permsByDbId.get(dbRow.id) ?? [],
-        ),
-      })),
-    );
-    for (const item of evals) {
-      effectivePermsByDbId.set(item.id, item.perms);
+    const hasStdReadersByDbId = isLowTrustRecordActor(actor)
+      ? await computeHasStandardTrustReadersByDatabaseId(db, companyId, subtreeDbs, permsByDbId)
+      : null;
+    for (const dbRow of subtreeDbs) {
+      effectivePermsByDbId.set(
+        dbRow.id,
+        evaluateEffectivePermissions(actor, dbRow, permsByDbId.get(dbRow.id) ?? [], {
+          hasStandardTrustReaders: hasStdReadersByDbId?.get(dbRow.id),
+        }),
+      );
     }
   }
 
-  const isPrivilegedUser =
-    !actor ||
-    (actor.actorType === "user" &&
-      (Boolean(actor.isLocalImplicit) ||
-        Boolean(actor.isInstanceAdmin) ||
-        actor.membershipRole === "owner" ||
-        Boolean(actor.userId && explicitNs?.createdByUserId === actor.userId)));
+  const isPrivileged = isPrivilegedCompanyActor(actor);
+  const explicitNsPerms =
+    actor && explicitNs
+      ? evaluateEffectivePermissions(actor, explicitNs, nsPermRows)
+      : null;
 
   const hasReadableSubtreeDb =
     !actor || subtreeDbs.some((d) => effectivePermsByDbId.get(d.id)?.read === true);
-  if (subtreeDbs.length > 0 && !hasReadableSubtreeDb && !isPrivilegedUser) {
+  if (subtreeDbs.length > 0) {
+    const canReadViaExplicitRestrictedNs = Boolean(
+      explicitNs && explicitNs.accessMode === "restricted" && explicitNsPerms?.read,
+    );
+    if (!hasReadableSubtreeDb && !isPrivileged && !canReadViaExplicitRestrictedNs) {
+      throw forbidden(`Permission denied: missing "read" permission on namespace "${prefix}"`, {
+        code: "record_database_permission_denied",
+        action: "read",
+      });
+    }
+  } else if (actor && explicitNs && !isPrivileged && !explicitNsPerms?.read) {
     throw forbidden(`Permission denied: missing "read" permission on namespace "${prefix}"`, {
       code: "record_database_permission_denied",
       action: "read",
@@ -352,6 +611,7 @@ export async function getFolderPermissions(
   }
 
   const managedDbs = findManagedDatabasesForNamespace(prefix, subtreeDbs, allNamespaces);
+  const canManageExistingNs = !actor || !explicitNs || explicitNsPerms?.manage_schema === true;
   const canManage =
     !isLowTrustRecordActor(actor) &&
     !(
@@ -361,9 +621,12 @@ export async function getFolderPermissions(
       !actor.isLocalImplicit
     ) &&
     (!actor ||
-      (managedDbs.length > 0
-        ? managedDbs.every((d) => effectivePermsByDbId.get(d.id)?.manage_schema === true)
-        : isPrivilegedUser));
+      (canManageExistingNs &&
+        (managedDbs.length > 0
+          ? managedDbs.every((d) => effectivePermsByDbId.get(d.id)?.manage_schema === true)
+          : explicitNs
+            ? explicitNsPerms?.manage_schema === true
+            : isPrivileged)));
 
   const accessMode: RecordDatabaseAccessMode = effectiveNs?.accessMode ?? "company_open";
   const customDatabaseCount = countCustomDatabases(
@@ -374,6 +637,7 @@ export async function getFolderPermissions(
   );
   const lowTrustWriteLockWarning = await aggregateLowTrustWriteLockWarning(
     db,
+    companyId,
     managedDbs,
     permsByDbId,
   );
@@ -476,12 +740,68 @@ export async function putFolderPermissions(
 
     const subtreeDbs = allActiveDbs.filter((d) => d.path.startsWith(prefixSlash));
     const managedDbs = findManagedDatabasesForNamespace(input.prefix, subtreeDbs, allNamespaces);
+    const existingNs = allNamespaces.find((ns) => ns.path === input.prefix) ?? null;
 
-    for (const dbRow of managedDbs) {
-      await assertDatabasePermission(tx, dbRow, actor, "manage_schema");
+    const [managedDbPermsByDbId, existingNsPerms] = await Promise.all([
+      loadDatabasePermissionRowsByDatabaseIds(
+        tx,
+        companyId,
+        managedDbs.map((d) => d.id),
+      ),
+      existingNs
+        ? tx
+            .select()
+            .from(recordDatabaseNamespacePermissions)
+            .where(
+              and(
+                eq(recordDatabaseNamespacePermissions.companyId, companyId),
+                eq(recordDatabaseNamespacePermissions.namespaceId, existingNs.id),
+              ),
+            )
+        : Promise.resolve<RecordDatabaseNamespacePermissionRow[]>([]),
+    ]);
+
+    if (actor) {
+      if (existingNs) {
+        const nsEffective = evaluateEffectivePermissions(actor, existingNs, existingNsPerms);
+        if (!nsEffective.manage_schema) {
+          throw forbidden(
+            `Permission denied: missing "manage_schema" permission on namespace "${input.prefix}"`,
+            {
+              code: "record_database_permission_denied",
+              action: "manage_schema",
+            },
+          );
+        }
+      } else if (managedDbs.length === 0 && !isPrivilegedCompanyActor(actor)) {
+        throw forbidden(
+          `Permission denied: missing "manage_schema" permission on namespace "${input.prefix}"`,
+          {
+            code: "record_database_permission_denied",
+            action: "manage_schema",
+          },
+        );
+      }
+
+      for (const dbRow of managedDbs) {
+        const effective = evaluateEffectivePermissions(
+          actor,
+          dbRow,
+          managedDbPermsByDbId.get(dbRow.id) ?? [],
+        );
+        if (!effective.manage_schema) {
+          throw forbidden(
+            `Permission denied: missing "manage_schema" permission on record database "${dbRow.path}"`,
+            {
+              code: "record_database_permission_denied",
+              databaseId: dbRow.id,
+              action: "manage_schema",
+            },
+          );
+        }
+      }
     }
 
-    const existingNs = allNamespaces.find((ns) => ns.path === input.prefix) ?? null;
     const prevAccessMode: RecordDatabaseAccessMode = existingNs?.accessMode ?? "company_open";
     const nextAccessMode: RecordDatabaseAccessMode = input.accessMode ?? prevAccessMode;
     const now = new Date();
@@ -524,22 +844,37 @@ export async function putFolderPermissions(
       );
 
     const grantsToInsert = [...input.permissions];
-    if (
-      prevAccessMode !== "restricted" &&
-      nextAccessMode === "restricted" &&
-      actor?.actorType === "agent" &&
-      actor.agentId &&
-      !seenPrincipals.has(`agent:${actor.agentId}`)
-    ) {
-      grantsToInsert.push({
-        principalType: "agent",
-        principalId: actor.agentId,
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: true,
-      });
+    if (prevAccessMode !== "restricted" && nextAccessMode === "restricted") {
+      if (
+        actor?.actorType === "agent" &&
+        actor.agentId &&
+        !seenPrincipals.has(`agent:${actor.agentId}`)
+      ) {
+        grantsToInsert.push({
+          principalType: "agent",
+          principalId: actor.agentId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      } else if (
+        actor?.actorType === "user" &&
+        actor.userId &&
+        !isPrivilegedCompanyActor(actor) &&
+        !seenPrincipals.has(`user:${actor.userId}`)
+      ) {
+        grantsToInsert.push({
+          principalType: "user",
+          principalId: actor.userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
     }
 
     let insertedNsPerms: RecordDatabaseNamespacePermissionRow[] = [];
@@ -602,7 +937,11 @@ export async function putFolderPermissions(
             updatedAt: now,
           })),
         );
-        await tx.insert(recordDatabasePermissions).values(dbGrantRows);
+        for (let i = 0; i < dbGrantRows.length; i += PERMISSION_INSERT_BATCH_SIZE) {
+          await tx
+            .insert(recordDatabasePermissions)
+            .values(dbGrantRows.slice(i, i + PERMISSION_INSERT_BATCH_SIZE));
+        }
       }
     }
 
@@ -617,6 +956,7 @@ export async function putFolderPermissions(
     }
     const lowTrustWriteLockWarning = await aggregateLowTrustWriteLockWarning(
       tx,
+      companyId,
       updatedManagedDbs,
       syncedPermsByDbId,
     );
@@ -655,19 +995,30 @@ export function annotateFolderNodesWithNamespaceAccess(
         !actor.isLocalImplicit,
     );
 
+  const folderStats = new Map<string, { total: number; allManageable: boolean }>();
+  for (const db of readableDatabases) {
+    const canManageDb = db.effectivePermissions?.manage_schema !== false;
+    for (const ancestor of getAncestorFolderPrefixes(db.path)) {
+      const existing = folderStats.get(ancestor);
+      if (existing) {
+        existing.total += 1;
+        if (!canManageDb) existing.allManageable = false;
+      } else {
+        folderStats.set(ancestor, { total: 1, allManageable: canManageDb });
+      }
+    }
+  }
+
   const annotate = (
     node: RecordDatabaseFolderNode,
     inheritedAccessMode: RecordDatabaseAccessMode,
   ): RecordDatabaseFolderNode => {
     const explicitNs = nsByPath.get(node.path);
     const accessMode: RecordDatabaseAccessMode = explicitNs?.accessMode ?? inheritedAccessMode;
-    const prefixSlash = `${node.path}/`;
-    const matchingDbs = readableDatabases.filter((db) => db.path.startsWith(prefixSlash));
+    const stat = folderStats.get(node.path);
     const canManageAccess =
       !isViewerOrLowTrust &&
-      (!actor ||
-        (matchingDbs.length > 0 &&
-          matchingDbs.every((db) => db.effectivePermissions?.manage_schema !== false)));
+      (!actor || Boolean(stat && stat.total > 0 && stat.allManageable));
 
     return {
       ...node,

@@ -1,10 +1,13 @@
 import type { Request } from "express";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
+  recordDatabaseNamespacePermissions,
+  recordDatabaseNamespaces,
   recordDatabasePermissions,
   recordDatabases,
   records,
   type Db,
+  type RecordDatabaseNamespacePermissionRow,
   type RecordDatabasePermissionRow,
 } from "@paperclipai/db";
 import { authorizationService } from "../authorization.js";
@@ -20,6 +23,7 @@ import { isLowTrustRecordScopeAllowed } from "./trust-policy.js";
 const RECORD_ACTIVITY_ENTITY_TYPES = new Set([
   "record",
   "record_database",
+  "record_database_folder",
   "record_column",
   "record_view",
 ]);
@@ -159,9 +163,144 @@ export async function redactUnauthorizedRecordActivityRows<
     }
   }
 
+  const folderPrefixByRow = new Map<T, string>();
+  const folderPrefixes = new Set<string>();
+  for (const row of recordRows) {
+    if (row.entityType !== "record_database_folder") continue;
+    const rawPrefix =
+      typeof row.details?.prefix === "string" && row.details.prefix.trim().length > 0
+        ? row.details.prefix.trim()
+        : typeof row.details?.toPrefix === "string" && row.details.toPrefix.trim().length > 0
+          ? row.details.toPrefix.trim()
+          : row.entityId.trim();
+    if (rawPrefix) {
+      folderPrefixByRow.set(row, rawPrefix);
+      folderPrefixes.add(rawPrefix);
+    }
+  }
+
+  const canReadByFolderPrefix = new Map<string, boolean>();
+  if (folderPrefixes.size > 0) {
+    const isPrivilegedFolderReader =
+      recordActor.actorType === "user" &&
+      (Boolean(recordActor.isLocalImplicit) ||
+        Boolean(recordActor.isInstanceAdmin) ||
+        recordActor.membershipRole === "owner");
+
+    if (isPrivilegedFolderReader) {
+      for (const prefix of folderPrefixes) {
+        canReadByFolderPrefix.set(prefix, true);
+      }
+    } else {
+      const [allActiveDbs, allNamespaces] = await Promise.all([
+        db
+          .select()
+          .from(recordDatabases)
+          .where(and(eq(recordDatabases.companyId, companyId), isNull(recordDatabases.archivedAt))),
+        db
+          .select()
+          .from(recordDatabaseNamespaces)
+          .where(eq(recordDatabaseNamespaces.companyId, companyId)),
+      ]);
+      const nsByPath = new Map(allNamespaces.map((ns) => [ns.path, ns]));
+      const matchingNsIds = [...folderPrefixes]
+        .map((p) => nsByPath.get(p)?.id)
+        .filter((id): id is string => Boolean(id));
+      const matchingSubtreeDbs = allActiveDbs.filter((d) =>
+        [...folderPrefixes].some((prefix) => d.path.startsWith(`${prefix}/`)),
+      );
+
+      const [nsPermRows, subtreePermRows] = await Promise.all([
+        matchingNsIds.length > 0
+          ? db
+              .select()
+              .from(recordDatabaseNamespacePermissions)
+              .where(
+                and(
+                  eq(recordDatabaseNamespacePermissions.companyId, companyId),
+                  inArray(recordDatabaseNamespacePermissions.namespaceId, matchingNsIds),
+                ),
+              )
+          : Promise.resolve<RecordDatabaseNamespacePermissionRow[]>([]),
+        matchingSubtreeDbs.length > 0
+          ? db
+              .select()
+              .from(recordDatabasePermissions)
+              .where(
+                and(
+                  eq(recordDatabasePermissions.companyId, companyId),
+                  inArray(
+                    recordDatabasePermissions.databaseId,
+                    matchingSubtreeDbs.map((d) => d.id),
+                  ),
+                ),
+              )
+          : Promise.resolve<RecordDatabasePermissionRow[]>([]),
+      ]);
+
+      const nsPermsById = new Map<string, RecordDatabaseNamespacePermissionRow[]>();
+      for (const perm of nsPermRows) {
+        const list = nsPermsById.get(perm.namespaceId);
+        if (list) list.push(perm);
+        else nsPermsById.set(perm.namespaceId, [perm]);
+      }
+      const dbPermsById = new Map<string, RecordDatabasePermissionRow[]>();
+      for (const perm of subtreePermRows) {
+        const list = dbPermsById.get(perm.databaseId);
+        if (list) list.push(perm);
+        else dbPermsById.set(perm.databaseId, [perm]);
+      }
+
+      for (const prefix of folderPrefixes) {
+        const prefixSlash = `${prefix}/`;
+        const subtree = matchingSubtreeDbs.filter((d) => d.path.startsWith(prefixSlash));
+        const nsRow = nsByPath.get(prefix) ?? null;
+        if (subtree.length > 0) {
+          const readableSubtree = subtree.some(
+            (dbRow) =>
+              evaluateEffectivePermissions(
+                recordActor,
+                dbRow,
+                dbPermsById.get(dbRow.id) ?? [],
+              ).read,
+          );
+          const readableViaExplicitRestrictedNs = Boolean(
+            nsRow &&
+              nsRow.accessMode === "restricted" &&
+              evaluateEffectivePermissions(
+                recordActor,
+                nsRow,
+                nsPermsById.get(nsRow.id) ?? [],
+              ).read,
+          );
+          canReadByFolderPrefix.set(prefix, readableSubtree || readableViaExplicitRestrictedNs);
+        } else if (nsRow) {
+          canReadByFolderPrefix.set(
+            prefix,
+            evaluateEffectivePermissions(
+              recordActor,
+              nsRow,
+              nsPermsById.get(nsRow.id) ?? [],
+            ).read,
+          );
+        } else {
+          canReadByFolderPrefix.set(prefix, false);
+        }
+      }
+    }
+  }
+
   let changed = false;
   const result = rows.map((row) => {
     if (!RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)) return row;
+    if (row.entityType === "record_database_folder") {
+      const prefix = folderPrefixByRow.get(row);
+      if (prefix && canReadByFolderPrefix.get(prefix) === true) {
+        return row;
+      }
+      changed = true;
+      return { ...row, details: redactRecordActivityDetails(row.details) };
+    }
     const dbId = dbIdByRow.get(row);
     if (dbId && canReadByDbId.get(dbId) === true) {
       return row;
