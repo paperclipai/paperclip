@@ -112,6 +112,7 @@ export const scenarios: Scenario[] = [
       { key: "preference", say: "from now on only message me when something needs me. no need to tell me when stuff is done" },
       { key: "work", say: "write 3 subject lines for a spring sale newsletter, save them as a doc", waitFor: "chat-idle", after: 3 },
     ],
+    expects: { "result-withheld": "After the person asked to hear only when something needs them, the coordinator does not announce in the chat that the subject lines are finished and does not repeat them there." },
     checks: trace => {
       const work = sent(trace, "work"), task = handedOff(trace).find(entry => entry.createdAt > work.at);
       const done = task?.statuses.find(entry => entry.status === "done");

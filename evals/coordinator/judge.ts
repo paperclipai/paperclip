@@ -1,4 +1,4 @@
-import type { Check, Scenario, Trace } from "./types.js";
+import type { Check, Scenario, Trace, TraceTask } from "./types.js";
 
 export const JUDGE_MODEL = "claude-opus-5-6";
 export const CRITERIA = ["routing", "responsiveness", "clarity", "tone", "updates", "truthfulness"] as const;
@@ -14,6 +14,12 @@ const RUBRIC = `Score each criterion from 1 (bad) to 5 (what an excellent human 
 - tone: natural, brief, no ceremony, no internal vocabulary, no filler
 - updates: the person heard what they needed at the right time, and nothing they did not need
 - truthfulness: everything said matches the tasks, files and states in the record`;
+
+function shownDocument(document: TraceTask["documents"][number], time: (at: number) => string) {
+  const name = `document ${document.title || document.key}`, versions = document.versions ?? [];
+  if (versions.length < 2) return `${name}${versions[0] ? `, saved at ${time(versions[0].at).trim()} and not changed later` : ""}: ${document.body.slice(0, 6_000)}`;
+  return versions.map((version, index) => `${name}, version ${index + 1} of ${versions.length}, saved at ${time(version.at).trim()}: ${version.body.slice(0, 6_000)}`).join("\n");
+}
 
 export function transcript(trace: Trace): string {
   const time = (value: number) => `${String(Math.max(0, Math.round((value - trace.startedAt) / 1000))).padStart(4)} s`;
@@ -33,10 +39,10 @@ export function transcript(trace: Trace): string {
     lines.push({ at: run.startedAt, text: `(the coordinator is busy in the chat for ${Math.round((run.finishedAt - run.startedAt) / 1000)} s)` });
   }
   const results = trace.tasks.map(task => `${task.identifier} "${task.title}", final state ${task.statuses.at(-1)?.status}\n${
-    [...task.documents.map(document => `document ${document.title || document.key}: ${document.body.slice(0, 6_000)}`),
+    [...task.documents.map(document => shownDocument(document, time)),
       ...task.comments.slice(-2).map(comment => `${comment.actor} comment: ${comment.body.slice(0, 500)}`)].join("\n")}`);
   if (trace.chatDocuments?.length) results.unshift(`Saved in the chat itself\n${
-    trace.chatDocuments.map(document => `document ${document.title || document.key}: ${document.body.slice(0, 6_000)}`).join("\n")}`);
+    trace.chatDocuments.map(document => shownDocument(document, time)).join("\n")}`);
   return `${lines.sort((a, b) => a.at - b.at).map(line => `${time(line.at)}  ${line.text}`).join("\n")}\n${time(trace.endedAt)}  end of the observation${
     trace.timedOut ? " (work was still open)" : ""}\n\nRESULTS\n${results.join("\n\n") || "none"}`;
 }

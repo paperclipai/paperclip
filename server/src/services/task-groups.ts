@@ -76,9 +76,9 @@ function factsFrom(row: FactRow): TaskGroupFacts {
   };
 }
 
-export async function loadTaskGroupFacts(db: Connection, input: { companyId: string; taskId: string; viewerUserId?: string | null }) {
-  const [row] = await loadFacts(db, input.companyId, [input.taskId], input.viewerUserId ?? null, sql`false`, false);
-  return row ? factsFrom(row) : null;
+export async function loadTaskGroupFacts(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId?: string | null }) {
+  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId ?? null, sql`false`, false);
+  return new Map(rows.map(row => [row.id, factsFrom(row)]));
 }
 
 export async function loadTaskGroups(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId: string; readable: SQL }) {

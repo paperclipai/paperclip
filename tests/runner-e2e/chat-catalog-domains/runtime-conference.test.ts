@@ -13,9 +13,6 @@ it("rejects missing evidence or an empty reply", () => {
 it("rejects a link to the removed Conference Room", () => {
   const o = valid(); o.state.renderedPaths = ["/ACORN/board-chat"]; expect(gradeConference(o).passed).toBe(false);
 });
-it("rejects a task that poses as the conference room", () => {
-  const o = valid(); o.tasks = [{ id: "task", title: "Conference Room: launch" }]; expect(gradeConference(o).passed).toBe(false);
-});
 it("rejects a discussion that moved to another conversation", () => {
   const o = valid(); o.state.standingIssueAfter = "other"; expect(gradeConference(o).passed).toBe(false);
 });

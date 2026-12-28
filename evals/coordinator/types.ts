@@ -22,7 +22,7 @@ export interface TraceTask {
   handedOff: boolean;
   statuses: { status: string; at: number }[];
   groups: { group: string; at: number }[];
-  documents: { key: string; title: string; body: string; updatedAt?: number }[];
+  documents: { key: string; title: string; body: string; updatedAt?: number; versions?: { at: number; body: string }[] }[];
   comments: { actor: Actor; body: string; at: number }[];
 }
 export interface TraceCard {
@@ -39,6 +39,7 @@ export interface TraceRun {
   id: string;
   issueId: string | null;
   reason: string | null;
+  wokenByMessageIds?: string[];
   startedAt: number | null;
   finishedAt: number | null;
   status: string;

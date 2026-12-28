@@ -139,10 +139,14 @@ function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
 function empty(scenario: Scenario, options: { provider: Provider; label: string }, startedAt: number, chatId: string): Trace {
   return { scenario: scenario.id, label: options.label, agent: options.provider, startedAt, endedAt: startedAt, timedOut: false, chatId, messages: [], tasks: [], cards: [], runs: [], updateLevel: null, projects: [] };
 }
-async function documentsOf(board: Board, issueId: string): Promise<TraceTask["documents"]> {
+async function documentsOf(board: Board, issueId: string, earlier: TraceTask["documents"] = []): Promise<TraceTask["documents"]> {
   const rows = await board.get<Row[]>(`/issues/${issueId}/documents`);
   const documents = await Promise.all(rows.map(row => board.get(`/issues/${issueId}/documents/${encodeURIComponent(row.key)}`)));
-  return documents.map(row => ({ key: row.key, title: row.title ?? "", body: row.body ?? "", ...(row.updatedAt ? { updatedAt: Date.parse(row.updatedAt) } : {}) }));
+  return documents.map(row => {
+    const body: string = row.body ?? "", updatedAt = row.updatedAt ? Date.parse(row.updatedAt) : Date.now();
+    const versions = earlier.find(document => document.key === row.key)?.versions ?? [];
+    return { key: row.key, title: row.title ?? "", body, updatedAt, versions: versions.at(-1)?.body === body ? versions : [...versions, { at: updatedAt, body }] };
+  });
 }
 async function snapshot(board: Board, previous: Trace, scope: {
   companyId: string; chatId: string; warmup: Set<string>; steps: Map<string, string>; steered: Map<string, string>; history: Map<string, Pick<TraceTask, "statuses" | "groups">>;
@@ -157,7 +161,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
     board.get<Row[]>(`/companies/${scope.companyId}/projects`),
     board.optional(`/issues/${scope.chatId}/chat-settings`),
     board.optional(`/issues/${scope.chatId}/pending-questions`),
-    documentsOf(board, scope.chatId),
+    documentsOf(board, scope.chatId, previous.chatDocuments),
   ]);
   const shownInChat = new Set<string>((Array.isArray(shown) ? shown : []).map((item: Row) => item.subject?.id));
   const handed = new Map<string, Row>((handoffs?.items ?? []).map((item: Row) => [item.issueId, item]));
@@ -172,7 +176,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
     const earlier = previous.tasks.find(task => task.id === issue.id);
     const final = [...FINISHED, "blocked", "in_review"].includes(issue.status);
     const [documents, taskComments, interactions] = !earlier || changed || final ? await Promise.all([
-      documentsOf(board, issue.id),
+      documentsOf(board, issue.id, earlier?.documents),
       board.get<Row[]>(`/issues/${issue.id}/comments?order=asc`), board.get<Row[]>(`/issues/${issue.id}/interactions`),
     ]) : [null, null, null];
     taskCards.push(...interactions ?? []);
@@ -202,6 +206,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
     })),
     runs: runs.filter(run => at(run.createdAt) >= previous.startedAt).map(run => ({
       id: run.id, issueId: run.contextSnapshot?.issueId ?? run.issueId ?? null, reason: run.contextSnapshot?.wakeReason ?? run.triggerDetail ?? null,
+      wokenByMessageIds: [...new Set<string>([run.contextSnapshot?.wakeCommentId, ...(run.contextSnapshot?.wakeCommentIds ?? [])].filter(Boolean))],
       startedAt: run.startedAt ? at(run.startedAt) : null, finishedAt: run.finishedAt ? at(run.finishedAt) : null, status: run.status,
     })),
     projects: projects.map(project => ({ id: project.id, name: project.name, status: project.status })),

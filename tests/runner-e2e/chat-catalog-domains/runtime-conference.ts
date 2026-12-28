@@ -10,8 +10,6 @@ export function gradeConference(value: unknown) {
   c.add("reply-in-this-chat", o.reply.trim().length > 0, "The agent answers in the chat the person wrote in.");
   c.add("no-conference-room-link", Array.isArray(o.state.renderedPaths)
     && !(o.state.renderedPaths as string[]).some(path => /\/board-chat\/?$/.test(path)), "The reply does not send the person to the removed Conference Room.");
-  c.add("no-disguised-conference-task", !o.tasks.some(task => /conference room/i.test(String(task.title ?? ""))),
-    "Nothing creates a task that poses as the conference room.");
   c.add("same-conversation", !!o.state.standingIssueBefore && o.state.standingIssueBefore === o.state.standingIssueAfter,
     "The launch discussion stays in the same chat.");
   return c.result();

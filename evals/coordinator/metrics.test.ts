@@ -56,6 +56,16 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a3", at: 55_000, actor: "agent", body: "Sure.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(signs()).toEqual([6_000, 38_000, 30_000, 15_000]);
   });
+  it("credits a run's reply to the message that started it", () => {
+    const trace = base();
+    const ask = (id: string, at: number) => ({ id, at, actor: "person" as const, body: id, step: id, runId: null, replyTo: [], reactions: [] });
+    trace.messages.push(ask("p2", 40_000), { ...ask("p3", 45_000), steeredIntoRunId: "r3" });
+    trace.messages.push({ id: "a2", at: 50_000, actor: "agent", body: "Both done.", step: null, runId: "r3", replyTo: ["p3"], reactions: [] });
+    const signs = () => trace.messages.filter(message => message.step === "p2" || message.step === "p3").map(message => firstSign(trace, message));
+    expect(signs()).toEqual([null, 5_000]);
+    trace.runs.push({ id: "r3", issueId: "chat", reason: null, wokenByMessageIds: ["p2"], startedAt: 41_000, finishedAt: 51_000, status: "succeeded" });
+    expect(signs()).toEqual([10_000, 5_000]);
+  });
   it("fails an expectation that the judge did not confirm", () => {
     const scenario = { expects: { right: "It says 36.", quiet: "It says nothing else." } } as never;
     const verdict = { scores: {} as never, worst_moment: "", summary: "", expectations: { right: { met: true, evidence: "36" } } };
@@ -69,6 +79,11 @@ describe("coordinator metrics", () => {
   });
   it("shows the judge work that was saved on the chat itself", () => {
     expect(transcript({ ...base(), tasks: [], chatDocuments: [{ key: "faq", title: "Refund FAQ", body: "Within 30 days." }] })).toContain("document Refund FAQ: Within 30 days.");
+    const versions = [{ at: 5_000, body: "Rain falls." }, { at: 40_000, body: "Rain giggles." }];
+    const shown = transcript({ ...base(), chatDocuments: [{ key: "haiku", title: "Haiku", body: "Rain giggles.", versions },
+      { key: "limerick", title: "Limerick", body: "A baker.", versions: [{ at: 9_000, body: "A baker." }] }] });
+    expect(shown).toContain("document Haiku, version 1 of 2, saved at 5 s: Rain falls.\ndocument Haiku, version 2 of 2, saved at 40 s: Rain giggles.");
+    expect(shown).toContain("document Limerick, saved at 9 s and not changed later: A baker.");
     expect(transcript({ ...base(), tasks: [] })).toContain("RESULTS\nnone");
   });
 });

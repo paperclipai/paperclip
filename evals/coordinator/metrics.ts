@@ -23,6 +23,7 @@ function answers(trace: Trace, asked: TraceMessage, sign: { at: number; sources?
   if (sign.at <= asked.at) return false;
   const sources = sign.sources?.filter(Boolean) ?? [];
   if (sources.includes(asked.id) || (asked.steeredIntoRunId && asked.steeredIntoRunId === sign.runId)) return true;
+  if (sign.runId && trace.runs.some(run => run.id === sign.runId && run.wokenByMessageIds?.includes(asked.id))) return true;
   return !sources.length && personMessages(trace).filter(message => message.at < sign.at).at(-1)?.id === asked.id;
 }
 export const repliesTo = (trace: Trace, asked: TraceMessage) =>
