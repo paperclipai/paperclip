@@ -2287,7 +2287,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
   description:
-    "Requires an authenticated user session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+    "Requires an authenticated user session with access to companyId. Dispatches starter-inference funnel events to active server telemetry plugin subscribers (no-op when no telemetry plugin is active).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(cloudTrialTelemetryEventSchema),
@@ -2305,7 +2305,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a subscriber accepts the event or delivery times out with an uncertain result (preventing a possible duplicate browser send), and 0 when server-side delivery is inactive or refused.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },
@@ -4103,15 +4103,24 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description:
+    "Update agent configuration or pause, resume, or terminate an agent. Manage instruction files through PUT /api/agents/{id}/instructions-bundle/file.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(
+      updateAgentSchema.omit({
+        permissions: true,
+        spentMonthlyCents: true,
+        instructionsBundle: true,
+      }),
+    ),
   },
   responses: {
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+    409: r.conflict,
   },
 });
 
@@ -8855,7 +8864,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Edit a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8903,7 +8912,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Delete a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8931,7 +8940,7 @@ registry.registerPath({
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid().nullable(),
       }),
     ),
   },
@@ -8951,12 +8960,12 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Steer a queued issue comment into the active native run",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid(),
       }),
     ),
   },

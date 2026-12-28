@@ -10,7 +10,6 @@ import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
@@ -100,7 +99,6 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   renderLastRun?: (agent: Agent) => ReactNode;
 }) {
   const client = useQueryClient();
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const openingRef = useRef(false);
   const [opening, setOpening] = useState(false);
@@ -127,8 +125,8 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   const directoryLoaded = userDirectory.data !== undefined;
   const visible = visibleAgents;
   const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
-  const selectable = visible.filter(a => !bulkAgentDisabledReason(a, cloud, harnessPolicy));
-  const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, cloud, harnessPolicy)), [agents, selected, cloud, harnessPolicy]);
+  const selectable = visible.filter(a => !bulkAgentDisabledReason(a, harnessPolicy));
+  const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, harnessPolicy)), [agents, selected, harnessPolicy]);
   const [lastSelection, setLastSelection] = useState<Agent[]>([]);
   useEffect(() => { if (selectedAgents.length) setLastSelection(selectedAgents); }, [selectedAgents]);
   // Retain the card contents while it drops out, so its width does not collapse mid-animation.
@@ -152,7 +150,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
       if (!account.isCurrentAccount() || revision !== selectionRevision.current) return;
       // The display cache excludes private runtime fields. Only complete,
       // freshly authorized agents can become the editor's optimistic base.
-      if (complete.some(a => a.companyId !== companyId || bulkAgentHarness(a) !== harness || bulkAgentDisabledReason(a, cloud, harnessPolicy))) {
+      if (complete.some(a => a.companyId !== companyId || bulkAgentHarness(a) !== harness || bulkAgentDisabledReason(a, harnessPolicy))) {
         setOpenError("The selected agents changed. Refresh the roster and select them again.");
         return;
       }
@@ -218,12 +216,12 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
           : null;
         const isSelected = selectedAgents.some(a => a.id === agent.id);
         return <tr key={agent.id} data-state={selected.includes(agent.id) ? "selected" : undefined} className="group/agent-row transition-colors data-[state=selected]:bg-accent/55 hover:bg-accent/55 focus-within:bg-accent/55 [&_td]:px-3 [&_td]:align-middle [&_td:first-child]:rounded-l-lg [&_td:last-child]:rounded-r-lg">
-        <td title={bulkAgentDisabledReason(agent, cloud, harnessPolicy)}>
+        <td title={bulkAgentDisabledReason(agent, harnessPolicy)}>
           <span className={cn(
             "inline-flex opacity-0 transition-opacity group-hover/agent-row:opacity-100 group-focus-within/agent-row:opacity-100 pointer-coarse:opacity-100",
             (isSelected || some) && "opacity-100",
           )}>
-            <Checkbox aria-label={`Select ${agent.name}`} checked={isSelected} disabled={!!bulkAgentDisabledReason(agent, cloud, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} />
+            <Checkbox aria-label={`Select ${agent.name}`} checked={isSelected} disabled={!!bulkAgentDisabledReason(agent, harnessPolicy)} onCheckedChange={value => changeSelection(value ? [...new Set([...selected, agent.id])] : selected.filter(id => id !== agent.id))} />
           </span>
         </td>
         <td className="min-w-48 p-0">{renderAgent(agent)}</td>

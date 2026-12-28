@@ -1,5 +1,5 @@
 {
-  "id": "87b714c9-e772-4033-b8e2-9fd900a86297",
+  "id": "c94b5f2d-0e02-4ca8-8cea-3300694d64f3",
   "prevId": "9cfe91a2-0099-495b-a2b0-a09a68f1336c",
   "version": "7",
   "dialect": "postgresql",
@@ -1745,6 +1745,34 @@
           ],
           "isUnique": false,
           "where": "(\"activity_log\".\"details\" ->> 'sourceIssueId') IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "activity_log_company_action_idempotency_key_idx": {
+          "name": "activity_log_company_action_idempotency_key_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "action",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "(\"details\" ->> 'idempotencyKey')",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"activity_log\".\"details\" ->> 'idempotencyKey') IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -44061,28 +44089,6 @@
           ],
           "isUnique": false,
           "where": "(\"heartbeat_runs\".\"usage_json\"->>'accountingLateReceiptPending') = 'true'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}

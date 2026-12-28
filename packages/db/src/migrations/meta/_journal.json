@@ -4100,8 +4100,15 @@
     {
       "idx": 587,
       "version": "7",
-      "when": 1798324851139,
-      "tag": "0587_overrated_rhino",
+      "when": 1798470609433,
+      "tag": "0587_fancy_the_leader",
+      "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1798473591911,
+      "tag": "0588_bouncy_natasha_romanoff",
       "breakpoints": true
     }
   ]

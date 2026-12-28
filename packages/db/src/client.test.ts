@@ -296,7 +296,6 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
         expect(scan!["Index Cond"]).toMatch(/\bcompany_id\s*=/);
         expect(scan!["Index Cond"]).toMatch(/\bretry_of_run_id\s*=/);
         expect(scan!["Actual Rows"]).toBe(1);
-        // Count the whole lookup, including heap access for a bitmap plan.
         expect(root["Shared Hit Blocks"] + root["Shared Read Blocks"]).toBeLessThan(32);
       }
     } finally {

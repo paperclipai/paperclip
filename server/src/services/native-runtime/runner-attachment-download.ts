@@ -25,7 +25,7 @@ const claimsSchema = z.object({
   companyId: z.uuid(), issueId: z.uuid(), runId: z.uuid(), agentId: z.uuid(),
   // Null only for a wake-staged attachment on the task description.
   attachmentId: z.uuid(), sourceCommentId: z.uuid().nullable(),
-  kind: z.enum(["wake", "history"]),
+  kind: z.enum(["wake", "history", "steered"]),
   turnId: z.string().min(1).max(160),
   contentType: z.string().min(1).max(128),
   byteSize: z.number().int().min(0).max(maxVideoBytes),
@@ -104,7 +104,10 @@ async function authorizedSource(db: Db, claims: z.infer<typeof claimsSchema>) {
       attachmentId: claims.attachmentId, sourceCommentId: claims.sourceCommentId,
     });
   }
-  const wake = await resolveNativeRunnerWakeAttachmentSelections({ db, binding: claims, requireRunning: true });
+  const wake = await resolveNativeRunnerWakeAttachmentSelections({
+    db, binding: claims, requireRunning: true,
+    steeredCommentId: claims.kind === "steered" ? claims.sourceCommentId! : undefined,
+  });
   if (!wake.some(({ id, commentId }) => id === claims.attachmentId && commentId === claims.sourceCommentId)) return null;
   const [attachment] = await db.select({
     objectKey: assets.objectKey, contentType: assets.contentType, byteSize: assets.byteSize, sha256: assets.sha256,

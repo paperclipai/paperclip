@@ -2737,6 +2737,19 @@ fn normalize_acpx_status(
             }),
         }];
     }
+    if tag == "session_info_update"
+        && payload.get("userInputRead").and_then(Value::as_bool) == Some(true)
+    {
+        return vec![NormalizedProviderEvent {
+            event_type: "item.started".to_owned(),
+            priority: EventPriority::P1,
+            payload: json!({
+                "provider": "acpx",
+                "itemId": format!("{item_id}:user-input"),
+                "kind": "userMessage",
+            }),
+        }];
+    }
     if matches!(
         tag,
         "available_commands_update" | "config_option_update" | "session_info_update"

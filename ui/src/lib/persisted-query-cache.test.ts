@@ -41,6 +41,26 @@ function seed(client: QueryClient, userId = "alice", companyId = "company-one") 
 afterEach(() => { for (const dispose of handles.splice(0)) dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe("persisted read cache", () => {
+  it("does not restore employee access or a legacy enabled decision inbox", () => {
+    const scope = (data: unknown) => persistedQueryScope(queryKeys.instance.experimentalSettings, data, "owner", []);
+    expect(scope({ enableThreeColumnDecisionInbox: true })).toBeUndefined();
+    expect(scope({ canUseThreeColumnDecisionInbox: true })).toBeUndefined();
+    expect(scope({ enableThreeColumnDecisionInbox: false })).toBeNull();
+  });
+
+  it("rechecks a restored denial when a staff session opens under the same user ID", () => {
+    const first = setup();
+    seed(first.client);
+    const key = queryKeys.instance.experimentalSettings;
+    first.client.setQueryData(key, { enableThreeColumnDecisionInbox: false });
+    first.handle.flush();
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryState(key)).toMatchObject({
+      data: { enableThreeColumnDecisionInbox: false },
+      isInvalidated: true,
+    });
+  });
+
   it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
     const first = setup(); seed(first.client);
     const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");

@@ -173,7 +173,6 @@ import { googleWorkspaceCatalogToolTitle } from "./google-workspace-rest-dispatc
 
 import { createToolRuntimeSupervisor } from "./tool-runtime-supervisor.js";
 
-import { paperclipGoogleSignInAvailable } from "./google-sign-in-availability.js";
 import { appWithPaperclipCloudConnectorAvailability, isPaperclipCloudConnectorStrategy, PaperclipCloudConnectorError, type PaperclipCloudConnector, type PaperclipCloudMcpOAuthRelayConfig } from "./oauth-broker-types.js";
 import { resolveOAuthBrokerAvailability, resolveOAuthBrokerConnector, resolveOAuthBrokerMcpRelayConfig } from "./oauth-broker-plugin.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -1010,7 +1009,7 @@ export function toolAccessService(
     return appWithPaperclipCloudConnectorAvailability(
       app,
       availability.profiles,
-      isPluginBroker || paperclipGoogleSignInAvailable(),
+      isPluginBroker,
       { brokerManagedProfiles: isPluginBroker },
     );
   }

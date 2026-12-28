@@ -26,7 +26,9 @@ import {
   Cloud,
   Info,
   Loader2,
+  Lock,
   Trash2,
+  Unlock,
 } from "lucide-react";
 import { ChoosePathButton } from "./PathInstructionsModal";
 import { ToggleSwitch } from "@/components/ui/toggle-switch";
@@ -68,7 +70,6 @@ export type ProjectConfigFieldKey =
   | "description"
   | "status"
   | "visibility"
-  | "decision_owner"
   | "goals"
   | "env"
   | "execution_workspace_enabled"
@@ -145,6 +146,7 @@ function SettingsSection({
   title,
   hint,
   status,
+  action,
   tone = "default",
   children,
   "data-testid": testId,
@@ -152,6 +154,7 @@ function SettingsSection({
   title: string;
   hint?: string;
   status?: ProjectFieldSaveState;
+  action?: ReactNode;
   tone?: "default" | "danger";
   children: ReactNode;
   "data-testid"?: string;
@@ -167,6 +170,7 @@ function SettingsSection({
         >
           {title}
         </h2>
+        {action}
         {hint ? <HintIcon text={hint} ariaLabel={`${title} help`} /> : null}
         {status ? <SaveIndicator state={status} /> : null}
       </div>
@@ -213,13 +217,8 @@ function ArchiveDangerZone({
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3.5">
-      <div className="min-w-0 flex-1 space-y-0.5">
+      <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">{action} this project</p>
-        <p className="text-xs text-muted-foreground">
-          {isArchive
-            ? "Hide this project from the sidebar and project selectors."
-            : "Restore this project in the sidebar and project selectors."}
-        </p>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         {archivePending ? (
@@ -297,7 +296,10 @@ export function ProjectProperties({
     privacyAccess,
   );
   const queryClient = useQueryClient();
-  const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
+  const [openProjectConfirmationProjectId, setOpenProjectConfirmationProjectId] = useState<string | null>(null);
+  const [privateProjectConfirmationProjectId, setPrivateProjectConfirmationProjectId] = useState<string | null>(null);
+  const openProjectConfirmation = openProjectConfirmationProjectId === project.id;
+  const privateProjectConfirmation = privateProjectConfirmationProjectId === project.id;
   const [executionWorkspaceAdvancedOpen, setExecutionWorkspaceAdvancedOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<"local" | null>(null);
   const [workspaceCwd, setWorkspaceCwd] = useState("");
@@ -350,13 +352,6 @@ export function ProjectProperties({
       if (!selectedCompanyId) return;
       queryClient.invalidateQueries({ queryKey: queryKeys.secrets.list(selectedCompanyId) });
     },
-  });
-  const { data: companyMembers } = useQuery({
-    queryKey: queryKeys.access.companyMembers(selectedCompanyId ?? ""),
-    queryFn: () => accessApi.listMembers(selectedCompanyId!),
-    enabled: showGeneral && Boolean(selectedCompanyId) && Boolean(onUpdate || onFieldUpdate),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
   });
 
   const providerConfiguration = project.workspaceProvider;
@@ -517,24 +512,63 @@ export function ProjectProperties({
   return (
     <div className="space-y-8">
       {showGeneral && (
-        <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
-              <AlertDialogDescription>
-                Everyone in the company will be able to discover this project. Its private tasks stay private.
-                Members who only have access through this project will lose access to those tasks.
-                Share tasks directly first if you want them to keep access.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Keep private</AlertDialogCancel>
-              <AlertDialogAction onClick={() => commitField("visibility", { visibility: "open" })}>
-                Open to company
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <>
+          <AlertDialog
+            open={openProjectConfirmation}
+            onOpenChange={(open) => setOpenProjectConfirmationProjectId(open ? project.id : null)}
+          >
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Everyone in the company will be able to discover this project. Its private tasks stay private.
+                  Members who only have access through this project will lose access to those tasks.
+                  Share tasks directly first if you want them to keep access.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep private</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (openProjectConfirmationProjectId !== project.id) return;
+                    setOpenProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "open" });
+                  }}
+                >
+                  Open to company
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+
+          <AlertDialog
+            open={privateProjectConfirmation}
+            onOpenChange={(open) => setPrivateProjectConfirmationProjectId(open ? project.id : null)}
+          >
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Make this project private?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Only project members will be able to access this project. All existing tasks in this project
+                  (and their subtasks) will become individually private and will stay private even if you reopen
+                  the project later.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep open</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (privateProjectConfirmationProjectId !== project.id) return;
+                    setPrivateProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "private" });
+                  }}
+                >
+                  Make private
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </>
       )}
 
       {showGeneral && (
@@ -584,67 +618,50 @@ export function ProjectProperties({
             </SettingsField>
           </SettingsSection>
 
-          <SettingsSection title="Access & decisions">
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-4">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-foreground">Private project</span>
-                    <SaveIndicator state={fieldState("visibility")} />
-                  </div>
-                  <p className="text-xs text-muted-foreground">
-                    {project.visibility === "private"
-                      ? "Only access members can discover this project. Tasks shared directly remain readable on their own."
-                      : "Everyone in the company can discover this project. Individually private tasks keep their own access rules."}
-                  </p>
-                </div>
-                <ToggleSwitch
-                  aria-label="Private project"
-                  checked={project.visibility === "private"}
-                  onCheckedChange={(checked) => {
-                    if (!checked) {
-                      setOpenProjectConfirmation(true);
-                      return;
-                    }
-                    commitField("visibility", { visibility: "private" });
-                  }}
-                  disabled={!canManagePrivacy || !canEdit}
-                />
-              </div>
-              {project.visibility === "private" ? (
-                <div>
-                  <ProjectAccessMembers project={project} canManage={canManagePrivacy} />
-                </div>
-              ) : null}
-            </div>
-
-            <SettingsField
-              label="Decision owner"
-              state={fieldState("decision_owner")}
-              helper="A Needs You card on this project's work that names no person goes to this user's For you list."
-            >
-              <NativeSelect
-                aria-label="Decision owner"
-                data-testid="project-decision-owner"
-                className="w-full max-w-sm"
-                value={project.decisionOwnerUserId ?? ""}
-                disabled={!canEdit}
-                onChange={(event) =>
-                  commitField("decision_owner", {
-                    decisionOwnerUserId: event.target.value === "" ? null : event.target.value,
-                  })
-                }
-              >
-                <option value="">Company default</option>
-                {(companyMembers?.members ?? [])
-                  .filter((member) => member.user?.id)
-                  .map((member) => (
-                    <option key={member.user!.id} value={member.user!.id}>
-                      {member.user!.name || member.user!.email || member.user!.id}
-                    </option>
-                  ))}
-              </NativeSelect>
-            </SettingsField>
+          <SettingsSection
+            title="Access"
+            status={fieldState("visibility")}
+            action={
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="icon-xs"
+                      aria-label={project.visibility === "private" ? "Open project to company" : "Make project private"}
+                      aria-pressed={project.visibility === "private"}
+                      data-testid="project-privacy-toggle"
+                      disabled={!canManagePrivacy || !canEdit}
+                      onClick={() => {
+                        if (project.visibility === "private") {
+                          setOpenProjectConfirmationProjectId(project.id);
+                          return;
+                        }
+                        setPrivateProjectConfirmationProjectId(project.id);
+                      }}
+                    >
+                      {project.visibility === "private" ? (
+                        <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                    </Button>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {project.visibility === "private"
+                    ? canManagePrivacy && canEdit
+                      ? "Private project — click to open to company"
+                      : "Private project"
+                    : canManagePrivacy && canEdit
+                      ? "Open to company — click to make private"
+                      : "Open to company"}
+                </TooltipContent>
+              </Tooltip>
+            }
+          >
+            <ProjectAccessMembers project={project} canManage={canManagePrivacy} />
           </SettingsSection>
 
           {onArchive ? (
@@ -657,26 +674,14 @@ export function ProjectProperties({
             </SettingsSection>
           ) : null}
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
-              <span>Created</span>
-              <span className="text-foreground/80">{formatDate(project.createdAt)}</span>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1.5">
-              <span>Updated</span>
-              <span className="text-foreground/80">{formatDate(project.updatedAt)}</span>
-            </span>
-            {project.targetDate ? (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span>Target date</span>
-                  <span className="text-foreground/80">{formatDate(project.targetDate)}</span>
-                </span>
-              </>
-            ) : null}
-          </div>
+          {project.targetDate ? (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <span>Target date</span>
+                <span className="text-foreground/80">{formatDate(project.targetDate)}</span>
+              </span>
+            </div>
+          ) : null}
         </>
       )}
 
