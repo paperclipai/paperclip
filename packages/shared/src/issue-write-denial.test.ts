@@ -141,6 +141,45 @@ describe("describeIssueWriteDenial", () => {
     const copy = describeIssueWriteDenial("issue_write_responsible_user_ceiling");
     expect(copy.description).toContain("the responsible user");
   });
+
+  it("names the policy and carries its reason instead of blaming the actor class", () => {
+    const copy = describeIssueWriteDenial("issue_write_policy_restricted", {
+      actorLabel: "Fable",
+      issueIdentifier: "TASK-482",
+      policyDetail: "Policy source belongs to a different company.",
+    });
+    expect(copy.status).toBe(403);
+    expect(copy.tone).toBe("boundary");
+    expect(copy.boundary).toBe("Company access policy");
+    expect(copy.description).toContain("TASK-482");
+    expect(copy.description).toContain("Fable");
+    expect(copy.description).toContain("Policy source belongs to a different company.");
+    expect(copy.sanctionedPath).toContain("project this company owns");
+    const prose = `${copy.title} ${copy.boundary} ${copy.description} ${copy.whoCanAct} ${copy.sanctionedPath}`;
+    expect(prose).not.toMatch(/actor class|actor-class|standard-trust/i);
+  });
+
+  it("does not claim that no other agent can act when the policy restricts only this agent", () => {
+    const copy = describeIssueWriteDenial("issue_write_policy_restricted", {
+      actorLabel: "Fable",
+      issueIdentifier: "TASK-482",
+      policyDetail: "Low-trust review requires a concrete project, root issue, or issue-id boundary.",
+    });
+    expect(copy.description).toContain("Repeating the same write will get the same answer");
+    expect(copy.description).toContain("Low-trust review requires a concrete project");
+    expect(copy.whoCanAct).toContain("an agent the policy does not restrict");
+    expect(copy.sanctionedPath).toContain("low-trust scope of Fable");
+    expect(copy.sanctionedPath).toContain("an agent outside it makes the write");
+    const prose = `${copy.title} ${copy.boundary} ${copy.description} ${copy.whoCanAct} ${copy.sanctionedPath}`;
+    expect(prose).not.toMatch(/trust level|different agent or a wider scope/i);
+  });
+
+  it("says plainly when a policy denial carries no reason", () => {
+    for (const detail of [undefined, null, "", "   "]) {
+      const copy = describeIssueWriteDenial("issue_write_policy_restricted", { policyDetail: detail });
+      expect(copy.description).toContain("The policy did not give a reason.");
+    }
+  });
 });
 
 describe("issueWriteDenialCodeForResponsibleUserDenial", () => {
@@ -155,6 +194,7 @@ describe("issueWriteDenialCodeForResponsibleUserDenial", () => {
 describe("isIssueWriteDenialCode", () => {
   it("accepts shipped codes and rejects everything else", () => {
     expect(isIssueWriteDenialCode("issue_write_not_visible")).toBe(true);
+    expect(isIssueWriteDenialCode("issue_write_policy_restricted")).toBe(true);
     expect(isIssueWriteDenialCode("RESPONSIBLE_USER_UNAUTHORIZED")).toBe(false);
     expect(isIssueWriteDenialCode(null)).toBe(false);
     expect(isIssueWriteDenialCode(undefined)).toBe(false);

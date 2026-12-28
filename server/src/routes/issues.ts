@@ -5730,12 +5730,8 @@ export function issueRoutes(
     if (decision.interactionDenial) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     if (decision.code === "RESPONSIBLE_USER_UNAUTHORIZED" || decision.code === "RESPONSIBLE_USER_UNAVAILABLE")
       return issueWriteDenialCodeForResponsibleUserDenial(decision.code);
-    if (
-      decision.reason === "deny_low_trust_boundary" ||
-      decision.reason === "deny_policy_restricted"
-    ) {
-      return "issue_write_actor_class_excluded";
-    }
+    if (decision.reason === "deny_policy_restricted") return "issue_write_policy_restricted";
+    if (decision.reason === "deny_low_trust_boundary") return "issue_write_actor_class_excluded";
     return "issue_write_not_visible";
   }
 
@@ -5785,14 +5781,33 @@ export function issueRoutes(
     issue: { identifier?: string | null; assigneeAgentId: string | null },
     code: IssueWriteDenialCode,
     extraDetails: Record<string, unknown> = {},
+    context: Partial<IssueWriteDenialContext> = {},
   ) {
     const labels = await issueWriteDenialLabels(req, issue);
-    const { status, body } = issueWriteDenialResponse(code, labels);
+    const { status, body } = issueWriteDenialResponse(code, { ...labels, ...context });
     res.status(status).json({
       error: body.error,
       details: { ...body.details, ...extraDetails },
     });
     return false as const;
+  }
+
+  async function denyIssueWriteForDecision(
+    req: Request,
+    res: Response,
+    issue: { identifier?: string | null; assigneeAgentId: string | null },
+    decision: Awaited<ReturnType<typeof decideIssueAccess>>,
+  ) {
+    const code = issueWriteDenialCodeForDecision(decision);
+    if (code !== "issue_write_policy_restricted") return denyIssueWrite(req, res, issue, code);
+    return denyIssueWrite(
+      req,
+      res,
+      issue,
+      code,
+      { reason: decision.reason, explanation: decision.explanation },
+      { policyDetail: decision.explanation },
+    );
   }
 
   async function canActorReadProject(req: Request, project: { id: string; companyId: string }) {
@@ -6260,12 +6275,7 @@ export function issueRoutes(
       return true;
     const decision = await decideIssueAccess(req, issue, "issue:mutate");
     if (decision.allowed) return true;
-    return denyIssueWrite(
-      req,
-      res,
-      issue,
-      issueWriteDenialCodeForDecision(decision),
-    );
+    return denyIssueWriteForDecision(req, res, issue, decision);
   }
 
   async function assertAgentIssueCommentAllowed(
@@ -6327,12 +6337,7 @@ export function issueRoutes(
       "issue:comment",
     );
     if (!boundaryDecision.allowed) {
-      return denyIssueWrite(
-        req,
-        res,
-        issue,
-        issueWriteDenialCodeForDecision(boundaryDecision),
-      );
+      return denyIssueWriteForDecision(req, res, issue, boundaryDecision);
     }
     return boundaryDecision;
   }
@@ -6475,12 +6480,7 @@ export function issueRoutes(
       "issue:mutate",
     );
     if (!boundaryDecision.allowed) {
-      return denyIssueWrite(
-        req,
-        res,
-        issue,
-        issueWriteDenialCodeForDecision(boundaryDecision),
-      );
+      return denyIssueWriteForDecision(req, res, issue, boundaryDecision);
     }
     if (issue.assigneeAgentId === null) {
       return boundaryDecision;
@@ -11836,12 +11836,7 @@ export function issueRoutes(
           "issue:mutate",
         );
         if (!boundaryDecision.allowed) {
-          await denyIssueWrite(
-            req,
-            res,
-            existing,
-            issueWriteDenialCodeForDecision(boundaryDecision),
-          );
+          await denyIssueWriteForDecision(req, res, existing, boundaryDecision);
           return;
         }
         if (!requireAgentRunId(req, res)) return;
@@ -16312,7 +16307,7 @@ export function issueRoutes(
     if (req.actor.type === "agent") {
       const decision = await decideIssueAccess(req, existing, "issue:mutate");
       if (!decision.allowed) {
-        await denyIssueWrite(req, res, existing, issueWriteDenialCodeForDecision(decision));
+        await denyIssueWriteForDecision(req, res, existing, decision);
         return;
       }
     }
