@@ -160,6 +160,7 @@ import {
   isRetainedWorkspaceExportCause,
   isWorkspaceExportRecoverySuperseded,
   readRecoveryReconcileWorkspaceId,
+  selectCurrentLiveRunIds,
 } from "../lib/recovery-reconcile";
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
@@ -9572,10 +9573,12 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             !isWorkspaceExportRecoverySuperseded(issue.activeRecoveryAction, {
               issueStatus: issue.status,
               hasLiveRuns,
-              liveRunIds: [
-                ...liveRunSummary.runIds,
-                ...(resolvedHasActiveRun ? activeRunSummary.runIds : []),
-              ],
+              liveRunIds: selectCurrentLiveRunIds({
+                liveRunIds: liveRunSummary.runIds,
+                activeRunIds: activeRunSummary.runIds,
+                hasActiveRun: resolvedHasActiveRun,
+                executionRunId: issue.executionRunId,
+              }),
               executionRunId: issue.executionRunId,
               retryOptimistic: taskRetry.optimistic,
             }) && (

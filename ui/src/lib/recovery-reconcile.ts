@@ -57,6 +57,23 @@ export function isRetainedWorkspaceExportCause(cause: unknown): boolean {
 }
 
 /**
+ * Selects the authoritative live run IDs for an issue without mixing in a stale
+ * cached `activeRun` while `liveRuns` is populated (because `activeRun` stops
+ * polling whenever `liveRuns` is non-empty).
+ */
+export function selectCurrentLiveRunIds(input: {
+  liveRunIds: readonly string[];
+  activeRunIds: readonly string[];
+  hasActiveRun: boolean;
+  executionRunId?: string | null;
+}): readonly string[] {
+  if (input.liveRunIds.length > 0) return input.liveRunIds;
+  if (!input.hasActiveRun) return [];
+  if (!input.executionRunId) return input.activeRunIds;
+  return input.activeRunIds.filter((id) => id === input.executionRunId);
+}
+
+/**
  * Whether an active workspace export recovery banner has been superseded by a
  * task re-run, optimistic retry, fresh continuation attempt, or terminal status.
  * When true, the top-of-task recovery banner should clear so stale recovery

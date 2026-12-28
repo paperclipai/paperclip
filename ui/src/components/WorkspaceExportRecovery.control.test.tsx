@@ -8,6 +8,7 @@ import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { writePendingSend } from "../lib/pending-send";
 import { WorkspaceExportRecovery, isWorkspaceExportRecoverySuperseded } from "./WorkspaceExportRecovery";
+import { selectCurrentLiveRunIds } from "../lib/recovery-reconcile";
 
 const api = vi.hoisted(() => ({ inspect: vi.fn(), recover: vi.fn(), resume: vi.fn(), confirmController: vi.fn(), confirmOwnerGone: vi.fn() }));
 vi.mock("../api/issues", () => ({ issuesApi: { recoveryActions: api.inspect, recoverWorkspace: api.recover,
@@ -721,6 +722,36 @@ describe("governed retained-file recovery", () => {
         liveRunIds: [],
         retryOptimistic: false,
       })).toBe(true);
+
+      // A stale cached activeRun from an older run must not supersede the
+      // current live run's own recovery banner.
+      const currentRunAction = {
+        ...action,
+        evidence: { ...action.evidence, runId: "run-new" },
+      } as unknown as IssueRecoveryAction;
+      const currentLiveIds = selectCurrentLiveRunIds({
+        liveRunIds: ["run-new"],
+        activeRunIds: ["run-old"],
+        hasActiveRun: true,
+        executionRunId: "run-new",
+      });
+      expect(currentLiveIds).toEqual(["run-new"]);
+      expect(isWorkspaceExportRecoverySuperseded(currentRunAction, {
+        issueStatus: "in_progress",
+        hasLiveRuns: true,
+        liveRunIds: currentLiveIds,
+        executionRunId: "run-new",
+        retryOptimistic: false,
+      })).toBe(false);
+
+      // When liveRuns is empty, a stale cached activeRun that does not match
+      // executionRunId is filtered out.
+      expect(selectCurrentLiveRunIds({
+        liveRunIds: [],
+        activeRunIds: ["run-old"],
+        hasActiveRun: true,
+        executionRunId: "run-new",
+      })).toEqual([]);
     });
   });
 });
