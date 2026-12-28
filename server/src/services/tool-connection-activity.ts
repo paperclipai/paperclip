@@ -11,6 +11,8 @@ import type {
   ToolConnectionLifecycleEventType,
 } from "@paperclipai/shared";
 
+import { userDisplayName } from "./user-display-name.js";
+
 /** Activity-log actions rendered as connection lifecycle rows. */
 export const CONNECTION_LIFECYCLE_ACTIONS = [
   "tool_app.connected",
@@ -19,6 +21,8 @@ export const CONNECTION_LIFECYCLE_ACTIONS = [
   "tool_app.reconnected",
   "tool_connection.archived",
   "tool_connection.updated",
+  "tool_connection.google_access_ended",
+  "tool_connection.google_access_not_ended",
 ] as const;
 
 export function connectionLifecycleType(
@@ -34,6 +38,10 @@ export function connectionLifecycleType(
       return "reconnected";
     case "tool_connection.archived":
       return "disconnected";
+    case "tool_connection.google_access_ended":
+      return "google_access_ended";
+    case "tool_connection.google_access_not_ended":
+      return "google_access_not_ended";
     case "tool_connection.updated": {
       const lifecycle = typeof details?.lifecycle === "string" ? details.lifecycle : null;
       if (lifecycle === "paused") return "app_paused";
@@ -62,7 +70,7 @@ type ListConnectionLifecycleEventsInput = {
 };
 
 function userFallbackName(userId: string): string {
-  if (userId === "local-board") return "Board";
+  if (userId === "local-board") return "Local user";
   return userId;
 }
 
@@ -211,7 +219,7 @@ export async function listConnectionLifecycleEvents(
   ]);
   const agentNames = new Map(agentRows.map((agent) => [agent.id, agent.name]));
   const userNames = new Map(
-    userRows.map((user) => [user.id, user.name?.trim() || user.email?.trim() || user.id]),
+    userRows.map((user) => [user.id, userDisplayName(user.id, user.name)?.trim() || user.email?.trim() || user.id]),
   );
 
   return limited.map((item) => {
@@ -221,7 +229,7 @@ export async function listConnectionLifecycleEvents(
       actorDisplayName = agentNames.get(item.actorId) ?? null;
     } else if (item.actorType === "user" && item.actorId) {
       actorDisplayName = item.actorId === "board"
-        ? "The board"
+        ? "User"
         : userNames.get(item.actorId) ?? userFallbackName(item.actorId);
     }
     return { ...item, actorDisplayName };

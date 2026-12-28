@@ -1,4 +1,5 @@
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   documentAnnotationComments,
@@ -114,6 +115,16 @@ function diffIssueSummaries(
 }
 
 export function issueReferenceService(db: Db) {
+  const plainNewComments = new Set<string>();
+
+  function noteNewPlainComment(commentId: string) {
+    if (plainNewComments.size >= 256) {
+      const oldest = plainNewComments.values().next().value;
+      if (oldest !== undefined) plainNewComments.delete(oldest);
+    }
+    plainNewComments.add(commentId);
+  }
+
   async function replaceSourceMentions(
     input: {
       companyId: string;
@@ -184,7 +195,7 @@ export function issueReferenceService(db: Db) {
       })
       .from(issues)
       .where(eq(issues.id, issueId));
-    return (lock ? query.for("update") : query)
+    return (lock ? query.for("no key update") : query)
       .then((rows: Array<{ id: string; companyId: string; title: string; description: string | null }>) => rows[0] ?? null);
   }
 
@@ -216,6 +227,7 @@ export function issueReferenceService(db: Db) {
   }
 
   async function syncComment(commentId: string, dbOrTx: any = db) {
+    if (plainNewComments.delete(commentId)) return;
     const comment = await dbOrTx
       .select({
         id: issueComments.id,
@@ -303,6 +315,14 @@ export function issueReferenceService(db: Db) {
     await dbOrTx
       .delete(issueReferenceMentions)
       .where(and(eq(issueReferenceMentions.sourceKind, "comment"), eq(issueReferenceMentions.sourceRecordId, commentId)));
+  }
+
+  async function deleteCommentSources(commentIds: string[], dbOrTx: any = db) {
+    if (commentIds.length === 0) return;
+    for (const commentId of commentIds) plainNewComments.delete(commentId);
+    await dbOrTx
+      .delete(issueReferenceMentions)
+      .where(and(eq(issueReferenceMentions.sourceKind, "comment"), inUuidArray(issueReferenceMentions.sourceRecordId, commentIds)));
   }
 
   async function syncAllForIssue(issueId: string, dbOrTx: any = db) {
@@ -436,12 +456,14 @@ export function issueReferenceService(db: Db) {
   }
 
   return {
+    noteNewPlainComment,
     syncIssue,
     syncComment,
     syncAnnotationComment,
     syncDocument,
     deleteDocumentSource,
     deleteCommentSource,
+    deleteCommentSources,
     syncAllForIssue,
     syncAllForCompany,
     listIssueReferenceSummary,

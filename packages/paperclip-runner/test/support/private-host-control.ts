@@ -57,7 +57,6 @@ export function createPrivateHostControlFixture() {
       child = spawn("python3", [wrapper, spec.command, ...spec.args], {
         cwd: spec.cwd, env: spec.environment, detached: true, stdio: ["pipe", "pipe", "ignore"],
       });
-      // OS-level discard also prevents descendants retaining a diagnostic pipe.
       child.stdin.on("error", fail);
       child.stdout.on("error", fail);
       child.stdout.on("data", (chunk: Buffer) => {
@@ -74,11 +73,13 @@ export function createPrivateHostControlFixture() {
             if (record.fixture === "started" && Object.keys(record).length === 3 && nativePid === undefined && Number.isSafeInteger(record.pid) && Number(record.pid) > 0 &&
               typeof record.identity === "string" && /^\d+:\d+(?::\d+)?$/.test(record.identity) && record.identity.startsWith(`${child!.pid}:`)) {
               nativePid = Number(record.pid); nativeIdentity = record.identity; resolveReady();
-            } else if (record.fixture === "exited" && Object.keys(record).length === 3 && nativePid !== undefined && result === undefined &&
+            } else if (record.fixture === "exited" && (Object.keys(record).length === 3 && record.failure === undefined ||
+              Object.keys(record).length === 4 && record.failure === "runner_ingress_bind_conflict") && nativePid !== undefined && result === undefined &&
               (record.code === null || Number.isSafeInteger(record.code) && Number(record.code) >= 0) &&
               (record.signal === null || typeof record.signal === "string" && Object.hasOwn(constants.signals, record.signal)) &&
               (record.code === null) !== (record.signal === null)) {
-              result = { code: record.code as number | null, signal: record.signal as NodeJS.Signals | null, stdout: "", stderr: "" };
+              result = { code: record.code as number | null, signal: record.signal as NodeJS.Signals | null,
+                stdout: "", stderr: record.failure === "runner_ingress_bind_conflict" ? record.failure : "" };
             } else if (pending && Object.keys(record).length === 2 && record.id === pending.id &&
               typeof record.status === "string" && ["parked", "claimed", "retired", "conflict"].includes(record.status)) {
               pending.resolve({ id: pending.id, status: record.status }); pending = undefined;

@@ -24,8 +24,8 @@ function row(id, group = "hb") {
 }
 
 function validInventories() {
-  const evaluations = Array.from({ length: 106 }, (_, index) => row(`eval-${index}`, capabilityGroups[index % capabilityGroups.length]));
-  const aliases = Array.from({ length: 42 }, (_, index) => ({
+  const evaluations = Array.from({ length: 103 }, (_, index) => row(`eval-${index}`, capabilityGroups[index % capabilityGroups.length]));
+  const aliases = Array.from({ length: 43 }, (_, index) => ({
     id: `mcp:tool-${index}`,
     name: `tool-${index}`,
     sourceAnchor: `source:${index + 1}`,
@@ -42,7 +42,7 @@ function validInventories() {
       schemaVersion: 2,
       inventoryRole: "normative",
       generatedFrom: ["skills/paperclip/SKILL.md"],
-      rows: Array.from({ length: 176 }, (_, index) => row(`capability-${index}`)),
+      rows: Array.from({ length: 162 }, (_, index) => row(`capability-${index}`)),
     },
     evaluations: {
       schemaVersion: 2,

@@ -1,4 +1,12 @@
-import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
+import type { NativeToolCatalog } from "../../contracts/types.js";
+import { ANTIGRAVITY_BRIDGE_BUDGET } from "../tool-list-budget.js";
+import { QUALIFIED_ACPX_PROFILES, type QualifiedAcpxAgent } from "./qualified-profiles.js";
+
+/** Antigravity's interactive claims follow its declaration: 1.5.2 questions
+ * arrive as `interaction_*` permission callbacks that the admission guard turns
+ * into forms, and every other permission goes through the interactive runner
+ * policy. They take effect with the qualification flip and not before. */
+const ANTIGRAVITY_RELEASED = QUALIFIED_ACPX_PROFILES.antigravity.qualificationStatus !== "pending";
 
 export interface AcpxCapabilityProfile {
   readonly displayName: string;
@@ -10,8 +18,9 @@ export interface AcpxCapabilityProfile {
   readonly tools: "authenticated-mcp" | "owned-extension" | "unverified";
   readonly recovery: "session-load" | "unverified";
   readonly toolRefreshOnResume?: boolean;
+  readonly toolCatalog?: NativeToolCatalog;
   readonly usage: "reported" | "unverified";
-  readonly steering: "unsupported" | "owned-extension-pending";
+  readonly steering: "unsupported" | "provider-prompt" | "provider-extension" | "owned-extension" | "owned-extension-pending";
   readonly followUp: "controller-queue" | "owned-extension-pending";
   readonly artifacts: "policy_disabled" | "references-pending";
   readonly extensionRequests: readonly string[];
@@ -21,16 +30,21 @@ export interface AcpxCapabilityProfile {
 /** These are runner integration claims, not a proxy for everything a harness can do. */
 export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxCapabilityProfile>> = {
   antigravity: {
-    displayName: "Google Antigravity", qualification: "pending", models: "unverified",
-    permissions: "unverified", questions: "not-exposed", plans: "semantic-only", tools: "unverified",
-    recovery: "unverified", usage: "unverified", steering: "unsupported", followUp: "controller-queue",
+    toolRefreshOnResume: ANTIGRAVITY_RELEASED,
+    toolCatalog: Object.freeze({ bridge: ANTIGRAVITY_BRIDGE_BUDGET }),
+    displayName: "Google Antigravity", qualification: ANTIGRAVITY_RELEASED ? "qualified" : "pending",
+    models: ANTIGRAVITY_RELEASED ? "explicit-provider-verified" : "unverified",
+    permissions: ANTIGRAVITY_RELEASED ? "interactive" : "unverified", questions: ANTIGRAVITY_RELEASED ? "form" : "not-exposed",
+    plans: "semantic-only", tools: "unverified",
+    recovery: ANTIGRAVITY_RELEASED ? "session-load" : "unverified",
+    usage: "unverified", steering: ANTIGRAVITY_RELEASED ? "provider-prompt" : "unsupported", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   claude: {
     toolRefreshOnResume: true,
     displayName: "Claude", qualification: "qualified", models: "explicit-provider-verified",
     permissions: "interactive", questions: "form", plans: "native", tools: "authenticated-mcp",
-    recovery: "session-load", usage: "reported", steering: "unsupported", followUp: "controller-queue",
+    recovery: "session-load", usage: "reported", steering: "owned-extension", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   codex: {
@@ -44,7 +58,7 @@ export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxC
     toolRefreshOnResume: true,
     displayName: "Grok Build", qualification: "qualified", models: "explicit-provider-verified",
     permissions: "interactive", questions: "form", plans: "native", tools: "authenticated-mcp",
-    recovery: "session-load", usage: "unverified", steering: "unsupported", followUp: "controller-queue",
+    recovery: "session-load", usage: "unverified", steering: "provider-extension", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   cursor: {

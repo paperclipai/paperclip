@@ -1,4 +1,4 @@
-import { pgTable, uuid, timestamp, index, uniqueIndex } from "drizzle-orm/pg-core";
+import { pgTable, uuid, timestamp, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { assets } from "./assets.js";
@@ -16,6 +16,10 @@ export const issueAttachments = pgTable(
     originatingRunId: uuid("originating_run_id").references(() => heartbeatRuns.id, {
       onDelete: "set null",
     }),
+    // True only for files a person attached to the task itself (new-task files,
+    // the task attachment picker, or the description editor). Comment-composer
+    // uploads stay false until they are bound to their comment.
+    issueLevel: boolean("issue_level").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

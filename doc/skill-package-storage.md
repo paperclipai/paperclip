@@ -7,6 +7,51 @@ The original repository tree, wrappers, binary bytes and executable flags retain
 their existing behavior. New Git packages also retain an immutable restore recipe;
 locally authored/edited packages and unproven legacy packages keep a durable copy.
 
+## Source synchronization
+
+Company creation publishes the bundled distribution and release pins before
+assignments can reference them. The creating transaction saves inline versions
+because a separate uploader cannot see the company until commit. The existing
+package worker can convert them without changing their IDs. Startup reconciliation
+publishes changed bundles for existing companies. A process shares one successful
+read of its immutable distribution. Restart the server to pick up a new distribution.
+
+Repository sync checks the tracked ref or pinned commit before fetching a
+snapshot. GitHub installation, scheduled refresh and manual updates share the
+same publication path. Standalone URL and catalog imports retain their own
+source policy and update checks. Project access still controls selection.
+
+The Core host reconciles linked folders at startup, when links change and
+after native filesystem events settle for 200 ms. A periodic scan covers
+missed events and unavailable watches. Set `PAPERCLIP_LOCAL_SKILL_POLL_SECONDS`
+to change the default of 60 seconds. At `0`, polling is off and a missed
+event requires another event, an explicit refresh or a restart. The worker
+processes up to four links concurrently and stops waiting after 30 seconds
+per link. A blocked filesystem call can outlive that deadline. Core skips
+that link until the call settles, then retries on the next event or poll.
+Explicit refreshes have no background deadline. Project roots
+and permissions are resolved again on refresh. Only link directories on the
+host that owns them. Servers sharing a database must agree on the contents
+of any linked paths they can access.
+
+First install and explicit saves return after publication. Ordinary reads,
+including run preparation, use the last committed version while a new one
+is being prepared. A legacy link without a version must reconcile before it
+can run. Changes to supporting files and executable bits count as changes
+even when `SKILL.md` is unchanged. A confirmed deletion under an accessible
+parent removes an unused link or marks it unavailable while it is referenced.
+Cleanup confirms absence before the deletion transaction. If a publisher
+is busy, or the installation changed during the check, cleanup defers to
+the next scan.
+
+A successful scan that confirms removal retires unpinned delivery. Existing
+pins keep their exact contents subject to Paperclip access checks. A failed
+refresh or loss of upstream access leaves the last publication available
+without an age limit. Plugin manifest changes and uninstall follow the same
+rule. Connector assignments are checked separately on each run. Static tool
+definitions belong to the asset, while assigned resources travel in connection
+instructions and count toward the instructions budget.
+
 ## Installed content authority
 
 Paperclip-owned skills use `sourceType: managed`, `sourceLocator: null`, and an
@@ -16,12 +61,60 @@ metadata and audit. A competing head returns `409`; it never overwrites another
 writer's files. Acknowledged saves survive cache loss. Studio submits the version it
 read and preserves unsaved text on a conflict.
 
-Repository and catalog installations also read committed versions. Runtime selection
-persists version pins before delivery materializes files. Recovery uses the pinned
-version and checks its reconstructed v1 asset digest; a previous server's `rootPath`
-is not proof of availability. Active or recovering run pins block whole-skill deletion,
-even after the agent assignment is detached. Explicit linked-local sources retain
-their local filesystem behavior and are outside this replacement guarantee.
+The server selects authorized versions in a batch. For a Runner using its
+environment's installed company-wide skills, one statement reads the driver,
+company setting, bindings, current versions and package receipts. Project
+restrictions, missing installs and explicit assignments can require further
+queries. A pin follows its skill ID across renames.
+
+Repository entrypoints share one archive. Each version records its entrypoint
+path and the exact discovery wrapper generated from that file at publication.
+The original tree goes under `.paperclip-repository/` so relative links still
+work. An adjacent `agents/openai.yaml` is also copied to the skill root.
+The v1 asset digest covers all paths, sizes, hashes and executable modes,
+including the wrapper and policy. Two skills from one archive therefore have
+distinct runtime identities. A repository checkpoint reuses the source
+version's file mappings. Editable forks own a standalone portable copy.
+
+The Runner, directory adapters and installed audits use one publisher.
+It computes this identity from the selected version and its
+verified package manifest before opening the archive. If a small, single-file
+manifest is absent from memory, installation can batch one query for selected
+current versions' catalog Markdown. Core uses it only if it reproduces the
+complete saved content hash and manifest receipt. Otherwise the archive and
+manifest remain authoritative. The catalog shortcut is independent of origin.
+
+On a miss, Core checks the compressed size and SHA-256 before extraction.
+Entrypoints in one preparation can borrow the same archive. Up to eight small
+archives (256 KiB each) can stay in memory for that preparation. Larger
+archives stream into private temporary files removed after the scope and all
+active readers finish. Each installer
+extracts only its projected files directly into private staging under the
+digest lock, checks their hashes and modes, adds the saved wrapper and any
+policy alias, then renames the sealed tree into place and commits the manifest
+last. Inline versions, repository versions without saved wrappers and archive
+recovery use their existing verified readers.
+
+An authorized file preview can read a version file without mounting a bundle.
+Agent settings only probe installations whose package manifest and wrapper
+are already available locally. Cold entries wait for an actual run.
+
+The instance runtime asset directory must be private to Core. Isolate
+mutually untrusted users from the server OS identity. A process running as
+the directory owner can change read-only modes and modify nested files. A completed
+read-only directory and matching manifest identify an installed skill even
+after restart. Warm preparation checks the root and manifest without
+walking, copying or hashing the tree. It does not detect changes inside a
+nested directory until the file is used. The assigned skill reader checks
+requested bytes against the admitted manifest. For a missing or damaged
+versioned file it can reauthorize the pin, reinstall once and retry. Generated
+connector and MCP assets use the same publisher with their current contents.
+A retained remote session can skip a transfer when its files match the full
+digest for that launch.
+
+Recovery checks access, saved version IDs and the reconstructed v1 asset digest.
+Active or recovering run pins block whole-skill deletion, even after the agent
+assignment is detached.
 
 See [ephemeral web-server operation](skill-ephemeral-web-servers.md) for the one-time
 installation conversion, rollback boundary and qualification procedure.
@@ -35,12 +128,20 @@ shared delivery coordinator converts four snapshots and four versions per batch,
 reading one legacy body at a time. It verifies the hash, uploads, reads the objects
 back, validates extraction, then clears the legacy JSONB. Version IDs, revision numbers
 and run pins stay unchanged. Failures retain the original bytes and retry after an hour.
-Bundled release inventories keep their existing small inline validation contract.
+Bundled releases also receive packages. They retain their inline inventory
+for release validation and compatibility with older servers.
 
-Readers can use legacy contents while conversion is pending, including when conversion
-commits between the metadata read and the content read. Conversion runs separately
-from turn preparation. Completed migration history has no recurring scan. Normal
-vacuum and backup retention determine when PostgreSQL reclaims physical space.
+The nullable `repository_wrapper` column supports rolling upgrades. At worker
+startup, Core schedules versions with missing representations on the existing
+migration queue. Each pass queues at most four versions in primary key order
+and resumes after the last ID. It leaves deferred retries on their existing
+deadlines. It fills wrappers from the verified pinned archive and
+leaves labels, authorship, IDs and run pins intact. A missing version body
+or repository entrypoint causes a reported failure and retry. Conversion
+never substitutes the current head. Older publishers can still write versions
+without wrappers. Readers use the pinned original until the next startup or
+an operator runs the versions phase. Inline versions remain readable if
+conversion commits between the metadata and content reads.
 
 `PAPERCLIP_SKILL_PACKAGE_STORAGE_ENABLED=false` is an explicit compatibility override
 for a coordinated rolling upgrade: it disables new external writes and automatic
@@ -100,13 +201,13 @@ repository projections. Authored preparation permanently marks the storage recei
 durable, including when it joins a concurrent Git upload. Expiry checks that marker in
 its update, so a later Git import cannot weaken an authored version's retention.
 
-Native runtime assets expire after 30 days without use. An hourly coalesced filesystem
-access lease protects preparation through durable run pinning. Cleanup shares the
-publication lock, preserves assets referenced by active/recovering runs, and defers if
-an unfinished input cannot be interpreted safely. After a pin blocks cleanup, the next
-asset use or startup reconsiders it. Missing or damaged copies rebuild from verified
-source bytes. The canonical package cache retains its capacity policy below, and runtime
-version directories retain their existing pin-aware retention.
+Runtime assets expire after 30 days without use. A coalesced hourly filesystem
+lease protects preparation through durable run pinning. Cleanup shares the
+publication lock and preserves assets referenced by active or recovering
+native inputs and directory adapter run snapshots. The optional
+`skillAssetDigests` array in the latter records content identities for
+retention only. Authorization and recovery still use the saved version IDs.
+See [recoverable disk cleanup](recoverable-disk-cleanup.md#skill-version-caches).
 
 Package/version publication and deletion use transaction-aware work notifications;
 local asset use signals its filesystem worker. Both reuse the delivery coordinator,
@@ -126,32 +227,34 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
 
 ## Execution and cache behavior
 
+If an installation disappears during its access lease, concurrent requests in
+one server share the same per-digest publication used on a cold start. Each
+waiter rechecks its own required files. A failed publisher can be retried.
+Separate processes still coordinate publication and cleanup on disk.
+
 - New packages store one gzip tar archive and one manifest per company/content hash.
   The manifest contains paths, kinds, encodings, executable flags, byte sizes and
   SHA-256 values. PostgreSQL stores keys, hashes, sizes and ownership metadata.
 - Preparation uses metadata-only version/package queries. Multiple selected versions
   are batched, and a shared repository descriptor is read once per preparation.
-- Known selected repository skills skip unrelated library reconciliation. Selected
-  rows and project visibility are still read fresh. Public rows are constrained with
-  `access_source_id IS NULL` at the final read, so a concurrent scope change fails closed.
-  Aliases, legacy operational skills, missing installations and mutable local sources
-  retain the discovery/reconciliation path.
-- A cold package download is coalesced in process; the existing company cache lock
-  serializes cross-process restoration and pinning. The archive and each extracted
+- Selection reads current permissions and installed versions. It never scans
+  linked folders or refreshes source inventories. The final read restricts public
+  rows to `access_source_id IS NULL` so concurrent scope changes fail closed.
+- A cold package download is coalesced in process. Ordinary reads need
+  no company-wide cache lock. The archive and each extracted
   file are verified before atomic publication. Extraction rejects unexpected entries,
   path escapes, links, duplicate paths, wrong sizes, modes and digests.
-- Warm checks inspect directory entries and file identity/size/mode/mtime/ctime.
-  Unchanged files avoid content reads and hashing. Changed identities are hashed again;
-  altered runtime copies are rebuilt. No marker alone establishes integrity.
-- Native asset packaging also caches manifests and asset references, checking both
-  the selected source and delivered asset on reuse. It retains no repository bodies.
-  Source edits invalidate the reference; missing or corrupt copies rebuild from verified bytes.
+- Mutable source directories and generic runtime assets still require full
+  tree verification. Immutable skill installations use the digest lock for
+  publication, repair and cleanup. A subsequent installation or the retention
+  worker clears staging left by a crash. Completed directories retain their
+  existing access leases and active run pins.
 - Concurrent cold package I/O is limited to two operations, with a queue of at most 32.
   Cached version inventories and file previews have a separate two-reader, 32-waiter
   bound, so slow storage cannot prevent verified local reads. Both queues honor deadlines
   and cancellation; an overloaded local-read queue does not trigger a storage download.
   Identical cold version/file reads are coalesced. Verified scratch restores repopulate
-  the shared cache under a short, nonblocking publication lock, so subsequent reads
+  the shared cache under the package publication lock, so subsequent reads
   reuse local bytes. Eviction verification runs outside that publication lock.
   Cold administrative responses also have a two-response, 32-waiter bound held
   through post-fill cleanup, so decoded inventories cannot accumulate behind storage work.
@@ -163,14 +266,14 @@ pending delete/existence requests; incomplete cleanup retains the receipt for re
   Packages share the Git scanner's limits of 10,000 files and 100 MiB decoded bytes.
   Recovery splits reads within the Git reader's 9,990-file and 61 MiB batch limits.
   Individual manifests are limited to 48 MiB; the manifest cache holds 16 MiB of serialized data.
-  Repository projection metadata is shared; generated
-  wrappers/policies have a 16 MiB budget and 256-entry limit. The stat/digest cache holds
+  Runtime readers use the saved wrapper and the shared manifest directly.
+  The stat/digest cache holds
   at most 128,000 file records, with 24 concurrent file checks.
   Native skill asset manifests hold at most 32,000 file records and 128 entries.
 - Shared extracted packages target 512 MiB and 64 directories per company, trimming
   on cold fills only, with at most two eviction attempts and a ten-second storage
   verification budget per fill. This is a soft limit during a storage outage: cleanup preserves
-  the last recoverable copy. Version projections retain the existing pin-aware cleanup.
+  the last recoverable copy. Runtime bundles use the separate retention policy above.
   Abandoned package staging directories receive a one-hour crash grace.
 - Internal package caches, their files, and containing directories cannot be
   imported as local skill sources. Fork the installed skill to retain its original
@@ -189,8 +292,15 @@ package connection to avoid a one-connection pool deadlock. No upload happens on
 unchanged warm preparation path.
 
 Uploads use unique attempt keys. An incomplete attempt has a durable claim with a
-ten-minute expiry. Retries after expiry use fresh keys; an ambiguous database result
-never triggers deletion of a possibly successful upload. A database trigger records
+ten-minute crash expiry. When an attempt fails or is cancelled, it expires only its
+own unpublished claim so a retry can use fresh keys immediately. This cleanup has
+a one-second client deadline and a transaction-local statement timeout. Cleanup
+queued behind a busy pool skips its write after that deadline. If the database is
+unavailable, the original crash expiry remains. Concurrent preparation on another
+connection or replica waits for the receipt or an expired claim within its existing
+three-minute request deadline. These reads stop when the request settles or is cancelled;
+they add no idle background polling. An ambiguous database result never triggers
+deletion of a possibly successful upload. A database trigger records
 retired keys in `skill_package_deletions`, including company cascades. Promotion of
 an upload to a published receipt does not enqueue its objects for deletion.
 
@@ -330,9 +440,16 @@ claim a clean full-suite result, deployed Railway measurements, or a live agent 
 
 Version lists, current-version summaries, and test-run detail return file names/kinds
 without bodies. Diff and restore fetch only the selected version through its existing
-single-version endpoint. Archive reads for those operations and retention checks use
-isolated scratch directories, so storage latency does not hold the company preparation
-lock. Support inspection reads the requested stored version without Git recovery.
+single-version endpoint. History uses the package IDs from the selected versions
+to fetch receipts in one batch. Versions with a file map already have an index.
+Support inspection reads the requested stored version without Git recovery.
+
+Pinned versions can outlive an upgrade. Keep the inline reader until all retained
+versions have packages. A file map can expose a subset under different names.
+History, installation and recovery use the same mapping when reading those files.
+The package manifest supplies the byte counts, hashes and executable modes.
+Repository versions still need their entrypoint wrapper. Runners that lack archive
+support and mappings that expose only part of an archive use directory delivery.
 
 Package preparation renews a 24-hour publication grace. Publication and retirement
 lock the same package row and recheck its receipt/current references before commit;

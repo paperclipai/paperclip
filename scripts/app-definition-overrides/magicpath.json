@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "slug": "magicpath",
+  "name": "MagicPath",
+  "description": "Browse MagicPath projects, themes, and UI components, generate or edit interactive React and TypeScript designs on the canvas, and export designs to local code via MagicPath's official hosted MCP server.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/magicpath.png"
+  },
+  "urlPatterns": [
+    "https://api.magicpath.ai/*",
+    "https://www.magicpath.ai/*",
+    "https://magicpath.ai/*"
+  ],
+  "docsUrl": "https://github.com/MagicPathAI/magicpath-agent-plugin",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "magicpath-default-v1",
+    "version": 1,
+    "text": "When using MagicPath, call get_context first to verify authentication, user identity, teams, and live capabilities, and inspect live tool descriptions before calling tools. Keep read/export workflows separate from canvas-authoring sessions, inspect existing projects and themes before creating or editing components, and share clickable project and design share URLs after canvas updates."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://github.com/MagicPathAI/magicpath-agent-plugin/blob/main/skills/magicpath/SKILL.md",
+    "read": [
+      "get_context"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with MagicPath",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for MagicPath's official hosted MCP server to browse teams, projects, and themes, build or edit interactive UI components on the canvas, and export components to code.",
+      "defaults": {
+        "serverUrl": "https://api.magicpath.ai/mcp",
+        "discoveryUrl": "https://api.magicpath.ai/.well-known/oauth-protected-resource/mcp",
+        "authorizationEndpoint": "https://api.magicpath.ai/authorize",
+        "tokenEndpoint": "https://api.magicpath.ai/token",
+        "scopesHint": [
+          "magicpath:read",
+          "magicpath:write"
+        ]
+      },
+      "guidanceMd": "Sign in to MagicPath in your browser to authorize Paperclip against https://api.magicpath.ai/mcp. Paperclip discovers OAuth endpoints via https://api.magicpath.ai/.well-known/oauth-protected-resource/mcp and registers automatically via OAuth 2.1 DCR with PKCE S256.",
+      "warnings": [
+        "Creating or editing canvas components and shapes modifies the connected MagicPath workspace and may produce shareable design links."
+      ],
+      "consoleLinks": {
+        "docs": "https://github.com/MagicPathAI/magicpath-agent-plugin"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Inspect MagicPath teams, projects, themes, and components, author or edit interactive UI designs on the canvas, and export components."
+      }
+    }
+  ]
+}

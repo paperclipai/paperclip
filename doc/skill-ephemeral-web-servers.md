@@ -32,10 +32,11 @@ projection without Markdown; the immutable version supplies the body. Receipts
 remain scoped to company, actor and operation context. A deleted skill's receipt
 fails explicitly rather than creating another identity.
 
-`skill-execution-content.ts` owns temporary materialization. Heartbeat preparation
-selects authorized immutable versions, saves the selection (including an empty
-selection), and only then materializes admitted entries while retaining the existing
-retention lock. A renamed skill is recovered through the version's stable skill ID.
+Heartbeat preparation selects authorized immutable versions and records the
+selection on the run. Directory consumers use `skill-execution-content.ts` and
+the version retention lock. Native runs publish the same file projection directly
+to a runtime asset under its digest lock. They can reuse that asset without the
+company cache lock. A renamed skill is recovered through its stable skill ID.
 Native recovery resolves the version, reconstructs its v1 projection and requires
 the admitted digest, manifest digest, file count and byte count to match. Adjacent
 compatible releases must preserve that projection contract.

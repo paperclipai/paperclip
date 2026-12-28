@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "harvest",
+  "name": "Harvest",
+  "description": "Track time entries, inspect clients, projects, and tasks, and manage Harvest timers from your Paperclip agents.",
+  "categories": [
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/harvest.svg"
+  },
+  "urlPatterns": [
+    "https://*.harvestapp.com/*",
+    "https://id.getharvest.com/*",
+    "https://api.harvestapp.com/*"
+  ],
+  "docsUrl": "https://help.getharvest.com/api-v2/",
+  "agentInstructions": {
+    "id": "harvest-default-v1",
+    "version": 1,
+    "defaultEnabled": true,
+    "text": "When working with Harvest:\n- Call `harvest_get_current_user` and `harvest_get_company` to confirm the connected Harvest user, account currency, and timezone.\n- Use `harvest_list_clients`, `harvest_list_projects`, and `harvest_list_tasks` to resolve numeric `projectId` and `taskId` values before calling `harvest_create_time_entry`.\n- Use `harvest_list_time_entries` with `from`/`to` (`YYYY-MM-DD`) or `isRunning: true` to inspect existing or running timers before creating or stopping a timer.\n- Only call `harvest_create_time_entry` or `harvest_stop_time_entry` when explicitly requested by the task."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Harvest",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Harvest with a Personal Access Token and Account ID from Harvest Developers.",
+      "defaults": {
+        "serverUrl": "https://api.harvestapp.com/v2"
+      },
+      "guidanceMd": "Create a Personal Access Token at [Harvest Developers](https://id.getharvest.com/developers) and copy both the token and your numeric Account ID. Paperclip stores the token in its encrypted vault and sends `Authorization: Bearer <token>` with `Harvest-Account-Id: <accountId>` on every API request.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Personal Access Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "4010838.pt...",
+          "secret": true,
+          "helperMd": "Create a Personal Access Token at https://id.getharvest.com/developers."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "accountId",
+          "label": "Account ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "e.g. 1234567",
+          "helperMd": "Copy the numeric Account ID displayed alongside your Personal Access Token at https://id.getharvest.com/developers.",
+          "validation": {
+            "pattern": "^[0-9]{1,20}$",
+            "maxLength": 20
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://id.getharvest.com/developers",
+        "docs": "https://help.getharvest.com/api-v2/"
+      }
+    }
+  ]
+}

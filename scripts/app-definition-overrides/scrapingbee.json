@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "slug": "scrapingbee",
+  "name": "ScrapingBee",
+  "description": "Scrape web pages into clean markdown, text, or HTML, extract structured fields with CSS/XPath rules, query Google SERPs, and monitor credit usage via ScrapingBee's REST API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/scrapingbee.png"
+  },
+  "urlPatterns": [
+    "https://scrapingbee.com/*",
+    "https://www.scrapingbee.com/*",
+    "https://dashboard.scrapingbee.com/*",
+    "https://app.scrapingbee.com/*"
+  ],
+  "docsUrl": "https://www.scrapingbee.com/documentation/",
+  "agentInstructions": {
+    "id": "scrapingbee-default-v1",
+    "version": 1,
+    "text": "Use ScrapingBee to check account credit usage, scrape public web pages, extract structured fields, and query Google Search results:\n- Check remaining credits first when planning batch scrapes; standard non-JS scrapes cost 1 credit, while JS rendering (`renderJs: true`) and premium proxies consume additional credits.\n- Leave `renderJs` off unless the target page requires client-side rendering, and prefer markdown or targeted CSS extraction rules over raw HTML."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://app.scrapingbee.com/api/v1",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "scrapingbee_get_usage",
+      "scrapingbee_scrape_url",
+      "scrapingbee_extract_url",
+      "scrapingbee_google_search"
+    ],
+    "write": []
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect ScrapingBee",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to ScrapingBee's web scraping and Google SERP REST API using a ScrapingBee API key.",
+      "defaults": {
+        "serverUrl": "https://app.scrapingbee.com/api/v1"
+      },
+      "guidanceMd": "Copy your API key from ScrapingBee Dashboard -> API Key. Paperclip stores the key in its encrypted vault and authenticates requests to https://app.scrapingbee.com/api/v1.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "ScrapingBee API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your ScrapingBee API key",
+          "secret": true,
+          "helperMd": "Copy your API key from ScrapingBee Dashboard -> API Key. Paperclip stores the key in its encrypted vault and authenticates requests to https://app.scrapingbee.com/api/v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://dashboard.scrapingbee.com/dashboard",
+        "docs": "https://www.scrapingbee.com/documentation/"
+      }
+    }
+  ]
+}

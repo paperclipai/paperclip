@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ToolConnection } from "@paperclipai/shared";
+import { useCompany } from "@/context/CompanyContext";
 import { AwsRoleSetup, awsSetupErrorMessage } from "./AwsRoleSetup";
+
+/** The AWS method that needs no reachable Paperclip address. */
+const AWS_ACCESS_KEY_METHOD_KEY = "aws-access-key";
 
 /**
  * The AWS role setup sequence, owned here so the shared connect flow only asks
@@ -17,6 +21,7 @@ export function useAwsRoleSetupStep({ appSlug, methodKey, reconnectConnectionId,
   /** The connection the flow was opened to resume, if any. */
   resumeConnection: Pick<ToolConnection, "id" | "status" | "config"> | null;
 }) {
+  const { selectedCompanyId } = useCompany();
   const [stage, setStage] = useState<{ connectionId: string; error: string | null } | null>(null);
   // The draft this setup saved (kept across Back, so Connect updates it) and whether the next connect is the test.
   const draft = useRef<{ id: string | null; testing: boolean; roleArn: string | null }>({ id: null, testing: false, roleArn: null });
@@ -81,18 +86,27 @@ export function useAwsRoleSetupStep({ appSlug, methodKey, reconnectConnectionId,
       setStage({ ...stage, error: awsSetupErrorMessage(error) });
       return true;
     },
-    /** `accessLevel` is the form's choice, which the test submits, so the guide matches it. */
-    renderStep({ testing, connect, accessLevel }: {
-      testing: boolean; connect: () => void; accessLevel?: "read_only" | "full";
+    /**
+     * `accessLevel` is the form's choice, which the test submits, so the guide matches it.
+     * `selectMethod` switches the form's connection method; leaving AWS role closes this step.
+     */
+    renderStep({ testing, connect, selectMethod, accessLevel }: {
+      testing: boolean; connect: () => void; selectMethod?: (methodKey: string) => void;
+      accessLevel?: "read_only" | "full";
     }): ReactNode | undefined {
       if (appSlug !== "aws" || !stage) return undefined;
       return (
         <AwsRoleSetup
           connectionId={stage.connectionId}
+          companyId={selectedCompanyId}
           accessLevel={accessLevel}
           error={stage.error}
           testing={testing}
           onBack={() => setStage(null)}
+          onUseAccessKey={selectMethod ? () => {
+            setStage(null);
+            selectMethod(AWS_ACCESS_KEY_METHOD_KEY);
+          } : undefined}
           onTest={(roleArn) => {
             setStage({ ...stage, error: null });
             draft.current = { id: stage.connectionId, testing: true, roleArn };

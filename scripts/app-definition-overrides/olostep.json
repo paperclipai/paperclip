@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "slug": "olostep",
+  "name": "Olostep",
+  "description": "Scrape web pages into Markdown or JSON, map site URLs, and manage multi-page web crawls from your Paperclip agents.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/olostep.png"
+  },
+  "urlPatterns": [
+    "https://www.olostep.com/*",
+    "https://olostep.com/*",
+    "https://api.olostep.com/*"
+  ],
+  "docsUrl": "https://docs.olostep.com/",
+  "agentInstructions": {
+    "id": "olostep-default-v1",
+    "version": 1,
+    "defaultEnabled": true,
+    "text": "When using Olostep:\n- Prefer single-page scraping or site mapping first to locate relevant pages before starting a multi-page crawl.\n- Request only the formats needed (defaulting to Markdown) and reuse returned retrieve IDs instead of re-scraping the same page.\n- Start a multi-page crawl only when explicitly requested, keeping page and depth limits conservative to conserve credits.\n- If a crawl start returns an uncertain outcome, check existing crawl status before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Olostep",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Olostep with an API key from your Olostep dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.olostep.com/v1"
+      },
+      "guidanceMd": "Copy your API key from the [Olostep Dashboard](https://www.olostep.com/dashboard). Paperclip stores the key in its encrypted vault and authenticates requests with `Authorization: Bearer <key>`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Olostep API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "olostep_...",
+          "secret": true,
+          "helperMd": "Copy your API key from https://www.olostep.com/dashboard."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://www.olostep.com/dashboard",
+        "docs": "https://docs.olostep.com/"
+      }
+    }
+  ]
+}

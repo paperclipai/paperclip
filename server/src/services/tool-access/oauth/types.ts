@@ -26,6 +26,8 @@ export type OAuthProviderEndpoints = {
    * has ever connected.
    */
   resource?: string | null;
+  /** Optional display name from RFC 9728 protected-resource metadata (`resource_name`). */
+  resourceName?: string | null;
   /** The authorization server advertised support for Client ID Metadata Documents. */
   clientIdMetadataDocumentSupported?: boolean;
   /** RFC 9207: the authorization server says every authorization response carries `iss`. */

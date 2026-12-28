@@ -5,8 +5,9 @@ import { Worker } from "node:worker_threads";
  * release refused. Saves that recovery exhausted under an older version are
  * retried once under the new one (workspace-recovery-capture-policy).
  * 2: absolute or escaping symlinks are dropped and recorded instead of refusing the save.
+ * 3: named pipes are excluded and recorded like sockets.
  */
-export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 2;
+export const REMOTE_WORKSPACE_CAPTURE_POLICY_VERSION = 3;
 
 /**
  * A portable, streaming workspace archive. This function is intentionally
@@ -50,9 +51,19 @@ export async function workspaceArchive(input: {
   check();
   const hashFile = async (file: string) => {
     check();
-    const hash = crypto.createHash("sha256"); let size = 0;
-    for await (const bytes of createReadStream(file, { signal: input.signal })) { check(); hash.update(bytes); size += bytes.length; }
-    return { sha256: hash.digest("hex"), byteSize: size };
+    const handle = await fs.open(file, fs.constants.O_RDONLY);
+    try {
+      const hash = crypto.createHash("sha256"), buffer = Buffer.allocUnsafe(1024 * 1024);
+      let size = 0;
+      for (;;) {
+        check();
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+        if (!bytesRead) break;
+        hash.update(buffer.subarray(0, bytesRead));
+        size += bytesRead;
+      }
+      return { sha256: hash.digest("hex"), byteSize: size };
+    } finally { await handle.close(); }
   };
   const safeRelative = (value: unknown): value is string => typeof value === "string" && value.length > 0
     && !value.includes("\\") && !/[\u0000-\u001f\u007f]/u.test(value) && !path.posix.isAbsolute(value)
@@ -71,8 +82,15 @@ export async function workspaceArchive(input: {
         GIT_OBJECT_DIRECTORY: undefined, GIT_ALTERNATE_OBJECT_DIRECTORIES: undefined, GIT_CONFIG_PARAMETERS: undefined, GIT_CONFIG_COUNT: "0", GIT_TEMPLATE_DIR: undefined,
         GIT_AUTHOR_NAME: "Paperclip", GIT_COMMITTER_NAME: "Paperclip", GIT_AUTHOR_EMAIL: "workspace@paperclip.invalid", GIT_COMMITTER_EMAIL: "workspace@paperclip.invalid",
         GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000", GIT_NO_LAZY_FETCH: "1" },
-    }, (error, stdout) => error ? reject(error) : resolve(stdout));
-    if (stdin !== undefined) command.stdin?.end(stdin);
+    }, (error, stdout) => error ? reject(error) : inputError ? reject(inputError) : resolve(stdout));
+    // Git can exit before it reads all of its input, for example when it
+    // rejects a ref update. The write then fails with EPIPE. Report git's own
+    // failure; the input error matters only if git claims success.
+    let inputError: Error | undefined;
+    if (stdin !== undefined) {
+      command.stdin?.on("error", error => { inputError = error; });
+      command.stdin?.end(stdin);
+    }
   });
   const portableRemoteUrl = (value: string) => {
     if (!value || /[\u0000-\x20\u007f\\]/u.test(value)) return false;
@@ -221,7 +239,7 @@ export async function workspaceArchive(input: {
       const saved = await readStableFile(file, async chunk => {
         size += chunk.length;
         if (size > limit) fail("git_operation_in_progress: finish or abort the Git operation before saving the workspace");
-        chunks.push(chunk);
+        chunks.push(Buffer.from(chunk));
       });
       return { name, sha256: saved.sha256, text: Buffer.concat(chunks).toString("utf8") };
     };
@@ -258,7 +276,7 @@ export async function workspaceArchive(input: {
     const entry = await readStableFile(bookmark, async chunk => {
       size += chunk.length;
       if (size > 128) fail("git_operation_in_progress: finish or abort the Git operation before saving the workspace");
-      bytes.push(chunk);
+      bytes.push(Buffer.from(chunk));
     });
     const object = Buffer.concat(bytes).toString("utf8").trim();
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u.test(object)
@@ -274,8 +292,13 @@ export async function workspaceArchive(input: {
         const stat = await handle.stat();
         if (!stat.isFile() || await fs.realpath(source) !== source) fail("changed");
         const digest = crypto.createHash("sha256"); let size = 0;
-        for await (const bytes of handle.createReadStream({ autoClose: false, signal: input.signal, highWaterMark: 1024 * 1024 })) {
-          check(); digest.update(bytes); size += bytes.length; await consume?.(bytes);
+        const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(stat.size || 65536, 1024 * 1024)));
+        for (;;) {
+          check();
+          const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+          if (!bytesRead) break;
+          const chunk = buffer.subarray(0, bytesRead);
+          digest.update(chunk); size += bytesRead; await consume?.(chunk);
         }
         return { sha256: digest.digest("hex"), size, mode: stat.mode & 0o777 };
       } finally { await handle.close(); }
@@ -286,13 +309,18 @@ export async function workspaceArchive(input: {
       const before = await handle.stat({ bigint: true });
       if (!before.isFile() || original.dev !== before.dev || original.ino !== before.ino || await fs.realpath(source) !== source) fail("changed");
       const digest = crypto.createHash("sha256"); let size = 0;
-      check();
-      for await (const bytes of handle.createReadStream({ autoClose: false, signal: input.signal })) {
-        check(); digest.update(bytes); size += bytes.length;
-        await consume?.(bytes);
+      const expectedBytes = Number(before.size);
+      const buffer = Buffer.allocUnsafe(Math.max(1, Math.min(expectedBytes || 65536, 1024 * 1024)));
+      for (;;) {
+        check();
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, size);
+        if (!bytesRead) break;
+        const chunk = buffer.subarray(0, bytesRead);
+        digest.update(chunk); size += bytesRead;
+        await consume?.(chunk);
       }
       const after = await handle.stat({ bigint: true }), current = await fs.lstat(source, { bigint: true });
-      if (size !== Number(before.size) || await fs.realpath(source) !== source
+      if (size !== expectedBytes || await fs.realpath(source) !== source
         || ["dev", "ino", "size", "mode", "mtimeNs", "ctimeNs"].some(key => before[key as keyof typeof before] !== after[key as keyof typeof after]
           || after[key as keyof typeof after] !== current[key as keyof typeof current])) fail("changed");
       return { sha256: digest.digest("hex"), size, mode: Number(before.mode & 0o777n) };
@@ -308,7 +336,7 @@ export async function workspaceArchive(input: {
   };
   const assertGitSourceFence = async (repo: string) => {
     if (!input.gitSourceRoots) return null;
-    if (!input.gitSourceRoots.length || input.gitSourceRoots.length > 384
+    if (!input.gitSourceRoots.length || input.gitSourceRoots.length > 1536
       || input.gitSourceRoots.some(root => !path.isAbsolute(root) || path.resolve(root) !== root)) fail("online_source_git_requires_shared_fence");
     const directory = async (target: string) => {
       const actual = await fs.realpath(target), entry = await fs.lstat(target, { bigint: true });
@@ -336,7 +364,7 @@ export async function workspaceArchive(input: {
       const saved = await readStableFile(alternatePath, async bytes => {
         size += bytes.length;
         if (size > 64 * 1024) fail("online_source_git_requires_shared_fence");
-        chunks.push(bytes);
+        chunks.push(Buffer.from(bytes));
       });
       const values = Buffer.concat(chunks).toString("utf8").split("\n").filter(Boolean);
       if (values.length > 32 || values.some(value => /[\0\r]/.test(value) || value.startsWith('"'))) fail("online_source_git_requires_shared_fence");
@@ -419,7 +447,7 @@ export async function workspaceArchive(input: {
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
-  const walk = async (root: string, skipGit = false) => {
+  const walk = async (root: string, skipGit = false, statOnly = false) => {
     const entries: Entry[] = [];
     // One bound for the whole walk, including nested directories. Reserve each
     // entry's position before hashing so completion order cannot change identity.
@@ -467,7 +495,7 @@ export async function workspaceArchive(input: {
             if (!tracked) { excludedPaths.add(next); continue; }
           }
         }
-        if (stat.isSocket()) {
+        if (stat.isSocket() || stat.isFIFO()) {
           // Runtime IPC endpoints have no portable file contents. Record the
           // exclusion without removing the endpoint or dropping adjacent work.
           excludedPaths.add(next); continue;
@@ -486,7 +514,7 @@ export async function workspaceArchive(input: {
         } else if (stat.isFile()) {
           const entry: Entry = { path: next, type: "file" };
           entries.push(entry);
-          if (singlePass) {
+          if (statOnly || singlePass) {
             Object.assign(entry, { sha256: "0".repeat(64), size: stat.size, mode: stat.mode & 0o777 });
             continue;
           }
@@ -495,7 +523,7 @@ export async function workspaceArchive(input: {
           });
           pending.add(read);
           void read.then(() => pending.delete(read));
-          if (pending.size >= 4) { await Promise.race(pending); checkWalk(); }
+          if (pending.size >= 32) { await Promise.race(pending); checkWalk(); }
         } else fail("unsupported_entry");
       }
     };
@@ -521,18 +549,27 @@ export async function workspaceArchive(input: {
     let archiveCreated = false, completed = false;
     try {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
-      const before = await walk(root, true);
+      const before = await walk(root, true, true);
       const repositories = [...new Set(directories)];
       const gitSignatures = new Map<string, string>();
       const signature = async (repo: string, settings?: Awaited<ReturnType<typeof portableGitSettings>>) => {
         const fence = await assertGitSourceFence(repo);
         const operation = await assertGitOperationComplete(repo);
-        const index = (await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"])).trim();
-        const indexHash = await hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error));
-        const config = settings ?? await portableGitSettings(repo), shallow = await gitStateHash(repo, "shallow");
+        const [index, config, shallow, sparse, statusOut, refsOut, headOut] = await Promise.all([
+          git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).then(v => v.trim()),
+          settings ? Promise.resolve(settings) : portableGitSettings(repo),
+          gitStateHash(repo, "shallow"),
+          gitStateHash(repo, "info/sparse-checkout"),
+          git(repo, ["status", "--porcelain=v2", "-z", "--untracked-files=no"]),
+          git(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]),
+          git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])),
+        ]);
         const partial = config.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
-        return JSON.stringify([await git(repo, ["status", "--porcelain=v2", "-z", "--untracked-files=no"]), await git(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]), await git(repo, ["symbolic-ref", "-q", "HEAD"]).catch(() => git(repo, ["rev-parse", "HEAD"])), indexHash, config,
-          shallow, await gitStateHash(repo, "info/sparse-checkout"), shallow || partial ? (await gitObjectFiles(repo)).files : null, operation, fence]);
+        const [indexHash, objectFiles] = await Promise.all([
+          hashFile(index).catch((error: NodeJS.ErrnoException) => error.code === "ENOENT" ? null : Promise.reject(error)),
+          shallow || partial ? gitObjectFiles(repo).then(r => r.files) : Promise.resolve(null),
+        ]);
+        return JSON.stringify([statusOut, refsOut, headOut, indexHash, config, shallow, sparse, objectFiles, operation, fence]);
       };
       for (let index = 0; index < repositories.length; index++) {
         const relative = repositories[index]!, repo = path.join(root, relative), normalized = path.join(scratch, `repo-${index}.git`);
@@ -544,13 +581,23 @@ export async function workspaceArchive(input: {
         if (offline) {
           // A shallow local clone uses upload-pack. It drops index-only objects
           // and asks a filtered source for promised blobs it never downloaded.
-          // Preserve its existing stores and promisor boundaries without fetch.
-          if (!singlePass) await verifyGitObjects(repo);
+          // Preserve its existing stores and promisor boundaries without fetch;
+          // verifyGitObjects(restoredRepo) verifies the copied objects below.
           const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
           if (!["sha1", "sha256"].includes(format)) fail("unsupported_git_setting");
           await git(root, ["init", "--bare", "--template=", `--object-format=${format}`, normalized]);
           const { objects, files } = await gitObjectFiles(repo);
-          for (const file of files) await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path));
+          let nextFile = 0, copyFailed = false, copyFailure: unknown;
+          const workerCount = Math.min(16, files.length);
+          const workers = Array.from({ length: workerCount }, async () => {
+            while (!copyFailed && nextFile < files.length) {
+              const file = files[nextFile++]!;
+              try { await copyGitFile(path.join(objects, file.path), path.join(normalized, "objects", file.path)); }
+              catch (error) { if (!copyFailed) { copyFailed = true; copyFailure = error; } }
+            }
+          });
+          await Promise.allSettled(workers);
+          if (copyFailed) throw copyFailure;
         } else {
           // Dissociation brings borrowed objects into the private repository.
           await git(root, ["-c", "protocol.file.allow=always", "clone", "--mirror", "--no-hardlinks", "--dissociate", "--template=", "--", repo, normalized]);
@@ -602,7 +649,7 @@ export async function workspaceArchive(input: {
         }
       }
       const originals = new Map(before.map(entry => [entry.path, entry]));
-      const entries = [...before, ...(await walk(tree)).filter(entry => !originals.has(entry.path))]
+      const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
       const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
       let body = Buffer.from(JSON.stringify(manifest));
@@ -610,20 +657,70 @@ export async function workspaceArchive(input: {
       const length = Buffer.alloc(4); length.writeUInt32BE(body.length);
       const output = await fs.open(input.archivePath, "wx", 0o600);
       archiveCreated = true;
+      const writeBuf = Buffer.allocUnsafe(1024 * 1024);
+      let writeUsed = 0;
+      const writeAllBytes = async (buf: Buffer, byteLength = buf.length, position?: number) => {
+        if (position === undefined) { await output.writeFile(byteLength === buf.length ? buf : buf.subarray(0, byteLength)); return; }
+        for (let written = 0; written < byteLength;) {
+          const result = await output.write(buf, written, byteLength - written, position + written);
+          if (!result.bytesWritten) fail("changed");
+          written += result.bytesWritten;
+        }
+      };
+      const flushWrite = async () => { if (!writeUsed) return; const count = writeUsed; writeUsed = 0; await writeAllBytes(writeBuf, count); };
+      const appendWrite = async (chunk: Buffer) => {
+        if (chunk.length >= writeBuf.length) { await flushWrite(); await writeAllBytes(chunk); return; }
+        if (writeUsed + chunk.length > writeBuf.length) await flushWrite();
+        chunk.copy(writeBuf, writeUsed); writeUsed += chunk.length;
+      };
+      const fileEntries = entries.filter(entry => entry.type === "file");
+      const prefetched = new Map<number, { bytes: number; promise: Promise<{ sha256: string; size: number; mode: number; chunks: Buffer[] }> }>();
+      let prefetchCursor = 0, prefetchBytes = 0;
+      const fillPrefetch = () => {
+        while (prefetchCursor < fileEntries.length && prefetched.size < 16) {
+          const nextEntry = fileEntries[prefetchCursor]!, size = nextEntry.size ?? 0;
+          if (size > 512 * 1024 || prefetched.size > 0 && prefetchBytes + size > 8 * 1024 * 1024) break;
+          const idx = prefetchCursor++, sourcePath = path.join(originals.has(nextEntry.path) ? root : tree, nextEntry.path);
+          prefetchBytes += size;
+          const promise = (async () => {
+            const chunks: Buffer[] = []; let buffered = 0;
+            const observed = await readStableFile(sourcePath, async bytes => {
+              buffered += bytes.length; if (buffered > size) fail("changed");
+              chunks.push(Buffer.from(bytes));
+            }, !singlePass);
+            return { ...observed, chunks };
+          })();
+          promise.catch(() => undefined);
+          prefetched.set(idx, { bytes: size, promise });
+        }
+      };
       try {
-        await output.writeFile(Buffer.concat([magic, length, body]));
-        for (const entry of entries) if (entry.type === "file") {
-          const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), async bytes => {
-            await output.writeFile(bytes);
-          }, !singlePass);
-          if (observed.size !== entry.size || !singlePass && observed.sha256 !== entry.sha256 || observed.mode !== entry.mode) fail("changed");
-          if (singlePass) entry.sha256 = observed.sha256;
+        await appendWrite(magic); await appendWrite(length); await appendWrite(body);
+        for (let i = 0; i < fileEntries.length; i++) {
+          const entry = fileEntries[i]!;
+          if (prefetchCursor < i) prefetchCursor = i;
+          fillPrefetch();
+          const slot = prefetched.get(i);
+          if (slot) {
+            prefetched.delete(i); prefetchBytes -= slot.bytes;
+            const observed = await slot.promise;
+            if (observed.size !== entry.size || observed.mode !== entry.mode) fail("changed");
+            entry.sha256 = observed.sha256;
+            for (const chunk of observed.chunks) await appendWrite(chunk);
+          } else {
+            const observed = await readStableFile(path.join(originals.has(entry.path) ? root : tree, entry.path), appendWrite, !singlePass);
+            if (observed.size !== entry.size || observed.mode !== entry.mode) fail("changed");
+            entry.sha256 = observed.sha256;
+          }
         }
-        if (singlePass) {
-          body = Buffer.from(JSON.stringify(manifest));
-          if ((await output.write(body, 0, body.length, magic.length + 4)).bytesWritten !== body.length) fail("changed");
-        }
-      } finally { await output.close(); }
+        await flushWrite();
+        body = Buffer.from(JSON.stringify(manifest));
+        if (body.length !== length.readUInt32BE(0)) fail("changed");
+        await writeAllBytes(body, body.length, magic.length + 4);
+      } finally {
+        await Promise.allSettled([...prefetched.values()].map(slot => slot.promise));
+        await output.close();
+      }
       directories.length = 0;
       if (!singlePass && JSON.stringify(before) !== JSON.stringify(await walk(root, true))) fail("changed");
       for (const relative of singlePass ? [] : repositories) {
@@ -849,7 +946,8 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
   if (typeof failure.message === "string" && validation.includes(failure.message)) return failure.message;
   const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
     + (typeof failure.message === "string" ? failure.message : "");
-  if (failure.code === "ENOSPC" || failure.code === "EDQUOT" || /No space left on device|Disk quota exceeded/i.test(childText)) return diskFull;
+  if (failure.code === "ENOSPC" || failure.code === "EDQUOT"
+    || /No space left on device|Disk quota exceeded|paperclip_git_storage_limit:[^\n]*(?:too little free disk space|too few free inodes|stopped at its storage budget)/i.test(childText)) return diskFull;
   for (const code of ["EACCES", "EPERM", "ENOENT", "ENOTDIR", "EISDIR", "ELOOP", "EMFILE", "ENFILE", "EIO", "EROFS", "EEXIST"]) {
     const message = `remote_workspace_archive_fs_${code.toLowerCase()}`;
     if (failure.code === code || failure.message === message) return message;
@@ -865,20 +963,28 @@ export function remoteWorkspaceCaptureFailureMessage(error: unknown): string | n
  */
 export function remoteWorkspaceFailureDetail(error: unknown): string {
   if (!error || typeof error !== "object") return "";
-  const failure = error as { code?: unknown; signal?: unknown; syscall?: unknown; killed?: unknown; cmd?: unknown; name?: unknown; message?: unknown };
+  const failure = error as { code?: unknown; signal?: unknown; syscall?: unknown; killed?: unknown; cmd?: unknown; name?: unknown; message?: unknown; stderr?: unknown };
   const fields: string[] = [];
   if (typeof failure.code === "string" && /^(E[A-Z0-9]{1,20}|ERR_[A-Z0-9_]{1,56})$/.test(failure.code)) fields.push(`code=${failure.code}`);
   if (typeof failure.code === "number" && Number.isSafeInteger(failure.code) && failure.code >= 0 && failure.code <= 255) fields.push(`exit=${failure.code}`);
   if (typeof failure.signal === "string" && /^SIG[A-Z0-9]{1,12}$/.test(failure.signal)) fields.push(`signal=${failure.signal}`);
   if (typeof failure.syscall === "string" && /^[a-z_]{1,24}$/.test(failure.syscall)) fields.push(`syscall=${failure.syscall}`);
   if (failure.killed === true) fields.push("killed=true");
-  if (typeof failure.cmd === "string" && failure.cmd.startsWith("git ")) fields.push("program=git");
+  const isGit = typeof failure.cmd === "string" && failure.cmd.startsWith("git ");
+  if (isGit) fields.push("program=git");
   if (typeof failure.name === "string" && ["TypeError", "RangeError", "SyntaxError", "ReferenceError", "AbortError"].includes(failure.name)) {
     fields.push(`name=${failure.name}`);
   }
   const reason = typeof failure.message === "string" ? /^(?:remote_workspace_archive_)?([a-z_]{1,48})$/.exec(failure.message)?.[1] : undefined;
   if (reason && (failure.message !== reason || ["unsafe", "unsafe_capture", "invalid_capture", "capture_missing"].includes(reason))) {
     fields.push(`reason=${reason}`);
+  } else if (isGit) {
+    const childText = (typeof failure.stderr === "string" ? failure.stderr : "")
+      + (typeof failure.message === "string" ? failure.message : "");
+    if (/paperclip_git_storage_limit:/i.test(childText)
+      && !/paperclip_git_storage_limit:[^\n]*(?:too little free disk space|too few free inodes|stopped at its storage budget)/i.test(childText)) {
+      fields.push("reason=git_storage_guard_unavailable");
+    }
   }
   return fields.join(" ");
 }

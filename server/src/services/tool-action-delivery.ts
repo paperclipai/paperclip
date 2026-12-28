@@ -25,7 +25,11 @@ import {
 } from "@paperclipai/db";
 import type { heartbeatService } from "./heartbeat.js";
 import type { RequestConfirmationResult } from "@paperclipai/shared";
-import { githubAccessDeniedInstructions, projectGitHubActionResult } from "./tool-access/github-access-errors.js";
+import {
+  githubAccessErrorInstructions,
+  isGitHubAccessErrorCode,
+  projectGitHubActionResult,
+} from "./tool-access/github-access-errors.js";
 import { toolSourceTemplateKeySql } from "./tool-access/source-template-key.js";
 
 const terminalStatuses: Array<typeof toolActionRequests.$inferSelect.status> = [
@@ -108,18 +112,6 @@ export function toolActionDeliveryService(
         ["paused", "terminated", "pending_approval"].includes(agent.status)
       )
         return false;
-      const [pending] = await tx
-        .select({ id: issueThreadInteractions.id })
-        .from(issueThreadInteractions)
-        .where(
-          and(
-            eq(issueThreadInteractions.companyId, source.companyId),
-            eq(issueThreadInteractions.issueId, issue.id),
-            eq(issueThreadInteractions.status, "pending"),
-          ),
-        )
-        .limit(1);
-      if (pending) return false;
       const readyOutcomes = await tx
         .select({
           receipt: toolActionDeliveries,
@@ -184,6 +176,46 @@ export function toolActionDeliveryService(
       // combine their results into a wake that would publish to only one origin.
       const sourceOutcome = readyOutcomes.find((row) => row.request.id === source.actionRequestId);
       if (!sourceOutcome) return false;
+      const pendingSiblingWhere = [
+        eq(toolActionRequests.companyId, source.companyId),
+        eq(toolActionRequests.issueId, issue.id),
+        eq(toolActionRequests.requestedByAgentId, agent.id),
+        eq(issueThreadInteractions.companyId, source.companyId),
+        eq(issueThreadInteractions.issueId, issue.id),
+        eq(issueThreadInteractions.kind, "request_confirmation"),
+        or(
+          eq(issueThreadInteractions.status, "pending"),
+          notInArray(toolActionRequests.status, terminalStatuses),
+        ),
+      ];
+      if (sourceOutcome.invocation.runId) {
+        pendingSiblingWhere.push(eq(toolInvocations.runId, sourceOutcome.invocation.runId));
+      } else {
+        pendingSiblingWhere.push(isNull(toolInvocations.runId));
+      }
+      const [pendingToolAction] = await tx
+        .select({ id: toolActionRequests.id })
+        .from(toolActionRequests)
+        .innerJoin(
+          toolInvocations,
+          and(
+            eq(toolInvocations.id, toolActionRequests.invocationId),
+            eq(toolInvocations.companyId, source.companyId),
+            eq(toolInvocations.issueId, issue.id),
+            eq(toolInvocations.agentId, agent.id),
+          ),
+        )
+        .innerJoin(
+          issueThreadInteractions,
+          and(
+            eq(issueThreadInteractions.id, toolActionRequests.interactionId),
+            eq(issueThreadInteractions.companyId, source.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+          ),
+        )
+        .where(and(...pendingSiblingWhere))
+        .limit(1);
+      if (pendingToolAction) return false;
       const outcomes = readyOutcomes.filter(
         (row) => row.invocation.runId === sourceOutcome.invocation.runId,
       );
@@ -237,6 +269,7 @@ export function toolActionDeliveryService(
               reason?: string;
               toolAction?: { resultSummary?: string; errorMessage?: string; errorCode?: string | null };
             } | null;
+            const effectiveErrorCode = result?.toolAction?.errorCode ?? invocation.errorCode;
             const instructions =
               request.status === "executed"
                 ? "The approved action already ran. Do not call it again; continue with the recorded result. Process the result and answer the user in your own words. Do not paste the raw tool or transport JSON unless the user asks for it."
@@ -245,8 +278,8 @@ export function toolActionDeliveryService(
                   : request.status === "expired" ||
                       request.status === "cancelled"
                     ? "The review is no longer available. Do not execute the stored request. Explain the recorded outcome before requesting another review."
-                    : (result?.toolAction?.errorCode ?? invocation.errorCode) === "github_access_denied"
-                      ? githubAccessDeniedInstructions(invocation.toolName, connectionMethodKey)
+                    : isGitHubAccessErrorCode(effectiveErrorCode)
+                      ? githubAccessErrorInstructions(effectiveErrorCode, invocation.toolName, connectionMethodKey)
                       : "The approved action did not complete successfully. Do not automatically replay it; inspect the recorded outcome first.";
             return {
               toolName: invocation.toolName.slice(0, 256),

@@ -3,7 +3,10 @@ import {
   createTenantSessionRecoveryCoordinator,
   tenantSessionRecovery,
 } from "@/lib/tenant-session-recovery";
+import { isIntentionalAbortReason } from "@/lib/intentional-abort";
 import { api, detachInflightGet } from "./client";
+import { budgetsApi } from "./budgets";
+import { costsApi } from "./costs";
 import { toolsApi } from "./tools";
 import { museInvitationsApi } from "./museInvitations";
 
@@ -279,6 +282,25 @@ describe("per-caller abort semantics", () => {
     expect(await fresh).toEqual({ value: "fresh" });
   });
 
+  it("marks the shared fetch's cancellation, whether every caller aborted or timed out", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockReturnValue(deferred<Response>().promise);
+    const controller = new AbortController();
+    const aborted = api.get("/intentional-abort", { signal: controller.signal });
+    const timed = api.get("/intentional-timeout", { timeoutMs: 100 }).catch(error => error);
+    const [abortedSignal, timedSignal] = fetchMock.mock.calls.map(([, init]) => init.signal as AbortSignal);
+
+    controller.abort();
+    await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await timed).toMatchObject({ status: 408 });
+
+    expect(abortedSignal.reason).toMatchObject({ name: "AbortError" });
+    expect(isIntentionalAbortReason(abortedSignal.reason)).toBe(true);
+    expect(isIntentionalAbortReason(timedSignal.reason)).toBe(true);
+    expect(isIntentionalAbortReason(controller.signal.reason)).toBe(false);
+  });
+
   it("rejects immediately if the caller signal is already aborted", async () => {
     const controller = new AbortController();
     controller.abort();
@@ -303,6 +325,38 @@ describe("managed-account request isolation", () => {
     previous.resolve(jsonResponse({ apps: ["previous-user-account"] }));
     expect(await currentUser).toEqual({ apps: ["current-user-account"] });
     expect(await previousUser).toEqual({ apps: ["previous-user-account"] });
+  });
+
+  it("forwards AbortSignal through costsApi, budgetsApi.overview (with scope filters), and toolsApi.listAggregatorApps", async () => {
+    fetchMock.mockImplementation(() => deferred<Response>().promise);
+
+    const c1 = new AbortController();
+    const p1 = costsApi.byProject("company-1", "2026-06-01", "2026-06-30", { signal: c1.signal });
+    const c2 = new AbortController();
+    const p2 = budgetsApi.overview("company-1", {
+      scopeType: "agent",
+      scopeId: "11111111-1111-4111-8111-111111111111",
+      signal: c2.signal,
+    });
+    const c3 = new AbortController();
+    const p3 = toolsApi.listAggregatorApps("gateway-1", { signal: c3.signal });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[1]![0]).toBe(
+      "/api/companies/company-1/budgets/overview?scopeType=agent&scopeId=11111111-1111-4111-8111-111111111111",
+    );
+
+    const signals = fetchMock.mock.calls.map(([, init]) => init.signal as AbortSignal);
+    expect(signals.every((s) => !s.aborted)).toBe(true);
+
+    c1.abort();
+    c2.abort();
+    c3.abort();
+
+    await expect(p1).rejects.toMatchObject({ name: "AbortError" });
+    await expect(p2).rejects.toMatchObject({ name: "AbortError" });
+    await expect(p3).rejects.toMatchObject({ name: "AbortError" });
+    expect(signals.every((s) => s.aborted)).toBe(true);
   });
 });
 

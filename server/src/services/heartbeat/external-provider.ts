@@ -15,7 +15,7 @@ export function heartbeatExternalProvider(input: {
 }
 
 export function nativeRuntimeHasInstructionFilesystem(backend: string): boolean {
-  return !["claude_managed_agents_api", "aws_agentcore_harness_api", "openai_dot_mcp", "grok_bot_mcp", "muse_external"].includes(backend);
+  return !["claude_managed_agents_api", "aws_agentcore_harness_api", "azure_foundry_agent_api", "openai_dot_mcp", "grok_bot_mcp", "muse_external"].includes(backend);
 }
 
 type TaskWorkspaceExecution = Exclude<NativeExecutionInput, {
@@ -24,5 +24,7 @@ type TaskWorkspaceExecution = Exclude<NativeExecutionInput, {
 
 export function nativeExecutionUsesTaskWorkspace(execution: NativeExecutionInput | null): execution is TaskWorkspaceExecution {
   return execution !== null && execution.schema !== "paperclip.native-execution-input.v6"
-    && execution.schema !== "paperclip.native-execution-input.v8" && execution.provider.kind !== "cursor_cloud";
+    && execution.schema !== "paperclip.native-execution-input.v8"
+    && execution.provider.kind !== "cursor_cloud"
+    && execution.provider.kind !== "azure_foundry";
 }

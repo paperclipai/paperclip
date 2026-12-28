@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { eq } from "drizzle-orm";
+import { issues, type Db } from "@paperclipai/db";
+import {
+  isUuidLike,
+  normalizeIssueIdentifier,
+  type IssueComment,
+  type IssueQueuedCommentQueue,
+} from "@paperclipai/shared";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
 export {
   queuedCommentIdsFromRunContext,
@@ -141,4 +149,46 @@ export function buildQueuedCommentQueueSnapshot<TComment extends QueuedCommentQu
         (comment.authorUserId === facts.actorId || Boolean(comment.authorAgentId)),
     })),
   };
+}
+
+const queuedCommentsIssueContextColumns = {
+  id: issues.id,
+  companyId: issues.companyId,
+  identifier: issues.identifier,
+  projectId: issues.projectId,
+  parentId: issues.parentId,
+  assigneeAgentId: issues.assigneeAgentId,
+  assigneeUserId: issues.assigneeUserId,
+  status: issues.status,
+  originKind: issues.originKind,
+  originId: issues.originId,
+  responsibleUserId: issues.responsibleUserId,
+  executionWorkspaceId: issues.executionWorkspaceId,
+  conversationAgentId: issues.conversationAgentId,
+  executionRunId: issues.executionRunId,
+};
+
+/** Narrow issue projection for GET /issues/:id/queued-comments (auth + active-run + queue/hold checks). */
+export async function readQueuedCommentsIssueContext(db: Db, raw: string) {
+  const id = raw.trim();
+  const identifier = normalizeIssueIdentifier(id);
+  if (identifier) {
+    return retryIdempotentDatabaseOperation(() =>
+      db
+        .select(queuedCommentsIssueContextColumns)
+        .from(issues)
+        .where(eq(issues.identifier, identifier.toUpperCase()))
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    );
+  }
+  if (!isUuidLike(id)) return null;
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select(queuedCommentsIssueContextColumns)
+      .from(issues)
+      .where(eq(issues.id, id))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+  );
 }

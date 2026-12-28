@@ -3,6 +3,8 @@ import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import {
   commentsToTaskChatItems,
   formatTaskChatTimestamp,
+  groupFastReplies,
+  replyCopyText,
 } from "./task-chat-adapter";
 
 describe("commentsToTaskChatItems", () => {
@@ -334,5 +336,139 @@ describe("commentsToTaskChatItems", () => {
     if (item.kind !== "message") throw new Error("expected message item");
     expect(item.presentation).toBeUndefined();
     expect(item.metadata).toBeUndefined();
+  });
+
+  it("renders fast_response acknowledgements as agent messages instead of New session markers", () => {
+    const items = commentsToTaskChatItems([
+      {
+        id: "fast-gen-0",
+        body: "Sure, I’ll pull the latest information for you right away.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:01:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "session-reset-1",
+        body: "/new",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:02:00.000Z",
+      } as unknown as IssueChatComment,
+      {
+        id: "fast-gen-1",
+        body: "On it, checking now.",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        origin: "fast_response",
+        conversationSessionGeneration: 1,
+        createdAt: "2026-09-02T13:03:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({
+      id: "fast-gen-0",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "Sure, I’ll pull the latest information for you right away.",
+    });
+    expect(items[1]).toMatchObject({
+      id: "session-reset-1",
+      kind: "marker",
+      variant: "session_start",
+      label: "New session",
+      detail: "Earlier messages and files are still available.",
+    });
+    expect(items[2]).toMatchObject({
+      id: "fast-gen-1",
+      kind: "message",
+      author: "agent",
+      origin: "fast_response",
+      text: "On it, checking now.",
+    });
+  });
+
+  it("does not render a generation-0 comment as a New session marker", () => {
+    const [item] = commentsToTaskChatItems([
+      {
+        id: "comment-gen-0",
+        body: "Still in the initial session.",
+        authorType: "user",
+        authorUserId: "user-1",
+        authorAgentId: null,
+        origin: "comment",
+        conversationSessionGeneration: 0,
+        createdAt: "2026-09-02T13:04:00.000Z",
+      } as unknown as IssueChatComment,
+    ]);
+
+    expect(item).toMatchObject({
+      id: "comment-gen-0",
+      kind: "message",
+      author: "human",
+      text: "Still in the initial session.",
+    });
+  });
+});
+
+describe("groupFastReplies", () => {
+  const agent = { id: "agent" };
+  const receipt = { id: "receipt", kind: "message", origin: "fast_response", author: "agent", agent, text: "Checking." } as const;
+  const answer = { id: "answer", kind: "message", author: "agent", agent, sourceRunId: "run", text: "Done." } as const;
+
+  it("continues the first task receipt and leaves missing or paged-out sources alone", () => {
+    const comments = new Map([[receipt.id, { fastResponseSourceCommentId: null } as IssueChatComment]]);
+    const items = [{ kind: "brief" as const, id: "brief" }, receipt, answer];
+    expect(groupFastReplies(items, comments, { initialRunId: "run" }).items[2]).toMatchObject({ fastReplyText: receipt.text });
+    expect(groupFastReplies(items, comments, { initialRunId: "cancelled" }).items).toBe(items);
+    expect(groupFastReplies(items, new Map(), { initialRunId: "run" }).items).toBe(items);
+    comments.set(receipt.id, { fastResponseSourceCommentId: "older" } as IssueChatComment);
+    expect(groupFastReplies(items, comments).items).toBe(items);
+  });
+
+  it("copies every paragraph once and stops at a different run, author or human turn", () => {
+    const comments = new Map([[receipt.id, { fastResponseSourceCommentId: null } as IssueChatComment]]);
+    const progress = { ...answer, id: "progress", text: "First draft." };
+    for (const other of [
+      { ...answer, id: "unrelated", sourceRunId: "other" },
+      { ...answer, id: "unrelated", agent: { id: "other" } },
+      { kind: "message" as const, id: "unrelated", author: "human" as const, text: "Wait." },
+    ]) {
+      const { items } = groupFastReplies([receipt, progress, answer, other], comments, { initialRunId: "run" });
+      expect(items[1]).toMatchObject({ hasContinuation: true });
+      const last = items[2]!;
+      if (last.kind !== "message") throw Error("Expected the saved answer");
+      expect(replyCopyText(last)).toBe("Checking.\n\nFirst draft.\n\nDone.");
+      expect(items[3]).toBe(other);
+    }
+  });
+
+  it("matches each source and run once in a long thread without mutating the input", () => {
+    const comments = new Map<string, IssueChatComment>();
+    const items = Array.from({ length: 500 }, (_, i) => {
+      const id = "question-" + i;
+      const run = "run-" + i;
+      const fast = { ...receipt, id: "receipt-" + i };
+      comments.set(id, { consumedByRunId: run } as IssueChatComment);
+      comments.set(fast.id, { fastResponseSourceCommentId: id } as IssueChatComment);
+      return [
+        { kind: "message" as const, id, author: "human" as const, text: "Check?" },
+        fast, { ...answer, id: "answer-" + i, sourceRunId: run },
+      ];
+    }).flat();
+    let visits = 0;
+    const indexed = new Proxy(items, { get(target, key, receiver) {
+      if (++visits > items.length * 8) throw new Error("Excessive thread scans");
+      return Reflect.get(target, key, receiver);
+    } });
+    const grouped = groupFastReplies(indexed, comments).items;
+    expect(grouped.filter(item => item.kind === "message" && item.fastReplyText)).toHaveLength(500);
+    expect(items[1]).not.toHaveProperty("hasContinuation");
   });
 });

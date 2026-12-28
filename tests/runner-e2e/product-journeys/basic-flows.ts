@@ -4,7 +4,7 @@ import { createTaskThroughUi } from "../user-actions.js";
 import { questionEvidencePasses } from "./basic-evidence.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
-export async function taskCreate(context: JourneyContext, session: TargetSession, campaignId: string, evidence: JourneyEvidence) {
+export async function taskCreate(context: JourneyContext, session: Pick<TargetSession, "own">, campaignId: string, evidence: JourneyEvidence) {
   const title = `Journey QA create ${campaignId}`;
   const prompt = "Keep this task for me to review. No agent work is required.";
   const created = await createTaskThroughUi({ page: context.page, origin: context.api.origin, issuePrefix: context.company.issuePrefix,
@@ -15,10 +15,15 @@ export async function taskCreate(context: JourneyContext, session: TargetSession
   const issue = await context.api.get(route);
   if (issue.companyId !== context.company.id || issue.title !== title || issue.description !== prompt
     || issue.assigneeUserId !== context.user.id || issue.assigneeAgentId !== null) throw new JourneyError("failed", "created_task_mismatch");
-  await context.page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues`);
-  await context.page.getByRole("link").filter({ hasText: title }).first().click();
-  await context.page.reload();
-  await expect(context.page.getByText(title, { exact: true }).first()).toBeVisible();
+  const { page } = context;
+  await page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("link").filter({ hasText: title }).first().click();
+  try {
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true })).toBeVisible();
+  } catch {
+    throw new JourneyError("failed", "created_task_reload_failed");
+  }
   const saved = await context.api.get(route);
   if (saved.title !== title || saved.description !== prompt || saved.assigneeUserId !== context.user.id
     || (await context.api.get<unknown[]>(`${route}/runs`)).length) throw new JourneyError("failed", "created_task_not_persisted");

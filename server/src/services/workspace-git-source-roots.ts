@@ -48,6 +48,11 @@ function metadataPath(text: string): string {
   return value;
 }
 
+async function emptyDirectory(directory: string): Promise<boolean> {
+  const handle = await fs.opendir(directory);
+  try { return await handle.read() === null; } finally { await handle.close(); }
+}
+
 async function onlyEntry(directory: string, name: string): Promise<boolean> {
   let found = false;
   for await (const child of await fs.opendir(directory)) {
@@ -74,6 +79,7 @@ export async function readWorkspaceGitSourceRoots(cwd: string, options: { ancest
   const metadata: Metadata[] = [];
   let gitDirectory: Identity;
   if (markerEntry.isDirectory() && !markerEntry.isSymbolicLink()) {
+    if (await emptyDirectory(marker)) return null;
     if (!await entry(path.join(marker, "objects")) && await onlyEntry(marker, "info")) {
       const info = path.join(marker, "info"), infoEntry = await entry(info);
       if (infoEntry?.isDirectory() && !infoEntry.isSymbolicLink() && await onlyEntry(info, "exclude")) {
@@ -154,7 +160,7 @@ export async function readWorkspaceGitLinkedRoots(source: WorkspaceGitSourceRoot
     const target = path.join(commonDirectory.path, "worktrees"), present = await entry(target);
     if (!present) { results.push({ commonDirectory, directory: null, links: [], metadata: [] }); continue; }
     const directory = await directoryIdentity(target), names = (await fs.readdir(directory.path)).sort();
-    if (names.length > 256) throw invalid();
+    if (names.length > 256) throw new Error("workspace_git_links_exceeded");
     const links: Array<{ root: Identity; gitDirectory: Identity }> = [], metadata: Metadata[] = [];
     for (const name of names) {
       const gitDirectory = await directoryIdentity(path.join(directory.path, name));
@@ -163,6 +169,7 @@ export async function readWorkspaceGitLinkedRoots(source: WorkspaceGitSourceRoot
       if (!backlink || !common || path.resolve(gitDirectory.path, metadataPath(common.text)) !== commonDirectory.path) throw invalid();
       const marker = path.resolve(gitDirectory.path, metadataPath(backlink.text));
       if (path.basename(marker) !== ".git") throw invalid();
+      if (!await entry(path.dirname(marker))) throw new Error("workspace_git_link_stale");
       const root = await directoryIdentity(path.dirname(marker)), pointer = await readMetadata(marker, 4096);
       if (marker !== path.join(root.path, ".git") || !pointer?.text.startsWith("gitdir: ")
         || path.resolve(root.path, metadataPath(pointer.text.slice(8))) !== gitDirectory.path) throw invalid();

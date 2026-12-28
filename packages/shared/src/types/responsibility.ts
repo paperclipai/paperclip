@@ -16,7 +16,7 @@ import type {
 } from "../constants.js";
 
 /**
- * A broad area a company cares about ("Fundraising"). No owner, no deadline.
+ * A broad area on the acting person's dashboard ("Fundraising").
  * Responsibilities are filed under an area (experimental, `enableResponsibilities`).
  */
 export interface ResponsibilityArea {
@@ -49,6 +49,8 @@ export interface Responsibility {
   companyId: string;
   /** Auth user id of the person who owns it. Always a person. */
   ownerUserId: string;
+  /** Optional owning team for team-scoped visibility and delegation. */
+  ownerTeamId?: string | null;
   /** The area it is filed under, or null. */
   areaId: string | null;
   title: string;
@@ -184,6 +186,8 @@ export interface ResponsibilityRollup {
   projects: number;
   /** Member routines that are not archived. */
   routines: number;
+  /** Distinct agent ids assigned to non-archived member routines. */
+  routineAgentIds: string[];
   openTasks: number;
   blockedTasks: number;
   /** Open tasks assigned to an agent. */
@@ -354,7 +358,7 @@ export interface ResponsibilityLooseWork {
 export interface ResponsibilityOverview {
   ownerUserId: string;
   /**
-   * Every active area in the company, plus any other area (proposed or
+   * Every active area on this person's dashboard, plus any other area (proposed or
    * archived) that a returned responsibility is filed under. By sortOrder,
    * then title.
    */

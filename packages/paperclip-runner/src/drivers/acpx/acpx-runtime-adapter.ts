@@ -1,18 +1,24 @@
+import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./recovery-identity.js";
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
+import { createGrokLiveSteering, grokBackgroundCommandRequest, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
 import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
 import { createGrokSessionOpenGuard } from "./grok-session-rules.js";
+import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
-import { acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
+import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
+import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
 import type { ProviderFailure } from "../../contracts/provider-failure.generated.js";
 import { createPiThinkingAdmission, resolvePiThinkingLevel } from "./pi-thinking.js";
 import { usesPreconfiguredHome } from "../preconfigured-home.js";
 import type { ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -51,8 +57,10 @@ import { createAcpxEffectiveModelGate, type AcpxEffectiveModelGate, type AcpxMod
 import { AcpxApprovalRequiredError, decideAcpxPermission } from "./permission-policy.js";
 import { ACPX_CAPABILITY_PROFILES } from "./capability-profiles.js";
 import { createCursorInstructionAdmission } from "./cursor-instructions.js";
-import { createAntigravityAdmission } from "./antigravity-admission.js";
 import { createAcpxModeBinding } from "./provider-mode.js";
+import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
+import { openAntigravitySwarmRuntime } from "./antigravity-swarm-runtime.js";
+import { isAntigravitySwarmRoute } from "./antigravity-swarm-route.js";
 import { isAcpPromptRequest, type AcpxTurnDispatchJournal } from "./turn-dispatch-journal.js";
 import { assertCopilotPromptPolicy, createCopilotPolicyEnforcement, type CopilotPolicyEnforcement } from "./copilot-policy.js";
 import { acpxElicitationHandler, createAcpxPermissionReplyConfirmations, withReturnedResponseDelivery, type AcpxHostExtensionRequestHandler, type AcpxHostPermissionHandler } from "./interaction-delivery.js";
@@ -127,8 +135,35 @@ interface AcpxRuntimeExtensionBoundary {
   active: AcpxRuntimeExtensionTurn | null;
   sessionIds: Set<string>;
   steering: AcpxRuntimeSteeringCapability | null;
+  backgroundCommand?: (sessionId: string, toolCallId: string) => void;
   /** The started turn whose first session/prompt request is not yet written. */
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
+}
+
+const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
+
+function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
+  method: string;
+  params: Record<string, unknown>;
+  accepted(response: Record<string, unknown>): boolean;
+} {
+  if (agent === "claude") return {
+    method: "_session/steering",
+    params: {
+      sessionId, prompt: [
+        { type: "text", text: text.trimStart().startsWith("/") ? `Message:\n${text}` : text },
+        { type: "text", text: CLAUDE_STEERING_REMINDER },
+      ],
+      _meta: { steering: { idleBehavior: "promptRequired", priority: "next" } },
+    },
+    accepted: (response) => response.outcome === "injected",
+  };
+  if (agent === "grok") return grokInterjectRequest(sessionId, text, `paperclip-${randomUUID()}`);
+  return {
+    method: mode === "steer" ? "pi/steer" : "pi/follow_up",
+    params: { sessionId, message: text },
+    accepted: (response) => response.accepted === true,
+  };
 }
 
 /**
@@ -223,6 +258,11 @@ export async function openQualifiedAcpxRuntime(
   // tree when Node cannot safely signal a verified provider process group.
   assertVerifiedAcpxProviderPlatform(dependencies.platform ?? process.platform);
   options.signal?.throwIfAborted();
+  // Antigravity runs Google's pinned `agy acp` CLI directly (never through ACPX):
+  // trusted `/swarm` turns use `antigravity-swarm-runtime.ts`, and ordinary turns
+  // use `antigravity-acp-runtime.ts`.
+  if (isAntigravitySwarmRoute(options.profile.agent, options.mode)) return openAntigravitySwarmRuntime(options);
+  if (options.profile.agent === "antigravity") return openAntigravityAcpRuntime(options);
   const credentialFenceFds = options.credentialFenceFds;
   if (
     !Array.isArray(credentialFenceFds) ||
@@ -306,8 +346,10 @@ export async function openQualifiedAcpxRuntime(
   // them, so goal controls and Pi steering stay available after a restore.
   // `null` means the latest initialize advertised no goal support.
   let initializedGoalCapability: AcpxRuntimeGoalCapability | null | undefined;
+  let connectOnOpenKey: string | null = null;
   const sessionStore: AcpSessionStore = {
     async load(sessionId) {
+      if (sessionId === connectOnOpenKey) return undefined;
       const record = await baseStore.load(sessionId);
       if (record !== undefined) {
         rememberHandshakeHandle(record);
@@ -330,6 +372,111 @@ export async function openQualifiedAcpxRuntime(
       await baseStore.save(withPersistedGoalCapability(record, initializedGoalCapability));
     },
   };
+  const bootStartedAtMs = performance.now();
+  let bootstrapActive = true;
+  const emitBootSpan = (name: string, startedAtMs: number) => {
+    options.onBootstrapSpan?.({
+      name,
+      startOffsetMs: Math.max(0, startedAtMs - bootStartedAtMs),
+      durationMs: Math.max(0, performance.now() - startedAtMs),
+    });
+  };
+  const bootRpcStartedAt = new Map<string | number, { name: string; startedAtMs: number }>();
+  const observeBootstrapSpans = (direction: "inbound" | "outbound", message: unknown): void => {
+    if (!bootstrapActive || !options.onBootstrapSpan) return;
+    const value = objectRecord(message);
+    const id = value.id;
+    if (typeof id !== "string" && typeof id !== "number") return;
+    if (direction === "outbound") {
+      if (bootRpcStartedAt.size >= 16) return;
+      if (value.method === "initialize") {
+        bootRpcStartedAt.set(id, { name: "acpx.initialize", startedAtMs: performance.now() });
+      } else if (value.method === "session/new" || value.method === "session/load" || value.method === "session/resume") {
+        bootRpcStartedAt.set(id, { name: "acpx.session_open", startedAtMs: performance.now() });
+      }
+      return;
+    }
+    if (value.method !== undefined) return;
+    const pending = bootRpcStartedAt.get(id);
+    if (!pending) return;
+    bootRpcStartedAt.delete(id);
+    emitBootSpan(pending.name, pending.startedAtMs);
+  };
+  const claudePlanModeTracker = options.profile.agent === "claude" && options.readOnly === true && !preconfigured
+    ? (() => {
+        let confirmedPlan = false;
+        const pending = new Map<string | number, "session" | "config">();
+        return {
+          connect() {
+            confirmedPlan = false;
+            pending.clear();
+          },
+          isConfirmedPlan() {
+            return confirmedPlan;
+          },
+          observe(direction: "inbound" | "outbound", message: unknown) {
+            const value = objectRecord(message);
+            const params = objectRecord(value.params);
+            if (direction === "outbound") {
+              const id = value.id;
+              if (typeof id !== "string" && typeof id !== "number") return;
+              if (value.method === "session/new" || value.method === "session/load" || value.method === "session/resume") {
+                confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "session");
+              } else if (value.method === "session/set_config_option") {
+                if (params.configId === "mode") confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "config");
+              } else if (value.method === "session/set_mode") {
+                confirmedPlan = false;
+                if (pending.size < 16) pending.set(id, "config");
+              }
+              return;
+            }
+            if (value.method === "session/update") {
+              const update = objectRecord(params.update);
+              if (update.sessionUpdate === "current_mode_update" && update.currentModeId !== "plan") {
+                confirmedPlan = false;
+              } else if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+                const modeEntries = update.configOptions.filter(entry => objectRecord(entry).id === "mode");
+                if (modeEntries.length > 0 && (modeEntries.length !== 1 || objectRecord(modeEntries[0]).currentValue !== "plan")) {
+                  confirmedPlan = false;
+                }
+              }
+              return;
+            }
+            const id = value.id;
+            if (value.method !== undefined || (typeof id !== "string" && typeof id !== "number")) return;
+            const kind = pending.get(id);
+            if (!kind) return;
+            pending.delete(id);
+            if (value.error !== undefined) {
+              confirmedPlan = false;
+              return;
+            }
+            const result = objectRecord(value.result);
+            const modeEntries = Array.isArray(result.configOptions)
+              ? result.configOptions.filter(entry => objectRecord(entry).id === "mode")
+              : [];
+            if (modeEntries.length > 1) {
+              confirmedPlan = false;
+              return;
+            }
+            const hasConfigMode = modeEntries.length === 1;
+            const configMode = hasConfigMode ? objectRecord(modeEntries[0]).currentValue : undefined;
+            const reportedMode = objectRecord(result.modes).currentModeId;
+            const hasReportedMode = typeof reportedMode === "string" && reportedMode.length > 0;
+            if (kind === "session") {
+              confirmedPlan = (hasReportedMode || hasConfigMode)
+                && (!hasReportedMode || reportedMode === "plan")
+                && (!hasConfigMode || configMode === "plan");
+            } else if (hasReportedMode || hasConfigMode) {
+              confirmedPlan = (!hasReportedMode || reportedMode === "plan")
+                && (!hasConfigMode || configMode === "plan");
+            }
+          },
+        };
+      })()
+    : null;
   const initializeRequests = new Set<string | number>();
   const observeAgentInitialize = (direction: "inbound" | "outbound", message: unknown): void => {
     const value = objectRecord(message);
@@ -346,12 +493,20 @@ export async function openQualifiedAcpxRuntime(
   const applyAgentInitialize = (result: unknown): void => {
     const capability = goalCapabilityFromAcpMessage({ result });
     if (capability) goalState.capability = capability;
-    // Only the runner-owned Pi wrapper has an admitted steering contract.
-    // Never infer it from generic ACP prompt support or native-only features.
-    const pi = objectRecord(objectRecord(objectRecord(objectRecord(result).agentCapabilities)._meta).paperclipPi);
+    // Only the runner-owned Pi and Claude wrappers have an admitted steering
+    // contract. Never infer it from generic ACP prompt support or native-only
+    // features: an unpatched Claude wrapper also advertises steering, but its
+    // steer aborts the running generation.
+    const metadata = objectRecord(objectRecord(objectRecord(result).agentCapabilities)._meta);
+    const pi = objectRecord(metadata.paperclipPi);
+    const claude = objectRecord(metadata.paperclipClaude);
     extensionBoundary.steering = options.profile.agent === "pi" && pi.version === 1
       ? { steering: pi.steering === true, queuedFollowUp: pi.queuedFollowUp === true }
-      : null;
+      : options.profile.agent === "claude" && claude.version === 1
+        ? { steering: claude.steering === true, queuedFollowUp: false }
+        // Grok Build does not advertise its interject method. The admitted
+        // binary is pinned by digest, so its presence is known.
+        : options.profile.agent === "grok" ? { steering: true, queuedFollowUp: false } : null;
   };
   const runnerOwnedMcpServerNames = new Set(
     options.mcpServers
@@ -367,6 +522,15 @@ export async function openQualifiedAcpxRuntime(
   const extensionRequests = new Set(extensionProfile.extensionRequests);
   const extensionNotifications = new Set(extensionProfile.extensionNotifications);
   const promptUsage = options.profile.agent === "grok" ? createGrokPromptUsageCollector() : undefined;
+  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering({
+    // ACPX can cancel only its own prompt, and this turn has none.
+    cancelStrayTurn: (sessionId) => {
+      const input = agentProcess?.stdin;
+      if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+    },
+    backgroundCommand: (sessionId, toolCallId) => extensionBoundary.backgroundCommand?.(sessionId, toolCallId),
+  }) : null;
+  let agentProcess: ChildProcess | null = null;
   const promptReceipts = createAcpxPromptReceiptCollector(options.profile.agent);
   const providerCycleTurn: { active: AcpxRuntimeExtensionTurn | null } = { active: null };
   const permissionReplies = createAcpxPermissionReplyConfirmations();
@@ -413,7 +577,7 @@ export async function openQualifiedAcpxRuntime(
   const commandLaunches = { count: 0, refreshConsumedCommand: options.refreshConsumedCommand };
   const modeBinding = createAcpxModeBinding(options.profile.agent, options.mode);
   const selectedPiThinkingLevel = resolvePiThinkingLevel(options.profile.agent, options.piThinkingLevel);
-  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.restoringSession }) : undefined;
+  const piThinking = selectedPiThinkingLevel ? createPiThinkingAdmission(selectedPiThinkingLevel, { restoring: options.resumeIdentity !== undefined }) : undefined;
   const selectedClaudeEffort = resolveClaudeEffort(options.profile.agent, options.claudeEffort);
   const selectedGrokEffort = resolveGrokEffort(options.profile.agent, options.grokEffort);
   const grokDisableWebSearch = resolveGrokDisableWebSearch(options.profile.agent, options.grokDisableWebSearch);
@@ -424,10 +588,7 @@ export async function openQualifiedAcpxRuntime(
     : options.profile.agent === "cursor"
     ? createCursorInstructionAdmission(options.systemInstructions)
     : null;
-  const antigravityAdmission = options.profile.agent === "antigravity"
-    ? createAntigravityAdmission(options.systemInstructions, options.profile.reportedModelId)
-    : null;
-  const contextAdmission = instructionAdmission ?? antigravityAdmission;
+  const contextAdmission = instructionAdmission;
   const mcpBearerVariable = (index: number): string | undefined =>
     options.profile.agent === "claude" ? `PAPERCLIP_ACPX_MCP_BEARER_${index}` : undefined;
   const mcpBearerEnvironment = Object.fromEntries(options.mcpServers.flatMap((server, index) => {
@@ -469,9 +630,9 @@ export async function openQualifiedAcpxRuntime(
     ...(options.profile.agent === "grok" ? { protocolGuardFactory: () => {
       const open = createGrokSessionOpenGuard({ rules: options.systemInstructions ?? "", model: options.profile.reportedModelId });
       const effort = effortAdmission?.createGuard();
-      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); };
+      const subagents = createGrokSubagentProtocolGuard();
+      return (direction: "inbound" | "outbound", message: unknown) => { open(direction, message); effort?.(direction, message); subagents(direction, message); };
     } } : effortAdmission ? { protocolGuardFactory: () => effortAdmission.createGuard() } : {}),
-    ...(antigravityAdmission ? { protocolGuardFactory: () => antigravityAdmission.createGuard() } : {}),
     sessionStore,
     agentRegistry: createRegistry({
       // Preserve Claude's ACP capability identity. This is metadata only: the
@@ -486,6 +647,7 @@ export async function openQualifiedAcpxRuntime(
       ? "approve-reads"
       : options.permissionMode,
     elicitationModes: ["form"],
+    ...(options.profile.agent === "grok" ? { terminal: false } : {}),
     clientCapabilities: acpxTypedSessionFailureClientCapabilities(
       options.clientCapabilities,
       providerCycles ? [CLAUDE_ASYNC_TASKS_CAPABILITY] : [],
@@ -515,14 +677,13 @@ export async function openQualifiedAcpxRuntime(
       if (!extensionNotifications.has(method) || !active?.onNotification || !ownsExtensionTurn(active, params)) return;
       active.onNotification(method, params.sessionId === undefined ? { ...params, sessionId: active.sessionId } : params);
     },
-    nonInteractivePermissions: preconfigured ? "deny" : "fail",
+    nonInteractivePermissions: "fail",
     permissionPolicy: {
       ...options.permissionPolicy,
-      ...(preconfigured ? { defaultAction: "deny" as const } : {}),
-      autoApprove: !preconfigured && options.permissionPolicy.autoApprove
+      autoApprove: options.permissionPolicy.autoApprove
         ? [...options.permissionPolicy.autoApprove]
         : undefined,
-      escalate: !preconfigured && options.permissionPolicy.escalate
+      escalate: options.permissionPolicy.escalate
         ? [...options.permissionPolicy.escalate]
         : undefined,
     },
@@ -538,7 +699,6 @@ export async function openQualifiedAcpxRuntime(
       ],
     })),
     onPermissionRequest: async (request, context) => {
-      if (preconfigured) return { outcome: "reject_once" };
       if (copilotPolicy?.violation) return { outcome: "cancel" };
       const rawSessionId = objectRecord(request.raw).sessionId;
       if (!extensionBoundary.sessionIds.has(request.sessionId)
@@ -605,6 +765,8 @@ export async function openQualifiedAcpxRuntime(
       return { outcome: disposition };
     },
     onAcpMessage: (direction, message) => {
+      observeBootstrapSpans(direction, message);
+      claudePlanModeTracker?.observe(direction, message);
       providerCycles?.observe(direction, message);
       observeAgentInitialize(direction, message);
       copilotPolicy?.observe(direction, message);
@@ -615,6 +777,7 @@ export async function openQualifiedAcpxRuntime(
         acceptGoalNotification(message);
       }
       permissionReplies.observe(direction, message);
+      grokSteering?.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
       // the provider stream, so the record is durable before the prompt leaves.
@@ -644,12 +807,13 @@ export async function openQualifiedAcpxRuntime(
       // Each stdio connection starts with fresh Copilot admission state.
       copilotPolicy?.connect();
       modelGate.connect();
-      return children.add(
-        options.command.spawn(input.args, { ...input.options, env: agentEnvironment() }, {
-          credentialFenceFds,
-          activateCredentialFenceOwner: options.activateCredentialFenceOwner!,
-        }) as ChildProcess,
-      );
+      bootRpcStartedAt.clear();
+      claudePlanModeTracker?.connect();
+      agentProcess = options.command.spawn(input.args, { ...input.options, env: agentEnvironment() }, {
+        credentialFenceFds,
+        activateCredentialFenceOwner: options.activateCredentialFenceOwner!,
+      }) as ChildProcess;
+      return children.add(agentProcess);
     },
   };
   const runtime = createRuntime(runtimeOptions) as GoalAwareAcpRuntime;
@@ -661,10 +825,26 @@ export async function openQualifiedAcpxRuntime(
 
   let handle: AcpRuntimeHandle | null = null;
   const ensuredSession = Promise.resolve()
-    .then(() => options.restoringSession ? undefined : resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey))
-    .then(() =>
-      runtime.ensureSession({
+    .then(async () => {
+      const expected = options.resumeIdentity;
+      if (!expected) return resetAbandonedBootstrapRecord(baseStore, options.providerSessionKey);
+      if (expected.acpxRecordId !== options.providerSessionKey) {
+        throw new AcpxRecoveryIdentityMismatch("acpxRecordId");
+      }
+      const saved = await baseStore.load(options.providerSessionKey);
+      if (saved) {
+        assertPersistedSessionIdentity(saved, expected);
+        if (saved.acpx?.reset_on_next_ensure === true) {
+          throw new AcpxRecoveryIdentityMismatch("reset_on_next_ensure");
+        }
+        if (connectsOnOpen(options.profile.agent, saved)) connectOnOpenKey = options.providerSessionKey;
+      }
+    })
+    .then(async () => {
+      const ensureStartedAtMs = performance.now();
+      const ensured = await runtime.ensureSession({
         sessionKey: options.providerSessionKey,
+        ...(options.resumeIdentity ? { resumeSessionId: options.resumeIdentity.backendSessionId } : {}),
         agent: options.profile.agent,
         mode: "persistent",
         cwd: options.cwd,
@@ -683,34 +863,44 @@ export async function openQualifiedAcpxRuntime(
             ? { systemPrompt: { append: options.systemInstructions } }
             : {}),
         },
-      }),
-    );
+      });
+      emitBootSpan("acpx.ensure_session", ensureStartedAtMs);
+      return ensured;
+    });
+  const revealSavedRecord = () => { connectOnOpenKey = null; };
+  void ensuredSession.then(revealSavedRecord, revealSavedRecord);
   const handshake = (contextAdmission || modeBinding
     ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
-        if (contextAdmission) await admitAcpxSessionContext(contextAdmission, {
-          providerSpawned: commandLaunches.count > 0,
-          load: async () => {
-            // A fresh ACPX manager may reuse a saved record without spawning.
-            // Its supported exact-model control forces session/load and the
-            // current instruction acknowledgement before host admission.
-            if (!runtime.setConfigOption) {
-              throw new Error("Cold instruction admission requires exact model configuration");
-            }
-            await runtime.setConfigOption({
-              handle: ensuredHandle, key: "model", value: options.profile.reportedModelId,
-            });
-            // Match runtimePort.setModel: settle ownership of the temporary
-            // control connection before retiring its consumed command lease.
-            await children.verifyLifetimeOwnership();
-          },
-          refreshCommand: async () => {
-            options.signal?.throwIfAborted();
-            await commandLaunches.refreshConsumedCommand?.();
-          },
-        });
+        const configStartedAtMs = performance.now();
+        let ranConfigAdmission = false;
+        if (contextAdmission) {
+          ranConfigAdmission = true;
+          await admitAcpxSessionContext(contextAdmission, {
+            providerSpawned: commandLaunches.count > 0,
+            load: async () => {
+              // A fresh ACPX manager may reuse a saved record without spawning.
+              // Its supported exact-model control forces session/load and the
+              // current instruction acknowledgement before host admission.
+              if (!runtime.setConfigOption) {
+                throw new Error("Cold instruction admission requires exact model configuration");
+              }
+              await runtime.setConfigOption({
+                handle: ensuredHandle, key: "model", value: options.profile.reportedModelId,
+              });
+              // Match runtimePort.setModel: settle ownership of the temporary
+              // control connection before retiring its consumed command lease.
+              await children.verifyLifetimeOwnership();
+            },
+            refreshCommand: async () => {
+              options.signal?.throwIfAborted();
+              await commandLaunches.refreshConsumedCommand?.();
+            },
+          });
+        }
         if (modeBinding && !modeBinding.isReady()) {
+          ranConfigAdmission = true;
           if (!runtime.setConfigOption) throw new Error("Provider mode admission requires native mode configuration");
           await runtime.setConfigOption({ handle: ensuredHandle, key: modeBinding.configKey, value: modeBinding.selectedMode });
           contextAdmission?.assertReady();
@@ -719,23 +909,27 @@ export async function openQualifiedAcpxRuntime(
           options.signal?.throwIfAborted();
           await commandLaunches.refreshConsumedCommand?.();
         }
+        if (ranConfigAdmission) emitBootSpan("acpx.config_admission", configStartedAtMs);
         return ensuredHandle;
       }) : piThinking ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
         if (!piThinking.isReady()) {
+          const configStartedAtMs = performance.now();
           if (!runtime.setConfigOption) throw new Error("Pi thinking admission requires native configuration");
           await runtime.setConfigOption({ handle: ensuredHandle, key: "thought_level", value: selectedPiThinkingLevel! });
           piThinking.assertReady();
           await children.verifyLifetimeOwnership();
           options.signal?.throwIfAborted();
           await commandLaunches.refreshConsumedCommand?.();
+          emitBootSpan("acpx.config_admission", configStartedAtMs);
         }
         return ensuredHandle;
       }) : effortAdmission ? ensuredSession.then(async (ensuredHandle) => {
         handle = ensuredHandle;
         options.signal?.throwIfAborted();
         if (!effortAdmission.isReady()) {
+          const configStartedAtMs = performance.now();
           const spawnsBeforeControl = commandLaunches.count;
           if (selectedGrokEffort) {
             if (!runtime.requestExtension) throw new Error("Grok admission requires native session inspection");
@@ -753,6 +947,7 @@ export async function openQualifiedAcpxRuntime(
           if (commandLaunches.count > spawnsBeforeControl) {
             await commandLaunches.refreshConsumedCommand?.();
           }
+          emitBootSpan("acpx.config_admission", configStartedAtMs);
         }
         return ensuredHandle;
       }) : ensuredSession)
@@ -779,19 +974,25 @@ export async function openQualifiedAcpxRuntime(
     effortAdmission?.assertReady();
     // A read-only (Planning) Claude run uses Claude Code's native plan mode, so
     // the model proposes through ExitPlanMode instead of editing.
-    if (options.profile.agent === "claude" && options.readOnly === true && !preconfigured) {
+    if (options.profile.agent === "claude" && options.readOnly === true && !preconfigured && !claudePlanModeTracker?.isConfirmedPlan()) {
       if (!runtime.setConfigOption) throw new Error("Claude plan mode requires native mode configuration");
+      const planModeStartedAtMs = performance.now();
       const spawnsBeforeControl = commandLaunches.count;
       await runtime.setConfigOption({ handle, key: "mode", value: "plan" });
       if (commandLaunches.count > spawnsBeforeControl) await commandLaunches.refreshConsumedCommand?.();
+      emitBootSpan("acpx.plan_mode", planModeStartedAtMs);
     }
     // A provider can answer only after the verified sentinel is armed, but do
     // not admit the session until the owner has observed that exact handoff.
+    const ownershipStartedAtMs = performance.now();
     await children.verifyLifetimeOwnership();
+    emitBootSpan("acpx.lifetime_ownership", ownershipStartedAtMs);
     // The handshake or lifetime-ownership observation can settle in the same
     // turn as cancellation. Never admit that newly acquired authority.
     options.signal?.throwIfAborted();
+    bootstrapActive = false;
   } catch (error) {
+    bootstrapActive = false;
     const aborted = options.signal?.aborted === true;
     if (aborted || error instanceof AcpxSessionHandshakeTimeoutError) {
       lateCleanup = lateHandshakeCleanup(
@@ -837,6 +1038,7 @@ export async function openQualifiedAcpxRuntime(
     throw new Error("ACPX runtime omitted its session handle");
   try {
     return runtimePort(
+      options.profile.agent,
       runtime,
       handle,
       { ...requireIdentity(handle), ...(modeBinding ? { mode: modeBinding.selectedMode } : {}), ...(selectedPiThinkingLevel ? { piThinkingLevel: selectedPiThinkingLevel } : {}), ...(selectedClaudeEffort ? { claudeEffort: selectedClaudeEffort } : {}), ...(selectedGrokEffort ? { grokEffort: selectedGrokEffort } : {}), ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }) },
@@ -854,6 +1056,7 @@ export async function openQualifiedAcpxRuntime(
       modelGate,
       promptReceipts,
       providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
+      grokSteering,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1238,6 +1441,13 @@ function nonEmptyRuntimeIdentity(
   return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
+const CONNECT_ON_OPEN_AGENTS: ReadonlySet<string> = new Set(["claude", "grok"]);
+
+function connectsOnOpen(agent: string, record: AcpSessionRecord): boolean {
+  if (!CONNECT_ON_OPEN_AGENTS.has(agent)) return false;
+  return record.lastPromptAt !== undefined || record.acpx?.session_origin === "resume";
+}
+
 /**
  * A fresh open has no runner-recorded provider identity, so a saved record for
  * its session key was left by an earlier bootstrap of the same session that
@@ -1249,6 +1459,7 @@ function nonEmptyRuntimeIdentity(
 export async function resetAbandonedBootstrapRecord(store: AcpSessionStore, sessionKey: string): Promise<boolean> {
   const record = await store.load(sessionKey);
   if (!record || record.acpx?.reset_on_next_ensure === true) return false;
+  if (record.acpx?.session_origin === "resume") return false;
   // Only a record that provably holds no conversation qualifies.
   if (!Array.isArray(record.messages) || record.messages.length > 0 || record.lastSeq !== 0 ||
       record.lastPromptAt !== undefined) return false;
@@ -1289,6 +1500,7 @@ function lateHandshakeCleanup(
 }
 
 function runtimePort(
+  agent: QualifiedAcpxAgent,
   runtime: GoalAwareAcpRuntime,
   handle: AcpRuntimeHandle,
   identity: AcpxRuntimePortIdentity,
@@ -1306,16 +1518,26 @@ function runtimePort(
   modelGate?: AcpxEffectiveModelGate,
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
+  grokSteering?: GrokLiveSteering | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
   let extensionControls: Promise<void> = Promise.resolve();
-  const controlActiveTurn = (method: "pi/steer" | "pi/follow_up", text: string, requestId: string): Promise<void> => {
+  extensionBoundary.backgroundCommand = (sessionId, toolCallId) => {
+    if (!extensionBoundary.active || extensionBoundary.active.signal.aborted) return;
+    void runtime.requestExtension?.({
+      handle, ...grokBackgroundCommandRequest(sessionId, toolCallId), sessionMode: "persistent",
+    }).catch(() => undefined);
+  };
+  const controlActiveTurn = (mode: AcpxTurnControlMode, text: string, requestId: string): Promise<void> => {
     const active = extensionBoundary.active;
-    const supported = method === "pi/steer"
+    const supported = mode === "steer"
       ? extensionBoundary.steering?.steering : extensionBoundary.steering?.queuedFollowUp;
-    if (!supported || !runtime.requestExtension || !active || active.requestId !== requestId || active.signal.aborted) {
+    if (!supported || !runtime.requestExtension) {
       return Promise.reject(new Error("ACPX extension control does not own a supported active turn"));
+    }
+    if (!active || active.requestId !== requestId || active.signal.aborted) {
+      return Promise.reject(new AcpxTurnSettledError());
     }
     if (!text.trim() || Buffer.byteLength(text, "utf8") > 65_536 || text.includes("\0")) {
       return Promise.reject(new Error("ACPX extension control message is invalid"));
@@ -1324,12 +1546,19 @@ function runtimePort(
       await abortableExtensionResult(active.promptStarted, active.signal);
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
+      const control = activeTurnControlRequest(agent, mode, identity.backendSessionId, text);
       const response = await abortableExtensionResult(runtime.requestExtension!({
-        handle, method, params: { sessionId: identity.backendSessionId, message: text }, sessionMode: "persistent",
-      }), active.signal);
+        handle, method: control.method, params: control.params, sessionMode: "persistent",
+      }), active.signal).catch((error: unknown) => {
+        if (grokSteering?.turnAnswered()) throw new AcpxTurnSettledError();
+        throw error;
+      });
+      if (grokSteering?.turnAnswered()) throw new AcpxTurnSettledError();
       active.signal.throwIfAborted();
       if (extensionBoundary.active !== active) throw new Error("ACPX extension control turn expired");
-      if (response.accepted !== true) throw new Error("ACPX extension control was not acknowledged");
+      if (response.outcome === "promptRequired") throw new AcpxTurnSettledError();
+      if (!control.accepted(response)) throw new Error("ACPX extension control was not acknowledged");
+      grokSteering?.steered();
     };
     const delivery = extensionControls.then(send);
     // Preserve caller ordering without letting one rejection deadlock later calls.
@@ -1589,8 +1818,8 @@ function runtimePort(
     steeringCapability() {
       return extensionBoundary.steering === null ? null : structuredClone(extensionBoundary.steering);
     },
-    steerActiveTurn: (text, requestId) => controlActiveTurn("pi/steer", text, requestId),
-    queueFollowUp: (text, requestId) => controlActiveTurn("pi/follow_up", text, requestId),
+    steerActiveTurn: (text, requestId) => controlActiveTurn("steer", text, requestId),
+    queueFollowUp: (text, requestId) => controlActiveTurn("follow_up", text, requestId),
     goalCapability() {
       return goalState.capability === null
         ? null
@@ -1716,6 +1945,7 @@ function runtimePort(
       extensionBoundary.promptDispatch = promptDispatch;
       promptUsage?.begin(input.requestId, identity.backendSessionId);
       promptReceipts?.begin(input.requestId, identity.backendSessionId);
+      grokSteering?.begin(identity.backendSessionId);
       // A guardian can outlive the provider while ACP awaits a callback.
       // Native exit or a typed ACP agent disconnect retires this turn; losing
       // the controller connection must preserve deliverable input instead.
@@ -1817,6 +2047,7 @@ function runtimePort(
               const next = await abortableExtensionResult(iterator.next(), providerDeath.signal);
               if (next.done) break;
               approval.signal.throwIfAborted();
+              if (grokSteering) yield* grokSteering.takeReads();
               yield next.value;
             }
           } catch (error) {
@@ -1944,6 +2175,14 @@ async function* eventsAfterLifetimeOwnership<T>(
   yield* events;
 }
 
+function assertPersistedSessionIdentity(record: AcpSessionRecord, identity: AcpxRuntimePortIdentity): void {
+  assertAcpxProviderSessionIds(identity, {
+    acpxRecordId: record.acpxRecordId,
+    backendSessionId: record.acpSessionId,
+    agentSessionId: nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId,
+  });
+}
+
 async function persistedRuntimeStatus(
   sessionStore: AcpSessionStore,
   handle: AcpRuntimeHandle,
@@ -1957,30 +2196,19 @@ async function persistedRuntimeStatus(
       { code: "ACPX_PERSISTED_SESSION_MISSING" },
     );
   }
-  const persistedAgentSessionId =
-    nonEmptyRuntimeIdentity(record.agentSessionId) ?? record.acpSessionId;
-  if (
-    record.acpxRecordId !== identity.acpxRecordId ||
-    record.acpSessionId !== identity.backendSessionId ||
-    persistedAgentSessionId !== identity.agentSessionId
-  ) {
-    throw Object.assign(
-      new Error("The persisted ACPX session identity changed after admission"),
-      { code: "ACPX_PERSISTED_SESSION_IDENTITY_MISMATCH" },
-    );
-  }
+  assertPersistedSessionIdentity(record, identity);
   const currentModelId = record.acpx?.current_model_id;
   const availableModelIds = record.acpx?.available_models;
   return {
     summary: [
       `session=${record.acpxRecordId}`,
       `backendSessionId=${record.acpSessionId}`,
-      `agentSessionId=${persistedAgentSessionId}`,
+      `agentSessionId=${identity.agentSessionId}`,
       record.closed === true ? "closed" : "open",
     ].join(" "),
     acpxRecordId: record.acpxRecordId,
     backendSessionId: record.acpSessionId,
-    agentSessionId: persistedAgentSessionId,
+    agentSessionId: identity.agentSessionId,
     lastRequestId: record.lastRequestId,
     requestTokenUsage: structuredClone(record.request_token_usage ?? {}),
     promptMessageIds: (record.messages ?? []).flatMap(message => typeof message === "object" && message !== null && "User" in message ? [message.User.id] : []),
@@ -2579,7 +2807,7 @@ function definedEnvironment(
 }
 
 /** A typed AIR session failure fails the turn even though ACP reported a normal stop. */
-function typedTerminalTurnResult(
+export function typedTerminalTurnResult(
   result: AcpRuntimeTurnResult,
   onFailure?: (failure: AcpxTerminalSessionFailure) => void,
 ): AcpRuntimeTurnResult {
@@ -2590,6 +2818,15 @@ function typedTerminalTurnResult(
     onFailure?.(failure);
   } catch {
     // Diagnostics cannot change the failed terminal outcome.
+  }
+  const provider = failure.provider;
+  if (provider?.kind === "model_unavailable") {
+    // Permanent: never an accepted result and never retried as capacity. The
+    // server words it from these fields, without provider text.
+    const error = { message: "The selected model is not available for this connection.",
+      code: ANTIGRAVITY_MODEL_UNAVAILABLE, retryable: false,
+      ...(provider.model ? { model: provider.model } : {}), ...(provider.route ? { route: provider.route } : {}) };
+    return { status: "failed", error };
   }
   return { status: "failed", error: { message: `ACP agent reported a terminal ${failure.category} failure.`, code: "RUNTIME" } };
 }

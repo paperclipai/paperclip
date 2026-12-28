@@ -158,6 +158,39 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     return root;
   }
 
+  it("pages plugin issues past the first page instead of silently returning an empty tail", async () => {
+    const { companyId } = await seedCompanyAndAgent();
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.missions", createEventBusStub());
+    for (let index = 0; index < 5; index += 1) {
+      await services.issues.create({
+        companyId,
+        title: `Issue ${index}`,
+        originKind: "plugin:paperclip.missions:page",
+      });
+    }
+
+    const params = { companyId, originKind: "plugin:paperclip.missions:page" };
+    const all = await services.issues.list(params);
+    expect(all).toHaveLength(5);
+
+    const page0 = await services.issues.list({ ...params, limit: 2, offset: 0 });
+    const page1 = await services.issues.list({ ...params, limit: 2, offset: 2 });
+    const page2 = await services.issues.list({ ...params, limit: 2, offset: 4 });
+    expect(page0).toEqual(all.slice(0, 2));
+    expect(page1).toEqual(all.slice(2, 4));
+    expect(page2).toEqual(all.slice(4, 5));
+
+    expect(await services.issues.list({ ...params, limit: 0 })).toEqual([]);
+    expect(await services.issues.list({ ...params, limit: 1, offset: 5 })).toEqual([]);
+
+    await expect(
+      services.issues.list({ ...params, limit: 0, assigneeAgentId: "invalid-id" }),
+    ).rejects.toThrow("assigneeAgentId must be a UUID or 'null'");
+    await expect(
+      services.issues.list({ ...params, limit: 1, assigneeAgentId: "invalid-id" }),
+    ).rejects.toThrow("assigneeAgentId must be a UUID or 'null'");
+  });
+
   it("returns plugin-safe execution workspace metadata scoped to the company", async () => {
     const { companyId } = await seedCompanyAndAgent();
     const otherCompanyId = randomUUID();
@@ -1286,6 +1319,30 @@ describeEmbeddedPostgres("plugin orchestration APIs", () => {
     await expect(
       services.issues.getAttachmentContent({ attachmentId, companyId, maxBytes: 1_000_000 }),
     ).rejects.toThrow("over the");
+  });
+
+  it("getAttachmentContent clamps omitted or oversized maxBytes to the 10 MB buffered host ceiling", async () => {
+    const { companyId } = await seedCompanyAndAgent();
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId, companyId, title: "Has huge asset", status: "todo", priority: "medium",
+    });
+    const assetId = randomUUID();
+    await db.insert(assets).values({
+      id: assetId, companyId, provider: "local_disk", objectKey: "k-large", contentType: "application/pdf",
+      byteSize: 20 * 1024 * 1024, sha256: "def",
+    });
+    const attachmentId = randomUUID();
+    await db.insert(issueAttachments).values({
+      id: attachmentId, companyId, issueId, assetId,
+    });
+    const services = buildHostServices(db, "plugin-record-id", "paperclip.gateway", createEventBusStub());
+    await expect(
+      services.issues.getAttachmentContent({ attachmentId, companyId }),
+    ).rejects.toThrow(`over the ${10 * 1024 * 1024}-byte cap`);
+    await expect(
+      services.issues.getAttachmentContent({ attachmentId, companyId, maxBytes: 25 * 1024 * 1024 }),
+    ).rejects.toThrow(`over the ${10 * 1024 * 1024}-byte cap`);
   });
 
   // PAP-16091 / PAP-16050: a plugin is a non-member principal. Every issue-read

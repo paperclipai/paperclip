@@ -62,9 +62,10 @@ Core's native OpenCode proxy forwards its built-in `skill` loader without an
 operation. Core records that receipt as `unknown` with a false read-only hint.
 This closed loader path requires the actual OpenCode run, runner, native session,
 turn, item and paired call. Both assignment records and the admitted version map
-must bind the exact immutable skill and materialized directory. Its complete
-`skill_content` wrapper and heading must name that skill. The saved procedure
-body must match exactly. The local base-directory path must be absolute and name
+must bind the exact immutable skill and materialized directory. The
+`skill_content` wrapper and heading must agree on the saved slug or the exact
+admitted runtime name from the staged frontmatter. The saved procedure body
+must match exactly. The local base-directory path must be absolute and name
 that bound runtime directory without traversal or URI encodings, and `skill_files`
 must be empty. The receipt must be successful, untruncated and byte-complete.
 Other unknown operations, raw dynamic calls and unbound loaders still fail.
@@ -79,6 +80,20 @@ wrapper; it is not a condition for the common first-party semantic read.
 A semantic read failure can have a
 completed tool status; it does not qualify. A partial page, copied tool result,
 foreign version, missing start or unbound native event also fails closed.
+
+Core's native OpenCode library tool `paperclip_load_skill` can also supply the
+read with an unknown operation and a false read-only hint. Its complete
+`inputText` result must bind both skill IDs, the canonical key and the immutable
+created version to the saved fixture. The original Markdown, byte size, SHA-256,
+`SKILL.md` path and complete single-file inventory must match. Both page offsets
+must be null. The actual run's admitted assignment, runner, session, turn, item
+and one ordered start/completion pair must agree. Progress events can occur
+between the pair. Duplicate start/completion events fail. This path does not
+change the independent saved-output, revision authorship, reload or source checks.
+Verified library and assigned-skill text retains literal numeric line prefixes.
+Only file-reader output has presentation line numbers removed. Native loaders
+share run admission and ordered call checks; Codex uses the same run admission
+with its own semantic receipt checks.
 
 Codex's dynamic tool display is not first-party authority. Its raw name,
 optional namespace or read-only hint cannot qualify a read. For Codex, the

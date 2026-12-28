@@ -1,71 +1,73 @@
 // @vitest-environment jsdom
-
 import { act } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetAppBrandManifestCacheForTests } from "@/lib/app-brand-assets";
+import { loadLocalAppBrandAssets } from "@/lib/app-brand-assets";
 import { AppLogo } from "./AppLogo";
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+vi.mock("@/lib/app-brand-assets", () => ({
+  loadLocalAppBrandAssets: vi.fn(),
+}));
 
 describe("AppLogo", () => {
-  let container: HTMLDivElement;
-  let root: ReturnType<typeof createRoot>;
+  let host: HTMLDivElement;
+  let root: Root;
 
   beforeEach(() => {
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    root = createRoot(container);
-    resetAppBrandManifestCacheForTests();
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ schemaVersion: 1, providers: [] }),
-    }));
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
   });
 
-  afterEach(() => {
-    act(() => root.unmount());
-    container.remove();
-    vi.unstubAllGlobals();
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    vi.resetAllMocks();
   });
 
-  it("renders decorative local light and dark provider marks", async () => {
+  it("renders remote fallback logos with loading='lazy' and decoding='async'", async () => {
+    vi.mocked(loadLocalAppBrandAssets).mockResolvedValue(null);
+
     await act(async () => {
       root.render(
         <AppLogo
-          name="Notion"
-          logoUrl="/brands/apps/notion.svg"
-          darkLogoUrl="/brands/apps/notion-dark.svg"
-          size={36}
+          name="Salesforce"
+          brandKey="salesforce"
+          logoUrl="https://logos.composio.dev/api/salesforce"
         />,
       );
-      await Promise.resolve();
-      await Promise.resolve();
     });
 
-    const images = Array.from(container.querySelectorAll("img"));
-    expect(images).toHaveLength(2);
-    expect(images.map((image) => image.getAttribute("src"))).toEqual([
-      "/brands/apps/notion.svg",
-      "/brands/apps/notion-dark.svg",
-    ]);
-    expect(images.every((image) => image.alt === "")).toBe(true);
-    expect(images[0]?.className).toContain("dark:hidden");
-    expect(images[1]?.className).toContain("dark:block");
+    await vi.waitFor(() => {
+      const img = host.querySelector("img");
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute("src")).toBe("https://logos.composio.dev/api/salesforce");
+      expect(img?.getAttribute("loading")).toBe("lazy");
+      expect(img?.getAttribute("decoding")).toBe("async");
+    });
   });
 
-  it("uses the deterministic letter tile only after a runtime image failure", async () => {
-    await act(async () => {
-      root.render(<AppLogo name="Jira" logoUrl="/brands/apps/missing.svg" />);
-      await Promise.resolve();
-      await Promise.resolve();
+  it("renders distinct light and dark theme logos with loading='lazy' and decoding='async'", async () => {
+    vi.mocked(loadLocalAppBrandAssets).mockResolvedValue({
+      light: "/brands/github-light.svg",
+      dark: "/brands/github-dark.svg",
     });
-    const image = container.querySelector("img");
-    expect(image).toBeTruthy();
 
-    act(() => image?.dispatchEvent(new Event("error")));
+    await act(async () => {
+      root.render(<AppLogo name="GitHub" brandKey="github" />);
+    });
 
-    expect(container.querySelector("img")).toBeNull();
-    expect(container.textContent).toBe("J");
+    await vi.waitFor(() => {
+      const imgs = [...host.querySelectorAll("img")];
+      expect(imgs).toHaveLength(2);
+      for (const img of imgs) {
+        expect(img.getAttribute("loading")).toBe("lazy");
+        expect(img.getAttribute("decoding")).toBe("async");
+      }
+    });
   });
 });

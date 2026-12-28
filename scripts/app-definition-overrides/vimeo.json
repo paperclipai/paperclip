@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "slug": "vimeo",
+  "name": "Vimeo",
+  "description": "Search, inspect, and manage Vimeo videos, folders, showcases, transcripts, captions, and analytics via Vimeo's official hosted MCP server.",
+  "categories": [
+    "content",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/vimeo.png"
+  },
+  "urlPatterns": [
+    "https://vimeo.com/*",
+    "https://developer.vimeo.com/*",
+    "https://mcp.vimeo.com/*",
+    "https://api.vimeo.com/*"
+  ],
+  "docsUrl": "https://developer.vimeo.com/api/guides/start",
+  "agentInstructions": {
+    "id": "vimeo-default-v1",
+    "version": 1,
+    "text": "Use Vimeo to inspect videos, folders, showcases, captions, and account metadata, and to manage video resources:\n- Always discover the operation name and parameter schema before calling a Vimeo operation you have not run yet, and pass parameters inside the arguments object.\n- Inspect existing videos, folders, and privacy settings before updating titles, descriptions, embeds, or visibility.\n- Confirm with the user before deleting videos, changing public privacy settings, or modifying showcase membership."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://mcp.vimeo.com/mcp",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "vimeo_api_search",
+      "vimeo_api_details",
+      "vimeo_api_read"
+    ],
+    "write": [
+      "request_tool"
+    ],
+    "destructive": [
+      "vimeo_api_write"
+    ]
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "mcp-api-key",
+      "label": "Connect Vimeo",
+      "transport": "mcp_remote",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Vimeo's official hosted MCP server using a Vimeo personal access token.",
+      "defaults": {
+        "serverUrl": "https://mcp.vimeo.com/mcp"
+      },
+      "guidanceMd": "Create an authenticated personal access token in Vimeo Developer Portal -> My Apps -> Generate Access Token. Paperclip stores the token in its encrypted vault and connects to Vimeo's official hosted MCP server.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Vimeo access token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Vimeo access token",
+          "secret": true,
+          "helperMd": "Generate a personal access token in Vimeo Developer Portal -> My Apps. Paperclip stores the token in its encrypted vault and sends it as a Bearer token to https://mcp.vimeo.com/mcp."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://developer.vimeo.com/apps",
+        "docs": "https://developer.vimeo.com/api/guides/start"
+      }
+    }
+  ]
+}

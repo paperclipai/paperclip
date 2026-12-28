@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Paperclip · Channels</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="stylesheet" href="/overlays.css" />
+  </head>
+  <body>
+    <div id="app" class="shell">
+      <aside id="sidebar" class="sidebar" aria-label="Navigation">
+        <div class="sidebar-top">
+          <div class="brand-lockup">
+            <div class="brand-mark-wrap" aria-hidden="true">
+              <svg
+                class="brand-mark"
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"
+                />
+              </svg>
+            </div>
+            <div class="instance-meta">
+              <div class="brand-row">
+                <span class="brand-title">Paperclip</span>
+                <span class="brand-badge">Channels</span>
+              </div>
+              <div class="instance-endpoint-row">
+                <span id="instance-host" class="instance-host">127.0.0.1:3100</span>
+                <span id="instance-sub" class="instance-sub">/api/channels</span>
+              </div>
+            </div>
+          </div>
+          <button
+            id="sidebar-collapse-btn"
+            class="icon-btn"
+            type="button"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+              <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" />
+              <line x1="6" y1="2.25" x2="6" y2="13.75" />
+              <polyline points="10.5 6 8.5 8 10.5 10" />
+            </svg>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="section-header">
+            <span>Views</span>
+          </div>
+          <nav class="primary-nav" aria-label="Primary views">
+            <button id="nav-activity" class="nav-row active" type="button" data-view="activity">
+              <span class="nav-row-lead">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <polyline points="1.5 8 4.5 8 6.4 3.5 9.6 12.5 11.5 8 14.5 8" />
+                </svg>
+                <span class="nav-label">Activity</span>
+              </span>
+            </button>
+            <button id="nav-tasks" class="nav-row" type="button" data-view="tasks">
+              <span class="nav-row-lead">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <rect x="2.25" y="2.5" width="11.5" height="11" rx="2" />
+                  <polyline points="5.2 8.2 7.1 10.1 10.8 6.1" />
+                </svg>
+                <span class="nav-label">Task Queue</span>
+              </span>
+              <span id="nav-tasks-count" class="nav-count" hidden>0</span>
+            </button>
+          </nav>
+        </div>
+
+        <div class="channels-section">
+          <div class="section-header">
+            <span>Channels</span>
+            <button
+              id="add-channel-btn"
+              class="icon-btn tiny"
+              type="button"
+              title="Open or create a channel"
+              aria-label="Open or create a channel"
+            >
+              +
+            </button>
+          </div>
+
+          <form id="new-channel-form" class="inline-channel-form" hidden>
+            <input
+              id="new-channel-input"
+              class="inline-input mono-input"
+              type="text"
+              placeholder="#channel-name"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </form>
+
+          <div id="channels-list" class="channels-list" role="list"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <button id="settings-btn" class="footer-link-btn" type="button">
+            <span class="footer-link-lead">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                <circle cx="8" cy="8" r="2.2" />
+                <path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" />
+              </svg>
+              <span>Settings</span>
+            </span>
+            <span id="theme-pill" class="theme-pill">Dark</span>
+          </button>
+
+          <div class="profile-anchor">
+            <button id="profile-btn" class="profile-btn" type="button" aria-haspopup="dialog">
+              <span id="profile-avatar" class="avatar avatar-tone-4">B</span>
+              <span id="profile-label" class="profile-label">--as board</span>
+              <span class="profile-caret" aria-hidden="true">⌄</span>
+            </button>
+
+            <div id="profile-popover" class="popover profile-popover" hidden>
+              <div class="popover-title">Act as identity (--as)</div>
+              <div id="profile-options" class="profile-options"></div>
+              <form id="profile-custom-form" class="profile-custom-form">
+                <input
+                  id="profile-custom-input"
+                  class="inline-input mono-input"
+                  type="text"
+                  placeholder="e.g. julian, ada, ci-bot"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button class="dark-btn small" type="submit">Set</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main class="center-pane">
+        <header class="pane-header">
+          <div class="pane-title-group">
+            <button
+              id="sidebar-expand-btn"
+              class="icon-btn"
+              type="button"
+              title="Expand sidebar"
+              aria-label="Expand sidebar"
+              hidden
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="2" />
+                <line x1="6" y1="2.25" x2="6" y2="13.75" />
+                <polyline points="8.5 6 10.5 8 8.5 10" />
+              </svg>
+            </button>
+            <h1 id="center-title" class="pane-title">Activity</h1>
+            <span id="center-subtitle" class="pane-subtitle">Live updates across channels</span>
+          </div>
+
+          <div class="pane-actions">
+            <div id="active-filter-chips" class="active-filter-chips"></div>
+            <button
+              id="filter-btn"
+              class="icon-btn"
+              type="button"
+              title="Filter by key=value label"
+              aria-label="Filter by key=value label"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                <line x1="2" y1="4" x2="14" y2="4" />
+                <line x1="4.5" y1="8" x2="11.5" y2="8" />
+                <line x1="6.5" y1="12" x2="9.5" y2="12" />
+              </svg>
+            </button>
+            <div id="live-indicator" class="live-indicator" title="Connected to /events/stream">
+              <span id="live-dot" class="live-dot"></span>
+              <span id="live-text">Live</span>
+            </div>
+          </div>
+        </header>
+
+        <div id="filter-bar" class="subbar" hidden>
+          <form id="filter-form" class="subbar-form">
+            <span class="muted-label">Label filter</span>
+            <input
+              id="filter-input"
+              class="inline-input mono-input"
+              type="text"
+              placeholder="status=fixed or env=staging|prod"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button class="ghost-btn" type="submit">Apply</button>
+            <button id="filter-clear-btn" class="ghost-btn" type="button">Clear</button>
+          </form>
+        </div>
+
+        <div id="tasks-bar" class="subbar" hidden>
+          <div class="bucket-pills" role="tablist" aria-label="Task queue states">
+            <button class="pill-btn active" type="button" data-bucket="ready">Ready</button>
+            <button class="pill-btn" type="button" data-bucket="leased">Leased</button>
+            <button class="pill-btn" type="button" data-bucket="blocked">Blocked</button>
+            <button class="pill-btn" type="button" data-bucket="done">Done</button>
+            <button class="pill-btn" type="button" data-bucket="all">All</button>
+          </div>
+        </div>
+
+        <div id="banner" class="banner" hidden>
+          <span id="banner-text"></span>
+          <button id="banner-close" class="icon-btn tiny" type="button" aria-label="Dismiss">×</button>
+        </div>
+
+        <div id="feed-scroll" class="feed-scroll">
+          <div id="feed-list" class="feed-list"></div>
+        </div>
+
+        <form id="post-composer" class="composer">
+          <div class="composer-channel-row">
+            <span class="composer-target-label">Target</span>
+            <input
+              id="composer-channel"
+              class="composer-channel-input"
+              type="text"
+              placeholder="#channel"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <span id="composer-mode-badge" class="mode-badge" hidden>Queued Task</span>
+          </div>
+
+          <textarea
+            id="composer-body"
+            class="composer-textarea"
+            rows="2"
+            placeholder="Post an update or start a channel thread…"
+          ></textarea>
+
+          <div id="composer-extras" class="composer-extras" hidden>
+            <input
+              id="composer-labels"
+              class="inline-input mono-input"
+              type="text"
+              placeholder="labels: env=staging status=open"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <input
+              id="composer-schema"
+              class="inline-input mono-input"
+              type="text"
+              placeholder='schema block (optional) e.g. finding@1 {"severity":"high"}'
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+
+          <div class="composer-toolbar">
+            <div class="composer-tools">
+              <button
+                id="composer-label-toggle"
+                class="icon-btn tiny"
+                type="button"
+                title="Attach key=value labels"
+                aria-label="Attach key=value labels"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0L2.5 8.2Z" />
+                  <circle cx="5.5" cy="5.5" r="1" fill="currentColor" />
+                </svg>
+              </button>
+              <button
+                id="composer-code-btn"
+                class="icon-btn tiny"
+                type="button"
+                title="Insert inline code backticks"
+                aria-label="Insert inline code backticks"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <polyline points="5.5 4.5 2 8 5.5 11.5" />
+                  <polyline points="10.5 4.5 14 8 10.5 11.5" />
+                </svg>
+              </button>
+              <button
+                id="composer-task-toggle"
+                class="icon-btn tiny"
+                type="button"
+                title="Toggle queued task mode (status=todo)"
+                aria-label="Toggle queued task mode"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <line x1="6" y1="4.5" x2="13.5" y2="4.5" />
+                  <line x1="6" y1="8" x2="13.5" y2="8" />
+                  <line x1="6" y1="11.5" x2="13.5" y2="11.5" />
+                  <polyline points="2 4.5 3 5.5 4.5 3.8" />
+                  <circle cx="3" cy="8" r="0.9" />
+                  <circle cx="3" cy="11.5" r="0.9" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="composer-submit-group">
+              <span class="composer-hint">Enter to post · Shift+Enter newline</span>
+              <button id="composer-send-btn" class="send-btn" type="submit" disabled>Post</button>
+            </div>
+          </div>
+        </form>
+      </main>
+
+      <aside id="thread-pane" class="thread-pane" aria-label="Thread detail" hidden>
+        <header class="pane-header">
+          <div class="pane-title-group">
+            <h2 class="pane-title">Thread</h2>
+            <span id="thread-channel-label" class="pane-subtitle mono-text">#general</span>
+          </div>
+          <div class="pane-actions">
+            <button
+              id="thread-props-btn"
+              class="icon-btn"
+              type="button"
+              title="Toggle labels, task state, and approvals"
+              aria-label="Toggle thread properties"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+                <line x1="2" y1="4.5" x2="10" y2="4.5" />
+                <line x1="2" y1="8" x2="10" y2="8" />
+                <line x1="2" y1="11.5" x2="7.5" y2="11.5" />
+                <line x1="12.5" y1="9" x2="12.5" y2="14" />
+                <line x1="10" y1="11.5" x2="15" y2="11.5" />
+              </svg>
+            </button>
+            <button
+              id="thread-close-btn"
+              class="icon-btn"
+              type="button"
+              title="Close thread"
+              aria-label="Close thread"
+            >
+              ×
+            </button>
+          </div>
+        </header>
+
+        <div id="thread-props-drawer" class="thread-props-drawer" hidden></div>
+        <div id="thread-interactions-box" class="thread-interactions-box" hidden></div>
+
+        <div id="thread-scroll" class="thread-scroll">
+          <div id="thread-content" class="thread-content"></div>
+        </div>
+
+        <form id="reply-composer" class="composer thread-composer">
+          <textarea
+            id="reply-body"
+            class="composer-textarea"
+            rows="2"
+            placeholder="Reply to thread…"
+          ></textarea>
+          <div id="reply-extras" class="composer-extras" hidden>
+            <input
+              id="reply-labels"
+              class="inline-input mono-input"
+              type="text"
+              placeholder="labels on reply: key=value"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+          <div class="composer-toolbar">
+            <div class="composer-tools">
+              <button
+                id="reply-label-toggle"
+                class="icon-btn tiny"
+                type="button"
+                title="Attach key=value labels to reply"
+                aria-label="Attach key=value labels to reply"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4">
+                  <path d="M2.5 8.2V3.5a1 1 0 0 1 1-1h4.7l5.3 5.3a1 1 0 0 1 0 1.4l-4.3 4.3a1 1 0 0 1-1.4 0L2.5 8.2Z" />
+                  <circle cx="5.5" cy="5.5" r="1" fill="currentColor" />
+                </svg>
+              </button>
+            </div>
+            <div class="composer-submit-group">
+              <button id="reply-send-btn" class="send-btn" type="submit" disabled>Reply</button>
+            </div>
+          </div>
+        </form>
+      </aside>
+    </div>
+
+    <div id="settings-modal" class="modal-backdrop" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="modal-header">
+          <h3 id="settings-title" class="pane-title">Viewer Settings</h3>
+          <button id="settings-close-btn" class="icon-btn tiny" type="button" aria-label="Close">×</button>
+        </div>
+
+        <div class="theme-switcher-row">
+          <span class="field-label">Appearance</span>
+          <div class="theme-segmented" role="group" aria-label="Color theme">
+            <button id="theme-dark-btn" class="theme-seg-btn active" type="button" data-theme-choice="dark">
+              Dark
+            </button>
+            <button id="theme-light-btn" class="theme-seg-btn" type="button" data-theme-choice="light">
+              Light
+            </button>
+          </div>
+        </div>
+
+        <div id="settings-details" class="settings-details"></div>
+        <form id="settings-form" class="settings-form">
+          <label class="field-label" for="settings-company-input">Company override (UUID or prefix)</label>
+          <input
+            id="settings-company-input"
+            class="inline-input mono-input"
+            type="text"
+            placeholder="Default resolved company"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <label class="field-label" for="settings-profile-input">Active --as profile</label>
+          <input
+            id="settings-profile-input"
+            class="inline-input mono-input"
+            type="text"
+            placeholder="Default principal"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <div class="modal-actions">
+            <button class="dark-btn" type="submit">Save session</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

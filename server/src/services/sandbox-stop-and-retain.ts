@@ -1,5 +1,6 @@
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import { notifyInstructionCopyStopEvidence } from "./instruction-collection-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { randomUUID } from "node:crypto";
@@ -112,7 +113,7 @@ export async function prepareSandboxStopAndRetain(db: Db, lease: Lease, recovery
  * ownership before calling. Lease reuse policy does not authorize destruction. */
 export async function prepareHistoricalSandboxStopVerification(db: Db, lease: typeof environmentLeases.$inferSelect) {
   if (lease.status !== "released" || !lease.heartbeatRunId || !lease.providerLeaseId ||
-      lease.metadata?.pendingCleanupInFlight === true)
+      isPendingCleanupInFlight(lease.metadata))
     return null;
   return prepareStopAndRetain(db, lease, "released");
 }
@@ -177,7 +178,7 @@ function stopOnlyAttempt(lease: Lease, attemptId: string) {
  * before anything destroys it. The ownership settle verifies the move. */
 export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect, recovery: Record<string, unknown>) {
   if (lease.status !== "retained" || lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId
-    || !lease.providerLeaseId || lease.metadata?.pendingCleanupInFlight === true) return null;
+    || !lease.providerLeaseId || isPendingCleanupInFlight(lease.metadata)) return null;
   return prepareStopAndRetain(db, lease, "retained", recovery);
 }
 
@@ -189,7 +190,7 @@ export async function prepareSupersededWarmSandboxStop(db: Db, lease: typeof env
  * the caller verifies that the run has ended. */
 export async function prepareUnconfirmedSourceSandboxStop(db: Db, lease: typeof environmentLeases.$inferSelect) {
   if (!lease.heartbeatRunId || !lease.provider || lease.provider === "local" || !lease.providerLeaseId
-    || lease.metadata?.pendingCleanupInFlight === true || hasStopOnlyCleanup(lease)
+    || isPendingCleanupInFlight(lease.metadata) || hasStopOnlyCleanup(lease)
     || (lease.metadata?.remoteExecutionTermination as { state?: string } | undefined)?.state === "destroyed") return null;
   return prepareStopAndRetain(db, lease, lease.status);
 }

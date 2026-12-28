@@ -7,10 +7,9 @@ import { issueService } from "../issues.js";
 import { logger } from "../../middleware/logger.js";
 import type { InProgressRecord, SettleOutcome } from "../recovery/ownership-registry.js";
 import type { OwnerProof } from "../owner-proof.js";
-import { OWNER_GONE_ATTESTATION_KEY } from "../recovery/owner-gone-attestation.js";
+import { humanGateEvidencePredicate } from "../recovery/human-gate-evidence.js";
 import { holdOwnsBlockedStatus } from "../recovery-hold-blocked-status.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { completedWorkspaceRecoveryCondition } from "../workspace-recovery-receipt.js";
 import { NATIVE_SESSION_CLEANUP_QUARANTINED } from "./completed-turn-cleanup.js";
 
@@ -66,7 +65,7 @@ function settleableHoldCondition(runId: SQL | string): SQL {
     isNull(issueRecoveryActions.ownerAgentId),
     sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'policy' = 'preserve_without_replay_v1'`,
     sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`,
-    sql`not (${issueRecoveryActions.evidence} ?| array['executionReconciliation', ${OWNER_GONE_ATTESTATION_KEY}, 'explicitUserContinuation'])`,
+    sql`not ${humanGateEvidencePredicate(issueRecoveryActions.evidence)}`,
     sql`(not (${issueRecoveryActions.evidence} ?| array['workspaceRestoreFailure', 'workspaceRestoreRecovery'])
       or ${completedWorkspaceRecoveryCondition(runId)})`,
   )!;
@@ -84,6 +83,8 @@ function settledHoldAwaitingBlockedStatusCondition(runId: SQL | string): SQL {
   )!;
 }
 
+const NATIVE_SESSION_CLEANUP_QUARANTINED_LITERAL = sql.raw(`'${NATIVE_SESSION_CLEANUP_QUARANTINED.replaceAll("'", "''")}'`);
+
 /** Coordinators of completed-turn cleanup quarantines that still have a
  * settleable no-replay hold, or a settled hold whose task is still Blocked
  * with no recorded decision about that status. */
@@ -92,7 +93,7 @@ export function completedTurnCleanupHoldWhere(): SQL {
     isNull(nativeRunFinalizations.leaseOwner),
     sql`exists (select 1 from heartbeat_runs run where run.company_id = ${nativeRunFinalizations.companyId}
       and run.id = ${nativeRunFinalizations.runId} and run.runtime_mode = 'native' and run.status = 'failed'
-      and run.error_code = ${NATIVE_SESSION_CLEANUP_QUARANTINED} and ${COMPLETED_TURN_CHECKPOINT})`,
+      and run.error_code = ${NATIVE_SESSION_CLEANUP_QUARANTINED_LITERAL} and ${COMPLETED_TURN_CHECKPOINT})`,
     or(
       sql`exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${nativeRunFinalizations.companyId}
         and ${settleableHoldCondition(sql`${nativeRunFinalizations.runId}`)})`,
@@ -216,7 +217,6 @@ async function decideBlockedStatus(tx: Db, input: { companyId: string; now: Date
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionContinuation);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-    await notifyStatusCardIssueChange(tx, companyId);
     await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   }
   const reconciliation: ExecutionReconciliation = { runId: run.id, providerStopped: true, actionOutcome: "completed",

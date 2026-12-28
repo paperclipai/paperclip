@@ -154,11 +154,39 @@ function nonDirectDestinationAllowed(
   return resource.enabled;
 }
 
-function linearControlCommand(text: string): "new" | "close" | "status" | null {
-  const match = /^\/(new|close|status)(?:@[\w.-]+)?\s*$/i.exec(text.trim());
+function isIgnorableAuthor(author: {
+  isMe?: boolean;
+  isBot?: boolean | "unknown";
+  isSystem?: boolean;
+}): boolean {
   return (
-    (match?.[1]?.toLowerCase() as "new" | "close" | "status" | undefined) ??
-    null
+    Boolean(author.isMe) ||
+    author.isBot === true ||
+    author.isBot === "unknown" ||
+    Boolean(author.isSystem)
+  );
+}
+
+type LinearControlCommandOptions = {
+  allowBare?: boolean;
+};
+
+function linearControlCommand(
+  text: string,
+  options?: LinearControlCommandOptions,
+): "new" | "close" | "status" | "stop" | null {
+  const candidate = text.trim();
+  const pattern = options?.allowBare
+    ? /^\/?(new|close|status|stop)(?:@[\w.-]+)?\s*$/i
+    : /^\/(new|close|status|stop)(?:@[\w.-]+)?\s*$/i;
+  const match = pattern.exec(candidate);
+  return (
+    (match?.[1]?.toLowerCase() as
+      | "new"
+      | "close"
+      | "status"
+      | "stop"
+      | undefined) ?? null
   );
 }
 
@@ -178,5 +206,5 @@ function actionThreadMatchesConversation(
   );
 }
 
-export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, linearControlCommand, actionThreadMatchesConversation };
+export { providerResourceType, sameTeamsThreadIdentity, durableExternalThreadIdentity, teamsThreadRootMessageId, canonicalProviderResourceId, providerResourceLabelFromThread, chatSurfaceKind, nonDirectDestinationAllowed, isIgnorableAuthor, linearControlCommand, actionThreadMatchesConversation };
 export type { ChatSurfaceKind };

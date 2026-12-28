@@ -13,7 +13,7 @@ export function workspacePreferenceRoutes(db: Db) {
   const paths = ["/workspace-preferences/me", "/companies/:companyId/workspace-preferences/me"];
   router.use(paths, (req, res, next) => {
     assertBoard(req);
-    if (!req.actor.userId) throw forbidden("Board user access required");
+    if (!req.actor.userId) throw forbidden("User access required");
     res.setHeader("Cache-Control", "private, no-store");
     next();
   });

@@ -1,3 +1,4 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
 import fs from "node:fs/promises";
@@ -15,6 +16,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetFile,
@@ -381,36 +383,51 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       asNumber(config.timeoutSec, 0),
     );
     const graceSec = asNumber(config.graceSec, 20);
+    const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
     await ensureAdapterExecutionTargetRuntimeCommandInstalled({
       runId,
       target: executionTarget,
       installCommand: ctx.runtimeCommandSpec?.installCommand,
       detectCommand: ctx.runtimeCommandSpec?.detectCommand,
       cwd,
-      env: runtimeEnv,
+      env: setupEnv,
       timeoutSec,
       graceSec,
       onLog,
     });
-    await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
-      installCommand: SANDBOX_INSTALL_COMMAND,
-      timeoutSec,
-    });
+    try {
+      await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
+        installCommand: SANDBOX_INSTALL_COMMAND,
+        timeoutSec,
+      });
+
+      if (!executionTargetIsRemote) {
+        await ensurePiModelConfiguredAndAvailable({
+          model,
+          command,
+          cwd,
+          env: runtimeEnv,
+        });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await onLog("stderr", `[paperclip] Pi cannot start: ${reason}\n`);
+      return {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        provider,
+        model,
+        errorMessage: `Pi cannot start: ${reason}`,
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+      };
+    }
     const resolvedCommand = await resolveAdapterExecutionTargetCommandForLogs(command, executionTarget, cwd, runtimeEnv);
     let loggedEnv = buildInvocationEnvForLogs(env, {
       runtimeEnv,
       includeRuntimeKeys: ["HOME"],
       resolvedCommand,
     });
-
-    if (!executionTargetIsRemote) {
-      await ensurePiModelConfiguredAndAvailable({
-        model,
-        command,
-        cwd,
-        env: runtimeEnv,
-      });
-    }
 
     const extraArgs = (() => {
       const fromExtraArgs = asStringArray(config.extraArgs);
@@ -606,7 +623,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       let instructionsReadFailed = false;
       if (resolvedInstructionsFilePath) {
         try {
-          const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
+          const instructionsContents = await readInstructionsFile(ctx, resolvedInstructionsFilePath);
           systemPromptExtension =
             `${instructionsContents}\n\n` +
             `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +

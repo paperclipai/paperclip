@@ -1,10 +1,9 @@
 import { bindAccount } from "@/lib/account-scope";
 import { connectionIntentsApi } from "@/api/connection-intents";
-import { ConnectionInstructionsEditor } from "../ConnectionInstructions";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAppAggregator, aggregatorManagementUrl } from "@paperclipai/shared/aggregator-apps";
-import { REMOTE_MCP_CONNECTOR_METHODS, defaultConnectionAgentInstructions, getConnectableAppDefinition, type ConnectionIntentSetupOptions, type ToolConnection } from "@paperclipai/shared";
+import { REMOTE_MCP_CONNECTOR_METHODS, type ConnectionIntentSetupOptions, type ToolConnection } from "@paperclipai/shared";
 import { askFirstCatalogEntryIdsFor } from "../connection-defaults";
 import { RemoteMcpAccountChoice } from "./RemoteMcpAccountChoice";
 import { readConnectionIntentOAuthOutcome, type ConnectionSetupFlowProps } from "../ConnectionSetupFlow";
@@ -35,11 +34,6 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
   upstreamServiceName, requestedAgentId, requiredAgentId, setupAccess, existingConnections = [], forceNewConnection, onUseExisting, onComplete, onCancel, onPhaseChange,
 }: ConnectionSetupFlowProps & { providerId: RemoteMcpProviderId; connection?: ToolConnection }) {
   const provider = remoteMcpProviders[providerId];
-  const template = getConnectableAppDefinition(providerId)?.agentInstructions;
-  const [instructions, setInstructions] = useState(() => connection
-    ? connection.agentInstructions ?? (template ? { ...defaultConnectionAgentInstructions(template)!, enabled: false } : null)
-    : defaultConnectionAgentInstructions(template));
-  const instructionsValid = !instructions || Boolean(instructions.text.trim());
   const { selectedCompanyId } = useCompany();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -192,7 +186,7 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
     return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener("focus", check); };
   }, [state.connectStatus, interactionId]);
   const submit = async (saveDraft = false) => {
-    if (busy.current || !selectedCompanyId || !instructionsValid || (connection && !installs.data)) return;
+    if (busy.current || !selectedCompanyId || (connection && !installs.data)) return;
     if (!saveDraft && (!connection || connection.status === "draft") && requiredAgentId && !state.allAgents && !state.agentIds.includes(requiredAgentId)) {
       edit({ notice: "Include the requesting agent or choose all agents to continue this task." });
       return;
@@ -231,7 +225,6 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
         name: provider.name, link: state.url.trim(), grantKind: state.grantKind,
         authMode: state.auth === "headers" ? "custom_headers" : state.auth,
         credentialValues: credentials, saveDraft,
-        ...(template && instructions ? { agentInstructions: instructions } : {}),
         ...(prior ? prior.status === "draft" ? { resumeConnectionId: prior.id } : { reconnectConnectionId: prior.id } : {}),
       });
       if (managementUrl) {
@@ -336,5 +329,5 @@ export function RemoteMcpProductionSetup({ providerId, connection, host = "page"
     : <p>Loading saved access…</p>}</div>;
   // Header Cancel abandons unsaved input, including invalid URLs. The separate
   // Save & exit action persists a resumable draft through actions.saveExit.
-  return <RemoteMcpConnectionSetup additionalSettings={template && instructions ? <ConnectionInstructionsEditor provider={provider.name} template={template} value={instructions} onChange={setInstructions} disabled={state.connectStatus === "connecting"} /> : undefined} settingsValid={instructionsValid} companyId={selectedCompanyId!} onCancel={onCancel ?? (() => navigate("/apps"))} upstreamServiceName={upstreamServiceName} host={host} lockedAgentId={requestedAgentId} authorizationUrl={authorizationUrl.current} provider={provider} connectionId={savedConnection.current?.id ?? ""} fixedGrantKind={savedConnection.current ? savedConnection.current.credentialPolicy === "per_user" ? "user" : "organization" : undefined} state={state} actions={actions} agents={agents.data ?? []} />;
+  return <RemoteMcpConnectionSetup companyId={selectedCompanyId!} onCancel={onCancel ?? (() => navigate("/apps"))} upstreamServiceName={upstreamServiceName} host={host} lockedAgentId={requestedAgentId} authorizationUrl={authorizationUrl.current} provider={provider} connectionId={savedConnection.current?.id ?? ""} fixedGrantKind={savedConnection.current ? savedConnection.current.credentialPolicy === "per_user" ? "user" : "organization" : undefined} state={state} actions={actions} agents={agents.data ?? []} />;
 }

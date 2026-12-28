@@ -12,19 +12,23 @@ export function partitionSelection(inventory, selected, maxShards, durations = {
   return selected.length ? partitionGeneralServerSuites(selected, count, durations).map((shard) => shard.files) : [];
 }
 
-export function refineTestPlan({ plan, head, owners, graphs, durations = {} }) {
+export function refineTestPlan({
+  plan, head, owners, graphs, durations = {}, excludedSuites = new Set(), runnerProfile = "aws",
+}) {
   const result = structuredClone(plan);
   const manifest = { version: 1, head, lanes: {} };
+  const retainedNightlySuites = new Set();
   const stats = [];
   const byProject = new Map(graphs.map((graph) => [graph.project, graph]));
   for (const job of ["general_tests", "verify_serialized_server"]) {
     if (!plan.jobs[job].run) continue;
-    const entries = plan.jobs[job].matrix.include;
+    const entries = runnerProfile === "hosted" && plan.jobs[job].hosted_matrix?.include
+      ? plan.jobs[job].hosted_matrix.include
+      : plan.jobs[job].matrix.include;
     const groups = [...new Set(entries.map((entry) => entry.group ?? "serialized"))];
     const matrix = [];
     for (const group of groups) {
       const original = entries.filter((entry) => (entry.group ?? "serialized") === group);
-      if (group === "general-chat") { matrix.push(...original); continue; }
       const owned = owners[group];
       assert.ok(owned, `Missing inventory owner: ${group}`);
       const projectByFile = new Map();
@@ -34,11 +38,15 @@ export function refineTestPlan({ plan, head, owners, graphs, durations = {} }) {
         assert.ok(graph, `Missing project graph: ${project}`);
         const inventory = new Set(graph.inventory);
         const affected = new Set(graph.selected);
+        const directlyRelated = new Set([...(graph.related ?? []), ...(graph.inputRelated ?? [])]);
         for (const file of files) {
           assert.ok(inventory.has(file), `Runner/Vitest inventory disagreement: ${file}`);
           assert.ok(!projectByFile.has(file), `Ambiguous owner: ${file}`);
           projectByFile.set(file, project);
-          if (affected.has(file)) selected.push(file);
+          if (affected.has(file) && (!excludedSuites.has(file) || directlyRelated.has(file))) {
+            selected.push(file);
+            if (excludedSuites.has(file) && directlyRelated.has(file)) retainedNightlySuites.add(file);
+          }
         }
       }
       const partitions = partitionSelection([...projectByFile.keys()], selected, original.length, durations[group]);
@@ -61,8 +69,18 @@ export function refineTestPlan({ plan, head, owners, graphs, durations = {} }) {
       }
       stats.push({ group, total: projectByFile.size, selected: selected.length, beforeJobs: original.length, jobs: partitions.length });
     }
-    result.jobs[job] = { ...result.jobs[job], run: matrix.length > 0, selected: matrix.length, proposed: matrix.length,
-      matrix: { include: matrix.length ? matrix : entries } };
+    const refinedMatrix = { include: matrix.length ? matrix : entries };
+    result.jobs[job] = {
+      ...result.jobs[job],
+      run: matrix.length > 0,
+      selected: matrix.length,
+      proposed: matrix.length,
+      matrix: refinedMatrix,
+      ...(plan.jobs[job].hosted_matrix ? { hosted_matrix: refinedMatrix, hosted_selected: matrix.length } : {}),
+    };
+  }
+  if (retainedNightlySuites.size > 0) {
+    manifest.retainedNightlySuites = [...retainedNightlySuites].sort();
   }
   validateSelection(manifest);
   result.testSelection = { version: 1, head, hash: selectionHash(manifest), stats };
@@ -72,6 +90,7 @@ export function refineTestPlan({ plan, head, owners, graphs, durations = {} }) {
 export function selectionDurations() {
   return {
     "general-server-without-chat": loadShardDurations("scripts/general-server-shard-durations.json"),
+    "general-chat": loadShardDurations("scripts/chat-shard-durations.json"),
     serialized: loadShardDurations("scripts/serialized-shard-durations.json"),
   };
 }

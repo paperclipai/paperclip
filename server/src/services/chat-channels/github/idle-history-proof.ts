@@ -48,7 +48,7 @@ export function completedGithubAction(a: string): string {
             AND delivery.normalized_event->'githubAutomatic'->'context'->>'deliveryId' = ${a}.payload->'event'->>'deliveryId')))))
     OR (${a}.kind = 'github_review_publication' AND (
       (${a}.status = 'processed' AND (
-        (${a}.payload->>'operation' IN ('comment', 'update_comment', 'formal_review')
+        (${a}.payload->>'operation' IN ('comment', 'update_comment', 'formal_review', 'publish_artifact')
           AND length(${a}.result->>'id') > 0 AND length(${a}.result->>'url') > 0)
         OR (${a}.payload->>'operation' = 'assessment' AND EXISTS (SELECT 1 FROM chat_github_reviews review
           WHERE review.id::text = ${a}.payload->>'reviewId' AND review.id::text = ${a}.result->>'reviewId'

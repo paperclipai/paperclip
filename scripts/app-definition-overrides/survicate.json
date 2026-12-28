@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "slug": "survicate",
+  "name": "Survicate",
+  "description": "Inspect Survicate surveys, questions, responses, and respondent attributes via the Survicate Data Export API.",
+  "categories": [
+    "analytics",
+    "communication"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/survicate.png",
+    "darkLogoUrl": "/brands/apps/survicate-dark.png"
+  },
+  "urlPatterns": [
+    "https://panel.survicate.com/*",
+    "https://data-api.survicate.com/*"
+  ],
+  "docsUrl": "https://developers.survicate.com/data-export-api/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://developers.survicate.com/data-export-api/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "survicate_list_surveys",
+      "survicate_get_survey",
+      "survicate_list_survey_questions",
+      "survicate_list_survey_responses",
+      "survicate_get_respondent_attributes",
+      "survicate_list_respondent_responses"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "survicate-default-v1",
+    "version": 1,
+    "title": "Survicate survey analytics guidance",
+    "text": "Start by listing surveys to obtain survey IDs, then inspect questions and filter responses by date range and page size so large workspaces stay fast and focused. Follow returned pagination links only when additional pages are needed."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Survicate",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Survicate surveys and responses using a Survicate Data Export API key.",
+      "defaults": {
+        "serverUrl": "https://data-api.survicate.com/v2"
+      },
+      "guidanceMd": "Copy your Data Export API key in Survicate under Settings → Access keys → Data Export API (https://panel.survicate.com/) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Survicate Data Export API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Survicate Data Export API key",
+          "secret": true,
+          "helperMd": "Copy your Data Export API key in Survicate under Settings → Access keys → Data Export API."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://panel.survicate.com/",
+        "docs": "https://developers.survicate.com/data-export-api/"
+      }
+    }
+  ]
+}

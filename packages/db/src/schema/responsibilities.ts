@@ -1,6 +1,8 @@
+import type { ResponsibilityAccessMode } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
   check,
+  foreignKey,
   index,
   integer,
   numeric,
@@ -14,21 +16,19 @@ import {
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { companySkills } from "./company_skills.js";
+import { documents } from "./documents.js";
 import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { routines } from "./routines.js";
+import { teams } from "./teams.js";
 
-/**
- * A broad area a company cares about ("Fundraising", "Customers"). An area
- * has no owner and no deadline; responsibilities are filed under it. Agents
- * can only propose areas; a board user (or confirming a responsibility under
- * it) makes one active.
- */
+/** A person's dashboard grouping. Unattributable legacy areas have no owner and are hidden. */
 export const responsibilityAreas = pgTable(
   "responsibility_areas",
   {
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
+    ownerUserId: text("owner_user_id"),
     title: text("title").notNull(),
     description: text("description"),
     status: text("status").notNull().default("active"),
@@ -40,9 +40,9 @@ export const responsibilityAreas = pgTable(
   },
   (table) => ({
     companyStatusIdx: index("responsibility_areas_company_status_idx").on(table.companyId, table.status),
-    // At most one non-archived area per company per case-insensitive title.
-    companyTitleUq: uniqueIndex("responsibility_areas_company_title_uq")
-      .on(table.companyId, sql`lower(${table.title})`)
+    ownerIdentity: uniqueIndex("responsibility_areas_identity_uq").on(table.companyId, table.ownerUserId, table.id),
+    ownerTitleUq: uniqueIndex("responsibility_areas_owner_title_uq")
+      .on(table.companyId, table.ownerUserId, sql`lower(${table.title})`)
       .where(sql`${table.status} <> 'archived'`),
     statusCheck: check(
       "responsibility_areas_status_check",
@@ -66,6 +66,7 @@ export const responsibilities = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     // Auth user id, typed like projects.personal_owner_user_id (no FK to the auth table).
     ownerUserId: text("owner_user_id").notNull(),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     areaId: uuid("area_id").references((): AnyPgColumn => responsibilityAreas.id, { onDelete: "set null" }),
     title: text("title").notNull(),
     description: text("description"),
@@ -97,6 +98,13 @@ export const responsibilities = pgTable(
     sortOrder: integer("sort_order").notNull().default(0),
     proposedByAgentId: uuid("proposed_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    accessMode: text("access_mode")
+      .$type<ResponsibilityAccessMode>()
+      .notNull()
+      .default("company_open"),
+    standardsDocumentId: uuid("standards_document_id").references(() => documents.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -106,7 +114,15 @@ export const responsibilities = pgTable(
       table.ownerUserId,
       table.status,
     ),
+    ownedArea: foreignKey({
+      name: "responsibilities_owned_area_fk",
+      columns: [table.companyId, table.ownerUserId, table.areaId],
+      foreignColumns: [responsibilityAreas.companyId, responsibilityAreas.ownerUserId, responsibilityAreas.id],
+    }),
     areaIdx: index("responsibilities_area_idx").on(table.areaId),
+    companyOwnerTeamIdx: index("responsibilities_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     statusCheck: check(
       "responsibilities_status_check",
       sql`${table.status} in ('proposed', 'active', 'let_go', 'dismissed')`,

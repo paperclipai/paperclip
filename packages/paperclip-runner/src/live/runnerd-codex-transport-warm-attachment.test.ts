@@ -1792,3 +1792,66 @@ it.each([false, true, "restart-before-bootstrap", "unknown-semantic", "accountin
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("calls the newly attached run's controlPlaneRegistration checkpoint on close instead of the initial run's checkpoint", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-warm-checkpoint-rebind-"));
+  const server = createServer();
+  let authority: DurablePrpControlPlane | null = null;
+  server.on("upgrade", (request, socket, head) => {
+    if (!authority) {
+      socket.destroy();
+      return;
+    }
+    authority.handleUpgrade(request, socket, "/runner", head);
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing checkpoint rebind test listener");
+
+  const checkpointCalls: string[] = [];
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory),
+    stateDirectory,
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+    runnerReconnectGraceMs: 5_000,
+    prpIdentity: {
+      runnerInstanceId: "runner-checkpoint-rebind",
+      environmentLeaseId: "lease-1",
+      runId: "run-1",
+      normalizedSessionId: "session-checkpoint-rebind",
+      turnId: "turn-1",
+      itemId: "item-1",
+    },
+    controlPlaneRegistration: async (next, identity) => {
+      const registeredRunId = identity?.runId ?? "run-1";
+      authority = next;
+      return {
+        connectUrl: `ws://127.0.0.1:${address.port}/runner`,
+        checkpoint: async (settlement) => {
+          checkpointCalls.push(`${registeredRunId}:${settlement}`);
+        },
+        release: () => {
+          if (authority === next) authority = null;
+        },
+      };
+    },
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+
+  try {
+    await bundle.transport.request("thread/start", { cwd: stateDirectory, dynamicTools: [] });
+    await bundle.transport.attachRun!({
+      runId: "run-2",
+      turnId: "turn-2",
+      itemId: "item-2",
+    });
+    await bundle.transport.close("warm native session idle timeout");
+    expect(checkpointCalls).toEqual(["run-2:settled"]);
+  } finally {
+    await bundle.transport.close().catch(() => undefined);
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);

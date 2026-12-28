@@ -1,3 +1,5 @@
+import { isCredentialNamedKey } from "../credential-names.js";
+
 export const HTTP_LOG_REDACT_PATHS = [
   "req.headers.authorization",
   'req.headers["x-paperclip-source-run-token"]',
@@ -12,8 +14,11 @@ export const HTTP_LOG_REDACT_PATHS = [
   'req.headers["x-csrf-token"]',
   'req.headers["x-xsrf-token"]',
   'req.headers["x-api-key"]',
+  // The local board page's operator token grants board access.
+  'req.headers["x-paperclip-local-operator"]',
   // Cloud proxy credentials and signed assertions authorize tenant access.
   'req.headers["x-paperclip-cloud-tenant-token"]',
+  'req.headers["x-paperclip-cloud-tenant-stack-token"]',
   'req.headers["x-paperclip-cloud-session-id"]',
   'req.headers["x-paperclip-cloud-runtime-identity"]',
   'req.headers["x-paperclip-cloud-control"]',
@@ -21,6 +26,8 @@ export const HTTP_LOG_REDACT_PATHS = [
   // Runtime GitHub capabilities authorize credential acquisition for a live run.
   'req.headers["x-paperclip-github-capability"]',
   'req.headers["x-paperclip-runner-scope-token"]',
+  'req.headers["x-paperclip-tool-gateway-token"]',
+  'req.headers["x-paperclip-claim-token"]',
   // Telegram's optional webhook verification header is a reusable bearer
   // secret sent on every provider callback.
   'req.headers["x-telegram-bot-api-secret-token"]',
@@ -35,5 +42,24 @@ export const HTTP_LOG_REDACT_PATHS = [
   // each. The key names are chosen by the caller, so no fixed list of leaf
   // names can cover them. Redact the whole envelope instead.
   "reqBody.credentialValues",
+  "reqBody.browserCode",
+  "reqBody.redirectUrl",
   "errorContext.details.credentials",
 ] as const;
+
+export const REDACTED_HEADER_VALUE = "[Redacted]";
+
+export function isCredentialHeaderName(name: string): boolean {
+  return isCredentialNamedKey(name);
+}
+
+export function redactCredentialHeaders(
+  headers: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(headers).map(([name, value]) => [
+      name,
+      value !== undefined && isCredentialHeaderName(name) ? REDACTED_HEADER_VALUE : value,
+    ]),
+  );
+}

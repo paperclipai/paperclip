@@ -1,110 +1,127 @@
 // @vitest-environment jsdom
+
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { flushSync } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentPermissions } from "@paperclipai/shared";
 import { TrustPresetSection } from "./TrustPresetSection";
-import { TooltipProvider } from "@/components/ui/tooltip";
 
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-let root: Root | null = null;
 let container: HTMLDivElement | null = null;
-
-function renderSection(permissions: Partial<AgentPermissions>, withProjectEditor = false) {
-  container = document.createElement("div");
-  document.body.appendChild(container);
-  const onChange = vi.fn();
-  const createdRoot = createRoot(container);
-  root = createdRoot;
-  flushSync(() => {
-    createdRoot.render(
-      <TooltipProvider>
-        <TrustPresetSection
-          projectAccessEditor={withProjectEditor ? <div>Allowed projects</div> : undefined}
-          permissions={permissions}
-          onChange={onChange}
-          companyId="company-1"
-          projectCandidates={[{ id: "project-1", label: "Paperclip App" }]}
-          issueCandidates={[{ id: "issue-1", label: "PAP-1 · Review PR" }]}
-        />
-      </TooltipProvider>,
-    );
-  });
-  return { onChange, text: () => container?.textContent ?? "" };
-}
+let root: Root | null = null;
 
 afterEach(() => {
   if (root) {
-    flushSync(() => root?.unmount());
+    act(() => root!.unmount());
+    root = null;
   }
-  container?.remove();
-  root = null;
-  container = null;
+  if (container) {
+    container.remove();
+    container = null;
+  }
 });
 
+function renderSection(props: Parameters<typeof TrustPresetSection>[0]) {
+  container = document.createElement("div");
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(<TrustPresetSection {...props} />);
+  });
+  return container;
+}
+
 describe("TrustPresetSection", () => {
-  it("hides the CE boundary editor under Standard", () => {
-    const view = renderSection({ canCreateAgents: false, trustPreset: "standard" });
-
-    expect(view.text()).toContain("Trust preset");
-    expect(view.text()).not.toContain("Boundary type");
-    expect(view.text()).not.toContain("Get Paperclip EE.");
-  });
-
-  it("shows a selectable CE boundary editor for low-trust review", () => {
-    const view = renderSection({
-      canCreateAgents: false,
-      trustPreset: "low_trust_review",
-      authorizationPolicy: {
-        trustPreset: "low_trust_review",
-        trustBoundary: {
-          mode: "low_trust_review",
-          companyId: "company-1",
-          projectIds: ["project-1"],
-        },
-      },
+  it("applies low_trust_review immediately when selected", () => {
+    const onChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: { trustPreset: "standard", canCreateAgents: true, canCreateSkills: true },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange,
     });
 
-    expect(view.text()).toContain("Containment active");
-    expect(view.text()).toContain("Boundary type");
-    expect(view.text()).toContain("Paperclip App");
-    expect(view.text()).toContain("Get Paperclip EE.");
-    expect(view.text()).not.toContain("Managed by EE/API");
-  });
+    const lowTrustCard = Array.from(el.querySelectorAll<HTMLButtonElement>('button[role="radio"]'))
+      .find((btn) => btn.textContent?.includes("Low-trust review"));
+    expect(lowTrustCard).toBeTruthy();
 
-  it("keeps the single-boundary controls when the allowed-project editor is present", () => {
-    const view = renderSection({ trustPreset: "low_trust_review", authorizationPolicy: {
-      trustPreset: "low_trust_review", trustBoundary: {
-        mode: "low_trust_review", companyId: "company-1", projectIds: ["project-1"],
-      },
-    } }, true);
-    expect(view.text()).toContain("Allowed projects");
-    expect(view.text()).toContain("Boundary type");
-    const clear = [...container!.querySelectorAll("button")].find(button => button.textContent === "Clear boundary");
-    expect(clear).toBeDefined();
-    flushSync(() => clear!.click());
-    const changed = view.onChange.mock.calls[0][0];
-    expect(changed.trustPreset).toBe("low_trust_review");
-    expect(changed.authorizationPolicy.trustBoundary.projectIds).toBeUndefined();
-  });
-
-  it("renders multi-boundary policies as read-only", () => {
-    const view = renderSection({
-      canCreateAgents: false,
-      trustPreset: "low_trust_review",
-      authorizationPolicy: {
-        trustPreset: "low_trust_review",
-        trustBoundary: {
-          mode: "low_trust_review",
-          companyId: "company-1",
-          projectIds: ["project-1", "project-2"],
-        },
-      },
+    act(() => {
+      lowTrustCard!.click();
     });
 
-    expect(view.text()).toContain("Managed by EE/API");
-    expect(view.text()).toContain("2 boundaries");
-    expect(view.text()).not.toContain("Clear boundary");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      trustPreset: "low_trust_review",
+      canCreateAgents: false,
+    }));
+  });
+
+  it("defaults boundary type to root_issue when no projects exist and issues are available", () => {
+    const onChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: { trustPreset: "low_trust_review" },
+      },
+      projectCandidates: [],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange,
+    });
+
+    const selects = el.querySelectorAll<HTMLSelectElement>("select");
+    expect(selects.length).toBe(2);
+    expect(selects[0]!.value).toBe("root_issue");
+
+    act(() => {
+      selects[1]!.value = "issue-1";
+      selects[1]!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      trustPreset: "low_trust_review",
+      authorizationPolicy: expect.objectContaining({
+        trustBoundary: expect.objectContaining({
+          mode: "low_trust_review",
+          companyId: "company-1",
+          rootIssueId: "issue-1",
+        }),
+      }),
+    }));
+  });
+
+  it("lets users change boundary type on a saved boundary without snapping back", () => {
+    const onChange = vi.fn();
+    const el = renderSection({
+      layout: "cards",
+      companyId: "company-1",
+      permissions: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: "company-1",
+            projectIds: ["project-1"],
+          },
+        },
+      },
+      projectCandidates: [{ id: "project-1", label: "Core" }],
+      issueCandidates: [{ id: "issue-1", label: "SOC-1 · First task" }],
+      onChange,
+    });
+
+    const typeSelect = el.querySelectorAll<HTMLSelectElement>("select")[0]!;
+    expect(typeSelect.value).toBe("project");
+
+    act(() => {
+      typeSelect.value = "root_issue";
+      typeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    expect(typeSelect.value).toBe("root_issue");
   });
 });

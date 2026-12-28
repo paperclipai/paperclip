@@ -97,5 +97,30 @@ suite("issue context usage", () => {
       payload: prp(freshRunId, "session-c", "context.compacted", { schema: "paperclip.context.compacted.v1", compactionId: "c-2" }),
       createdAt: new Date("2026-11-05T11:00:03Z") });
     expect(await issueContextUsage(db, companyId, issue)).toMatchObject({ sessionId: "session-c", usedTokens: 13_002, compactions: 1 });
+
+    // A newest usage event with an invalid context object returns null rather
+    // than falling back to an older context reading.
+    const invalidRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: invalidRunId,
+      companyId,
+      agentId,
+      scopeKind: "issue",
+      issueId,
+      status: "running",
+      createdAt: new Date("2026-11-05T15:00:00Z"),
+    });
+    await db.insert(heartbeatRunEvents).values({
+      ...base,
+      runId: invalidRunId,
+      seq: 1,
+      eventType: "item.completed",
+      payload: prp(invalidRunId, "session-c", "item.completed", {
+        kind: "usage",
+        usage: { total: { inputTokens: 10 }, context: { usedTokens: 100, windowTokens: 0 } },
+      }),
+      createdAt: new Date("2026-11-05T15:00:01Z"),
+    });
+    expect(await issueContextUsage(db, companyId, issue)).toBeNull();
   });
 });

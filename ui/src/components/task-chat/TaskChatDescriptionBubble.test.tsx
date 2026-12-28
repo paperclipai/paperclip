@@ -1,201 +1,147 @@
 // @vitest-environment jsdom
-
-import { act, forwardRef, useImperativeHandle, useRef } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ThemeProvider } from "@/context/ThemeContext";
+import * as clipboard from "@/lib/clipboard";
+import { TaskChatDescriptionBubble } from "./TaskChatDescriptionBubble";
 
-// Same mock the InlineEditor tests use: the rich markdown editor is not
-// jsdom-renderable; a textarea keeps the InlineEditor edit-mode contract.
-vi.mock("@/components/MarkdownEditor", () => ({
-  MarkdownEditor: forwardRef<
-    { focus: () => void },
-    { value: string; onChange: (value: string) => void }
-  >(function MarkdownEditorMock(props, ref) {
-    const taRef = useRef<HTMLTextAreaElement>(null);
-    useImperativeHandle(ref, () => ({
-      focus: () => taRef.current?.focus(),
-    }));
-    return (
-      <textarea
-        ref={taRef}
-        data-testid="description-md-editor"
-        value={props.value}
-        onChange={(e) => props.onChange(e.target.value)}
-      />
-    );
-  }),
+vi.mock("../coordinator/CoordinatorPresentation", () => ({
+  useCoordinatorPresentation: () => false,
 }));
 
-import { ThemeProvider } from "@/context/ThemeContext";
-import { CoordinatorPresentation } from "../coordinator/CoordinatorPresentation";
-import { TaskChatDescriptionBubble, type TaskChatIssueBrief } from "./TaskChatDescriptionBubble";
+vi.mock("../AgentAvatar", () => ({
+  AgentAvatar: ({ name }: { name?: string }) => <span data-testid="agent-avatar">{name}</span>,
+}));
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@/components/InlineEditor", () => ({
+  InlineEditor: () => <div data-testid="mock-inline-editor" />,
+}));
 
-function makeBrief(overrides: Partial<TaskChatIssueBrief> = {}): TaskChatIssueBrief {
-  return {
-    description: "Ship the widget by **Friday**.",
-    author: "human",
-    onSave: () => Promise.resolve(),
-    ...overrides,
-  };
-}
+vi.mock("@/components/FoldCurtain", () => ({
+  FoldCurtain: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}));
 
-describe("TaskChatDescriptionBubble (PAP-375)", () => {
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}));
+
+vi.mock("@/components/SchemaBlockCard", () => ({
+  StandaloneSchemaBlockList: () => null,
+}));
+
+describe("TaskChatDescriptionBubble", () => {
   let container: HTMLDivElement;
-  let root: Root | null = null;
+  let root: Root;
 
   beforeEach(() => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
   });
 
   afterEach(() => {
-    act(() => root?.unmount());
-    root = null;
+    act(() => {
+      root.unmount();
+    });
     container.remove();
+    vi.restoreAllMocks();
   });
 
-  function render(brief: TaskChatIssueBrief) {
-    act(() =>
-      root!.render(
-        <ThemeProvider>
-          <TaskChatDescriptionBubble brief={brief} />
-        </ThemeProvider>,
-      ),
-    );
-  }
-
-  function click(el: Element | null) {
-    expect(el).not.toBeNull();
+  function renderBubble(props: React.ComponentProps<typeof TaskChatDescriptionBubble>) {
     act(() => {
-      el!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      root.render(
+        <ThemeProvider>
+          <TaskChatDescriptionBubble {...props} />
+        </ThemeProvider>,
+      );
     });
   }
 
-  it("renders a human-created task as the blue user bubble, right-aligned, without an author header", () => {
-    render(makeBrief({ createdAt: "2026-08-02T14:34:00.000Z" }));
+  it("renders a hover-revealed copy button next to the timestamp on human initial messages and copies the original description", async () => {
+    const copySpy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    const originalMessage = "Find every possible edge case in the auth flow.\n\nKeep notes along the way.";
+
+    renderBubble({
+      brief: {
+        description: originalMessage,
+        author: "human",
+        createdAt: "2026-12-23T13:00:00.000Z",
+        onSave: () => {},
+      },
+    });
+
     const bubble = container.querySelector('[data-testid="task-chat-description-bubble"]');
     expect(bubble).not.toBeNull();
-    expect(bubble?.getAttribute("data-author")).toBe("human");
-    expect(bubble?.className).toContain("items-end");
-    expect(bubble?.querySelector('[data-slot="agent-avatar"]')).toBeNull();
-    const body = bubble?.querySelector(".bg-\\(--liveness-blue\\)");
-    expect(body).not.toBeNull();
-    expect(body?.textContent).toContain("Ship the widget by");
-    // Markdown renders (bold), not raw asterisks.
-    expect(body?.querySelector("strong")?.textContent).toBe("Friday");
-    expect(bubble?.querySelector('[data-testid="task-chat-description-edit"]')).toBeNull();
+    expect(bubble?.className).toContain("group/brief");
+
+    const copyButton = bubble?.querySelector<HTMLButtonElement>('button[aria-label="Copy message"]');
+    expect(copyButton).not.toBeNull();
+
+    const hoverWrapper = copyButton?.closest('[data-testid="task-chat-bubble-actions"]')?.parentElement;
+    expect(hoverWrapper?.className).toContain("sm:opacity-0");
+    expect(hoverWrapper?.className).toContain("sm:group-hover/brief:opacity-100");
+    expect(hoverWrapper?.className).toContain("sm:group-focus-within/brief:opacity-100");
+    expect(hoverWrapper?.className).toContain("pointer-coarse:opacity-100");
+
+    await act(async () => {
+      copyButton!.click();
+    });
+
+    expect(copySpy).toHaveBeenCalledExactlyOnceWith(originalMessage);
   });
 
-  it("uses the task creation time relatively in Coordinator and preserves Classic time formatting", () => {
-    const createdAt = new Date(Date.now() - 5 * 60_000).toISOString();
-    act(() => root!.render(<ThemeProvider><CoordinatorPresentation.Provider value>
-      <TaskChatDescriptionBubble brief={makeBrief({ createdAt })} />
-    </CoordinatorPresentation.Provider></ThemeProvider>));
-    expect(container.querySelector("time")?.getAttribute("datetime")).toBe(createdAt);
-    expect(container.querySelector("time")?.textContent).toMatch(/\d+m ago/);
-    render(makeBrief({ createdAt }));
-    expect(container.querySelector("time")).toBeNull();
-    expect(container.textContent).not.toContain("m ago");
-  });
+  it("still renders the copy button on human initial messages without a timestamp", async () => {
+    const copySpy = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
 
-  it("renders an agent-created task as the agent-side bubble with the avatar author header", () => {
-    render(makeBrief({ author: "agent", authorName: "CEO" }));
-    const bubble = container.querySelector('[data-testid="task-chat-description-bubble"]');
-    expect(bubble?.getAttribute("data-author")).toBe("agent");
-    expect(bubble?.className).toContain("items-start");
-    expect(bubble?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
-    expect(bubble?.textContent).toContain("CEO");
-    expect(bubble?.querySelector(".bg-\\(--bubble-agent\\)")).not.toBeNull();
-    expect(bubble?.querySelector(".bg-\\(--liveness-blue\\)")).toBeNull();
-  });
+    renderBubble({
+      brief: {
+        description: "Initial prompt without timestamp",
+        author: "human",
+        onSave: () => {},
+      },
+    });
 
-  it("renders the live description — a new value shows without remount", () => {
-    render(makeBrief());
-    render(makeBrief({ description: "Updated brief." }));
-    expect(container.textContent).toContain("Updated brief.");
-    expect(container.textContent).not.toContain("Ship the widget");
-  });
-
-  it("keeps the agent-side pencil editor and returns to the bubble on Escape", () => {
-    render(makeBrief({ author: "agent", authorName: "CEO" }));
-    click(container.querySelector('[data-testid="task-chat-description-edit"]'));
-
-    const editorWrap = container.querySelector('[data-testid="task-chat-description-editor"]');
-    expect(editorWrap).not.toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-description-bubble"]')).toBeNull();
-    const textarea = editorWrap?.querySelector<HTMLTextAreaElement>(
-      '[data-testid="description-md-editor"]',
+    const copyButton = container.querySelector<HTMLButtonElement>(
+      '[data-testid="task-chat-description-bubble"] button[aria-label="Copy message"]',
     );
-    // The editor opens immediately (defaultEditing) on the live description.
-    expect(textarea).not.toBeNull();
-    expect(textarea?.value).toBe("Ship the widget by **Friday**.");
+    expect(copyButton).not.toBeNull();
 
-    act(() => {
-      textarea!.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-      );
+    await act(async () => {
+      copyButton!.click();
     });
-    expect(container.querySelector('[data-testid="task-chat-description-editor"]')).toBeNull();
-    expect(container.querySelector('[data-testid="task-chat-description-bubble"]')).not.toBeNull();
+
+    expect(copySpy).toHaveBeenCalledExactlyOnceWith("Initial prompt without timestamp");
   });
 
-  it("renders a muted ghost row for an empty description — never an empty bubble — and opens the editor", () => {
-    render(makeBrief({ description: "" }));
-    expect(container.querySelector('[data-testid="task-chat-description-bubble"]')).toBeNull();
-    const ghost = container.querySelector('[data-testid="task-chat-description-ghost"]');
-    expect(ghost?.textContent).toContain("Add a description");
+  it("omits the copy button when a human initial message has no text description (schema blocks only)", () => {
+    renderBubble({
+      brief: {
+        description: "   ",
+        author: "human",
+        createdAt: "2026-12-23T13:00:00.000Z",
+        schemaBlocks: [{ schema: "test.block", version: 1, data: {} }],
+        onSave: () => {},
+      },
+    });
 
-    click(ghost);
-    expect(container.querySelector('[data-testid="task-chat-description-ghost"]')).toBeNull();
-    expect(
-      container.querySelector('[data-testid="task-chat-description-editor"] [data-testid="description-md-editor"]'),
-    ).not.toBeNull();
+    const copyButton = container.querySelector('button[aria-label="Copy message"]');
+    expect(copyButton).toBeNull();
   });
 
-  describe("folding", () => {
-    const scrollHeightDescriptor = Object.getOwnPropertyDescriptor(
-      HTMLElement.prototype,
-      "scrollHeight",
-    );
-
-    afterEach(() => {
-      if (scrollHeightDescriptor) {
-        Object.defineProperty(HTMLElement.prototype, "scrollHeight", scrollHeightDescriptor);
-      } else {
-        delete (HTMLElement.prototype as { scrollHeight?: number }).scrollHeight;
-      }
+  it("keeps agent-authored initial descriptions with their edit button and without the human hover copy toolbar", () => {
+    renderBubble({
+      brief: {
+        description: "Agent-created task brief",
+        author: "agent",
+        authorName: "Planner",
+        createdAt: "2026-12-23T13:00:00.000Z",
+        onSave: () => {},
+      },
     });
 
-    function stubScrollHeight(value: number) {
-      Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
-        configurable: true,
-        get: () => value,
-      });
-    }
-
-    it("folds a long description at the 12-line height with a Show more expander", () => {
-      stubScrollHeight(900);
-      render(makeBrief({ description: Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n\n") }));
-      const content = container.querySelector<HTMLElement>(".fold-curtain__content");
-      expect(content?.style.maxHeight).toBe("240px");
-      const toggle = [...container.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("Show more"),
-      );
-      expect(toggle).not.toBeUndefined();
-
-      click(toggle!);
-      expect(container.textContent).toContain("Show less");
-      expect(content?.style.maxHeight).toBe("900px");
-    });
-
-    it("does not fold a short description", () => {
-      stubScrollHeight(120);
-      render(makeBrief());
-      expect(container.textContent).not.toContain("Show more");
-    });
+    expect(container.querySelector('[data-testid="task-chat-description-edit"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Copy message"]')).toBeNull();
   });
 });

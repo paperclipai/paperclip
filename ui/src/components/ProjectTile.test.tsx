@@ -1,46 +1,89 @@
-import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectTile } from "./ProjectTile";
+import { ProjectIconColorPicker } from "./ProjectIconColorPicker";
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+afterEach(() => {
+  document.body.innerHTML = "";
+  vi.clearAllMocks();
+});
 
 describe("ProjectTile", () => {
-  it("renders a neutral gray folder tile by default", () => {
-    const markup = renderToStaticMarkup(<ProjectTile />);
-    // Neutral tile uses the muted token, never an inline background color.
-    expect(markup).toContain("bg-muted");
-    expect(markup).toContain("text-muted-foreground");
-    expect(markup).not.toContain("background-color");
-    // Folder icon is the default when no icon prop is supplied.
-    expect(markup).toContain("lucide-folder");
+  it("renders a colored icon on a tinted color background for tile appearance", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<ProjectTile color="#ec4899" icon="sparkles" size="md" />);
+      });
+      const tile = container.querySelector<HTMLElement>('[data-project-tile-appearance="tile"]')!;
+      expect(tile).not.toBeNull();
+      expect(tile.className).not.toContain("text-white");
+      expect(tile.style.color).toBe("rgb(236, 72, 153)");
+      expect(tile.style.backgroundColor).toContain("color-mix");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 
-  it("renders the chosen Lucide icon when an icon prop is provided", () => {
-    const markup = renderToStaticMarkup(<ProjectTile icon="rocket" />);
-    expect(markup).toContain("lucide-rocket");
-    expect(markup).not.toContain("lucide-folder");
+  it("renders a bare colored icon without background for sidebar/inline xs size", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<ProjectTile color="#3b82f6" icon="rocket" size="xs" />);
+      });
+      const tile = container.querySelector<HTMLElement>('[data-project-tile-appearance="icon"]')!;
+      expect(tile).not.toBeNull();
+      expect(tile.style.color).toBe("rgb(59, 130, 246)");
+      expect(tile.style.backgroundColor).toBe("");
+      expect(tile.className).not.toContain("bg-muted");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
+});
 
-  it("falls back to the folder icon for an unknown icon name", () => {
-    const markup = renderToStaticMarkup(<ProjectTile icon="not-a-real-icon" />);
-    expect(markup).toContain("lucide-folder");
-  });
+describe("ProjectIconColorPicker", () => {
+  it("stops wheel event propagation on the scrollable icon grid so modal dialog scroll-lock does not block trackpad scrolling", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const docWheelSpy = vi.fn();
+    document.addEventListener("wheel", docWheelSpy);
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={vi.fn()}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const grid = document.querySelector<HTMLElement>('[role="group"][aria-label="Project icons"]')!;
+      expect(grid).not.toBeNull();
+      Object.defineProperty(grid, "scrollHeight", { value: 400, configurable: true });
+      Object.defineProperty(grid, "clientHeight", { value: 176, configurable: true });
 
-  it("tints the background when a color is provided", () => {
-    const markup = renderToStaticMarkup(<ProjectTile color="#22c55e" />);
-    expect(markup).toContain("background-color:#22c55e");
-    expect(markup).toContain("text-white");
-    // Tinted tile drops the muted neutral background.
-    expect(markup).not.toContain("bg-muted");
-    expect(markup).toContain("lucide-folder");
-  });
+      const firstIconButton = grid.querySelector("button")!;
+      firstIconButton.dispatchEvent(new WheelEvent("wheel", { deltaY: 40, bubbles: true, cancelable: true }));
 
-  it("treats null color as neutral (not tinted)", () => {
-    const markup = renderToStaticMarkup(<ProjectTile color={null} />);
-    expect(markup).toContain("bg-muted");
-    expect(markup).not.toContain("background-color");
-  });
-
-  it("applies size styles", () => {
-    const markup = renderToStaticMarkup(<ProjectTile size="lg" />);
-    expect(markup).toContain("h-9 w-9");
+      expect(docWheelSpy).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("wheel", docWheelSpy);
+      await act(async () => root.unmount());
+      container.remove();
+    }
   });
 });

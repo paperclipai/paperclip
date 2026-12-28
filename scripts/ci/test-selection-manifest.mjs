@@ -3,11 +3,15 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 
-export const selectableGroups = ["general-server-without-chat", "general-workspaces-a",
-  "general-workspaces-b", "general-workspaces-c", "serialized"];
+export const selectableGroups = ["general-server-without-chat", "general-chat",
+  "general-workspaces-a", "general-workspaces-b", "general-workspaces-c", "serialized"];
 
 export function selectionHash(manifest) {
-  return createHash("sha256").update(JSON.stringify({ version: manifest.version, lanes: manifest.lanes })).digest("hex");
+  const payload = { version: manifest.version, lanes: manifest.lanes };
+  if (Array.isArray(manifest.retainedNightlySuites) && manifest.retainedNightlySuites.length > 0) {
+    payload.retainedNightlySuites = manifest.retainedNightlySuites;
+  }
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
 export function validateSelection(manifest, { head, hash } = {}) {
@@ -18,7 +22,7 @@ export function validateSelection(manifest, { head, hash } = {}) {
   const seen = new Set();
   for (const [group, lane] of Object.entries(manifest.lanes)) {
     assert.ok(selectableGroups.includes(group), `Unknown selection group: ${group}`);
-    assert.ok(Array.isArray(lane.shards) && lane.shards.length > 0 && lane.shards.length <= 12);
+    assert.ok(Array.isArray(lane.shards) && lane.shards.length > 0 && lane.shards.length <= 24);
     for (const shard of lane.shards) {
       assert.ok(shard && typeof shard === "object" && !Array.isArray(shard));
       let count = 0;
@@ -35,6 +39,14 @@ export function validateSelection(manifest, { head, hash } = {}) {
         }
       }
       assert.ok(count > 0, "Empty selection shard");
+    }
+  }
+  if (manifest.retainedNightlySuites !== undefined) {
+    assert.ok(Array.isArray(manifest.retainedNightlySuites), "retainedNightlySuites must be an array");
+    for (const file of manifest.retainedNightlySuites) {
+      assert.equal(typeof file, "string");
+      assert.ok(/^(ui|server|cli|packages)\//.test(file) && !/[\0\r\n\\:*?\[\]{}]/.test(file)
+        && !file.split("/").some((part) => ["", ".", ".."].includes(part)), `Invalid retained nightly path: ${file}`);
     }
   }
   if (hash) assert.equal(selectionHash(manifest), hash, "Selection artifact does not match its plan");

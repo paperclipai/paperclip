@@ -1,4 +1,4 @@
-import type { Issue } from "@paperclipai/shared";
+import { isReservedKvLabelKey, mergeLegacyLabelsIntoKvLabels, type Issue } from "@paperclipai/shared";
 import { issuePriorityOrder, issueStatusOrder } from "./issue-filters";
 import { workflowSort } from "./workflow-sort";
 
@@ -19,6 +19,8 @@ export type IssueSortContext = {
   assignee?: string | null;
   project?: string | null;
   parentTask?: string | null;
+  /** The time a list shows as "Last updated"; defaults to the stored `updatedAt`. */
+  updated?: Date | string | null;
 };
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -35,22 +37,31 @@ export function sortIssues(issues: readonly Issue[], sort: IssueSort, context: (
       case "priority": return issuePriorityOrder.indexOf(issue.priority);
       case "title": return issue.title;
       case "created": return new Date(issue.createdAt).getTime();
-      case "updated": return new Date(issue.updatedAt).getTime();
+      case "updated": return new Date(context(issue).updated ?? issue.updatedAt).getTime();
       case "taskId": return issue.identifier;
       case "createdBy": return context(issue).createdBy;
       case "assignee": return context(issue).assignee;
       case "project": return context(issue).project ?? issue.project?.name;
       case "parentTask": return context(issue).parentTask;
-      case "tags": return issue.labels?.map(label => label.name).sort().join(", ");
+      case "tags": {
+        const merged = mergeLegacyLabelsIntoKvLabels(issue.kvLabels, issue.labels ?? []);
+        return Object.entries(merged)
+          .filter(([k]) => !isReservedKvLabelKey(k))
+          .map(([k, v]) => (v === "" ? k : `${k}=${v}`))
+          .sort()
+          .join(", ");
+      }
       case "worktree": return issue.currentExecutionWorkspace?.branchName;
     }
   };
-  return [...issues].sort((a, b) => {
-    const left = value(a), right = value(b);
+  // Read each task's value once; context lookups can scan agent lists.
+  const keyed = issues.map(issue => ({ issue, key: value(issue) }));
+  return keyed.sort((a, b) => {
+    const left = a.key, right = b.key;
     const missing = (value: string | number | null | undefined) => value == null || value === "" || (typeof value === "number" && !Number.isFinite(value));
     const leftMissing = missing(left), rightMissing = missing(right);
     if (leftMissing || rightMissing) return Number(leftMissing) - Number(rightMissing);
     const result = typeof left === "number" && typeof right === "number" ? left - right : collator.compare(String(left), String(right));
     return sort.sortDir === "asc" ? result : -result;
-  });
+  }).map(entry => entry.issue);
 }

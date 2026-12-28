@@ -21,13 +21,18 @@ import {
 // These results isolate the factory binding and preparation query order.
 function databaseWithResults(...results: unknown[][]) {
   const scopes: unknown[][] = [];
+  const joinScopes: unknown[][] = [];
+  const dialect = new PgDialect();
   const select = vi.fn(() => {
     const rows = results.shift() ?? [];
     const query = {
       from: () => query,
-      leftJoin: () => query,
+      leftJoin: (_table: unknown, condition: SQL) => {
+        joinScopes.push(dialect.sqlToQuery(condition).params);
+        return query;
+      },
       where: (condition: SQL) => {
-        scopes.push(new PgDialect().sqlToQuery(condition).params);
+        scopes.push(dialect.sqlToQuery(condition).params);
         return query;
       },
       orderBy: () => query,
@@ -36,7 +41,7 @@ function databaseWithResults(...results: unknown[][]) {
     };
     return query;
   });
-  return { db: { select } as unknown as Db, select, scopes };
+  return { db: { select } as unknown as Db, select, scopes, joinScopes };
 }
 
 function deferred<T>() {
@@ -78,18 +83,23 @@ describe("heartbeat run preparation module", () => {
   });
 
   it("keeps the pinned routine environment and original run identity", async () => {
-    const database = databaseWithResults(
-      [{ routineRevisionId: "revision-one", responsibleUserId: "run-owner" }],
-      [{ snapshot: { version: 1, routine: { env: { PINNED_FLAG: "original" }, responsibleUserId: "snapshot-owner" } }, responsibleUserId: "revision-owner" }],
-    );
+    const database = databaseWithResults([{
+      routineId: "routine-one",
+      env: { PINNED_FLAG: "current" },
+      responsibleUserId: "routine-owner",
+      runId: "routine-run-one",
+      runResponsibleUserId: "run-owner",
+      revisionResponsibleUserId: "revision-owner",
+      snapshot: { version: 1, routine: { env: { PINNED_FLAG: "original" }, responsibleUserId: "snapshot-owner" } },
+    }]);
     const result = await createHeartbeatRunPreparation(database.db).getRoutineEnvForExecutionIssue(
       "company-one",
       { originKind: "routine_execution", originId: "routine-one", originRunId: "routine-run-one" },
     );
     expect(result).toEqual({ routineId: "routine-one", env: { PINNED_FLAG: "original" }, responsibleUserId: "run-owner" });
-    expect(database.scopes[0]).toEqual(expect.arrayContaining(["company-one", "routine-one", "routine-run-one"]));
-    expect(database.scopes[1]).toEqual(expect.arrayContaining(["company-one", "routine-one", "revision-one"]));
-    expect(database.select).toHaveBeenCalledTimes(2);
+    expect(database.scopes).toEqual([["company-one", "routine-one"]]);
+    expect(database.joinScopes).toEqual([["company-one", "routine-run-one"], ["company-one"]]);
+    expect(database.select).toHaveBeenCalledOnce();
   });
 
   it("uses the latest wake comment's author even when query rows arrive out of order", async () => {

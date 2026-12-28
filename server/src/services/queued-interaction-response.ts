@@ -30,6 +30,13 @@ export function isToolActionConfirmation(interaction: { kind: string; payload?: 
   return interaction.kind === "request_confirmation" && Object.keys(toolAction).length > 0;
 }
 
+export function discardableQueuedInteractionUserId(interaction: {
+  kind: string; status: string; resolvedByUserId?: string | null; resolvedByAgentId?: string | null;
+}): string | null {
+  return interaction.kind === "connection_intent" && interaction.status === "rejected"
+    && !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
+}
+
 /**
  * One readable line for a queued response. The steering body also carries the
  * typed JSON receipt for the agent; people only ever see this line.
@@ -129,7 +136,18 @@ export async function readQueuedInteractionResponse(db: Db, companyId: string, i
     requiresFreshSession: record(record(payload)._paperclipWakeContext).forceFreshSession === true,
     summary: heading,
   };
-  return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction) };
+  return { comment, source, toolActionOutcome: isToolActionConfirmation(interaction),
+    discardableByUserId: discardableQueuedInteractionUserId(interaction) };
+}
+
+export function queuedInteractionEntry(
+  response: QueuedInteractionResponse,
+  actor: { actorType: "agent" | "user"; actorId: string },
+): IssueQueuedCommentEntry | null {
+  if (response.toolActionOutcome) return null;
+  const canDiscard = actor.actorType === "user" && Boolean(response.discardableByUserId)
+    && actor.actorId === response.discardableByUserId;
+  return { comment: response.comment, source: response.source, position: 0, canEdit: false, canDiscard };
 }
 
 /** A saved answer is a live continuation, even though its card is no longer pending. */

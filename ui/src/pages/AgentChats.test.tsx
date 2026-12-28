@@ -1,180 +1,197 @@
 // @vitest-environment jsdom
+
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Agent } from "@paperclipai/shared";
-import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
+import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentChats } from "./AgentChats";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { saveExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
+import { recordAgentChatVisit } from "@/lib/recent-agent-chats";
 
-const state = vi.hoisted(() => ({
-  primaryAgentId: null as string | null,
-  primaryLoading: false,
-  companyId: "company-a",
-  userId: "user-a",
-  agents: [] as Agent[],
-  chats: [] as { id: string; conversationAgentId: string }[],
-  chatsFetched: true,
-  chatsError: null as Error | null,
-  sessionError: null as Error | null,
-  navigate: vi.fn(),
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const mockNavState = vi.hoisted(() => ({
+  companyId: "company-1" as string | null,
+  userId: "user-1" as string | null,
+  enabled: true,
+  loaded: true,
+  agentsData: [] as Agent[],
+  chatsData: [] as Issue[],
 }));
 
-vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({ usePrimaryAgentPresentation: () => ({ primaryAgentId: state.primaryAgentId, loading: state.primaryLoading }) }));
+const mockPrimaryState = vi.hoisted(() => ({
+  primaryAgentId: null as string | null,
+  loading: false,
+}));
 
-vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/context/CompanyContext", () => ({
+  useCompany: () => ({
+    selectedCompanyId: "company-1",
+    selectedCompany: { id: "company-1", issuePrefix: "PAP", name: "Paperclip" },
+  }),
+}));
+
+vi.mock("@/context/BreadcrumbContext", () => ({
+  useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }),
+}));
+
+vi.mock("@/hooks/usePageContentReady", () => ({
+  usePageContentReady: vi.fn(),
+}));
+
+vi.mock("@/components/primary-agent/PrimaryAgentPresentation", () => ({
+  usePrimaryAgentPresentation: () => ({
+    primaryAgentId: mockPrimaryState.primaryAgentId,
+    loading: mockPrimaryState.loading,
+  }),
+}));
+
 vi.mock("@/hooks/useAgentChatNavigation", () => ({
   useAgentChatNavigation: () => ({
-    companyId: state.companyId,
-    userId: state.userId,
-    enabled: true,
-    loaded: true,
-    agents: { data: state.agents, isFetched: true, isPending: false, error: null },
-    chats: { data: state.chats, isFetched: state.chatsFetched, isSuccess: state.chatsFetched && !state.chatsError, error: state.chatsError },
-    session: { isFetched: !state.sessionError, isPending: false, error: state.sessionError },
+    companyId: mockNavState.companyId,
+    userId: mockNavState.userId,
+    enabled: mockNavState.enabled,
+    loaded: mockNavState.loaded,
+    agents: {
+      data: mockNavState.agentsData,
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    },
+    chats: {
+      data: mockNavState.chatsData,
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    },
+    session: {
+      data: { user: { id: mockNavState.userId } },
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isFetched: true,
+      isSuccess: true,
+      isError: false,
+      error: null,
+      refetch: vi.fn(),
+    },
   }),
   useOpenAgentChat: () => vi.fn(),
 }));
-vi.mock("@/lib/router", () => ({
-  useNavigate: () => state.navigate,
-  Link: ({ to, children }: { to: string; children: React.ReactNode }) => <a href={to}>{children}</a>,
-}));
-vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
 
-let root: Root;
-let container: HTMLDivElement;
-const agent = (id: string, companyId = "company-a") => ({
-  id, companyId, name: id, urlKey: `${id}-slug`, role: "engineer", status: "idle",
-} as Agent);
+const makeAgent = (overrides: Partial<Agent> & { id: string; name: string }): Agent =>
+  ({
+    companyId: "company-1",
+    urlKey: overrides.name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    role: "general",
+    title: null,
+    status: "active",
+    adapterType: "process",
+    adapterConfig: {},
+    runtimeConfig: {},
+    ...overrides,
+  }) as Agent;
 
-async function render() {
-  await act(async () => root.render(<AgentChats />));
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}</output>;
 }
 
-beforeEach(() => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  state.primaryAgentId = null;
-  state.primaryLoading = false;
-  state.companyId = "company-a";
-  state.userId = "user-a";
-  state.agents = [agent("alice"), agent("bob")];
-  state.chats = [];
-  state.chatsFetched = true;
-  state.chatsError = null;
-  state.sessionError = null;
-  state.navigate.mockReset();
-  for (const id of ["alice", "bob", "removed", "retired-id"])
-    recordAgentChatVisit("company-a", "user-a", id, null);
-  localStorage.setItem("paperclip.recentAgentChats:company-a:user-a", "[]");
-  localStorage.setItem("paperclip.recentAgentChats:company-b:user-a", "[]");
-  localStorage.setItem("paperclip.recentAgentChats:company-a:user-b", "[]");
-  container = document.createElement("div");
-  document.body.append(container);
-  root = createRoot(container);
-});
+describe("AgentChats route entry", () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
 
-afterEach(async () => {
-  await act(async () => root.unmount());
-  container.remove();
-  vi.unstubAllGlobals();
-});
-
-describe("Chat landing", () => {
-  it("uses the primary only when there is no valid recent conversation", async () => {
-    state.primaryAgentId = "alice";
-    recordAgentChatVisit("company-a", "user-a", "removed");
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/alice-slug", { replace: true });
-    state.navigate.mockClear();
-    recordAgentChatVisit("company-a", "user-a", "bob");
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/bob-slug", { replace: true });
+  beforeEach(() => {
+    window.localStorage.clear();
+    mockNavState.companyId = "company-1";
+    mockNavState.userId = "user-1";
+    mockNavState.enabled = true;
+    mockNavState.loaded = true;
+    mockNavState.agentsData = [
+      makeAgent({ id: "agent-terminated", name: "Old Bot", urlKey: "old-bot", status: "terminated" }),
+      makeAgent({ id: "agent-pending", name: "Pending Bot", urlKey: "pending-bot", status: "pending_approval" }),
+      makeAgent({ id: "agent-first-active", name: "First Active", urlKey: "first-active", status: "active" }),
+      makeAgent({ id: "agent-primary", name: "Primary Agent", urlKey: "primary-agent", status: "active" }),
+      makeAgent({ id: "agent-recent", name: "Recent Agent", urlKey: "recent-agent", status: "active" }),
+    ];
+    mockNavState.chatsData = [];
+    mockPrimaryState.primaryAgentId = null;
+    mockPrimaryState.loading = false;
+    container = document.createElement("div");
+    document.body.appendChild(container);
   });
 
-  it("waits for the primary without sending anything and preserves the chooser for unavailable primaries", async () => {
-    state.primaryLoading = true;
-    await render();
-    expect(state.navigate).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Opening chat");
-    state.primaryLoading = false;
-    state.primaryAgentId = "removed";
-    await render();
-    expect(state.navigate).not.toHaveBeenCalled();
+  afterEach(() => {
+    act(() => {
+      root?.unmount();
+    });
+    root = null;
+    container.remove();
+    window.localStorage.clear();
+    vi.restoreAllMocks();
+  });
+
+  function renderChatsRoute() {
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/chats"]}>
+          <Routes>
+            <Route path="/:companyPrefix/chats" element={<AgentChats />} />
+            <Route path="/:companyPrefix/chats/:agentRef" element={<LocationProbe />} />
+          </Routes>
+          <LocationProbe />
+        </MemoryRouter>,
+      );
+    });
+  }
+
+  it("redirects to the first eligible agent when experimental Dec chat layout is enabled without a primary agent, skipping terminated and pending_approval agents", () => {
+    saveExperimentalDecChatLayout(true);
+    expect(window.localStorage.getItem(DEVICE_STORAGE_KEYS.experimentalDecChatLayout)).toBe("true");
+
+    renderChatsRoute();
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats/first-active");
+  });
+
+  it("stays on the picker when experimental Dec chat layout is off and no primary or recent agent exists", () => {
+    saveExperimentalDecChatLayout(false);
+
+    renderChatsRoute();
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats");
     expect(container.textContent).toContain("Who would you like to talk to?");
   });
 
-  it("opens the most recently visited agent and replaces the landing history entry", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice");
-    recordAgentChatVisit("company-a", "user-a", "bob");
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/bob-slug", { replace: true });
-    expect(container.textContent).toContain("Opening chat");
+  it("preserves primary agent precedence over the fallback when experimental Dec chat layout is enabled", () => {
+    saveExperimentalDecChatLayout(true);
+    mockPrimaryState.primaryAgentId = "agent-primary";
+
+    renderChatsRoute();
+
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats/primary-agent");
   });
 
-  it("skips unavailable saved agents and preserves the company and user scope", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice");
-    recordAgentChatVisit("company-a", "user-a", "removed");
-    recordAgentChatVisit("company-b", "user-a", "other-company-agent");
-    recordAgentChatVisit("company-a", "user-b", "other-user-agent");
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/alice-slug", { replace: true });
-  });
+  it("preserves recent chat precedence over both primary agent and fallback when experimental Dec chat layout is enabled", () => {
+    saveExperimentalDecChatLayout(true);
+    mockPrimaryState.primaryAgentId = "agent-primary";
+    recordAgentChatVisit("company-1", "user-1", "agent-recent", null);
 
-  it("reopens historical chats for agents missing from the active roster", async () => {
-    recordAgentChatVisit("company-a", "user-a", "retired-id");
-    state.chats = [{ id: "chat-retired", conversationAgentId: "retired-id" }];
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/retired-id", { replace: true });
-  });
+    renderChatsRoute();
 
-  it("waits for history before skipping a recent historical chat", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice");
-    recordAgentChatVisit("company-a", "user-a", "retired-id");
-    state.chatsFetched = false;
-    await render();
-    expect(state.navigate).not.toHaveBeenCalled();
-    state.chatsFetched = true;
-    state.chats = [{ id: "chat-retired", conversationAgentId: "retired-id" }];
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/retired-id", { replace: true });
-  });
-
-  it("shows the chooser when no saved chat remains available", async () => {
-    recordAgentChatVisit("company-a", "user-a", "removed");
-    await render();
-    expect(state.navigate).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("Who would you like to talk to?");
-  });
-
-  it("skips a saved conversation that is no longer accessible even when its agent remains available", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice");
-    recordAgentChatVisit("company-a", "user-a", "bob", "deleted-chat");
-    state.chats = [{ id: "chat-alice", conversationAgentId: "alice" }];
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/alice-slug", { replace: true });
-  });
-
-  it("reopens an active agent when history fails", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice", "chat-alice");
-    state.chatsFetched = false;
-    state.chatsError = new Error("History unavailable");
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/alice-slug", { replace: true });
-  });
-
-  it("reopens a visited empty chat without waiting for history", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice", null);
-    state.chatsFetched = false;
-    await render();
-    expect(state.navigate).toHaveBeenCalledWith("/chats/alice-slug", { replace: true });
-  });
-
-  it("shows a retry state when identity fails instead of waiting for disabled history", async () => {
-    recordAgentChatVisit("company-a", "user-a", "alice");
-    state.sessionError = new Error("Session unavailable");
-    state.chatsFetched = false;
-    await render();
-    expect(state.navigate).not.toHaveBeenCalled();
-    expect(container.querySelector('[role="alert"]')?.textContent).toMatch(/Couldn[’']t load your chats/);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Retry");
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/chats/recent-agent");
   });
 });

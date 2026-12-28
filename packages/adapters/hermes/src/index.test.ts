@@ -10,6 +10,18 @@ import {
   hermesGatewayType,
 } from "./index.js";
 import { createServerAdapter as createGatewayServerAdapterFromSubpath } from "./gateway/index.js";
+import { agentConfigurationDoc } from "./index.js";
+import { DEFAULT_TIMEOUT_SEC } from "./shared/constants.js";
+
+test("agent configuration doc states the enforced timeoutSec default", () => {
+  // The doc table once stated 300 while the code enforced an 1800 floor, and
+  // runs configured from the doc died at the wall. Keep them in lockstep.
+  const row = agentConfigurationDoc
+    .split("\n")
+    .find((line) => line.includes("timeoutSec") && line.includes("Execution timeout"));
+  expect(row).toBeDefined();
+  expect(row).toContain(`| ${DEFAULT_TIMEOUT_SEC} |`);
+});
 
 test("root package export exposes Paperclip external adapter entrypoint", () => {
   const adapter = createServerAdapter();
@@ -63,6 +75,22 @@ test("Hermes adapter exposes bundled Paperclip task bridge skill", async () => {
   });
 
   expect(snapshot?.entries.some((entry) => entry.runtimeName === "paperclip-task-bridge")).toBe(true);
+});
+
+test("Hermes reports a missing assignment with its pinned version and reason", async () => {
+  const snapshot = await createServerAdapter().listSkills?.({
+    adapterType: "hermes_local", agentId: "agent", companyId: "company",
+    config: {
+      paperclipRuntimeSkills: [{
+        key: "docs", runtimeName: "docs", source: "", versionId: "v1",
+        sourceStatus: "missing", missingDetail: "Version unavailable",
+      }],
+      paperclipSkillSync: { desiredSkills: ["docs"] },
+    },
+  });
+  expect(snapshot?.entries.find((entry) => entry.key === "docs")).toMatchObject({
+    state: "missing", desired: true, versionId: "v1", sourcePath: null, detail: "Version unavailable",
+  });
 });
 
 test("Hermes keeps the operational Paperclip skill linked after an empty replacement", async () => {

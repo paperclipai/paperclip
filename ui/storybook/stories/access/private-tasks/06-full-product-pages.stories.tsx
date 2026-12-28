@@ -17,24 +17,26 @@ export function PrivacyPage({
   projects = false,
   tasks = false,
   projectSettings = false,
+  projectIssues = false,
 }: {
   child?: boolean;
   guide?: boolean;
   projects?: boolean;
   tasks?: boolean;
   projectSettings?: boolean;
+  projectIssues?: boolean;
 }) {
   const navigate = useNavigate();
   const [ready, setReady] = useState(false);
   useEffect(() => {
     navigate(
-      projectSettings ? "/PAP/projects/project-private/configuration" : tasks ? "/PAP/issues" : projects ? "/PAP/projects" : guide
+      projectIssues ? "/PAP/projects/project-private/issues" : projectSettings ? "/PAP/projects/project-private/configuration" : tasks ? "/PAP/issues" : projects ? "/PAP/projects" : guide
         ? "/PAP/design-guide"
         : `/PAP/issues/${child ? "PAP-411" : "PAP-410"}`,
       { replace: true },
     );
     setReady(true);
-  }, [navigate, child, guide, projects, tasks, projectSettings]);
+  }, [navigate, child, guide, projects, tasks, projectSettings, projectIssues]);
   if (!ready) return null;
   return (
     <PluginLauncherProvider>
@@ -211,7 +213,7 @@ export const ProjectVisibilityThroughAutosave: Story = {
   parameters: { docs: { description: { story: "Actual project Configuration page. Open the project through its field-autosave control and review the private-task access consequence before saving." } } },
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }, { timeout: 15000 }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }, { timeout: 15000 }));
     await expect(await page.findByRole("alertdialog")).toHaveTextContent("will lose access");
   },
 };
@@ -219,13 +221,31 @@ export const ProjectVisibilityAutosaveCompletes: Story = {
   ...ProjectVisibilityThroughAutosave,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement.ownerDocument.body);
-    await userEvent.click(await page.findByRole("switch", { name: "Private project" }, { timeout: 15000 }));
+    await userEvent.click(await page.findByRole("button", { name: "Open project to company" }, { timeout: 15000 }));
     const dialog = await page.findByRole("alertdialog");
     await userEvent.click(within(dialog).getByRole("button", { name: "Open to company" }));
-    await expect(await page.findByText(/Everyone in the company can discover this project/)).toBeVisible();
+    await expect(await page.findByText("Everyone in the company")).toBeVisible();
   },
 };
 export const MobileProjectVisibilityThroughAutosave: Story = { ...ProjectVisibilityThroughAutosave, globals: mobile };
+export const ProjectDetailMobile: Story = {
+  globals: { viewport: { value: "mobile", isRotated: false } },
+  parameters: {
+    layout: "fullscreen",
+    waitForViewport: true,
+    docs: {
+      description: {
+        story: "Project detail Tasks tab at 390×844 mobile viewport verifying the wrapping collection toolbar and search input width.",
+      },
+    },
+  },
+  render: () => <PrivacyPage projectIssues />,
+  play: async () => {
+    const page = within(document.body);
+    await expect(await page.findByRole("textbox", { name: "Search tasks" }, { timeout: 15000 })).toBeVisible();
+    await waitFor(() => expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(window.innerWidth));
+  },
+};
 
 export const OwnerMovesOutOfPrivateParent: Story = {
   render: () => <PrivacyPage child />,

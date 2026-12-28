@@ -5,6 +5,7 @@ import { ZodError, type ZodSchema } from "zod";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { accessService } from "../services/access.js";
 import { companySkillPolicyService, type SkillPolicyPrincipal } from "../services/company-skill-policy.js";
+import { emitSkillSourceAction } from "../services/skill-telemetry.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
 export function companySkillPolicyRoutes(db: Db) {
@@ -60,7 +61,10 @@ export function companySkillPolicyRoutes(db: Db) {
 
   async function currentPrincipal(req: Request, companyId: string): Promise<SkillPolicyPrincipal> {
     if (req.actor.type === "agent" && req.actor.agentId) {
-      return policies.resolveAgentPrincipal(companyId, req.actor.agentId);
+      return policies.resolveAgentPrincipal(companyId, req.actor.agentId, {
+        onBehalfOfUserId: req.actor.onBehalfOfUserId ?? null,
+        authorizingUserId: req.actor.authorizingUserId ?? null,
+      });
     }
     if (req.actor.type === "board") {
       return { type: "board", id: req.actor.userId ?? "board", role: "board" };
@@ -82,7 +86,7 @@ export function companySkillPolicyRoutes(db: Db) {
       await assertCanAdministerPolicy(req, companyId);
       const actor = getActorInfo(req);
       const { expectedRevision, ...policy } = req.body;
-      res.json(await policies.replace({
+      const updated = await policies.replace({
         companyId,
         expectedRevision,
         policy,
@@ -92,7 +96,9 @@ export function companySkillPolicyRoutes(db: Db) {
           agentId: actor.agentId,
           runId: actor.runId,
         },
-      }));
+      });
+      emitSkillSourceAction({ companyId, actor, action: "policy_updated" });
+      res.json(updated);
     },
   );
 
@@ -100,7 +106,7 @@ export function companySkillPolicyRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     await assertCanAdministerPolicy(req, companyId);
     const actor = getActorInfo(req);
-    res.json(await policies.reset({
+    const reset = await policies.reset({
       companyId,
       activity: {
         actorType: actor.actorType,
@@ -108,7 +114,9 @@ export function companySkillPolicyRoutes(db: Db) {
         agentId: actor.agentId,
         runId: actor.runId,
       },
-    }));
+    });
+    emitSkillSourceAction({ companyId, actor, action: "policy_reset" });
+    res.json(reset);
   });
 
   router.post(

@@ -1,6 +1,6 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
-import { nativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
+import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
@@ -22,6 +22,14 @@ const activeRuns = ["queued", "scheduled_retry", "running"];
 function ids(run: Run): string[] {
   const value = run.contextSnapshot?.chatCompletionDeliveryIds;
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
+export class ChatCompletionSupersededError extends Error {
+  readonly code = "chat_completion_superseded";
+  constructor() {
+    super("chat_completion_superseded");
+    this.name = "ChatCompletionSupersededError";
+  }
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -242,7 +250,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     const initialIds = ids(run);
     // Only completion wakes absorb pending events; ordinary user turns retain their existing input.
     if (initialIds.length === 0 && run.contextSnapshot?.wakeReason !== CHAT_COMPLETION_WAKE_REASON) return run;
-    if (run.contextSnapshot?.conversationSessionGeneration !== source.conversationSessionGeneration) throw new Error("chat_completion_superseded");
+    if (run.contextSnapshot?.conversationSessionGeneration !== source.conversationSessionGeneration) throw new ChatCompletionSupersededError();
     const rows = await tx.select({ delivery: deliveries }).from(deliveries).innerJoin(handoffs, eq(handoffs.taskId, deliveries.taskId))
       .where(and(eq(deliveries.companyId, run.companyId), eq(handoffs.conversationId, issueId),
         eq(handoffs.agentId, run.agentId), eq(handoffs.sessionGeneration, source.conversationSessionGeneration),
@@ -270,7 +278,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
       await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
-    if (accepted.length === 0) throw new Error("chat_completion_superseded");
+    if (accepted.length === 0) throw new ChatCompletionSupersededError();
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates };
     await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
@@ -345,8 +353,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
           const deferred = await db.transaction(async tx => {
 
 
-            const candidates = nativeResponsePresentationCandidates(scope).as("pending_native_completion_reply");
-            const [response] = await tx.select().from(candidates);
+            const [response] = await readNativeResponsePresentationCandidates(tx, scope);
             if (!response || Date.now() >= presentationDeadline) return false;
             await notifyNativeResponsePresentation(tx, scope);
             const updated = await tx.update(deliveries).set({ nextAttemptAt: new Date(Math.min(presentationDeadline, Math.max(

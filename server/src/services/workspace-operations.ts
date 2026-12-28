@@ -7,7 +7,8 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
 import { workspaceOperations } from "@paperclipai/db";
 import type { WorkspaceOperation, WorkspaceOperationPhase, WorkspaceOperationStatus } from "@paperclipai/shared";
-import { asc, desc, eq, gte, inArray, isNull, lt, or, and } from "drizzle-orm";
+import { asc, desc, eq, gte, inArray, isNull, lt, and, sql } from "drizzle-orm";
+import { unionAll } from "drizzle-orm/pg-core";
 import { conflict, notFound } from "../errors.js";
 import { redactCurrentUserText, redactCurrentUserValue } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -437,21 +438,18 @@ export function workspaceOperationService(db: Db) {
    */
   async function sweepRuntimeControlOperations(
     executionWorkspaceId: string | null | undefined,
-    options?: { now?: Date; staleAfterMs?: number },
+    options?: { now?: Date; staleAfterMs?: number; companyId?: string | null },
   ) {
     const now = options?.now ?? new Date();
     const staleAfterMs = options?.staleAfterMs ?? RUNTIME_CONTROL_STALE_AFTER_MS;
+    const companyId = options?.companyId ?? null;
+    const conditions = [sql`${workspaceOperations.status} = 'running'`];
+    if (companyId) conditions.push(eq(workspaceOperations.companyId, companyId));
+    if (executionWorkspaceId) conditions.push(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId));
     const candidates = await db
       .select()
       .from(workspaceOperations)
-      .where(
-        executionWorkspaceId
-          ? and(
-              eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
-              eq(workspaceOperations.status, "running"),
-            )
-          : eq(workspaceOperations.status, "running"),
-      );
+      .where(conditions.length === 1 ? conditions[0] : and(...conditions));
 
     const reconciledIds: string[] = [];
     const live: WorkspaceOperation[] = [];
@@ -526,7 +524,7 @@ export function workspaceOperationService(db: Db) {
      */
     async reconcileStaleRuntimeControlOperations(
       executionWorkspaceId?: string | null,
-      options?: { now?: Date; staleAfterMs?: number },
+      options?: { now?: Date; staleAfterMs?: number; companyId?: string | null },
     ) {
       const result = await sweepRuntimeControlOperations(executionWorkspaceId, options);
       return { reconciled: result.reconciled, operationIds: result.operationIds };
@@ -538,11 +536,15 @@ export function workspaceOperationService(db: Db) {
      * a dead request or a previous server process becomes controllable again on its own.
      */
     async assertRuntimeControlAvailable(input: {
+      companyId?: string | null;
       executionWorkspaceId: string;
       action: string;
       options?: { now?: Date; staleAfterMs?: number };
     }) {
-      const { live } = await sweepRuntimeControlOperations(input.executionWorkspaceId, input.options);
+      const { live } = await sweepRuntimeControlOperations(input.executionWorkspaceId, {
+        ...input.options,
+        companyId: input.companyId,
+      });
       const blocking = live[0];
       if (!blocking) return;
       const owner = readRuntimeControlOwner(blocking.metadata);
@@ -852,30 +854,56 @@ export function workspaceOperationService(db: Db) {
       };
     },
 
-    listForRun: async (runId: string, executionWorkspaceId?: string | null) => {
-      const conditions = [eq(workspaceOperations.heartbeatRunId, runId)];
-      if (executionWorkspaceId) {
-        const cleanupCondition = and(
-          eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId)!,
-          isNull(workspaceOperations.heartbeatRunId),
-        )!;
-        if (cleanupCondition) conditions.push(cleanupCondition);
-      }
+    listForRun: async (runId: string, executionWorkspaceId?: string | null, companyId?: string | null) => {
+      const runCondition = companyId
+        ? and(eq(workspaceOperations.companyId, companyId), eq(workspaceOperations.heartbeatRunId, runId))!
+        : eq(workspaceOperations.heartbeatRunId, runId);
 
-      const rows = await db
+      const runQuery = db
         .select()
         .from(workspaceOperations)
-        .where(conditions.length === 1 ? conditions[0]! : or(...conditions)!)
-        .orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id));
+        .where(runCondition);
+
+      const rows = executionWorkspaceId
+        ? await unionAll(
+            runQuery,
+            db
+              .select()
+              .from(workspaceOperations)
+              .where(
+                companyId
+                  ? and(
+                      eq(workspaceOperations.companyId, companyId),
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!
+                  : and(
+                      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+                      isNull(workspaceOperations.heartbeatRunId),
+                    )!,
+              ),
+          ).orderBy(asc(workspaceOperations.startedAt), asc(workspaceOperations.createdAt), asc(workspaceOperations.id))
+        : await runQuery.orderBy(
+            asc(workspaceOperations.startedAt),
+            asc(workspaceOperations.createdAt),
+            asc(workspaceOperations.id),
+          );
 
       return rows.map(toWorkspaceOperation);
     },
 
-    listForExecutionWorkspace: async (executionWorkspaceId: string) => {
+    listForExecutionWorkspace: async (executionWorkspaceId: string, companyId?: string | null) => {
       const rows = await db
         .select()
         .from(workspaceOperations)
-        .where(eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId))
+        .where(
+          companyId
+            ? and(
+                eq(workspaceOperations.companyId, companyId),
+                eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+              )!
+            : eq(workspaceOperations.executionWorkspaceId, executionWorkspaceId),
+        )
         .orderBy(desc(workspaceOperations.startedAt), desc(workspaceOperations.createdAt));
       return rows.map(toWorkspaceOperation);
     },

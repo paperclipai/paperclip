@@ -48,20 +48,26 @@ it("forwards from the actual proxy open callback instead of losing normal semant
   const body=stripTypeScriptTypes(source.slice(source.indexOf("async function open("),source.indexOf("function threadResponse(")));
   const frames:unknown[]=[],stderr:string[]=[],output=createOpenCodeProxyOutput(frame=>frames.push(frame));
   let diagnostic:(message:string)=>void=()=>{};
+  const added:boolean[]=[];
   class Driver {
-    constructor(options:{onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; }
+    constructor(options:{addCompletionTools:boolean;onDiagnostic:(message:string)=>void}) { diagnostic=options.onDiagnostic; added.push(options.addCompletionTools); }
     async openSession() { diagnostic(JSON.stringify(offered));return {ids:()=>({driverSessionId:"actual-session",providerSessionId:"actual-session"})}; }
   }
-  const invoke=new Function("OpenCodeServerDriver","createOpenCodeFinishDiagnosticForwarder","send","process",`
+  const invoke=new Function("OpenCodeServerDriver","createOpenCodeFinishDiagnosticForwarder","send","process","tools",`
     let session=null,driver,eventPump,cwd,activeModel,activeCompletionContract;
     const openCodeProxyCompletionContract=()=>undefined;
     const activeRunId="run",launchBinding={},resolve=x=>x,text=(x,f="")=>typeof x==="string"?x:f,record=x=>x;
     const runtimeDirectory=()=>"/synthetic",withoutAmbientOpenCodeCommand=()=>({}),parseOpenCodeProxyPermissionMode=()=>"allow",openCodeProxyTaskEnvelope=()=>({});
     const openCodeProxyCompletionFeedback=()=>()=>{},requestController=()=>{},pumpEvents=async()=>{},failProxy=()=>{},threadResponse=id=>({thread:{id}});
     ${body}
-    return open({model:"provider/model",cwd:"/synthetic"},false);
+    return open({model:"provider/model",cwd:"/synthetic",...(tools?{dynamicTools:tools}:{})},false);
   `);
-  await invoke(Driver,createOpenCodeFinishDiagnosticForwarder,output.send,{env:{},cwd:()=>"/synthetic",stderr:{write:(message:string)=>stderr.push(message)}});
+  const openWith=(tools:unknown,send:(value:Record<string,unknown>)=>void)=>invoke(Driver,createOpenCodeFinishDiagnosticForwarder,send,{env:{},cwd:()=>"/synthetic",stderr:{write:(message:string)=>stderr.push(message)}},tools);
+  // Only a controller that sends no catalog gets the completion tools added.
+  await openWith(undefined,()=>{});
+  stderr.length=0;
+  await openWith([],output.send);
+  expect(added).toEqual([true,false]);
   expect(frames).toEqual([]);
   diagnostic(JSON.stringify(rejected));
   diagnostic("unrelated private diagnostic");

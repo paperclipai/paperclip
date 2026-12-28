@@ -19,6 +19,8 @@ import { createTaskThroughUi, submitTaskReply } from "../user-actions.js";
 import { agentJourneyRuns } from "./catalog.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
 
+import { isPendingNativeRecovery } from "./workspace-deferral.js";
+
 type Row = Record<string, any>;
 type AgentJourney = Exclude<keyof typeof agentJourneyRuns,
   "ask-question"
@@ -32,7 +34,10 @@ type AgentJourney = Exclude<keyof typeof agentJourneyRuns,
   | "saved-skill-use">;
 interface TaskState { currentIssue: Row & { id: string; status: string }; taskRuns: Array<Row & { status: string }>; comments: Row[]; interactions: Array<Row & { id: string; status: string }>; attachments: StoryDelivery[] }
 interface Options { deadlineAt: number; directory: string; capture(id: string, label: string, file: string): Promise<void> }
-const active = (run: Row) => ["queued", "running"].includes(run.status);
+const ACTIVE_RUN_STATUSES = ["queued", "running"];
+const SETTLED_RUN_STATUSES = ["succeeded", "cancelled"];
+const active = (run: Row) => ACTIVE_RUN_STATUSES.includes(run.status);
+const settledRun = (run: Row) => SETTLED_RUN_STATUSES.includes(run.status);
 
 /** These fixture replies are plain text. The rich editor escapes underscores in
  * its persisted Markdown; compare the intended text while retaining exact count
@@ -59,26 +64,103 @@ export function startedTaskRuns(state: Pick<TaskState, "taskRuns">) {
   return state.taskRuns.filter(run => !retiredBeforeProviderStart(run));
 }
 
-/** The task is done after exactly `count` started runs, with nothing active or pending. */
+/** The task is done after exactly `count` started runs, and every run finished as succeeded or cancelled:
+ * an active run, or a failed run still waiting for its scheduled same-run retry, is not settled. */
 export function agentTaskSettled(state: TaskState, count: number) {
-  return state.currentIssue.status === "done" && startedTaskRuns(state).length === count && state.taskRuns.every(run => !active(run))
+  return state.currentIssue.status === "done" && startedTaskRuns(state).length === count && state.taskRuns.every(settledRun)
     && state.interactions.every(row => row.status !== "pending");
 }
 
-/** Owned-task observations only: other work in a persistent QA company cannot affect this grade. */
-export function validateAgentTaskState(context: JourneyContext, issueId: string, state: TaskState, maxRuns: number, allowedCancelled: string[] = []) {
+const environmentUnavailable = "environment_provider_unavailable";
+
+function runtimeNotSelected(run: Row) {
+  return run.runtimeMode === "legacy" && run.runtimeModeResolvedAt == null
+    && run.runnerProfileJson?.nativeExecutionInput == null && run.nativeIssueId == null
+    && run.nativeSessionId == null && run.logRef == null;
+}
+
+function failedBeforeProviderSelection(run: Row) {
+  const recovery = run.resultJson?.executionRecovery;
+  return run.status === "failed" && run.errorCode === environmentUnavailable && runtimeNotSelected(run)
+    && recovery?.kind === "bootstrap" && recovery.providerWorkStarted === false;
+}
+
+export class AgentRunValidationError extends JourneyError {
+  constructor(code: typeof environmentUnavailable | "agent_run_binding_mismatch", issueId: string, run: Row,
+    fields: string[] = [], retry: Row | undefined = undefined) {
+    const observation = { issueId: safeId(issueId), runId: safeId(run.id), fields,
+      ...(retry ? { scheduledRetryRunId: safeId(retry.id) } : {}) };
+    super("failed", code, async directory => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeFile(path.join(directory, "agent-run-validation.json"),
+        JSON.stringify({ code, ...observation }, null, 2), { mode: 0o600 });
+    });
+  }
+}
+
+function safeId(value: unknown) {
+  return typeof value === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value) ? value : null;
+}
+
+export function validateAgentTaskBindings(context: JourneyContext, issueId: string, state: TaskState, maxRuns: number) {
   const agent = context.agent!;
   if (state.currentIssue.id !== issueId || state.currentIssue.companyId !== context.company.id
     || state.currentIssue.assigneeAgentId !== agent.id || state.taskRuns.length > maxRuns) throw new JourneyError("failed", "agent_task_binding_mismatch");
   for (const run of state.taskRuns) {
-    const provider = run.runnerProfileJson?.nativeExecutionInput?.provider;
     const boundIssueId = run.issueId ?? run.nativeIssueId ?? run.contextSnapshot?.issueId ?? run.contextSnapshot?.taskId;
-    if (run.companyId !== context.company.id || run.agentId !== agent.id || boundIssueId !== issueId) throw new JourneyError("failed", "agent_run_binding_mismatch");
+    const fields = [
+      ...(run.companyId !== context.company.id ? ["companyId"] : []),
+      ...(run.agentId !== agent.id ? ["agentId"] : []),
+      ...(boundIssueId !== issueId ? ["issueId"] : []),
+    ];
+    if (fields.length) throw new AgentRunValidationError("agent_run_binding_mismatch", issueId, run, fields);
+  }
+  const startupFailures = new Set(state.taskRuns.filter(failedBeforeProviderSelection));
+  const scheduledRetries = new Map<Row, Row>();
+  for (const run of state.taskRuns) {
     // The retired wake stays in the raw record and in the run limit above.
+    if (retiredBeforeProviderStart(run) || active(run)) continue;
+    const environment = run.contextSnapshot?.paperclipEnvironment?.id;
+    const acquisitionEnvironment = run.resultJson?.environmentProvider?.environmentId;
+    if (startupFailures.has(run)) {
+      if ([environment, acquisitionEnvironment].some(id => id != null && id !== context.environmentId)) {
+        throw new AgentRunValidationError("agent_run_binding_mismatch", issueId, run, ["environmentId"]);
+      }
+      continue;
+    }
+    if (run.status === "scheduled_retry" && run.startedAt == null && run.finishedAt == null
+      && Number.isFinite(Date.parse(run.scheduledRetryAt)) && runtimeNotSelected(run)
+      && (environment == null || environment === context.environmentId)) {
+      const source = [...startupFailures].find(row => row.id !== run.id && row.id === run.retryOfRunId
+        && row.id === run.contextSnapshot?.retryOfRunId);
+      if (source && !scheduledRetries.has(source)) {
+        scheduledRetries.set(source, run);
+        continue;
+      }
+    }
+    const provider = run.runnerProfileJson?.nativeExecutionInput?.provider;
+    const fields = [
+      ...(run.runtimeMode !== "native" ? ["runtimeMode"] : []),
+      ...(environment !== context.environmentId ? ["environmentId"] : []),
+      ...(provider?.kind !== agent.provider ? ["provider"] : []),
+      ...(provider?.model !== agent.model ? ["model"] : []),
+    ];
+    if (fields.length) throw new AgentRunValidationError("agent_run_binding_mismatch", issueId, run, fields);
+  }
+  for (const run of startupFailures) {
+    throw new AgentRunValidationError(environmentUnavailable, issueId, run, [], scheduledRetries.get(run));
+  }
+}
+
+/** Owned-task observations only: other work in a persistent QA company cannot affect this grade. */
+export function validateAgentTaskState(context: JourneyContext, issueId: string, state: TaskState, maxRuns: number, allowedCancelled: string[] = [], deadlineAt?: number) {
+  validateAgentTaskBindings(context, issueId, state, maxRuns);
+  for (const run of state.taskRuns) {
     if (retiredBeforeProviderStart(run)) continue;
-    if (!active(run) && (run.runtimeMode !== "native" || run.contextSnapshot?.paperclipEnvironment?.id !== context.environmentId
-      || provider?.kind !== agent.provider || provider?.model !== agent.model)) throw new JourneyError("failed", "agent_run_binding_mismatch");
-    if (!["queued", "running", "succeeded"].includes(run.status) && !(run.status === "cancelled" && allowedCancelled.includes(run.id))) throw new JourneyError("failed", "agent_run_failed");
+    // A projected exact-session retry is still work in progress. Keep observing
+    // the same run under the original campaign deadline and run limit.
+    if (deadlineAt !== undefined && isPendingNativeRecovery(run, deadlineAt)) continue;
+    if (!active(run) && run.status !== "succeeded" && !(run.status === "cancelled" && allowedCancelled.includes(run.id))) throw new JourneyError("failed", "agent_run_failed");
   }
 }
 
@@ -114,7 +196,7 @@ export async function runAgentJourney(id: AgentJourney, context: JourneyContext,
     await session.own({ kind: "issue", name: title, id: created.issueId, journeyId: id });
     return context.api.get<Row>(`/api/issues/${created.issueId}`);
   };
-  const read = async (issue: Row): Promise<TaskState> => {
+  const read = async (issue: Row): Promise<TaskState> => waitFor(options.deadlineAt, async () => {
     const route = `/api/issues/${issue.id}`;
     const [currentIssue, summaries, comments, interactions, attachments] = await Promise.all([
       context.api.get<TaskState["currentIssue"]>(route), context.api.get<Row[]>(`${route}/runs`), context.api.get<Row[]>(`${route}/comments?order=asc`),
@@ -124,9 +206,11 @@ export async function runAgentJourney(id: AgentJourney, context: JourneyContext,
     const taskRuns = await Promise.all(summaries.map(summary => context.api.get<TaskState["taskRuns"][number]>(`/api/heartbeat-runs/${summary.runId}`)));
     const state = { currentIssue, taskRuns, comments, interactions, attachments };
     await retain(`${issue.id}-latest.json`, state);
-    validateAgentTaskState(context, issue.id, state, maxRuns, cancelled);
+    validateAgentTaskState(context, issue.id, state, maxRuns, cancelled, options.deadlineAt);
     return state;
-  };
+  // No consumer may act on a card, reply or artifact produced by an unsettled
+  // retry. Gate the shared read so Plan and protected-action waits stay safe too.
+  }, state => !state.taskRuns.some(run => isPendingNativeRecovery(run, options.deadlineAt)), "agent_recovery_not_completed");
   const settled = (issue: Row, count: number) => waitFor(options.deadlineAt, () => read(issue), state =>
     agentTaskSettled(state, count), "agent_task_not_completed");
   const finalReply = async (issue: Row, state: TaskState, marker?: string) => {

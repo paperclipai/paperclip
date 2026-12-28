@@ -91,7 +91,7 @@ describe("object byte journal", () => {
     const claimB = waitOutStorageOutages(() => createObjectByteJournal({ provider: s.provider, prefix: "company/b/log" })
       .claim({ assertAuthority: authority }));
     void claimA.catch(() => undefined);
-    setTimeout(() => stopA.abort(new Error("Stopped by a board operator")), 200);
+    setTimeout(() => stopA.abort(new Error("Stopped by a user")), 200);
     await expect(claimA).rejects.toBeTruthy();
     await expect(claimB).resolves.toMatchObject({ head: { generation: 1 } });
   }, 30_000);
@@ -132,6 +132,65 @@ describe("object byte journal", () => {
     const failure = await journal.claim({ assertAuthority: authority }).catch((error: unknown) => error);
     expect(isStorageUnavailableError(failure)).toBe(true);
   }, 40_000);
+
+  it("sends a read again with a fresh deadline when one GET hangs until its deadline", async () => {
+    const s = storage();
+    const journal = createObjectByteJournal({ provider: s.provider, prefix: "company/hung/log" });
+    const claimed = await journal.claim({ assertAuthority: authority });
+    const get = s.provider.getObject;
+    let headReads = 0;
+    s.provider.getObject = async (input) => {
+      if (!input.objectKey.endsWith("/head.json") || ++headReads > 1) return get(input);
+      return withS3FailureDiagnostics("get_object", () => new Promise<never>((_resolve, reject) => {
+        input.signal!.addEventListener("abort", () => {
+          const aborted = new Error("Request aborted");
+          aborted.name = "AbortError";
+          reject(aborted);
+        }, { once: true });
+      }), input.signal);
+    };
+    const current = await journal.head();
+    expect(headReads).toBe(2);
+    expect(current?.etag).toBe(claimed.etag);
+  }, 40_000);
+
+  it("does not send a hung read again after its caller aborts", async () => {
+    const s = storage();
+    const journal = createObjectByteJournal({ provider: s.provider, prefix: "company/hung-stop/log" });
+    await journal.claim({ assertAuthority: authority });
+    let headReads = 0;
+    s.provider.getObject = (input) => {
+      headReads++;
+      return new Promise<never>((_resolve, reject) => {
+        input.signal!.addEventListener("abort", () => reject(input.signal!.reason), { once: true });
+      });
+    };
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error("caller stopped")), 100);
+    await expect(journal.head(controller.signal)).rejects.toThrow("caller stopped");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(headReads).toBe(1);
+  });
+
+  it("stops sending a read that hangs on every attempt and reports it as a storage outage", async () => {
+    const s = storage();
+    const journal = createObjectByteJournal({ provider: s.provider, prefix: "company/hung-always/log" });
+    await journal.claim({ assertAuthority: authority });
+    let headReads = 0;
+    s.provider.getObject = (input) => {
+      headReads++;
+      return withS3FailureDiagnostics("get_object", () => new Promise<never>((_resolve, reject) => {
+        input.signal!.addEventListener("abort", () => {
+          const aborted = new Error("Request aborted");
+          aborted.name = "AbortError";
+          reject(aborted);
+        }, { once: true });
+      }), input.signal);
+    };
+    const failure = await journal.head().catch((error: unknown) => error);
+    expect(headReads).toBe(3);
+    expect(isStorageUnavailableError(failure)).toBe(true);
+  }, 70_000);
 
   it("keeps a shared capability probe alive for another writer when one claim cancels", async () => {
     const s = storage();
@@ -276,6 +335,83 @@ describe("object byte journal", () => {
     expect(next.head.owner).not.toBe(writer.head.owner);
     expect(hidden).toBe(0);
     expect(await journal.readRange(next.head, 0, 100)).toEqual(Buffer.from("kept"));
+  });
+  function duringClaim(during: () => Promise<void>) {
+    let ran = false;
+    return async () => {
+      if (ran) return;
+      ran = true;
+      await during();
+    };
+  }
+  it("claims after the superseded writer's late append instead of failing as another writer's", async () => {
+    const s = storage(),
+      journal = createObjectByteJournal({ provider: s.provider, prefix: "c/r/log" });
+    let old = await journal.claim({ assertAuthority: authority });
+    old = await journal.append(old, Buffer.from("before"));
+    const next = await journal.claim({
+      assertAuthority: duringClaim(async () => {
+        old = await journal.append(old, Buffer.from("+late"));
+      }),
+    });
+    expect(next.head).toMatchObject({ generation: old.head.generation + 1, end: 11, closed: false });
+    expect(next.head.owner).not.toBe(old.head.owner);
+    expect(await journal.readRange(next.head, 0, 100)).toEqual(Buffer.from("before+late"));
+    await expect(journal.append(old, Buffer.from("lost"))).rejects.toBeInstanceOf(ObjectJournalConflictError);
+  });
+  it("claims after the superseded writer closes its log during the claim", async () => {
+    const s = storage(),
+      journal = createObjectByteJournal({ provider: s.provider, prefix: "c/r/log" });
+    let old = await journal.claim({ assertAuthority: authority });
+    old = await journal.append(old, Buffer.from("kept"));
+    const next = await journal.claim({
+      assertAuthority: duringClaim(async () => {
+        old = await journal.append(old, Buffer.from("!"));
+        await journal.close(old);
+      }),
+    });
+    expect(next.head).toMatchObject({ generation: old.head.generation + 1, end: 5, closed: false });
+    expect(await journal.readRange(next.head, 0, 100)).toEqual(Buffer.from("kept!"));
+  });
+  it("stops claiming again at the deadline when the superseded writer never stops committing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const s = storage(),
+      journal = createObjectByteJournal({ provider: s.provider, prefix: "c/r/log" });
+    let old = await journal.claim({ assertAuthority: authority });
+    let attempts = 0;
+    await expect(journal.claim({
+      assertAuthority: async () => {
+        attempts++;
+        old = await journal.append(old, Buffer.from("x"));
+        vi.setSystemTime(Date.now() + 15_000);
+      },
+    })).rejects.toBeInstanceOf(ObjectJournalConflictError);
+    expect(attempts).toBeGreaterThan(2);
+    expect(attempts).toBeLessThan(12);
+    expect((await journal.head())!.head.owner).toBe(old.head.owner);
+  });
+  it("still fails a claim when another claim takes the journal first", async () => {
+    const s = storage(),
+      journal = createObjectByteJournal({ provider: s.provider, prefix: "c/r/log" });
+    await journal.claim({ assertAuthority: authority });
+    let winner!: Awaited<ReturnType<typeof journal.claim>>;
+    await expect(journal.claim({
+      assertAuthority: duringClaim(async () => {
+        winner = await journal.claim({ assertAuthority: authority });
+      }),
+    })).rejects.toBeInstanceOf(ObjectJournalConflictError);
+    expect((await journal.head())!.head).toEqual(winner.head);
+    expect((await journal.append(winner, Buffer.from("ok"))).head.end).toBe(2);
+  });
+  it("still fails a claim when the journal is deleted during the claim", async () => {
+    const s = storage(),
+      journal = createObjectByteJournal({ provider: s.provider, prefix: "c/r/log" });
+    const old = await journal.claim({ assertAuthority: authority });
+    await journal.close(old);
+    await expect(journal.claim({
+      assertAuthority: duringClaim(() => journal.remove()),
+    })).rejects.toBeInstanceOf(ObjectJournalConflictError);
+    expect((await journal.head())!.head.deleted).toBe(true);
   });
   function hideHead(s: ReturnType<typeof storage>, onRead: () => void = () => undefined) {
     const original = s.provider.getObject;

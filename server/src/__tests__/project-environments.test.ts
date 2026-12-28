@@ -48,6 +48,17 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     return { ...f, plugin, computer, local, sandbox, ssh };
   }
 
+  it("advertises Git consent only for providers that declare project credential access", async () => {
+    const f = await fixture();
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === f.pluginId)?.requiresGitAuthorization).toBe(false);
+    expect((await projectService(db).getById(f.input.projectId))?.workspaceProvider?.requiresGitAuthorization).toBe(false);
+    await db.update(plugins).set({ manifestJson: { ...f.plugin.manifestJson,
+      capabilities: [...f.plugin.manifestJson.capabilities, "projects.git-credentials"] } }).where(eq(plugins.id, f.pluginId));
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === f.pluginId)?.requiresGitAuthorization).toBe(true);
+    expect((await projectService(db).getById(f.input.projectId))?.workspaceProvider?.requiresGitAuthorization).toBe(true);
+    expect((await projectEnvironmentOptions(db, f.companyId)).groups.find(group => group.storageProviderPluginId === null)?.requiresGitAuthorization).toBe(false);
+  });
+
   it("groups by repository storage, across driver types and provider configurations", async () => {
     const f = await fixture();
     const [otherComputer] = await db.insert(environments).values({ name: "Other computers", driver: "plugin",
@@ -206,7 +217,7 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     invalidateInstanceSettingsCache();
     const options = await projectEnvironmentOptions(db, f.companyId);
     expect(options).toEqual({
-      groups: [{ storageProviderPluginId: f.pluginId, environments: [{ id: f.computer.id, name: f.computer.name }] }],
+      groups: [{ storageProviderPluginId: f.pluginId, requiresGitAuthorization: false, environments: [{ id: f.computer.id, name: f.computer.name }] }],
       defaultEnvironmentId: f.computer.id,
       error: null,
     });
@@ -247,8 +258,26 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     await db.update(instanceSettings).set({ general: { executionMode: "kubernetes" } });
     invalidateInstanceSettingsCache();
     const forced = await projectEnvironmentOptions(db, f.companyId);
-    expect(forced.groups).toEqual([{ storageProviderPluginId: null, environments: [{ id: f.sandbox.id, name: f.sandbox.name }] }]);
+    expect(forced.groups).toEqual([{ storageProviderPluginId: null, requiresGitAuthorization: false, environments: [{ id: f.sandbox.id, name: f.sandbox.name }] }]);
     await expect(withDefaultProjectStorage(db, f.companyId, null, { environmentId: f.computer.id })).rejects.toMatchObject({ status: 409 });
+  });
+
+  it("prefers active platform-managed plugin environments over legacy managed sandbox when instance default is unset under managed-only", async () => {
+    const f = await fixture();
+    await db.update(environments)
+      .set({ name: "Paperclip Sandbox (Legacy)", metadata: { managedByPaperclip: true, managedSandboxProvider: "daytona" } })
+      .where(eq(environments.id, f.sandbox.id));
+    await db.update(environments)
+      .set({
+        name: "Paperclip Computer",
+        metadata: { managedByPaperclip: true, managedPluginEnvironment: `${f.plugin.pluginKey}:tasks` },
+      })
+      .where(eq(environments.id, f.computer.id));
+    await db.update(instanceSettings).set({ defaultEnvironmentId: null, experimental: { enableManagedSandboxOnly: true } });
+    invalidateInstanceSettingsCache();
+    const options = await projectEnvironmentOptions(db, f.companyId);
+    expect(options.defaultEnvironmentId).toBe(f.computer.id);
+    expect(await withDefaultProjectStorage(db, f.companyId, null)).toMatchObject({ storageProviderPluginId: f.pluginId });
   });
 
   it("exposes safe groups and saves a validated choice through the normal API", async () => {

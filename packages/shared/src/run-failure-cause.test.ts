@@ -1,7 +1,38 @@
 import { describe, expect, it } from "vitest";
-import { normalizeRunFailureCause, readRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH, withoutSqlStatementText } from "./run-failure-cause.js";
+import { normalizeRunFailureCause, readRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH, withoutSqlStatementText, runFailureMessage, runFailureSummaryLine } from "./run-failure-cause.js";
 
 describe("run failure cause contract", () => {
+  it("leads with the confirmed full disk instead of the later restore failure", () => {
+    expect(runFailureMessage({ errorCode: "sandbox_disk_full", error: "The previous turn is no longer active." }))
+      .toMatch(/^The agent's computer ran out of disk space/);
+    expect(runFailureMessage({ errorCode: "sandbox_disk_full", error: null })).toContain("Retry");
+    expect(runFailureMessage({ errorCode: "process_lost", error: "Process lost" })).toBe("Process lost");
+    expect(runFailureMessage({ errorCode: null, error: null })).toBeNull();
+  });
+
+  it("prefers the specific provider diagnostic line over the generic ACP terminal failure wrapper", () => {
+    expect(
+      runFailureSummaryLine({
+        error: "ACP agent reported a terminal service failure.\nAPI Error: Connection dropped (ECONNRESET).",
+      }),
+    ).toBe("API Error: Connection dropped (ECONNRESET).");
+    expect(
+      runFailureSummaryLine({
+        error: "ACP agent reported a terminal service failure.\nThe model provider reported an error.\nCompacting failed: aborted",
+      }),
+    ).toBe("Compacting failed: aborted");
+    expect(
+      runFailureSummaryLine({
+        error: "ACP agent reported a terminal service failure.",
+      }),
+    ).toBe("ACP agent reported a terminal service failure.");
+    expect(
+      runFailureSummaryLine({
+        error: null,
+        stderrExcerpt: "first stderr line\nsecond line",
+      }),
+    ).toBe("first stderr line");
+  });
   it("accepts bounded identifier codes", () => {
     for (const code of ["40001", "ECONNRESET", "provider_http_429", "TypeError", "signal_SIGKILL", "a".repeat(RUN_FAILURE_CAUSE_MAX_LENGTH)]) {
       expect(normalizeRunFailureCause(code)).toBe(code);

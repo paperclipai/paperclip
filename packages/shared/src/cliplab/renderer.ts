@@ -285,6 +285,14 @@ export function drawProp(ctx: CanvasRenderingContext2D, prop: Pose['prop'], colo
   ctx.restore()
 }
 
+function createWebGLRenderer(canvas: HTMLCanvasElement) {
+  const stopRestore = (event: Event) => event.stopImmediatePropagation()
+  canvas.addEventListener('webglcontextrestored', stopRestore)
+  const gl = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'low-power' })
+  canvas.removeEventListener('webglcontextrestored', stopRestore)
+  return gl
+}
+
 export class CharacterRenderer {
   readonly canvas: HTMLCanvasElement | null
   readonly gl: THREE.WebGLRenderer | null
@@ -317,7 +325,7 @@ export class CharacterRenderer {
     if (canvas) {
       this.faceCanvas = document.createElement('canvas')
       this.propCanvas = document.createElement('canvas')
-    this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true, powerPreference: 'low-power' })
+    this.gl = createWebGLRenderer(canvas)
     this.gl.outputColorSpace = THREE.SRGBColorSpace
     this.gl.setPixelRatio(options.pixelRatio ?? Math.min(Math.max(window.devicePixelRatio || 1, 1) * 2, 4))
     this.faceCanvas.width = this.faceCanvas.height = 1024

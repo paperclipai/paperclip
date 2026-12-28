@@ -1,3 +1,4 @@
+import { uiStyle } from "@/lib/ui-refresh";
 import { cloneElement, isValidElement, useState } from "react";
 import { CalendarRange } from "lucide-react";
 import {
@@ -55,7 +56,7 @@ export function DecisionDateChips({ value, custom, onChange }: DecisionDateChips
               type="date"
               value={custom.from ?? ""}
               max={custom.to ?? undefined}
-              className="rounded-sm border border-border bg-background px-2 py-1 text-xs"
+              className={`rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
               onChange={(event) => onChange("custom", { ...custom, from: event.target.value || null })}
             />
           </div>
@@ -67,7 +68,7 @@ export function DecisionDateChips({ value, custom, onChange }: DecisionDateChips
               type="date"
               value={custom.to ?? ""}
               min={custom.from ?? undefined}
-              className="rounded-sm border border-border bg-background px-2 py-1 text-xs"
+              className={`rounded-sm border ${uiStyle("border-border", "field-outline")} bg-background px-2 py-1 text-xs`}
               onChange={(event) => onChange("custom", { ...custom, to: event.target.value || null })}
             />
           </div>
