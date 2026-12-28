@@ -234,9 +234,9 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     return app;
   }
 
-  it("keeps full agent and API functionality active when enableRecords Web UI flag is false", async () => {
+  it("keeps full agent and API functionality active when legacy enableRecords off patch is sent", async () => {
     const experimental = await instanceSettingsService(db).getExperimental();
-    expect(experimental.enableRecords).toBe(false);
+    expect(experimental.enableRecords).toBe(true);
 
     const [taskRow] = await db
       .insert(issues)
@@ -1573,9 +1573,6 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     const createDbOp = spec.paths["/api/companies/{companyId}/record-databases"]?.post;
     expect(createDbOp?.description).toContain(
       "Paperclip Record Database — a structured company table of business records, not an application SQL database.",
-    );
-    expect(createDbOp?.description).toContain(
-      "Always available to agents and API clients even when the enableRecords Web UI toggle is off.",
     );
     expect(createDbOp?.description).not.toContain("Requires experimental setting enableRecords");
 

@@ -1057,7 +1057,7 @@ describeEmbeddedPostgres("issue review attention", () => {
       return JSON.stringify(plan);
     });
     expect(genericPlanJson).toContain("heartbeat_runs_company_active_status_created_idx");
-    expect(genericPlanJson).toContain("agent_wakeup_requests_active_status_idx");
+    expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_company_active_null_issue_idx");
     expect(genericPlanJson).toContain("agent_wakeup_requests_tool_action_delivery_uq");
 

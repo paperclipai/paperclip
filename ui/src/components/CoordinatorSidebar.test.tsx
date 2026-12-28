@@ -332,13 +332,11 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   function renderSidebar(
     initialPath = "/PAP/issues",
-    experimentalSettings: Record<string, boolean> = { enableRecords: false },
   ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
     queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
-    queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
     queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
@@ -454,23 +452,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(container.querySelector('[role="region"][aria-label="Recents"]')).toBeNull();
   });
 
-  it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
-    seedPins(["/records"]);
-
-    renderSidebar("/PAP/issues", { enableRecords: false });
-
-    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
-
-    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
-    act(() => {
-      moreButton.click();
-    });
-
-    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
-  });
-
-  it("shows Databases under More by default and allows pinning when enableRecords is enabled", () => {
-    renderSidebar("/PAP/issues", { enableRecords: true });
+  it("shows Databases under More by default and allows pinning", () => {
+    renderSidebar("/PAP/issues");
 
     expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
 
@@ -498,7 +481,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     seedPins(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"],
     );
 
-    renderSidebar("/PAP/issues", { enableRecords: true });
+    renderSidebar("/PAP/issues");
 
     const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
     act(() => {
@@ -548,7 +531,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       ],
     );
 
-    renderSidebar("/PAP/issues", { enableRecords: true });
+    renderSidebar("/PAP/issues");
 
     const initialMoreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
     act(() => {
