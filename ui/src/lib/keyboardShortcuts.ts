@@ -112,6 +112,11 @@ export function focusPageSearchShortcutTarget(root: ParentNode = document): bool
   const target = findPageSearchShortcutTarget(root);
   if (!target) return false;
 
+  if (target instanceof HTMLButtonElement && target.hasAttribute("data-toolbar-search-trigger")) {
+    target.click();
+    return true;
+  }
+
   target.focus();
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
     target.select();
