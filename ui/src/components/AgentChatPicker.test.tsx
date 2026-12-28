@@ -90,6 +90,40 @@ describe("AgentChatPicker", () => {
     expect(optionNames()).toEqual(["Codie", "Researcher", "Mayer", "Antigravity"]);
   });
 
+  it("lists people as picker entries, so a search and Enter open a person", async () => {
+    const onSelectPerson = vi.fn();
+    const onOpenChange = vi.fn();
+    const people = ["Dana Sender", "Lee Okafor", "Mo Mayer", "Nia Park", "Omar Diaz"].map((name, index) => ({
+      id: `user-${index + 1}`, name, image: null, preview: index === 0 ? "Lunch?" : "Start a conversation", unread: index === 0 ? 2 : 0,
+    }));
+    renderPicker({ people, onSelectPerson, onOpenChange });
+    // People come first, a few at a time, as options the arrow keys reach.
+    expect(optionNames().slice(0, 5)).toEqual(["Dana Sender", "Lee Okafor", "Mo Mayer", "Nia Park", "Mayer"]);
+    expect(document.body.querySelector('[aria-label="2 unread messages from Dana Sender"]')).not.toBeNull();
+
+    const input = document.body.querySelector<HTMLInputElement>("input")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(input, "omar");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(optionNames()).toEqual(["Omar Diaz"]);
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(onSelectPerson).toHaveBeenCalledWith("user-5");
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("shows a failed read of the people with a retry", () => {
+    const onRetry = vi.fn();
+    renderPicker({ people: [], peopleFailure: { message: "offline", onRetry } });
+    const alert = document.body.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toContain("Couldn’t load people. offline");
+    act(() => alert.querySelector("button")!.click());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
   it("preserves original order when no agents have unread badges", () => {
     renderPicker({
       unreadMessageCounts: new Map([["agent-2", 0]]),

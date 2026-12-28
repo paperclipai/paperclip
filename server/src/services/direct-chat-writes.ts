@@ -20,7 +20,8 @@ export async function touchDirectChats(
   tx: Db | DbTransaction,
   input: { companyId: string; authorUserId: string; peerUserIds: string[]; authorIsReading: boolean },
 ): Promise<Map<string, string>> {
-  const peers = [...new Set(input.peerUserIds)].filter((id) => id !== input.authorUserId);
+  // Sorted, so two requests that name the same people lock their conversations in one order.
+  const peers = [...new Set(input.peerUserIds)].filter((id) => id !== input.authorUserId).sort();
   if (!peers.length) return new Map();
   const readNow = input.authorIsReading;
   const rows = await tx
