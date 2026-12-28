@@ -12,6 +12,11 @@ function requireBoardUser(req: Request): string {
   return req.actor.userId;
 }
 
+/** The people whose connections receive a read or unread event: the reader and the share's sender. */
+function liveAudience(readerUserId: string, senderUserId: string | null): string[] {
+  return senderUserId && senderUserId !== readerUserId ? [readerUserId, senderUserId] : [readerUserId];
+}
+
 export function chatShareRoutes(db: Db) {
   const router = Router();
   const svc = chatShareService(db);
@@ -83,10 +88,11 @@ export function chatShareRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
     const shareId = req.params.shareId as string;
-    const { readAt, changed } = await svc.markRead(companyId, shareId, userId);
+    const { readAt, changed, senderUserId } = await svc.markRead(companyId, shareId, userId);
     if (changed) {
       const actor = getActorInfo(req);
-      // Names only the reader, so the live event reaches their other tabs and nobody else.
+      // Names the reader and the sender, so the live event reaches the reader's
+      // other tabs and the sender's read states, and nobody else.
       await logActivity(db, {
         companyId,
         actorType: actor.actorType,
@@ -97,7 +103,7 @@ export function chatShareRoutes(db: Db) {
         action: "chat_share.read",
         entityType: "chat_share",
         entityId: shareId,
-        details: { recipientUserIds: [userId] },
+        details: { recipientUserIds: liveAudience(userId, senderUserId) },
       });
     }
     res.json({ readAt });
@@ -108,7 +114,7 @@ export function chatShareRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
     const shareId = req.params.shareId as string;
-    const { changed } = await svc.markUnread(companyId, shareId, userId);
+    const { changed, senderUserId } = await svc.markUnread(companyId, shareId, userId);
     if (changed) {
       const actor = getActorInfo(req);
       await logActivity(db, {
@@ -121,7 +127,7 @@ export function chatShareRoutes(db: Db) {
         action: "chat_share.unread",
         entityType: "chat_share",
         entityId: shareId,
-        details: { recipientUserIds: [userId] },
+        details: { recipientUserIds: liveAudience(userId, senderUserId) },
       });
     }
     res.json({ readAt: null });

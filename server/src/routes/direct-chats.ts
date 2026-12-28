@@ -65,7 +65,7 @@ export function directChatRoutes(db: Db) {
     const { changed } = await svc.markRead(companyId, userId, otherUserId);
     if (changed) {
       const actor = getActorInfo(req);
-      // Names only the reader, so the live event reaches their other tabs and nobody else.
+      // Names both people: the reader's other tabs, and the sender whose shares were just read.
       await logActivity(db, {
         companyId,
         actorType: actor.actorType,
@@ -76,7 +76,7 @@ export function directChatRoutes(db: Db) {
         action: "direct_chat.read",
         entityType: "direct_chat",
         entityId: otherUserId,
-        details: { recipientUserIds: [userId] },
+        details: { recipientUserIds: [userId, otherUserId] },
       });
     }
     res.json({ changed });

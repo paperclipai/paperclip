@@ -157,7 +157,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShareSummary, ReceivedChatSharesPage } from "@paperclipai/shared";
+import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShare, ReceivedChatShareSummary, ReceivedChatSharesPage } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -1084,9 +1084,13 @@ function StreamlinedInbox({
             shares: page.shares.map((share) => (share.id === shareId ? { ...share, readAt: null } : share)),
           })),
         });
+      // The share page reads a share only when its cached copy is unread.
+      queryClient.setQueryData<ReceivedChatShare>(queryKeys.chatShares.detail(selectedCompanyId, shareId), (current) =>
+        current ? { ...current, readAt: null } : current);
     },
-    onSettled: () => {
+    onSettled: (_result, _error, shareId) => {
       if (!selectedCompanyId) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.detail(selectedCompanyId, shareId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(selectedCompanyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(selectedCompanyId) });
     },

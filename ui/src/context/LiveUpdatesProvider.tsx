@@ -2897,18 +2897,23 @@ function invalidateActivityQueries(
 
   if (entityType === "chat_share") {
     // Sent only to the share's sender and recipients: refresh the recipient's
-    // Inbox rows. The sidebar badges, which count unread shares, were
-    // invalidated above with every activity event.
+    // Inbox rows, the sender's read states, and the share page. The sidebar
+    // badges, which count unread shares, were invalidated above with every
+    // activity event.
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
+    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.detail(companyId, entityId) });
     // A share also lands in the conversation between its sender and recipient.
     queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
     return;
   }
 
   if (entityType === "direct_chat") {
-    // Sent only to the two people of the conversation.
+    // Sent only to the two people of the conversation. Reading a conversation
+    // reads its shares, so the reader's Inbox and the sender's read states follow.
     queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
     return;
   }
 
