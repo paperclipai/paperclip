@@ -149,6 +149,9 @@ async function handleMcpGatewayProtocol(
             title: tool.displayName,
             description: tool.description,
             inputSchema: tool.parametersSchema ?? { type: "object", properties: {} },
+            ...(typeof tool.providerMetadata?.annotations === "object" && tool.providerMetadata.annotations !== null
+              && !Array.isArray(tool.providerMetadata.annotations) && Object.keys(tool.providerMetadata.annotations).length > 0
+              ? { annotations: tool.providerMetadata.annotations } : {}),
             })),
             {
               name: "paperclip_list_resources",
