@@ -164,6 +164,40 @@ describe("DirectChat", () => {
     expect(container.textContent).toContain("Dana Sender");
   });
 
+  it("keeps the reader's place when a message arrives while they read older ones", async () => {
+    let report: (entries: Array<{ isIntersecting: boolean }>) => void = () => {};
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: (entries: Array<{ isIntersecting: boolean }>) => void) { report = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    try {
+      const older: DirectChatMessage = { id: "m1", authorUserId: "user-2", body: "First", shareId: null, share: null, createdAt: "2026-12-01T12:00:00.000Z" };
+      const arriving = (id: string, at: string): DirectChatMessage => ({ id, authorUserId: "user-2", body: `New ${id}`, shareId: null, share: null, createdAt: at });
+      api.getThread.mockResolvedValue(thread([older]));
+      await render();
+      const scrolls = () => vi.mocked(Element.prototype.scrollIntoView).mock.calls.length;
+      const refresh = async (messages: DirectChatMessage[]) => {
+        api.getThread.mockResolvedValue(thread(messages));
+        await act(async () => { await client.refetchQueries({ queryKey: ["direct-chats"] }); });
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+      };
+      // At the end: a new message scrolls to it.
+      act(() => report([{ isIntersecting: true }]));
+      const atEnd = scrolls();
+      await refresh([older, arriving("m2", "2026-12-01T12:05:00.000Z")]);
+      expect(scrolls()).toBeGreaterThan(atEnd);
+      // Scrolled up: the next message leaves the reader where they are.
+      act(() => report([{ isIntersecting: false }]));
+      const scrolledUp = scrolls();
+      await refresh([older, arriving("m2", "2026-12-01T12:05:00.000Z"), arriving("m3", "2026-12-01T12:06:00.000Z")]);
+      expect(container.textContent).toContain("New m3");
+      expect(scrolls()).toBe(scrolledUp);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps the messages and shows a notice when a refresh fails", async () => {
     const mine: DirectChatMessage = { id: "m2", authorUserId: "user-1", body: "Thanks", shareId: null, share: null, createdAt: "2026-12-01T13:00:00.000Z" };
     api.getThread.mockResolvedValueOnce(thread([mine])).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(thread([mine]));
