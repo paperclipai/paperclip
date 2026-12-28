@@ -3250,6 +3250,73 @@ describe("durable Dot Runner integration", () => {
           await schedule(future.replace("Z", "+00:00"), true);
           await schedule(new Date(0).toISOString(), true);
           expect((await db.select().from(issues).where(eq(issues.id, issue!.id)))[0]?.monitorNextCheckAt).toBeNull();
+          const [blockedTarget] = await db.insert(issues).values({ companyId: f.company.id, title: "Blocked monitor target",
+            status: "blocked", workMode: "standard", assigneeAgentId: f.agent.id }).returning();
+          const blockedRequestId = randomUUID();
+          const blockedKey = randomUUID();
+          const blockedInput = { name: "set_task_monitor", arguments: {
+            taskId: blockedTarget!.id, idempotencyKey: blockedKey, monitor: { nextCheckAt: future, notes: "Check the report." },
+          } };
+          let releaseDelivery!: () => void;
+          const deliveryHeld = new Promise<void>(resolve => { releaseDelivery = resolve; });
+          let decided: unknown;
+          const execute = PaperclipRunnerToolAuthority.prototype.execute;
+          // Delay delivery to the test runner only after the real authority has
+          // rejected this exact request. No synthetic disconnect or mutation.
+          const delayDelivery = vi.spyOn(PaperclipRunnerToolAuthority.prototype, "execute")
+            .mockImplementation(async function (this: PaperclipRunnerToolAuthority, call) {
+              const result = await execute.call(this, call);
+              if (call.tool === "set_task_monitor" && call.callId === blockedRequestId) {
+                decided = result;
+                await deliveryHeld;
+              }
+              return result;
+            });
+          try {
+            expect(await f.broker.operation(f.principal, assignment!.id, blockedRequestId, "tool", blockedInput))
+              .toMatchObject({ status: "pending", requestId: blockedRequestId });
+            expect(decided).toMatchObject({ outcome: "failed", code: "task_monitor_target_ineligible" });
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, blockedRequestId))
+              .toMatchObject({ status: "admitted", requestId: blockedRequestId });
+            expect(await db.select({ status: dotRunnerOperations.status, outcome: dotRunnerOperations.outcome })
+              .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.assignmentId, assignment!.id),
+                eq(dotRunnerOperations.requestId, blockedRequestId))))
+              .toEqual([{ status: "admitted", outcome: null }]);
+            expect((await db.select().from(issues).where(eq(issues.id, blockedTarget!.id)))[0]?.monitorNextCheckAt).toBeNull();
+            const [whileHeld] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+            expect(whileHeld?.result ?? {}).not.toHaveProperty(["semanticToolReceipts", blockedKey]);
+          } finally {
+            releaseDelivery();
+            delayDelivery.mockRestore();
+          }
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, blockedRequestId)).toMatchObject({
+              status: "completed", isError: true,
+              result: { outcome: "failed", code: "task_monitor_target_ineligible", retryable: false },
+            });
+          }, { timeout: 5000 });
+          expect((await db.select().from(issues).where(eq(issues.id, blockedTarget!.id)))[0]?.monitorNextCheckAt).toBeNull();
+          await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, blockedTarget!.id));
+          // The original failed request is terminal; new eligibility does not
+          // let an exact replay of that request schedule the target.
+          expect(await f.broker.operation(f.principal, assignment!.id, blockedRequestId, "tool", blockedInput))
+            .toMatchObject({ status: "completed", isError: true, result: { code: "task_monitor_target_ineligible" } });
+          expect((await db.select().from(issues).where(eq(issues.id, blockedTarget!.id)))[0]?.monitorNextCheckAt).toBeNull();
+          const successfulRequestId = randomUUID();
+          const monitorInput = { name: "set_task_monitor", arguments: {
+            taskId: blockedTarget!.id, idempotencyKey: randomUUID(), monitor: { nextCheckAt: future, notes: "Check the report." },
+          } };
+          await f.broker.operation(f.principal, assignment!.id, successfulRequestId, "tool", monitorInput);
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, successfulRequestId)).toMatchObject({
+              status: "completed", isError: false, result: { monitor: { nextCheckAt: future } },
+            });
+          }, { timeout: 5000 });
+          await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, blockedTarget!.id));
+          // Re-reading the exact external request must return the old terminal
+          // receipt rather than dispatch again against the now-blocked task.
+          expect(await f.broker.operation(f.principal, assignment!.id, successfulRequestId, "tool", monitorInput))
+            .toMatchObject({ status: "completed", isError: false, result: { monitor: { nextCheckAt: future } } });
           await schedule(future, false);
         }
         expect(JSON.stringify(work)).not.toContain("fixture-gateway-secret");
@@ -3433,14 +3500,22 @@ describe("durable Dot Runner integration", () => {
         const completionId = randomUUID();
         await f.broker.operation(f.principal, assignment!.id, completionId, "tool", { name: "paperclip_finish", arguments: result });
         await vi.waitFor(async () => expect(await f.broker.operationStatus(f.principal, assignment!.id, completionId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
-        expect(await f.broker.operationStatus(f.principal, assignment!.id, completionId)).toMatchObject({ result: { completionReport: {
+        const completionReceipt = await f.broker.operationStatus(f.principal, assignment!.id, completionId);
+        expect(completionReceipt).toMatchObject({ result: { completionReport: {
           schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", artifacts: [], attentionRequests: [],
           verification: [{ commandOrCheck: "17 + 25", status: "passed" }],
         } } });
         if (provider === "grok_bot") {
           await call("paperclip_grok_finish", { assignmentId: assignment!.id, requestId: randomUUID(), result });
         } else {
-          await f.broker.operation(f.principal, assignment!.id, randomUUID(), "finish", { result });
+          const finishId = randomUUID();
+          const { completionReport } = (completionReceipt as { result: { completionReport: Record<string, unknown> } }).result;
+          await f.broker.operation(f.principal, assignment!.id, finishId, "finish", { result: completionReport });
+          await vi.waitFor(async () => {
+            expect(await f.broker.operationStatus(f.principal, assignment!.id, finishId)).toMatchObject({ status: "completed" });
+            expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, assignment!.id)))[0]?.status)
+              .toBe("settled");
+          }, { timeout: 10000 });
         }
         if (provider === "grok_bot") {
           await vi.waitFor(async () => expect(await db.select().from(grokBotDispatches).where(and(eq(grokBotDispatches.assignmentId, assignment!.id),

@@ -4076,6 +4076,7 @@ export class PaperclipRunnerToolAuthority {
     let replayed = false;
     let replayStatus: string | null = null;
     let replayMonitor: ReturnType<typeof summarizeIssueMonitor> | null = null;
+    let ineligibleStatusError: HttpError | undefined;
     const authorizeTarget = async (tx: Db, context: { run: typeof heartbeatRuns.$inferSelect; actor: typeof agents.$inferSelect }) => {
       // A second owned task may itself be writing another task: fail on lock
       // contention instead of taking opposite issue/run locks and deadlocking.
@@ -4113,8 +4114,7 @@ export class PaperclipRunnerToolAuthority {
         && (!input.monitor || await issueWithinResolvedLowTrustBoundary({ db: tx, boundary: taskTrust.boundary, issue: target }));
       await assertCanManageIssueMonitor(access, { actor }, target.companyId, target.assigneeAgentId, true,
         wakeKeepsTrust ? { monitor: input.monitor, existing: normalizeIssueExecutionPolicy(target.executionPolicy)?.monitor ?? null } : undefined);
-      if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId ||
-          !["in_progress", "in_review"].includes(target.status)) {
+      if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId) {
         throw forbidden("Monitors require an in-progress or in-review task assigned to this agent");
       }
       return { target, actor };
@@ -4140,6 +4140,12 @@ export class PaperclipRunnerToolAuthority {
         replayStatus = target.status;
         replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
+      }
+      // Eligibility governs a new write, not replay of an exact committed receipt.
+      // Only this known rejection on an authorized target can settle as a tool error.
+      if (!["in_progress", "in_review"].includes(target.status)) {
+        ineligibleStatusError = forbidden("Monitors require an in-progress or in-review task assigned to this agent");
+        throw ineligibleStatusError;
       }
       let patch;
       try {
@@ -4171,6 +4177,10 @@ export class PaperclipRunnerToolAuthority {
       replayStatus = target.status;
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
     } }).catch((error: unknown) => {
+      if (external && ineligibleStatusError && error === ineligibleStatusError) {
+        // External dispatchers must receive a tool result to settle the request.
+        return { outcome: "failed", code: "task_monitor_target_ineligible", retryable: false, message: ineligibleStatusError.message };
+      }
       if (!external || !scheduleError || error !== scheduleError) throw error;
       return invalid(scheduleError.message);
     });

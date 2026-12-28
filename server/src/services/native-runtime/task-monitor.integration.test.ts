@@ -105,6 +105,86 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native task monitors", () =
     } finally { unsubscribe(); }
   });
 
+  it.each(["Dot", "Muse"])("returns a definitive %s monitor error for a blocked owned target without writing a monitor", async runtime => {
+    const value = await fixture(), targetId = randomUUID();
+    await db.insert(issues).values({ id: targetId, companyId: value.companyId,
+      title: "Blocked candidate target", status: "blocked", assigneeAgentId: value.agentId });
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      ...value.binding,
+      ...(runtime === "Muse"
+        ? { museRuntime: true, externalAuthorizingUserId: await addOwner(value.companyId) }
+        : { dotRuntime: true }),
+    });
+    const call = (idempotencyKey: string) => authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+      arguments: { taskId: targetId, idempotencyKey, monitor: value.monitor } });
+    const readTarget = async () => (await db.select().from(issues).where(eq(issues.id, targetId)))[0]!;
+    const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, value.runId)))[0]!;
+    const notices: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.issueMonitors, event => { notices.push(event); });
+    try {
+      const before = await readTarget();
+      const receipts = (await readRun()).resultJson;
+      await expect(call("blocked-target")).resolves.toMatchObject({
+        outcome: "failed", code: "task_monitor_target_ineligible", retryable: false,
+      });
+      expect(await readTarget()).toEqual(before);
+      expect((await readRun()).resultJson).toEqual(receipts);
+      expect(notices).toEqual([]);
+
+      await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, targetId));
+      await expect(call("eligible-target")).resolves.toMatchObject({
+        taskId: targetId, monitor: { nextCheckAt: value.monitor.nextCheckAt }, replayed: false,
+      });
+      await expect(call("eligible-target")).resolves.toMatchObject({ taskId: targetId, replayed: true });
+      expect((await readTarget()).monitorNextCheckAt?.toISOString()).toBe(value.monitor.nextCheckAt);
+      expect(notices).toEqual(["intent", "settled"]);
+
+      // The original schedule's reply could have been lost after COMMIT. Later
+      // clearing and blocking the target cannot turn the old success into a failure.
+      await authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { taskId: targetId, idempotencyKey: "clear-before-replay", monitor: null } });
+      await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, targetId));
+      notices.length = 0;
+      const cleared = await readTarget();
+      await expect(authority.recover({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { taskId: targetId, idempotencyKey: "eligible-target", monitor: value.monitor } }))
+        .resolves.toMatchObject({ result: { status: "blocked", replayed: true, monitor: { nextCheckAt: null, status: "cleared" } } });
+      await expect(call("eligible-target")).resolves.toMatchObject({
+        status: "blocked", replayed: true, monitor: { nextCheckAt: null, status: "cleared" },
+      });
+      expect(await readTarget()).toEqual(cleared);
+      expect(notices).toEqual([]);
+    } finally { unsubscribe(); }
+  });
+
+  it("does not settle a monitor write with an unavailable target lock as a definite denial", async () => {
+    const value = await fixture(), targetId = randomUUID();
+    await db.insert(issues).values({ id: targetId, companyId: value.companyId,
+      title: "Locked candidate target", status: "in_progress", assigneeAgentId: value.agentId });
+    const authority = new PaperclipRunnerToolAuthority(db, { ...value.binding, dotRuntime: true });
+    let signalLocked!: () => void;
+    let signalLockError!: (reason: unknown) => void;
+    let releaseLock!: () => void;
+    const locked = new Promise<void>((resolve, reject) => { signalLocked = resolve; signalLockError = reject; });
+    const released = new Promise<void>(resolve => { releaseLock = resolve; });
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, targetId)).for("update");
+      signalLocked();
+      await released;
+    });
+    void holder.catch(signalLockError);
+    try {
+      await locked;
+      await expect(authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { taskId: targetId, idempotencyKey: "target-locked", monitor: value.monitor } }))
+        .rejects.toMatchObject({ cause: { code: "55P03" } });
+    } finally {
+      releaseLock();
+      await holder;
+    }
+    expect((await db.select().from(issues).where(eq(issues.id, targetId)))[0]?.monitorNextCheckAt).toBeNull();
+  });
+
   it("propagates an audit failure after a valid external monitor update and rolls the transaction back", async () => {
     const value = await fixture();
     const authority = new PaperclipRunnerToolAuthority(db, { ...value.binding, dotRuntime: true });
