@@ -240,18 +240,24 @@ vi.mock("@/context/SidebarContext", () => ({
 
 let mockSessionIsSuccess = true;
 let mockHasMoreRecents = false;
+let mockActiveAgentsOverride: Agent[] | undefined = undefined;
+let mockChatsOverride: Issue[] | undefined = undefined;
 const mockLoadMoreRecents = vi.fn();
 const mockUseRecentTasksCalls: Array<{ companyId: string | null | undefined; userId: string | null | undefined }> = [];
 
-vi.mock("@/hooks/useAgentChatNavigation", () => ({
-  useAgentChatNavigation: () => ({
-    companyId: COMPANY_ID,
-    userId: mockSessionIsSuccess ? USER_ID : null,
-    agents: { data: mockAgents },
-    chats: { data: mockChats },
-    session: { isSuccess: mockSessionIsSuccess },
-  }),
-}));
+vi.mock("@/hooks/useAgentChatNavigation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAgentChatNavigation")>();
+  return {
+    ...actual,
+    useAgentChatNavigation: () => ({
+      companyId: COMPANY_ID,
+      userId: mockSessionIsSuccess ? USER_ID : null,
+      agents: { data: mockActiveAgentsOverride ?? mockAgents },
+      chats: { data: mockChatsOverride ?? mockChats },
+      session: { isSuccess: mockSessionIsSuccess },
+    }),
+  };
+});
 
 vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({
   useCoordinatorAttentionCount: () => 0,
@@ -671,6 +677,31 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
     } finally {
       mockSessionIsSuccess = true;
+    }
+  });
+
+  it("excludes unread chats for terminated or removed agents from the Chat sidebar badge", () => {
+    const terminatedAgent: Agent = {
+      ...mockAgents[0]!,
+      id: "agent-terminated",
+      name: "Terminated Test",
+      urlKey: "terminated-test",
+      status: "terminated",
+    };
+    mockActiveAgentsOverride = [...mockAgents, terminatedAgent];
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: true },
+      { id: "chat-terminated", conversationAgentId: "agent-terminated", updatedAt: new Date(4_000), isUnreadForMe: true },
+      { id: "chat-removed", conversationAgentId: "agent-missing", updatedAt: new Date(3_000), isUnreadForMe: true },
+    ] as unknown as Issue[];
+    try {
+      renderSidebar("/PAP/chats/codie");
+      const chatLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/chats"]');
+      expect(chatLink).toBeTruthy();
+      expect(chatLink?.querySelector('[aria-label*="unread chats"]')?.textContent).toBe("1");
+    } finally {
+      mockActiveAgentsOverride = undefined;
+      mockChatsOverride = undefined;
     }
   });
 });

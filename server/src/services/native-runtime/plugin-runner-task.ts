@@ -75,14 +75,29 @@ export async function verifyPluginRunnerTaskReattachment(
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
   let rawStatus: unknown;
-  try {
-    rawStatus = await task({ kind: "status" });
-  } catch (error) {
-    if (readRemoteRunnerRecoveryError(error)) throw error;
-    throw attachRemoteRunnerRecoveryDiagnostic(error, {
-      stage: "process_verification",
-      reason: "probe_transport_failed",
-    });
+  const retryDelaysMs = [100, 300] as const;
+  const reattachDeadline = Date.now() + DEFAULT_STATUS_READ_WINDOW_MS;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rawStatus = await task({ kind: "status" });
+      break;
+    } catch (error) {
+      if (readRemoteRunnerRecoveryError(error)) throw error;
+      const meta = readPluginTaskError(error);
+      if (
+        meta &&
+        !isNonRetryablePluginTaskError(meta) &&
+        attempt < retryDelaysMs.length &&
+        Date.now() < reattachDeadline
+      ) {
+        await delay(retryDelaysMs[attempt]!);
+        continue;
+      }
+      throw attachRemoteRunnerRecoveryDiagnostic(error, {
+        stage: "process_verification",
+        reason: "probe_transport_failed",
+      });
+    }
   }
   const parsedStatus = environmentTaskResultSchema.safeParse(rawStatus);
   if (!parsedStatus.success || parsedStatus.data.kind !== "status") {
@@ -136,6 +151,7 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 /** Adapts a lease-bound task provider to the existing native process owner.
  * No provider pid is treated as a local pid. Only executionStopped settles it.
  */
+const DEFAULT_STATUS_READ_WINDOW_MS = 45_000;
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
 const MAX_STOP_ATTEMPTS = 5, STOP_RETRY_WINDOW_MS = 2_000;
@@ -383,17 +399,19 @@ export function createPluginRunnerTaskOwner(input: {
     }
     return stoppedState;
   };
-  const readStatus = async (deadline = Date.now() + 15_000, stopEarly?: () => boolean) => {
+  const readStatus = async (deadline = Date.now() + DEFAULT_STATUS_READ_WINDOW_MS, stopEarly?: () => boolean) => {
     let attempt = 0;
     let lastError: unknown;
     for (;;) {
       if (stopEarly?.()) return undefined;
+      lastError = undefined;
       const state = await probeStatusOnce(undefined, error => {
         lastError = error;
       });
       if (state) return state;
       if (stopEarly?.()) return undefined;
-      if (Date.now() >= deadline) {
+      const pluginTaskError = lastError !== undefined ? readPluginTaskError(lastError) : null;
+      if ((pluginTaskError && isNonRetryablePluginTaskError(pluginTaskError)) || Date.now() >= deadline) {
         throw new Error(
           "Plugin Runner status unavailable; reconcile the saved task",
           lastError !== undefined ? { cause: lastError } : undefined,
@@ -608,7 +626,14 @@ export function createPluginRunnerTaskOwner(input: {
       failSubmitAccepted(error);
       if (stoppedState || prpAuthenticated) return;
       failReady(error);
-      rejectFailure(new Error("Plugin Runner operation failed; reconcile the saved task", { cause: error }));
+      const baseMessage = "Plugin Runner operation failed; reconcile the saved task";
+      const causeMessage = error instanceof Error ? error.message.trim() : typeof error === "string" ? error.trim() : "";
+      const failureMessage = !causeMessage || causeMessage === baseMessage
+        ? baseMessage
+        : causeMessage.startsWith(`${baseMessage}:`)
+          ? causeMessage
+          : `${baseMessage}: ${causeMessage}`;
+      rejectFailure(new Error(failureMessage, { cause: error }));
       if (!submitted) confirmStopped(1);
     });
     return { child, completion, restart: null };

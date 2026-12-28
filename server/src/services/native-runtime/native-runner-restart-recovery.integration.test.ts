@@ -6422,6 +6422,278 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
       }
     });
 
+    it.each([
+      { label: "prepare_failed_before_submit_released", mode: "prepare_failed_released" as const },
+      { label: "prepare_failed_before_submit_active_refused", mode: "prepare_failed_active" as const },
+      { label: "session_open_killed_before_turn_stopped", mode: "session_open_stopped" as const },
+      { label: "session_open_killed_with_turn_command_refused", mode: "session_open_has_turn" as const },
+      { label: "session_open_killed_unstopped_lease_refused", mode: "session_open_active_lease" as const },
+    ])("handles same-run plugin-task remote bootstrap_retry ($label)", async ({ mode }) => {
+      const { remoteTerminationReceipt } = await import("../remote-execution-termination.js");
+      const { createUnconfirmedPluginCheckpointError } = await import("../environment-task-runtime.js");
+      const fixture = await environment.seedRun(`PLUGIN-BOOTSTRAP-RETRY-${mode.toUpperCase()}`);
+      const execution = buildNativeExecutionInput({
+        companyId,
+        agentId,
+        runId: fixture.runId,
+        issue: { id: fixture.issueId, identifier: null, title: "Plugin bootstrap retry", description: null, workMode: "standard" },
+        taskPrompt: "Plugin bootstrap retry",
+        provider: "opencode",
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        workspace: { id: fixture.runId, cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: {
+          id: randomUUID(),
+          sha256: `sha256:${"a".repeat(64)}`,
+          schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Plugin bootstrap retry", criteria: [{ id: "result", requirement: "Complete work" }] },
+        },
+      });
+      const scoped = scopedRunnerdStateRoot(execution);
+      await rm(scoped, { recursive: true, force: true });
+
+      const envId = randomUUID();
+      const oldLeaseId = randomUUID();
+      const newLeaseId = randomUUID();
+      const providerKey = `plugin:fixture-${fixture.runId.slice(0, 8)}:tasks`;
+      await fixture.db.insert(environments).values({
+        id: envId,
+        name: `Plugin Bootstrap Env ${envId}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: `fixture-${fixture.runId.slice(0, 8)}`, driverKey: "tasks", driverConfig: {} },
+      });
+
+      const isPrepareMode = mode === "prepare_failed_released" || mode === "prepare_failed_active";
+      const oldIdentity = {
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        environmentLeaseId: oldLeaseId,
+        runId: fixture.runId,
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        turnId: `turn-${fixture.runId}`,
+        itemId: `item-${fixture.runId}`,
+      };
+      const oldReceiptBase = {
+        id: oldLeaseId,
+        companyId,
+        environmentId: envId,
+        issueId: fixture.issueId,
+        heartbeatRunId: fixture.runId,
+        leasePolicy: "ephemeral" as const,
+        provider: providerKey,
+        providerLeaseId: "task-attempt-1",
+      };
+      const oldStopped = mode !== "prepare_failed_active" && mode !== "session_open_active_lease";
+      await fixture.db.insert(environmentLeases).values({
+        ...oldReceiptBase,
+        status: oldStopped ? "released" : "active",
+        releasedAt: oldStopped ? new Date() : null,
+        cleanupStatus: oldStopped ? "success" : null,
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          ...(isPrepareMode
+            ? {
+                runnerTaskDispatched: false,
+              }
+            : {
+                runnerTaskDispatched: true,
+                runnerTaskExecutionStopped: oldStopped,
+                runnerTaskSessionRetained: false,
+                runnerTaskIdentity: {
+                  runnerId: oldIdentity.runnerInstanceId,
+                  leaseId: oldLeaseId,
+                  runId: fixture.runId,
+                  sessionId: fixture.native.normalizedSessionId,
+                  turnId: oldIdentity.turnId,
+                  itemId: oldIdentity.itemId,
+                },
+                ...(oldStopped
+                  ? { remoteExecutionTermination: remoteTerminationReceipt(oldReceiptBase, { providerLeaseId: "task-attempt-1", state: "stopped" }) }
+                  : {}),
+              }),
+        },
+      });
+      await fixture.db.insert(environmentLeases).values({
+        id: newLeaseId,
+        companyId,
+        environmentId: envId,
+        issueId: fixture.issueId,
+        heartbeatRunId: fixture.runId,
+        leasePolicy: "ephemeral",
+        provider: providerKey,
+        providerLeaseId: "task-attempt-2",
+        status: "active",
+        metadata: { driver: "plugin", runnerTaskLease: true },
+      });
+
+      const bootId = randomUUID();
+      const attempt1LeaseOwner = `${bootId}:1:${randomUUID()}`;
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 1,
+        controllerGeneration: 1,
+        controllerBootId: bootId,
+        controllerHostHash: await knownFixtureControllerHostHash(),
+        controllerPid: 2_000_000_001,
+        controllerProcessStartedAt: new Date(Date.now() - 60_000),
+        leaseOwner: attempt1LeaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: { nativeExecutionInput: execution },
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        processPid: null,
+        processStartedAt: null,
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const core = new DurablePrpControlPlane({
+        stateDirectory: resolve(scoped, "control-plane"),
+        identity: oldIdentity,
+        expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      if (!isPrepareMode) {
+        core.setCheckpointPersistence(nativeRunnerCheckpointWriter(fixture.db, {
+          companyId,
+          issueId: fixture.issueId,
+          runId: fixture.runId,
+          authorityRunId: fixture.runId,
+          bootId,
+          leaseOwner: attempt1LeaseOwner,
+          generation: 1,
+        }));
+      }
+      try {
+        if (!isPrepareMode) {
+          const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
+          core.persistRunAttachTemplate(template);
+          core.queueCommand("run.prepare", template);
+          core.queueCommand("session.open", { reuse: "same_session" });
+          core.issueBootstrapTicket();
+          core.store.state.connectionCount = 1;
+          core.store.state.committedEvents.push(
+            {
+              sourceSeq: 1,
+              sourceEventId: `evt-${randomUUID()}`,
+              eventType: "runner.connected",
+              priority: 1,
+              envelope: { eventType: "runner.connected", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId },
+              deliveryCount: 1,
+              logicalEffectCount: 1,
+            },
+            {
+              sourceSeq: 2,
+              sourceEventId: `evt-${randomUUID()}`,
+              eventType: "harness.starting",
+              priority: 1,
+              envelope: { eventType: "harness.starting", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId },
+              deliveryCount: 1,
+              logicalEffectCount: 1,
+            },
+          );
+          core.store.state.ackedSourceSeq = 2;
+          const openCmd = core.store.state.commands.find(c => c.type === "session.open");
+          if (openCmd) openCmd.status = "failed";
+          if (mode === "session_open_has_turn") {
+            core.queueCommand("turn.start", { prompt: "Prior turn work must remain protected." });
+          }
+          await core.flushCheckpoint();
+        }
+      } finally {
+        await core.stop();
+      }
+
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 1,
+        phase: "retryable_failure",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(Date.now() - 1_000),
+        failureCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+        failureDetail: {
+          message: isPrepareMode ? "prepare failed before submit" : "session.open SIGKILL before provider turn",
+          recoverable: true,
+          recoveryMode: "bootstrap_retry",
+          runnerExitConfirmed: true,
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+          originalFailureCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+        },
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: new Date(),
+        errorCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const claims = await claimNativeSessionResumptions({
+        db: fixture.db,
+        runnerInstanceId: randomUUID(),
+        runIds: [fixture.runId],
+      });
+      const claim = claims[0] ?? null;
+      expect(claim).not.toBeNull();
+
+      const runnerTask = vi.fn(async (op: { kind: string }) => {
+        if (op.kind === "describe") {
+          return {
+            kind: "description",
+            taskId: "task-attempt-2",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            releaseResumeVersion: 1,
+            resumeIdentityVersion: 1,
+            configuredEnvironmentVersion: 1,
+            runner: { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+          };
+        }
+        if (op.kind === "read_state") {
+          throw createUnconfirmedPluginCheckpointError({
+            executionStopped: oldStopped,
+            sessionStateAvailable: false,
+          });
+        }
+        return { kind: "accepted", taskId: "task-attempt-2" };
+      });
+
+      const target2: AdapterExecutionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: envId,
+        leaseId: newLeaseId,
+        providerKey,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-attempt-2" },
+        runnerTask,
+        runner: {
+          execute: vi.fn(async () => ({ exitCode: 45, timedOut: false, stderr: "", stdout: "" })),
+          syncIn: vi.fn(async () => undefined),
+        },
+      } as never;
+
+      try {
+        const promise = migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          runnerExecutionTarget: target2,
+          bootstrapRetryLeaseOwner: claim!.leaseOwner,
+        });
+        if (mode === "prepare_failed_released" || mode === "session_open_stopped") {
+          await expect(promise).resolves.toBeDefined();
+          expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
+        } else {
+          await expect(promise).rejects.toThrow();
+        }
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+
     it("settles an already-failed unclaimed observed predecessor whose task lock moved to a successor instead of blocking it forever", async () => {
       const { hasPendingRunCleanup } = await import("../execution-blocker.js");
       const fixture = await environment.seedRun("UNCLAIMED-FAILED-PREDECESSOR");

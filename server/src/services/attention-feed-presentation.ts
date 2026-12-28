@@ -154,10 +154,14 @@ export function scopedAttentionIssueCondition(
     : execution;
 }
 
-export function scopedApprovalExecutionIssueCondition(
+/**
+ * An approval's first linked task must be visible work or a 1:1 chat. A chat
+ * approval goes to the chat's person (PAP-15194).
+ */
+export function scopedApprovalAttentionIssueCondition(
   idleExternalChatIssueIds: readonly string[],
 ): SQL {
-  const execution = scopedExecutionIssueCondition(idleExternalChatIssueIds);
+  const execution = scopedAttentionIssueCondition(true, idleExternalChatIssueIds);
   return sql`not exists (
     select 1 from issue_approvals linked where linked.company_id = ${approvals.companyId}
       and linked.approval_id = ${approvals.id} and linked.issue_id = ${firstApprovalIssueId()}

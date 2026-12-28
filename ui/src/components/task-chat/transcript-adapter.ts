@@ -1559,11 +1559,34 @@ function omitProgressComposingResponse(
       if (composed === response || response.startsWith(`${composed}\n`)) matched = count;
     }
   }
-  if (!matched) return segments;
-  const hidden = new Set(omitted.slice(0, matched));
+  const hidden = new Set(matched ? omitted.slice(0, matched) : interruptedProgressOfResponse(segments, response, lines));
+  if (!hidden.size) return segments;
   return segments.map((items, segmentIndex) =>
     items.filter((_, index) => !hidden.has(`${segmentIndex}:${index}`)),
   );
+}
+
+function interruptedProgressOfResponse(
+  segments: readonly (readonly TaskChatItem[])[],
+  response: string,
+  lines: (text: string) => string,
+): string[] {
+  const progressText = (item: TaskChatItem) =>
+    item.kind === "message" && item.interstitial && item.channel === "progress" ? lines(item.text) : "";
+  const segmentIndex = segments.findLastIndex((items) => items.some((item) => progressText(item)));
+  const items = segments[segmentIndex] ?? [];
+  const matched: string[] = [];
+  let remaining = response;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const text = progressText(items[index]!);
+    if (!text) continue;
+    const complete = remaining === text || remaining.startsWith(`${text}\n`);
+    if (!complete && !remaining.endsWith(`\n${text}`)) continue;
+    matched.push(`${segmentIndex}:${index}`);
+    if (complete) return matched;
+    remaining = remaining.slice(0, -text.length - 1);
+  }
+  return [];
 }
 
 /**
