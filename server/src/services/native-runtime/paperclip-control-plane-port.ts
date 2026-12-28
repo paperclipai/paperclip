@@ -127,6 +127,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
   readonly #onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
   readonly #onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+  readonly #materializeInlineImages?: (text: string) => Promise<string>;
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
@@ -169,6 +170,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
       onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
       onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+      materializeInlineImages?: (text: string) => Promise<string>;
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
       taskSessionPublication?: NativeTaskSessionPublicationContext;
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
@@ -186,6 +188,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#onEventPersistence = options.onEventPersistence;
     this.#onResultCommitted = options.onResultCommitted;
     this.#onDuplicateEvent = options.onDuplicateEvent;
+    this.#materializeInlineImages = options.materializeInlineImages;
     this.#nativeRecovery = options.nativeRecovery;
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
@@ -490,6 +493,24 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       }
     }
     event = redactRunnerApiEvent(event);
+    if (
+      this.#materializeInlineImages &&
+      (event.eventType === "item.delta" || event.eventType === "item.completed") &&
+      event.payload.kind === "agentMessage" &&
+      typeof event.payload.text === "string" &&
+      event.payload.text.includes(".paperclip/inline-images/")
+    ) {
+      const rewrittenText = await this.#materializeInlineImages(event.payload.text);
+      if (rewrittenText !== event.payload.text) {
+        event = {
+          ...event,
+          payload: {
+            ...event.payload,
+            text: rewrittenText,
+          },
+        };
+      }
+    }
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,

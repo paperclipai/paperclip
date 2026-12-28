@@ -125,6 +125,13 @@ export function createClaudeStreamParser() {
           if (asString(block.type, "") === "text") {
             const text = asString(block.text, "");
             if (text) assistantTexts.push(text);
+          } else if (asString(block.type, "") === "image") {
+            const source = parseObject(block.source);
+            const sourceType = asString(source.type, "");
+            const url = sourceType === "url" ? asString(source.url, "").trim() : "";
+            if (/^https?:\/\/[^\s<>()]+$/i.test(url)) {
+              assistantTexts.push(`![image](${url})`);
+            }
           } else if (asString(block.type, "") === "tool_use") {
             sawToolUse = true;
           }

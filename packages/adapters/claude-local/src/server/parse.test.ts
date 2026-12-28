@@ -591,4 +591,25 @@ describe("interrupted Claude accounting", () => {
     expect(parsed.usageBasis).toBe("per_run");
     expect(parsed.costUsd).toBeNull();
   });
+
+  it("preserves URL-backed inline image blocks interleaved between assistant text blocks", () => {
+    const events = [
+      {
+        type: "assistant",
+        message: {
+          id: "m-img",
+          content: [
+            { type: "text", text: "Before image:" },
+            { type: "image", source: { type: "url", url: "https://cdn.example.test/chart.png" } },
+            { type: "image", source: { type: "url", url: "javascript:alert(1)" } },
+            { type: "text", text: "After image." },
+          ],
+        },
+      },
+    ];
+    const parsed = parseClaudeStreamJson(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.summary).toBe(
+      "Before image:\n\n![image](https://cdn.example.test/chart.png)\n\nAfter image.",
+    );
+  });
 });

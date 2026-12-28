@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { AcpRuntimeEvent } from "acpx/runtime";
 
 import { createAcpSessionUpdateEventConverter, type AcpSessionUpdateEventConverter } from "./acp-session-update-event.js";
+import { materializeAcpInlineImage, parseAcpInlineImageUpdate } from "./acp-inline-images.js";
 import { ClaudeBackgroundTaskTracker, type ClaudeBackgroundTaskState } from "./claude-background-tasks.js";
 
 export const CLAUDE_PROVIDER_TURN_SILENCE_MS = 660_000;
@@ -33,6 +34,7 @@ export type ClaudeProviderCycleItem =
 export interface ClaudeProviderCycleSource {
   sessionId(): string | null;
   promptActive(): boolean;
+  cwd?: string;
   silenceMs?: number;
   mintTurnId?: () => string;
 }
@@ -158,6 +160,14 @@ export class ClaudeProviderCycles {
         this.#queuedMessages -= 1;
         const event = this.#current ? await this.#current.converter.convert(item.message) : null;
         if (event) return { type: "event", event };
+        if (this.#source.cwd) {
+          const update = record(record(item.message).params).update;
+          const parsedImage = parseAcpInlineImageUpdate(update);
+          if (parsedImage) {
+            const imageEvent = await materializeAcpInlineImage(parsedImage, this.#source.cwd);
+            if (imageEvent) return { type: "event", event: imageEvent };
+          }
+        }
         continue;
       }
       if (item.type === "ended") {
