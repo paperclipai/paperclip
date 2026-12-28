@@ -29,7 +29,7 @@ import {
   createAttentionServiceHarness,
   describeAttentionEmbeddedPostgres,
 } from "./helpers/attention-service-harness.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 
 describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAST & external-wait RTT reductions", () => {
   const h = createAttentionServiceHarness();
@@ -614,21 +614,22 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     expect(consolidatedQueries).toHaveLength(1);
     expect(consolidated.activeWakes.map((w) => w.id)).toEqual([reviewWakeId]);
 
-    const measureBuffers = async (queryText: string, params: unknown[], forceGeneric: boolean) =>
-      db.$client.begin(async (tx) => {
-        if (forceGeneric) {
-          await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
-        }
-        const rows = (await tx.unsafe(
-          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
-          params as never[],
-        )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
-        const plan = rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
-        return {
-          buffers: Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0),
-          json: JSON.stringify(plan),
-        };
-      });
+    const measureBuffers = async (queryText: string, params: unknown[], forceGeneric: boolean) => {
+      const plan = forceGeneric
+        ? await explainGenericPlanTree(db, { query: queryText, params })
+        : await db.$client.begin(async (tx) => {
+            await tx.unsafe("SET LOCAL plan_cache_mode = auto");
+            const rows = (await tx.unsafe(
+              `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+              params as never[],
+            )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
+            return rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
+          });
+      return {
+        buffers: Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0),
+        json: JSON.stringify(plan),
+      };
+    };
 
     const sharedAuto = await measureBuffers(sharedQueries[0]!.query, sharedQueries[0]!.params, false);
     const sharedGeneric = await measureBuffers(sharedQueries[0]!.query, sharedQueries[0]!.params, true);
