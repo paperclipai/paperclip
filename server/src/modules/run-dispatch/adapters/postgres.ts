@@ -57,6 +57,7 @@ import {
 } from "../../../services/budgets.js";
 import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
@@ -849,11 +850,17 @@ export function createPostgresRunDispatchAdapter(
       ? null : replacementReadiness;
     const continuesNoWorkRun = retryReasonKind === "native_safe_replacement" && issue?.status === "blocked"
       && await continuesNoWorkRunOnBlockedTask(dbOrTx as unknown as Db, { companyId: input.companyId, runId: input.runId });
-    const [completedOnboardingHandoffWake, nativeReviewParticipant] = await Promise.all([
+    const [completedOnboardingHandoffWake, authorizedIssueTimerWake, nativeReviewParticipant] = await Promise.all([
       isCompletedOnboardingHandoffWake(dbOrTx, {
         companyId: input.companyId, issueId, agentId: input.agentId,
         reason: wakeReason, contextSnapshot: context,
       }),
+      issue?.status === "done"
+        ? isAuthorizedIssueTimerWake(dbOrTx, {
+            companyId: input.companyId, issueId, agentId: input.agentId,
+            reason: wakeReason, contextSnapshot: context,
+          })
+        : Promise.resolve(false),
       issue
         ? readNativeReviewParticipantFacts(dbOrTx, {
             companyId: input.companyId, issueId, agentId: input.agentId,
@@ -897,6 +904,7 @@ export function createPostgresRunDispatchAdapter(
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
       isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
+      isAuthorizedIssueTimerWake: authorizedIssueTimerWake,
       continuationParkApplies,
       continuationParksExecutor,
       continuationSummaryBody,

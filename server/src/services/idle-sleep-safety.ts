@@ -163,6 +163,9 @@ const WORK_CHECKS = [
     ('preparing', 'verifying', 'pausing', 'resuming', 'terminating', 'cleaning_up')`),
   workCheck("decision_invocations", `SELECT 1 FROM decision_invocations WHERE status = 'running'`),
   workCheck("prompt_injection_invocations", `SELECT 1 FROM prompt_injection_invocations WHERE status = 'running'`),
+  // Scheduled non-blocking task/chat timers do not yet participate in the host
+  // sleep alarm catalog; keep the instance awake while any scheduled timer is pending.
+  workCheck("issue_timers", `SELECT 1 FROM issue_timers WHERE status = 'scheduled'`),
   // A pending provider task (MCP Tasks) is polled: the provider cannot wake
   // Paperclip, so the instance stays awake until the task is settled.
   // Only while the MCP Tasks setting is on; off, nothing polls these rows.
