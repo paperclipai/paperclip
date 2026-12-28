@@ -2311,9 +2311,11 @@ describe("MarkdownEditor", () => {
     const flameOption = options.find((btn) => btn.textContent?.includes("Paperclip") && !btn.textContent?.includes("Cloud"));
     const defaultOption = options.find((btn) => btn.textContent?.includes("Paperclip Cloud"));
 
-    expect(flameOption?.querySelector("svg.lucide-flame")).not.toBeNull();
-    expect(flameOption?.querySelector("svg.lucide-folder")).toBeNull();
-    expect(defaultOption?.querySelector("svg.lucide-folder")).not.toBeNull();
+    expect(flameOption).toBeDefined();
+    expect(defaultOption).toBeDefined();
+    expect(flameOption!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(flameOption!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(defaultOption!.querySelector("svg.lucide-folder")).not.toBeNull();
 
     await act(async () => {
       root.unmount();

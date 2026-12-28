@@ -158,8 +158,9 @@ describe("ChatExecutionDefaults", () => {
     const paperclipOption = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].find(
       (btn) => btn.textContent?.trim() === "Paperclip",
     );
-    expect(paperclipOption?.querySelector("svg.lucide-flame")).not.toBeNull();
-    expect(paperclipOption?.querySelector("svg.lucide-folder")).toBeNull();
+    expect(paperclipOption).toBeDefined();
+    expect(paperclipOption!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(paperclipOption!.querySelector("svg.lucide-folder")).toBeNull();
     await typeSearch("audit");
     const visibleOptions = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].map(
       (btn) => btn.textContent?.trim(),

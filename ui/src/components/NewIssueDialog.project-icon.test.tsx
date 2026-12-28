@@ -227,9 +227,12 @@ describe("NewIssueDialog project selector custom icons", () => {
     const paperclipBtn = optionButtons.find((btn) => btn.textContent?.trim() === "Paperclip");
     const cloudBtn = optionButtons.find((btn) => btn.textContent?.trim() === "Paperclip Cloud");
 
-    expect(noProjectBtn?.querySelector("svg.lucide-folder")).not.toBeNull();
-    expect(paperclipBtn?.querySelector("svg.lucide-flame")).not.toBeNull();
-    expect(paperclipBtn?.querySelector("svg.lucide-folder")).toBeNull();
-    expect(cloudBtn?.querySelector("svg.lucide-folder")).not.toBeNull();
+    expect(noProjectBtn).toBeDefined();
+    expect(paperclipBtn).toBeDefined();
+    expect(cloudBtn).toBeDefined();
+    expect(noProjectBtn!.querySelector("svg.lucide-folder")).not.toBeNull();
+    expect(paperclipBtn!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(paperclipBtn!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(cloudBtn!.querySelector("svg.lucide-folder")).not.toBeNull();
   });
 });
