@@ -145,6 +145,8 @@ function DirectChatConversation() {
   const endRef = useRef<HTMLDivElement | null>(null);
   const jumpedShareRef = useRef<string | null>(null);
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = thread;
+  // A failed request for earlier messages stops the search; the retry below restarts it.
+  const earlierError = thread.isFetchNextPageError ? thread.error : null;
   const oldestId = messages[0]?.id ?? null;
   const seeking = !!focusShareId && jumpedShareRef.current !== focusShareId;
   useEffect(() => {
@@ -154,13 +156,13 @@ function DirectChatConversation() {
       jumpedShareRef.current = focusShareId;
       target.scrollIntoView({ block: "start" });
     } else if (hasNextPage) {
-      if (!isFetchingNextPage) void fetchNextPage();
+      if (!isFetchingNextPage && !earlierError) void fetchNextPage();
     } else {
       // Not in this conversation, or no longer readable: stay at the newest message.
       jumpedShareRef.current = focusShareId;
       endRef.current?.scrollIntoView({ block: "end" });
     }
-  }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage]);
+  }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage, earlierError]);
   useEffect(() => {
     if (newestId && !seeking) endRef.current?.scrollIntoView({ block: "end" });
     // A new newest message scrolls to it; finishing a jump does not.
@@ -216,7 +218,16 @@ function DirectChatConversation() {
         <Identity name={otherName} avatarUrl={other?.image} />
       </header>
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto py-4 scrollbar-auto-hide">
-        {thread.hasNextPage ? (
+        {earlierError ? (
+          <QueryErrorState
+            size="inline"
+            className="self-center"
+            error={earlierError}
+            action="load earlier messages"
+            onRetry={() => void thread.fetchNextPage()}
+            retrying={thread.isFetchingNextPage}
+          />
+        ) : thread.hasNextPage ? (
           <Button
             type="button"
             variant="ghost"

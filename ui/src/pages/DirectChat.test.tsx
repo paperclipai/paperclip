@@ -124,6 +124,20 @@ describe("DirectChat", () => {
     expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(card);
   });
 
+  it("stops looking for the share when earlier messages fail to load, and offers a retry", async () => {
+    const newer: DirectChatMessage = { id: "m5", authorUserId: "user-2", body: "Later", shareId: null, share: null, createdAt: "2026-12-02T12:00:00.000Z" };
+    api.getThread.mockImplementation(async (_company: string, _user: string, before?: string | null) => {
+      if (before) throw new Error("boom");
+      return { ...thread([newer]), nextBefore: newer.createdAt };
+    });
+    await render();
+
+    expect(api.getThread).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("Later");
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+    expect([...container.querySelectorAll("button")].some((button) => /retry|try again/i.test(button.textContent ?? ""))).toBe(true);
+  });
+
   it("sends a message with one request id across a retry", async () => {
     api.getThread.mockResolvedValue(thread([]));
     api.send.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ id: "m9" });
