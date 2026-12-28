@@ -8,15 +8,12 @@ export async function logCheck(
     detectServiceManager({ instanceId }),
 ): Promise<CheckResult> {
   const instanceId = instanceIdForConfigPath(configPath) ?? resolvePaperclipInstanceId();
-  const logsCommand = instanceId === "default"
-    ? "paperclipai service logs"
-    : `paperclipai service logs --instance ${instanceId}`;
 
   return {
     name: "Server logs",
     status: "pass",
     message: (await isServiceInstalled(instanceId, detect))
-      ? `Run \`${logsCommand}\` to read the background service logs`
+      ? `Run \`paperclipai service logs --instance ${instanceId}\` to read the background service logs`
       : "Written to the standard output of the Paperclip process; `logging.logDir` is not used",
   };
 }

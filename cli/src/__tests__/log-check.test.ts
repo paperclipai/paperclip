@@ -28,10 +28,10 @@ describe("doctor server logs check", () => {
     const result = await logCheck(CONFIG_PATH, async () => detection(true));
 
     expect(result.status).toBe("pass");
-    expect(result.message).toContain("`paperclipai service logs`");
+    expect(result.message).toContain("`paperclipai service logs --instance default`");
   });
 
-  it("includes the instance when it is not the default one", async () => {
+  it("uses the instance from the environment for a config file outside the instances", async () => {
     process.env.PAPERCLIP_INSTANCE_ID = "team-a";
 
     const result = await logCheck(CONFIG_PATH, async () => detection(true));
@@ -46,6 +46,15 @@ describe("doctor server logs check", () => {
 
     expect(detect).toHaveBeenCalledWith("team-a");
     expect(result.message).toContain("`paperclipai service logs --instance team-a`");
+  });
+
+  it("names the default instance when the environment selects another one", async () => {
+    process.env.PAPERCLIP_INSTANCE_ID = "team-a";
+    const configPath = path.join(PAPERCLIP_HOME, "instances", "default", "config.json");
+
+    const result = await logCheck(configPath, async () => detection(true));
+
+    expect(result.message).toContain("`paperclipai service logs --instance default`");
   });
 
   it.each([
@@ -65,6 +74,6 @@ describe("doctor server logs check", () => {
     const result = await logCheck(CONFIG_PATH, detect);
 
     expect(detect).not.toHaveBeenCalled();
-    expect(result.message).toContain("`paperclipai service logs`");
+    expect(result.message).toContain("`paperclipai service logs --instance default`");
   });
 });
