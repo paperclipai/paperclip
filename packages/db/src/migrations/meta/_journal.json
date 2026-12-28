@@ -4103,6 +4103,13 @@
       "when": 1798470609433,
       "tag": "0587_fancy_the_leader",
       "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1798472742143,
+      "tag": "0588_big_christian_walker",
+      "breakpoints": true
     }
   ]
 }

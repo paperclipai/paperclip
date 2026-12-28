@@ -205,3 +205,9 @@ export type RunRoutine = z.infer<typeof runRoutineSchema>;
 
 export const rotateRoutineTriggerSecretSchema = z.object({});
 export type RotateRoutineTriggerSecret = z.infer<typeof rotateRoutineTriggerSecretSchema>;
+
+export const addRoutineAccessMemberSchema = z.object({
+  subjectType: z.enum(["user", "agent", "team"]),
+  subjectId: z.string().trim().min(1),
+});
+export type AddRoutineAccessMember = z.infer<typeof addRoutineAccessMemberSchema>;
