@@ -69,6 +69,10 @@ export function conversationEventCondition(runId: string) {
     or (
       ${compactionUsageCondition(runId)}
     )
+    or (${heartbeatRunEvents.eventType} = 'item.completed'
+      and (${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'kind') = 'steering_acknowledgement')
+    or (${heartbeatRunEvents.eventType} = 'item.started'
+      and (${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'kind') = 'userMessage')
     or (
       ${heartbeatRunEvents.eventType} in ('item.started', 'item.delta', 'item.completed')
       and (lower(replace(coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,item,kind}', ${heartbeatRunEvents.payload} #>> '{prpEvent,payload,item,type}', ''), '_', '')) in ('agentmessage', 'assistantmessage')

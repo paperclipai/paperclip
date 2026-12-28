@@ -32,6 +32,7 @@ vi.mock("@/api/projects", () => ({
     removeContextFolder: vi.fn(),
     repositoryOptions: vi.fn(),
     gitAuthorization: vi.fn(),
+    gitAuthorizationOptions: vi.fn(),
     setRepositories: vi.fn(),
   },
 }));
@@ -344,7 +345,11 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
 
       // Check all 120 chats and confirm -> must batch into 100 + 20
-      const checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      let checkboxes: HTMLButtonElement[] = [];
+      for (let attempt = 0; attempt < 50 && checkboxes.length === 0; attempt += 1) {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+        checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      }
       expect(checkboxes).toHaveLength(120);
       await act(async () => {
         for (const box of checkboxes) box.click();
@@ -1314,6 +1319,92 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       expect(document.body.textContent).toContain("org/repo-119");
     } finally {
       matchSpy.mockRestore();
+      await harness.unmount();
+    }
+  });
+
+  it("auto-selects the default GitHub connection when adding a private repository in project configuration", async () => {
+    vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+      repositories: [
+        {
+          id: "42",
+          fullName: "paperclipai/paperclip-content",
+          url: "https://github.com/paperclipai/paperclip-content",
+          private: true,
+          connections: ["Dotta's Github"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+    vi.mocked(projectsApi.gitAuthorization).mockResolvedValue({
+      grantId: null,
+      authorizedByUserId: null,
+      authorizedRepositoryIds: [],
+      options: [],
+    });
+    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
+      {
+        grantId: "grant-default",
+        login: "dotta",
+        connectionName: "Dotta's Github",
+        repositoryIds: ["42"],
+      },
+    ]);
+    vi.mocked(projectsApi.setRepositories).mockResolvedValue({
+      ...projectFixture,
+      workspaces: [],
+    } as Project);
+
+    const harness = mountElement(
+      <ProjectContextSection
+        project={
+          {
+            ...projectFixture,
+            workspaces: [],
+            workspaceProvider: { requiresGitAuthorization: true },
+          } as unknown as Project
+        }
+        includeRepositories
+      />,
+    );
+    try {
+      await harness.mount();
+
+      const suggestedBtn = await vi.waitFor(() => {
+        const btn = [...document.querySelectorAll("button")].find((el) =>
+          el.textContent?.includes("paperclipai/paperclip-content"),
+        ) as HTMLButtonElement | undefined;
+        expect(btn).toBeDefined();
+        return btn!;
+      });
+      await act(async () => {
+        suggestedBtn.click();
+      });
+
+      const saveBtn = await vi.waitFor(() => {
+        expect(document.body.textContent).toContain("dotta · Dotta's Github");
+        const btn = [...document.querySelectorAll("button")].find(
+          (el) => el.textContent === "Save changes",
+        ) as HTMLButtonElement | undefined;
+        expect(btn).toBeDefined();
+        expect(btn!.disabled).toBe(false);
+        return btn!;
+      });
+      expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
+
+      await act(async () => {
+        saveBtn.click();
+      });
+
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith(
+        "proj-1",
+        ["42"],
+        "grant-default",
+        undefined,
+        undefined,
+      );
+    } finally {
       await harness.unmount();
     }
   });

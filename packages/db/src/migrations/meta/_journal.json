@@ -4100,8 +4100,15 @@
     {
       "idx": 587,
       "version": "7",
-      "when": 1798403171344,
-      "tag": "0587_giant_nemesis",
+      "when": 1798470609433,
+      "tag": "0587_fancy_the_leader",
+      "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1798473539008,
+      "tag": "0588_wandering_loners",
       "breakpoints": true
     }
   ]
