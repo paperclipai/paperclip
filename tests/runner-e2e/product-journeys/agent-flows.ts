@@ -2,7 +2,6 @@ import { hireDelegateReuse } from "./hire-delegate-flow.js";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { expect } from "@playwright/test";
 import { nativeCancellationHasNoLaterWork, nativeStopAcknowledged, nativeWorkEvents, stopAndRedirectThroughUi } from "../stop-redirect-flow.js";
 import { activeStopWorkBoundary, stoppedRunAccountingFinalized, STOP_REVISION_WAIT, type StopWorkBoundary } from "./stop-redirect-evidence.js";
 import { runnerTasks } from "../catalog.js";
@@ -14,7 +13,7 @@ import { decideProtectedActionThroughUi, readServiceBriefing, serviceBriefingChe
 import { editCreatedSkillThroughStudio } from "../skill-studio-flow.js";
 import { downloadStoryArtifact, runArtifactOracle } from "../story-artifact.js";
 import { collectRunEvents } from "../run-observations.js";
-import { readBoundTaskFinalReply } from "../native-task-reply.js";
+import { readBoundTaskFinalReply, verifyRedirectAfterReload } from "../native-task-reply.js";
 import { createTaskThroughUi, submitTaskReply } from "../user-actions.js";
 import { agentJourneyRuns } from "./catalog.js";
 import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSession } from "./types.js";
@@ -401,10 +400,8 @@ export async function runAgentJourney(id: AgentJourney, context: JourneyContext,
     check("stop-preserved-download", createHash("sha256").update(await context.api.bytes(`/api/attachments/${initial.attachmentId}/content`)).digest("hex") === initial.sha256);
     const queue = await context.api.get<Row>(`/api/issues/${issue.id}/queued-comments`);
     check("redirect-consumed-once", queue.entries.length === 0 && final.comments.filter(row => row.id === userReply.id).length === 1);
-    await open(issue); await context.page.reload();
-    await expect(context.page.getByText(marker, { exact: true }).last()).toBeVisible({
-      timeout: Math.min(30_000, Math.max(1, options.deadlineAt - Date.now())),
-    });
+    await verifyRedirectAfterReload(context.page, marker, completion.anchor, options.deadlineAt)
+      .catch(() => { throw new JourneyError("failed", "redirect_reload_failed"); });
   }
   check("configured-model-and-environment");
 }
