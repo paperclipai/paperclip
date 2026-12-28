@@ -346,7 +346,7 @@ By default an agent gets `403` from `PATCH /api/agents/{agentId}` when it sets h
 - The agent uses a standard key. `skill_test` and `task_bridge` keys get `403`.
 - If the run or key has a responsible user, that user is an instance admin.
 
-An agent also needs the grant to move an agent onto the Paperclip host with `PATCH /api/agents/{agentId}`: to clear `defaultEnvironmentId`, or to set it to a `local` environment. This applies to itself and to any other agent. Without the grant it gets `403`. A move to a `sandbox`, `plugin` or `ssh` environment needs only `agents:configure`.
+An agent also needs the grant when a change to `defaultEnvironmentId` on `PATCH /api/agents/{agentId}` moves an agent from a `sandbox`, `plugin` or `ssh` environment onto the Paperclip host. An agent with no environment uses the instance default environment, and with neither, or with a `local` one, it runs on the host. This applies to the agent itself and to any other agent. Without the grant it gets `403`. Other environment changes need only `agents:configure`.
 
 On `PATCH /api/agents/{agentId}` the grant also counts in place of `agents:configure`, so the agent can update any agent in its company. Other routes that need `agents:configure` still need it.
 

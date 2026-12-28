@@ -3127,7 +3127,9 @@ describe("agent permission routes", () => {
 
     it("refuses moving a peer to a local environment without the host-command grant", async () => {
       mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
-      mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666661", companyId, driver: "local", config: {} });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => (id === "sandbox-env"
+        ? { id, companyId, driver: "sandbox", config: {} }
+        : { id, companyId, driver: "local", config: {} }));
       const app = createApp(granteeActor());
 
       const res = await requestApp(app, (baseUrl) => request(baseUrl)
@@ -3136,6 +3138,34 @@ describe("agent permission routes", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(res.body.error).toContain("agents:configure_host_commands");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("does not ask for the host-command grant to give a host agent a local environment", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: null });
+      mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666661", companyId, driver: "local", config: {} });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666661" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    });
+
+    it("refuses moving a peer from the instance default sandbox to a local environment", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: null });
+      mockInstanceSettingsService.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-env", experimental: {}, general: {} });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => (id === "sandbox-env"
+        ? { id, companyId, driver: "sandbox", config: {} }
+        : { id, companyId, driver: "local", config: {} }));
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666661" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 

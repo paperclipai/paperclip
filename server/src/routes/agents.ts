@@ -6817,19 +6817,24 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
-    // Clearing the environment, or choosing a local one, makes the agent run its
-    // commands on the Paperclip host, so an agent needs the host-command grant
-    // for that. A move to a sandbox, plugin or SSH environment needs only
-    // agents:configure.
+    // An agent runs in its own environment, or else in the instance default
+    // environment. With neither, or with a local one, it runs its commands on
+    // the Paperclip host. Moving an agent there from a sandbox, plugin or SSH
+    // environment takes it out of that isolation, so an agent needs the
+    // host-command grant for it. Other moves need only agents:configure, and an
+    // unknown environment is left to the selection check below.
     const nextEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
       ? (typeof patchData.defaultEnvironmentId === "string" ? patchData.defaultEnvironmentId : null)
       : undefined;
-    let movesToHost = false;
-    if (req.actor.type === "agent" && nextEnvironmentId !== undefined
-      && nextEnvironmentId !== (existing.defaultEnvironmentId ?? null)) {
-      const nextEnvironment = nextEnvironmentId ? await environmentsSvc.getById(nextEnvironmentId) : null;
-      movesToHost = !nextEnvironment || nextEnvironment.driver === "local";
-    }
+    const runsOnHost = async (environmentId: string | null) => {
+      const effectiveId = environmentId ?? (await instanceSettings.get()).defaultEnvironmentId ?? null;
+      return effectiveId === null || (await environmentsSvc.getById(effectiveId))?.driver === "local";
+    };
+    const movesToHost = req.actor.type === "agent"
+      && nextEnvironmentId !== undefined
+      && nextEnvironmentId !== (existing.defaultEnvironmentId ?? null)
+      && await runsOnHost(nextEnvironmentId)
+      && !await runsOnHost(existing.defaultEnvironmentId ?? null);
     const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType") || movesToHost)
       && await agentMayConfigureHostCommands(req, existing.companyId);
     if (movesToHost && !hostCommandsAllowed) {
