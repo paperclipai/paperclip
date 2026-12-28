@@ -32,6 +32,8 @@ import {
   RecordsExperimentalGate,
 } from "@/pages/RecordDatabases";
 import { queryKeys } from "@/lib/queryKeys";
+import { currentBoardAccessQueryOptions } from "@/lib/issuePrivacy";
+import { teamsListQueryOptions } from "@/lib/teams-query";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2464,5 +2466,162 @@ describe("NamespaceShareDialog & folder privacy UI", () => {
       accessMode: "restricted",
       permissions: [],
     });
+  });
+
+  it("renders a populated roster of users, agents, and teams with O(n) option derivation work", async () => {
+    const USER_COUNT = 120;
+    const AGENT_COUNT = 80;
+    const TEAM_COUNT = 40;
+    const TOTAL_ROSTER = USER_COUNT + AGENT_COUNT + TEAM_COUNT;
+
+    let rosterReadOps = 0;
+    const users = Array.from({ length: USER_COUNT }, (_, idx) => {
+      const id = `user-${idx}`;
+      const record = {
+        user: {
+          id,
+          name: `User ${idx}`,
+          email: `user${idx}@example.com`,
+          image: null,
+        },
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "user") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const agents = Array.from({ length: AGENT_COUNT }, (_, idx) => {
+      const record = {
+        id: `agent-${idx}`,
+        name: `Agent ${idx}`,
+        role: "engineer",
+        status: "idle",
+        icon: null,
+        permissions: {},
+        runtimeConfig: {},
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "id") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const teams = Array.from({ length: TEAM_COUNT }, (_, idx) => {
+      const record = {
+        id: `team-${idx}`,
+        companyId: "company-1",
+        name: `Team ${idx}`,
+        slug: `team-${idx}`,
+        archivedAt: null,
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "id") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const permissions = [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `perm-u-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "user" as const,
+        principalId: `user-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `perm-a-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "agent" as const,
+        principalId: `agent-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: false,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        id: `perm-t-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "team" as const,
+        principalId: `team-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+    ];
+
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableTeams: true });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users });
+    mockAgentsApi.list.mockResolvedValue(agents);
+    mockRecordsApi.getFolderPermissions.mockResolvedValue({
+      prefix: "f500",
+      namespaceId: "ns-populated",
+      accessMode: "restricted",
+      permissions,
+      canManage: true,
+      managedDatabaseCount: 6,
+      customDatabaseCount: 0,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, { enableTeams: true });
+    queryClient.setQueryData(teamsListQueryOptions("company-1").queryKey, { teams } as never);
+    queryClient.setQueryData(
+      currentBoardAccessQueryOptions({ enabled: true }).queryKey,
+      {
+        isInstanceAdmin: true,
+        companyMemberships: [{ companyId: "company-1", membershipRole: "owner" }],
+      } as never,
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <NamespaceShareDialog
+              companyId="company-1"
+              folderPrefix="f500"
+              initialAccessMode="restricted"
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(document.body.textContent).toContain("User 0");
+    expect(document.body.textContent).toContain("Agent 0");
+    expect(document.body.textContent).toContain("Team 0");
+    // Ensure option and lookup derivation stays proportional to roster size (no O(n^2) scans).
+    expect(rosterReadOps).toBeGreaterThan(0);
+    expect(rosterReadOps).toBeLessThan(TOTAL_ROSTER * 15);
   });
 });

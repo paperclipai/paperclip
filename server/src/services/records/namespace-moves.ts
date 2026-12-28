@@ -80,6 +80,7 @@ export async function assertFolderRenameNamespacePermissionsInTx(
   );
 
   const policiesToAuthorize = new Map<string, RecordDatabaseNamespaceRow>();
+  const postMoveNsByPath = new Map<string, RecordDatabaseNamespaceRow>(staticByPath);
   for (const ns of moving) {
     policiesToAuthorize.set(ns.id, ns);
     const suffix = ns.path.slice(fromPrefix.length);
@@ -87,6 +88,8 @@ export async function assertFolderRenameNamespacePermissionsInTx(
     const collidingDest = staticByPath.get(nextPath);
     if (collidingDest) {
       policiesToAuthorize.set(collidingDest.id, collidingDest);
+    } else {
+      postMoveNsByPath.set(nextPath, ns);
     }
   }
 
@@ -99,10 +102,23 @@ export async function assertFolderRenameNamespacePermissionsInTx(
     }
   }
 
-  // When relocating namespace policies onto `toPrefix`, the actor must also hold
-  // `manage_schema` on all existing active databases already under `toPrefix/`.
+  // When relocating namespace policies, require `manage_schema` ONLY on existing
+  // static databases whose post-move nearest governing namespace policy would
+  // actually be one of the relocated policies (excluding databases governed by
+  // independent static/nested policies or outside every moved policy's subtree).
   const destSubtreeDbs =
-    moving.length > 0 ? staticActiveDbs.filter((d) => d.path.startsWith(toSlash)) : [];
+    moving.length > 0
+      ? staticActiveDbs.filter((d) => {
+          if (!d.path.startsWith(toSlash)) return false;
+          for (const ancestor of getAncestorFolderPrefixes(d.path)) {
+            const governing = postMoveNsByPath.get(ancestor);
+            if (governing) {
+              return movingIds.has(governing.id);
+            }
+          }
+          return false;
+        })
+      : [];
 
   if (policiesToAuthorize.size === 0 && destSubtreeDbs.length === 0) {
     return allNamespaces;

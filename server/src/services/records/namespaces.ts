@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, or, sql } from "drizzle-orm";
 import {
   agents,
   recordDatabaseNamespacePermissions,
@@ -135,11 +135,16 @@ export async function findNearestNamespacePolicyInTx(
   return { namespace: nearest, permissions };
 }
 
-function findManagedDatabasesForNamespace(
+type NamespaceAccessDatabaseRow = Pick<
+  RecordDatabaseRow,
+  "id" | "companyId" | "path" | "accessMode" | "ownerTeamId" | "createdByUserId"
+>;
+
+function findManagedDatabasesForNamespace<T extends Pick<RecordDatabaseRow, "path">>(
   prefix: string,
-  allActiveDbs: readonly RecordDatabaseRow[],
+  allActiveDbs: readonly T[],
   allNamespaces: readonly RecordDatabaseNamespaceRow[],
-): RecordDatabaseRow[] {
+): T[] {
   const prefixSlash = `${prefix}/`;
   const nestedPolicyPrefixes = allNamespaces
     .filter((ns) => ns.path.startsWith(prefixSlash))
@@ -165,7 +170,7 @@ function canonicalizePermissionRows(
 }
 
 function countCustomDatabases(
-  managedDbs: readonly RecordDatabaseRow[],
+  managedDbs: readonly Pick<RecordDatabaseRow, "id" | "accessMode">[],
   permsByDbId: ReadonlyMap<string, readonly RecordDatabasePermissionRow[]>,
   policyAccessMode: RecordDatabaseAccessMode,
   policyPerms: readonly EvaluableRecordDatabasePermission[],
@@ -274,21 +279,41 @@ export async function getFolderPermissions(
   actor?: RecordServiceActor,
 ): Promise<RecordDatabaseFolderPermissionsResponse> {
   const prefixSlash = `${prefix}/`;
-  const [allActiveDbs, allNamespaces] = await Promise.all([
+  const ancestorPrefixes = getAncestorFolderPrefixes(prefix);
+  const relevantNamespacePaths = [prefix, ...ancestorPrefixes];
+  const [subtreeDbs, allNamespaces] = await Promise.all([
     db
-      .select()
+      .select({
+        id: recordDatabases.id,
+        companyId: recordDatabases.companyId,
+        path: recordDatabases.path,
+        accessMode: recordDatabases.accessMode,
+        ownerTeamId: recordDatabases.ownerTeamId,
+        createdByUserId: recordDatabases.createdByUserId,
+      })
       .from(recordDatabases)
       .where(
-        and(eq(recordDatabases.companyId, companyId), isNull(recordDatabases.archivedAt)),
+        and(
+          eq(recordDatabases.companyId, companyId),
+          isNull(recordDatabases.archivedAt),
+          sql`left(${recordDatabases.path}, ${prefixSlash.length}) = ${prefixSlash}`,
+        ),
       )
       .orderBy(asc(recordDatabases.path)),
     db
       .select()
       .from(recordDatabaseNamespaces)
-      .where(eq(recordDatabaseNamespaces.companyId, companyId)),
+      .where(
+        and(
+          eq(recordDatabaseNamespaces.companyId, companyId),
+          or(
+            inTextArray(recordDatabaseNamespaces.path, relevantNamespacePaths),
+            sql`left(${recordDatabaseNamespaces.path}, ${prefixSlash.length}) = ${prefixSlash}`,
+          ),
+        ),
+      ),
   ]);
 
-  const subtreeDbs = allActiveDbs.filter((d) => d.path.startsWith(prefixSlash));
   const nsByPath = new Map(allNamespaces.map((ns) => [ns.path, ns]));
   const explicitNs = nsByPath.get(prefix) ?? null;
 
@@ -483,23 +508,45 @@ export async function putFolderPermissions(
     }
 
     const prefixSlash = `${input.prefix}/`;
-    const [allActiveDbs, allNamespaces] = await Promise.all([
+    const [subtreeDbs, allNamespaces] = await Promise.all([
       tx
-        .select()
+        .select({
+          id: recordDatabases.id,
+          companyId: recordDatabases.companyId,
+          path: recordDatabases.path,
+          accessMode: recordDatabases.accessMode,
+          ownerTeamId: recordDatabases.ownerTeamId,
+          createdByUserId: recordDatabases.createdByUserId,
+        })
         .from(recordDatabases)
         .where(
-          and(eq(recordDatabases.companyId, companyId), isNull(recordDatabases.archivedAt)),
+          and(
+            eq(recordDatabases.companyId, companyId),
+            isNull(recordDatabases.archivedAt),
+            sql`left(${recordDatabases.path}, ${prefixSlash.length}) = ${prefixSlash}`,
+          ),
         )
         .orderBy(asc(recordDatabases.path))
         .for("update"),
       tx
         .select()
         .from(recordDatabaseNamespaces)
-        .where(eq(recordDatabaseNamespaces.companyId, companyId)),
+        .where(
+          and(
+            eq(recordDatabaseNamespaces.companyId, companyId),
+            or(
+              eq(recordDatabaseNamespaces.path, input.prefix),
+              sql`left(${recordDatabaseNamespaces.path}, ${prefixSlash.length}) = ${prefixSlash}`,
+            ),
+          ),
+        ),
     ]);
 
-    const subtreeDbs = allActiveDbs.filter((d) => d.path.startsWith(prefixSlash));
-    const managedDbs = findManagedDatabasesForNamespace(input.prefix, subtreeDbs, allNamespaces);
+    const managedDbs: NamespaceAccessDatabaseRow[] = findManagedDatabasesForNamespace(
+      input.prefix,
+      subtreeDbs,
+      allNamespaces,
+    );
     const existingNs = allNamespaces.find((ns) => ns.path === input.prefix) ?? null;
 
     const [managedDbPermsByDbId, existingNsPerms] = await Promise.all([

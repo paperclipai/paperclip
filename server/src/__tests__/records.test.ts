@@ -2465,6 +2465,37 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       .set("x-test-user-id", ownerUserId)
       .send({ fromPrefix: "nest", toPrefix: "nest/sub" })
       .expect(200);
+
+    // 13. Moving a folder with a nested policy (`src_move/team`) into a destination (`dst_move`)
+    // succeeds even when an unrelated sibling subfolder (`dst_move/other`) has its own independent
+    // private policy that the caller does not manage.
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ path: "dst_move/other/secret", name: "Other Secret" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("x-test-user-id", ownerUserId)
+      .send({ prefix: "dst_move/other", accessMode: "restricted", permissions: [] })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ path: "src_move/team/items", name: "QA Team Items" })
+      .expect(201);
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/folders/permissions`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ prefix: "src_move/team", accessMode: "restricted", permissions: [] })
+      .expect(200);
+
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ fromPrefix: "src_move", toPrefix: "dst_move" })
+      .expect(200);
   });
 });
 
