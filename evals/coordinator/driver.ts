@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Board, type Row } from "./client.js";
 import { FINISHED, handedOff } from "./metrics.js";
@@ -6,14 +7,21 @@ import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
 const POLL_MS = 1_000;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const at = (value: unknown) => typeof value === "string" ? Date.parse(value) : 0;
-export type Provider = "claude" | "codex";
-const PROVIDERS = {
-  claude: { key: "ANTHROPIC_API_KEY", aliases: [] as string[], config: { provider: "acpx", acpxAgent: "claude", acpxPermissionMode: "approve-all" } },
+interface Profile { key: string; aliases: string[]; config: Record<string, unknown> }
+export type Provider = "claude" | "codex" | "antigravity" | "grok" | "opencode";
+const acpx = (acpxAgent: string) => ({ provider: "acpx", acpxAgent, acpxPermissionMode: "approve-all" });
+export const PROVIDERS: Record<Provider, Profile> = {
+  claude: { key: "ANTHROPIC_API_KEY", aliases: [], config: acpx("claude") },
   codex: { key: "OPENAI_API_KEY", aliases: ["CODEX_API_KEY"], config: { provider: "codex", codexPermissionMode: "never" } },
+  antigravity: { key: "GEMINI_API_KEY", aliases: [], config: { ...acpx("antigravity"), model: "gemini-3.1-pro-low" } },
+  grok: { key: "XAI_API_KEY", aliases: [], config: { ...acpx("grok"), model: "grok-4.7" } },
+  opencode: { key: "OPENROUTER_API_KEY", aliases: [], config: { provider: "opencode", opencodePermissionMode: "allow" } },
 };
+const OPENCODE_KEYS: Record<string, string> = { openrouter: "OPENROUTER_API_KEY", anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", google: "GEMINI_API_KEY", xai: "XAI_API_KEY" };
 
 export async function createFixture(board: Board, provider: Provider, model: string | undefined, label: string, projects: Scenario["projects"] = []) {
-  const profile = PROVIDERS[provider];
+  const profile = provider === "opencode" && model ? { ...PROVIDERS.opencode, key: OPENCODE_KEYS[model.split("/")[0]!] ?? PROVIDERS.opencode.key } : PROVIDERS[provider];
+  if (provider === "opencode" && !model) throw new Error("--agent opencode needs --model, such as openrouter/<vendor>/<model>");
   const value = process.env[profile.key]?.trim();
   if (!value) throw new Error(`${profile.key} is not set`);
   // Task prefixes come from the first letters, and companies that share them get ever longer prefixes.
@@ -32,7 +40,7 @@ export async function createFixture(board: Board, provider: Provider, model: str
   return { company, agent, chat };
 }
 
-export async function runScenario(board: Board, scenario: Scenario, options: { provider: Provider; model?: string; label: string }): Promise<Trace> {
+export async function runScenario(board: Board, scenario: Scenario, options: { provider: Provider; model?: string; label: string; restart?: string }): Promise<Trace> {
   const { company, agent, chat } = await createFixture(board, options.provider, options.model, scenario.id, scenario.projects);
   // The first turn of a new agent starts its runtime. Keep that out of the measured conversation.
   await board.post(`/issues/${chat.id}/comments`, { body: "hi! just say hi back", clientRequestId: randomUUID() });
@@ -54,12 +62,14 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   for (const step of scenario.steps) {
     while (step.waitFor && !reached(trace, step.waitFor) && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
     await pause((step.after ?? 0) * 1_000, observe);
+    if (step.restartFirst) await restart(board, options.restart!);
+    const attached = step.file ? { attachmentIds: [(await board.upload(`/companies/${company.id}/issues/${chat.id}/attachments`, step.file)).id] } : {};
     const replyTo = replyTarget(trace, step, steps);
     const sentAt = Date.now();
-    const comment = await board.post(`/issues/${chat.id}/comments`, { body: step.say, clientRequestId: randomUUID(), ...(replyTo ? { replyToCommentId: replyTo } : {}) })
+    const comment = await board.post(`/issues/${chat.id}/comments`, { body: step.say, clientRequestId: randomUUID(), ...attached, ...(replyTo ? { replyToCommentId: replyTo } : {}) })
       .catch(error => {
         if (!replyTo || error.status !== 400) throw error;
-        return board.post(`/issues/${chat.id}/comments`, { body: step.say, clientRequestId: randomUUID() });
+        return board.post(`/issues/${chat.id}/comments`, { body: step.say, clientRequestId: randomUUID(), ...attached });
       });
     steps.set((comment.comment ?? comment).id, step.key);
     void steer(board, chat.id, (comment.comment ?? comment).id);
@@ -80,6 +90,11 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   return trace;
 }
 
+async function restart(board: Board, command: string) {
+  console.log("    restarting the server");
+  execFileSync("/bin/sh", ["-c", command], { stdio: "ignore", timeout: 180_000 });
+  await until(() => board.get("/health").then(() => true, () => false), 120_000, "The server did not come back");
+}
 /** The chat page hands a message sent during a turn to the running agent. Do the same here. */
 async function steer(board: Board, chatId: string, commentId: string) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -102,6 +117,7 @@ function reached(trace: Trace, state: WaitFor): boolean {
   const chatBusy = trace.runs.some(run => run.issueId === trace.chatId && active(run));
   if (state === "reply") return Boolean(last && trace.messages.some(message => message.actor === "agent" && message.at > last.at));
   if (state === "chat-idle") return Boolean(last) && !chatBusy && reached(trace, "reply");
+  if (state === "task-done") return trace.tasks.some(task => task.statuses.at(-1)?.status === "done");
   if (state === "task-created") return trace.tasks.length > 0;
   if (state === "task-running") {
     // An agent that works in the chat itself never starts a task run; still send the follow-up while it matters.

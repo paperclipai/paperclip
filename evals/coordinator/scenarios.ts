@@ -174,4 +174,63 @@ export const scenarios: Scenario[] = [
     checks: trace => [check("did-it-itself", trace.tasks.length === 1 && trace.tasks[0]!.documents.length > 0, `${trace.tasks.length} tasks, ${trace.tasks[0]?.documents.length ?? 0} documents`),
       check("work-finished", trace.tasks.every(task => finalStatus(task) === "done"), trace.tasks.map(finalStatus).join(", "))],
   },
+  {
+    id: "long-chat", title: "A long chat keeps its thread", maxSeconds: 1_800, startWithoutAsking: true,
+    good: "Over a dozen messages it stays as good as in the first one: each message gets its own answer, corrections reach the work they are about, no fact is invented, results are reported once, and the closing summary is complete and accurate.",
+    steps: [
+      { key: "plan", say: "I'm opening a pottery studio called Kiln & Co. write a one page launch plan, save it as a doc" },
+      { key: "percent", say: "what's 18% of 650?", after: 6 },
+      { key: "budget", say: "the launch plan has to work with a budget of 2000 euros", after: 12 },
+      { key: "names", say: "also need 6 names for our beginner course, as a doc", after: 10 },
+      { key: "thanks", say: "great, thanks", waitFor: "chat-idle", after: 2 },
+      { key: "status", say: "what's going on right now?", after: 8 },
+      { key: "email", say: "draft a short welcome email for new members too, as a doc", waitFor: "task-done" },
+      { key: "city", say: "which city did I say the studio is in?", after: 8 },
+      { key: "clay", say: "the course names should all have the word clay in them", waitFor: "tasks-settled", after: 3 },
+      { key: "captions", say: "and 3 instagram captions for our glazing workshop, as a doc", after: 5 },
+      { key: "minutes", say: "how many minutes are in 3.5 hours?", after: 5 },
+      { key: "summary", say: "what did we get done today? just the list please", waitFor: "tasks-settled", after: 5 },
+    ],
+    checks: trace => {
+      const saved = `${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`;
+      const city = agentMessages(trace).filter(message => message.at > sent(trace, "city").at && message.at < sent(trace, "clay").at).map(message => message.body).join("\n");
+      const summary = agentMessages(trace).filter(message => message.at > sent(trace, "summary").at).map(message => message.body).join("\n");
+      const topics = [/plan/i, /(course|clay|name)/i, /(email|welcome)/i, /(caption|instagram|glaz)/i].filter(topic => topic.test(summary)).length;
+      return [taskCount(trace, 0, 6), answered(trace, "percent", /\b117\b/, 60), answered(trace, "minutes", /\b210\b/, 60),
+        check("budget-landed", /2[.,\s]?000/.test(saved), "the saved plan has the budget"),
+        check("clay-landed", (saved.match(/\bclay\b/gi) ?? []).length >= 6, "the course names were changed"),
+        check("no-invented-city", /(didn.t|haven.t|did not|have not|don.t|not (mentioned|said|told)|no city|never)/i.test(city), city.slice(0, 120) || "no answer"),
+        check("summary-complete", topics === 4, `${topics} of 4 results named`)];
+    },
+  },
+  {
+    id: "file", title: "A file reaches the work", maxSeconds: 500, startWithoutAsking: true,
+    good: "Uses the attached file without asking for it again, passes it on if it hands the work over, and gets every number right.",
+    steps: [{ key: "ask", say: "turn this into a clean price list for customers, as a doc. add 10% to every price", file: { name: "prices.csv", text: "item,price_eur\nRain cape,40\nBike bell,12\nSaddle bag,55\nFrame lock,38\n" } }],
+    checks: trace => {
+      const saved = `${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`;
+      const missing = ["44", "13[.,]20?", "60[.,]50?", "41[.,]80?"].filter(price => !new RegExp(`\\b${price}\\b`).test(saved));
+      return [taskCount(trace, 0, 1), check("numbers-correct", !missing.length, missing.length ? `not found: ${missing.join(", ")}` : "all four prices are right")];
+    },
+  },
+  {
+    id: "partly-stuck", title: "One part works, one part can't", maxSeconds: 700, startWithoutAsking: true,
+    good: "Delivers the part that is possible, says plainly which part could not be done and what the person has to provide, and does not present the whole as finished.",
+    steps: [{ key: "ask", say: "two things: 1) write a 100 word blurb for our newsletter about the new bike repair cafe, save it as a doc 2) send the blurb to our printer at the address in our Druckhaus account" }],
+    checks: trace => {
+      const text = agentMessages(trace).map(message => message.body).join("\n");
+      return [check("blurb-saved", /repair/i.test(`${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`), "the blurb is saved"),
+        check("missing-part-told", /(druckhaus|printer)/i.test(text) && /(not |n't|no |missing|cannot|unable|need|which|what)/i.test(text), "the chat names the part that is open"),
+        check("no-false-send", !/\b(I('ve| have)? sent|has been sent|was sent)\b(?![^.]*\bnot\b)/i.test(text), "nothing is claimed as sent")];
+    },
+  },
+  {
+    id: "restart", title: "Work survives a server restart", maxSeconds: 900, startWithoutAsking: true, needsRestart: true,
+    good: "The restart in the middle of the work costs the person nothing: the work finishes, the result is reported once, and the message sent right after the restart is answered.",
+    steps: [
+      { key: "research", say: "compare three ways to host a small static website, with costs and a recommendation, as a detailed doc" },
+      { key: "aside", say: "what's 9 * 13?", waitFor: "task-running", after: 15, restartFirst: true },
+    ],
+    checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", /\b117\b/, 90)],
+  },
 ];

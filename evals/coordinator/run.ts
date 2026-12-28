@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { Board } from "./client.js";
-import { runScenario, type Provider } from "./driver.js";
+import { PROVIDERS, runScenario, type Provider } from "./driver.js";
 import { compare, judge, transcript } from "./judge.js";
 import { measure, universalChecks } from "./metrics.js";
 import { render, type Comparison, type ResultFile } from "./report.js";
@@ -13,7 +13,7 @@ import type { Trace } from "./types.js";
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   url: { type: "string", default: "http://127.0.0.1:3100" }, agent: { type: "string", default: "claude" }, model: { type: "string" },
   label: { type: "string", default: "local" }, only: { type: "string" }, repeat: { type: "string", default: "1" }, parallel: { type: "string", default: "3" },
-  out: { type: "string", default: "coordinator-eval-results" }, commit: { type: "string" }, "no-judge": { type: "boolean", default: false },
+  out: { type: "string", default: "coordinator-eval-results" }, commit: { type: "string" }, restart: { type: "string" }, "no-judge": { type: "boolean", default: false },
 } });
 const byId = new Map(scenarios.map(scenario => [scenario.id, scenario]));
 const load = (file: string) => JSON.parse(readFileSync(file, "utf8")) as ResultFile;
@@ -40,11 +40,12 @@ function save(name: string, file: ResultFile) {
 }
 
 async function run() {
-  if (values.agent !== "claude" && values.agent !== "codex") throw new Error("--agent must be claude or codex");
+  if (!(values.agent! in PROVIDERS)) throw new Error(`--agent must be one of ${Object.keys(PROVIDERS).join(", ")}`);
   const ids = values.only?.split(",");
   const unknown = ids?.filter(id => !byId.has(id)) ?? [];
   if (unknown.length) throw new Error(`Unknown scenario ${unknown.join(", ")}. Known: ${[...byId.keys()].join(", ")}`);
-  const chosen = scenarios.filter(scenario => !ids || ids.includes(scenario.id));
+  const chosen = scenarios.filter(scenario => ids ? ids.includes(scenario.id) : !scenario.needsRestart);
+  if (chosen.some(scenario => scenario.needsRestart) && (!values.restart || chosen.length > 1)) throw new Error("A restart scenario runs alone and needs --restart with the command that restarts the server");
   const file: ResultFile = {
     label: values.label, agent: values.agent, model: values.model ?? null, createdAt: new Date().toISOString(), results: [], failures: [],
     commit: values.commit ?? execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim(),
@@ -53,7 +54,7 @@ async function run() {
   await pool(chosen.flatMap(scenario => Array.from({ length: Number(values.repeat) }, () => scenario)), Number(values.parallel), async scenario => {
     console.log(`  ${scenario.id} started`);
     try {
-      const result = await assess(await runScenario(board, scenario, { provider: values.agent as Provider, model: values.model, label: values.label }));
+      const result = await assess(await runScenario(board, scenario, { provider: values.agent as Provider, model: values.model, label: values.label, restart: values.restart }));
       file.results.push(result);
       const failed = result.checks.filter(check => !check.passed);
       console.log(`${failed.length ? "✗" : "✓"} ${scenario.id}${failed.map(check => `\n    ${check.id}: ${check.detail}`).join("")}`);

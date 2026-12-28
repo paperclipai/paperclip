@@ -66,7 +66,7 @@ export interface Check {
   passed: boolean;
   detail: string;
 }
-export type WaitFor = "reply" | "task-created" | "task-running" | "tasks-settled" | "chat-idle";
+export type WaitFor = "reply" | "task-created" | "task-running" | "task-done" | "tasks-settled" | "chat-idle";
 export interface Step {
   key: string;
   say: string;
@@ -76,6 +76,10 @@ export interface Step {
   replyTo?: string;
   /** Reply to the first message the agent sent about the task of this step. */
   replyToAnswerOf?: string;
+  /** A text file attached to this message. */
+  file?: { name: string; text: string };
+  /** Restart the server right before this message. */
+  restartFirst?: boolean;
 }
 export interface Scenario {
   id: string;
@@ -91,5 +95,7 @@ export interface Scenario {
   startWithoutAsking: boolean;
   /** The person asked not to hear about finished work. */
   reportsWithheld?: boolean;
+  /** Restarts the server, so it runs alone and only when a restart command is given. */
+  needsRestart?: boolean;
   checks: (trace: Trace) => Check[];
 }

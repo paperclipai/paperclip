@@ -17,6 +17,9 @@ Start a local instance, then:
 ```bash
 export ANTHROPIC_API_KEY=...   # Claude agents and the judge
 export OPENAI_API_KEY=...      # Codex agents
+export GEMINI_API_KEY=...      # Antigravity agents
+export XAI_API_KEY=...         # Grok agents
+export OPENROUTER_API_KEY=...  # OpenCode agents, with --model openrouter/<vendor>/<model>
 TSX="node cli/node_modules/tsx/dist/cli.mjs evals/coordinator/run.ts"
 
 $TSX run --url http://127.0.0.1:3100 --agent claude --label before
@@ -24,6 +27,8 @@ $TSX run --url http://127.0.0.1:3100 --agent claude --label after --only burst,s
 $TSX rescore coordinator-eval-results/before-claude.json
 $TSX compare coordinator-eval-results/before-claude.json coordinator-eval-results/after-claude.json
 ```
+
+The `restart` scenario restarts the server while a task runs, so it runs alone: `--only restart --restart "<command that stops and starts the server>"`.
 
 Options: `--model`, `--repeat`, `--parallel`, `--out`, `--no-judge`. Runs cost model usage. Results stay out of git; they contain full conversations but no credentials.
 
