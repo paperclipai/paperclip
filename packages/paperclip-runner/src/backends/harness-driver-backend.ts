@@ -17,6 +17,7 @@ import type {
   PersistedNativeSession,
 } from "../contracts/native-session-backend.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { forwardSessionConsumptionFailureCause } from "../native-session-consumption-cause.js";
 import type { NativeRunRuntimeGrant } from "../contracts/runtime-context.js";
 import type {
   PrpEvent,
@@ -831,6 +832,7 @@ class HarnessNativeSession implements NativeSession {
         input.signal.reason ?? new Error("native session cancellation aborted")
       );
     }
+    forwardSessionConsumptionFailureCause(this, this.#session);
     // This flag is the adapter's synchronous publication boundary. Provider
     // interruption happens afterward as passive cleanup, so a slow or broken
     // transport cannot synthesize or publish new accepted output for the turn.
@@ -997,6 +999,7 @@ class HarnessNativeSession implements NativeSession {
   }
 
   close(input: { reason: string }) {
+    forwardSessionConsumptionFailureCause(this, this.#session);
     return this.#session.close({ ...input, retainUnsettledRemoteRunner: !this.#stopRequested && this.#protocolIntegrityFailure === null });
   }
 }

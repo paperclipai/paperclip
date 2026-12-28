@@ -30,6 +30,7 @@ import {
   type HarnessThreadGoal,
 } from "./contracts/harness-driver.js";
 import {
+  NATIVE_RESTART_INTERRUPTION_CODE,
   NativeFinalizationMissingError,
   NativeProviderRecoveryDeadlineError,
   NativeProviderSideEffectPendingError,
@@ -43,6 +44,7 @@ import {
   nativeRestartContinuationInFlight,
   nativeRestartInterruptedTurnId,
 } from "./contracts/native-session-backend.js";
+import { recordSessionConsumptionFailureCause } from "./native-session-consumption-cause.js";
 import {
   validatePrpStructuredRunResult,
   type PrpEvent,
@@ -541,6 +543,9 @@ async function attemptOptionalSessionCancellation(
   reason: string,
   failure: unknown,
 ): Promise<{ settlement: Promise<PromiseSettledResult<void>[]> } | null> {
+  if (failure !== undefined && !(failure instanceof NativeSessionProtocolIntegrityError)) {
+    recordSessionConsumptionFailureCause(session, reason, failure);
+  }
   if (session.cancel === undefined) return null;
   const cancellationAbort = new AbortController();
   let cleanup: Promise<void>;
@@ -606,6 +611,7 @@ async function settlesWithin(
 
 async function runAbortableOperationWithin<T>(input: {
   timeoutMs: number;
+  deadlineAtMs?: () => number;
   timeoutMessage: string;
   timeoutError?: () => Error;
   operation: (signal: AbortSignal) => Promise<T>;
@@ -652,15 +658,26 @@ async function runAbortableOperationWithin<T>(input: {
       operation,
       ...(cancelled ? [cancelled] : []),
       new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          const error =
-            input.timeoutError?.() ?? new Error(input.timeoutMessage);
-          timedOut = true;
-          timeoutError = error;
-          reject(error);
-          operationAbort.abort(error);
-        }, input.timeoutMs);
-        timer.unref?.();
+        const scheduleTimeout = (delayMs: number) => {
+          timer = setTimeout(() => {
+            const liveDeadline = input.deadlineAtMs?.();
+            if (liveDeadline !== undefined) {
+              const remaining = liveDeadline - Date.now();
+              if (remaining > 0) {
+                scheduleTimeout(remaining);
+                return;
+              }
+            }
+            const error =
+              input.timeoutError?.() ?? new Error(input.timeoutMessage);
+            timedOut = true;
+            timeoutError = error;
+            reject(error);
+            operationAbort.abort(error);
+          }, delayMs);
+          timer.unref?.();
+        };
+        scheduleTimeout(input.timeoutMs);
       }),
     ]);
     // An abort listener can resolve synchronously before the timeout promise's
@@ -2705,6 +2722,7 @@ export async function executeNativeSession(
       };
       if (options.startup) await runAbortableOperationWithin({
         timeoutMs: Math.max(0, options.startup.deadlineAtMs - Date.now()),
+        deadlineAtMs: () => options.startup!.deadlineAtMs,
         timeoutMessage: "native_execution_startup_expired",
         signal: options.startup.signal,
         operation: attach,
@@ -2890,6 +2908,7 @@ export async function executeNativeSession(
     };
     session = await runAbortableOperationWithin({
       timeoutMs: bootstrapTimeoutMs,
+      ...(options.startup ? { deadlineAtMs: () => options.startup!.deadlineAtMs } : {}),
       timeoutMessage: `native session bootstrap timed out after ${bootstrapTimeoutMs}ms`,
       signal: options.startup?.signal,
       operation: (signal) =>
@@ -3646,10 +3665,18 @@ export async function executeNativeSession(
                 /issue with the selected model|model_not_found|invalid model|model[^\n]*(?:does not exist|not found|not supported)/i.test(
                   message,
                 ));
-            throw new NativeProviderTerminalFailure(
+            const code =
               typeof failure.code === "string"
                 ? failure.code
-                : "provider_turn_failed",
+                : "provider_turn_failed";
+            if (
+              code === NATIVE_RESTART_INTERRUPTION_CODE &&
+              failure.eventConsumptionFailure === true
+            ) {
+              throw new Error(message);
+            }
+            throw new NativeProviderTerminalFailure(
+              code,
               recoverable,
               modelRejected
                 ? `native_provider_model_rejected: ${message}`
