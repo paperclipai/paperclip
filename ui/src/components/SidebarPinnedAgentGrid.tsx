@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   DndContext,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   closestCenter,
   useSensor,
   useSensors,
@@ -28,6 +29,8 @@ import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 
+export const PIN_PICKER_PAGE_SIZE = 24;
+
 export interface SidebarPinnedAgentItem {
   key: string;
   agent: Agent;
@@ -35,7 +38,7 @@ export interface SidebarPinnedAgentItem {
   unreadCount: number;
   isUnread: boolean;
   isRunning: boolean;
-  isError: boolean;
+  hasError: boolean;
   isPaused: boolean;
 }
 
@@ -70,7 +73,7 @@ export function buildPinnedAgentGridItems(
       unreadCount,
       isUnread: Boolean(chat?.isUnreadForMe) || unreadCount > 0,
       isRunning: agent.status === "running",
-      isError: agent.status === "error",
+      hasError: agent.status === "error",
       isPaused: agent.status === "paused",
     });
   }
@@ -99,7 +102,7 @@ function tileTooltipSummary(item: SidebarPinnedAgentItem): string {
   const parts: string[] = [item.agent.name];
   if (item.agent.title) parts.push(item.agent.title);
   if (item.isRunning) parts.push("Working");
-  else if (item.isError) parts.push("Needs attention");
+  else if (item.hasError) parts.push("Needs attention");
   else if (item.isPaused) parts.push("Paused");
   if (item.unreadCount > 0) {
     parts.push(`${item.unreadCount} unread`);
@@ -136,7 +139,6 @@ function SortableAgentGridTile({
       {...(canPin ? sortable.listeners : undefined)}
       className={cn(
         "group/agent-tile relative min-w-0",
-        canPin && "touch-none",
         !sortable.isDragging && "motion-safe:transition-transform",
         sortable.isDragging && "z-20 opacity-85",
       )}
@@ -162,14 +164,14 @@ function SortableAgentGridTile({
                   <span className="relative inline-flex size-2 rounded-full bg-interactive ring-2 ring-sidebar" />
                 </span>
               )}
-              {!item.isRunning && item.isError && (
+              {!item.isRunning && item.hasError && (
                 <span
                   data-slot="pinned-agent-status"
                   aria-label={`${item.agent.name} needs attention`}
                   className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-destructive ring-2 ring-sidebar"
                 />
               )}
-              {!item.isRunning && !item.isError && item.isPaused && (
+              {!item.isRunning && !item.hasError && item.isPaused && (
                 <span
                   data-slot="pinned-agent-status"
                   aria-label={`${item.agent.name} is paused`}
@@ -236,23 +238,39 @@ function PinAgentFlyout({
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const showSearch = availableAgents.length > 6;
+  const [visibleCount, setVisibleCount] = useState(PIN_PICKER_PAGE_SIZE);
+  const showSearch = availableAgents.length > 6 || query.length > 0;
+  const searchableAgents = useMemo(
+    () =>
+      open
+        ? availableAgents.map((agent) => ({
+            agent,
+            searchName: agent.name.toLowerCase(),
+            searchTitle: agent.title?.toLowerCase() ?? "",
+          }))
+        : [],
+    [open, availableAgents],
+  );
   const filtered = useMemo(() => {
+    if (!open) return [];
     const trimmed = query.trim().toLowerCase();
     if (!trimmed) return availableAgents;
-    return availableAgents.filter(
-      (agent) =>
-        agent.name.toLowerCase().includes(trimmed) ||
-        (agent.title?.toLowerCase().includes(trimmed) ?? false),
-    );
-  }, [availableAgents, query]);
+    return searchableAgents
+      .filter((entry) => entry.searchName.includes(trimmed) || entry.searchTitle.includes(trimmed))
+      .map((entry) => entry.agent);
+  }, [open, availableAgents, searchableAgents, query]);
+  const visibleAgents = filtered.slice(0, visibleCount);
+  const remainingCount = filtered.length - visibleAgents.length;
 
   return (
     <Flyout
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) setQuery("");
+        if (!next) {
+          setQuery("");
+          setVisibleCount(PIN_PICKER_PAGE_SIZE);
+        }
       }}
     >
       <FlyoutTrigger asChild>{trigger}</FlyoutTrigger>
@@ -271,7 +289,10 @@ function PinAgentFlyout({
             <input
               type="text"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setVisibleCount(PIN_PICKER_PAGE_SIZE);
+              }}
               placeholder="Filter agents…"
               aria-label="Filter agents"
               className="h-8 w-full rounded-md border border-border bg-background pl-7 pr-2 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -282,26 +303,39 @@ function PinAgentFlyout({
           {filtered.length === 0 ? (
             <div className="px-2.5 py-2 text-xs text-muted-foreground">No matching agents</div>
           ) : (
-            filtered.map((agent) => (
-              <button
-                key={agent.id}
-                type="button"
-                onClick={() => {
-                  onPin(agentChatPinKey(agent.companyId, agent.id));
-                  if (availableAgents.length <= 1) setOpen(false);
-                }}
-                className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <AgentAvatar agent={agent} size={24} />
-                <span className="min-w-0 flex-1 truncate">
-                  <span className="block truncate font-medium">{agent.name}</span>
-                  {agent.title && (
-                    <span className="block truncate text-xs text-muted-foreground">{agent.title}</span>
-                  )}
-                </span>
-                <Plus aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-              </button>
-            ))
+            <>
+              {visibleAgents.map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  data-slot="pin-agent-option"
+                  onClick={() => {
+                    onPin(agentChatPinKey(agent.companyId, agent.id));
+                    if (availableAgents.length <= 1) setOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <AgentAvatar agent={agent} size={24} />
+                  <span className="min-w-0 flex-1 truncate">
+                    <span className="block truncate font-medium">{agent.name}</span>
+                    {agent.title && (
+                      <span className="block truncate text-xs text-muted-foreground">{agent.title}</span>
+                    )}
+                  </span>
+                  <Plus aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
+                </button>
+              ))}
+              {remainingCount > 0 && (
+                <button
+                  type="button"
+                  data-slot="pin-agent-show-more"
+                  onClick={() => setVisibleCount((count) => count + PIN_PICKER_PAGE_SIZE)}
+                  className="mt-1 flex w-full items-center justify-center rounded-sm px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  Show more ({remainingCount} remaining)
+                </button>
+              )}
+            </>
           )}
         </div>
       </FlyoutContent>
@@ -327,9 +361,13 @@ export function SidebarPinnedAgentGrid({
   const { isMobile, setSidebarOpen } = useSidebar();
   const handleScroll = useScrollbarWhileScrolling();
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 8 } }),
+    useSensor(MouseSensor, { activationConstraint: { distance: 8 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 5 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
+  const handleNavigate = useCallback(() => {
+    if (isMobile) setSidebarOpen(false);
+  }, [isMobile, setSidebarOpen]);
   const keys = useMemo(() => items.map((item) => item.key), [items]);
 
   function handleDragEnd({ active, over }: DragEndEvent) {
@@ -404,9 +442,7 @@ export function SidebarPinnedAgentGrid({
                   item={item}
                   canPin={canPin}
                   onUnpin={onUnpin}
-                  onNavigate={() => {
-                    if (isMobile) setSidebarOpen(false);
-                  }}
+                  onNavigate={handleNavigate}
                 />
               ))}
             </div>

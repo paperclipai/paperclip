@@ -10,6 +10,8 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
+import * as AgentChatPinModule from "./AgentChatPin";
+import { PIN_PICKER_PAGE_SIZE } from "./SidebarPinnedAgentGrid";
 import { saveExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -717,6 +719,63 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
     } finally {
+      saveExperimentalPinnedAgentGrid(false);
+    }
+  });
+
+  it("renders the enabled pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
+    const totalAgents = 250;
+    const pinnedCount = 12;
+    const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) => ({
+      ...mockAgents[0]!,
+      id: `agent-large-${String(index).padStart(3, "0")}`,
+      name: `Roster Agent ${String(index).padStart(3, "0")}`,
+      urlKey: `roster-agent-${String(index).padStart(3, "0")}`,
+      title: `Engineer ${index}`,
+    }));
+    const largeChats = largeRoster.map((agent, index) => ({
+      id: `chat-large-${index}`,
+      conversationAgentId: agent.id,
+      updatedAt: new Date(10_000 - index),
+      isUnreadForMe: false,
+    })) as unknown as Issue[];
+
+    const maxPinKeyCalls = totalAgents * 8;
+    let pinKeyCalls = 0;
+    const realPinKey = AgentChatPinModule.agentChatPinKey;
+    const pinKeySpy = vi.spyOn(AgentChatPinModule, "agentChatPinKey").mockImplementation((companyId, agentId) => {
+      pinKeyCalls += 1;
+      if (pinKeyCalls > maxPinKeyCalls) {
+        throw new Error(`Exceeded deterministic work limit (${maxPinKeyCalls} agentChatPinKey calls)`);
+      }
+      return realPinKey(companyId, agentId);
+    });
+
+    saveExperimentalPinnedAgentGrid(true);
+    mockActiveAgentsOverride = largeRoster;
+    mockChatsOverride = largeChats;
+    try {
+      seedPins(largeRoster.slice(0, pinnedCount).map((agent) => realPinKey(COMPANY_ID, agent.id)));
+
+      renderSidebar("/PAP/issues");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      expect(grid).not.toBeNull();
+      expect(grid!.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(pinnedCount);
+
+      const openPicker = grid!.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+      act(() => {
+        openPicker.click();
+      });
+
+      expect(document.body.querySelectorAll('[data-slot="pin-agent-option"]')).toHaveLength(PIN_PICKER_PAGE_SIZE);
+      expect(document.body.querySelector('[data-slot="pin-agent-show-more"]')).not.toBeNull();
+      expect(pinKeyCalls).toBeGreaterThan(0);
+      expect(pinKeyCalls).toBeLessThanOrEqual(maxPinKeyCalls);
+    } finally {
+      pinKeySpy.mockRestore();
+      mockActiveAgentsOverride = undefined;
+      mockChatsOverride = undefined;
       saveExperimentalPinnedAgentGrid(false);
     }
   });

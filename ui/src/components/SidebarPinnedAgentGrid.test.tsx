@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import * as AgentChatPinModule from "./AgentChatPin";
 import { agentChatPinKey } from "./AgentChatPin";
 import {
+  PIN_PICKER_PAGE_SIZE,
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
@@ -199,5 +201,189 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelector('[data-slot="pinned-agent-grid-empty"]')?.textContent).toContain("Pin agents to top");
+  });
+
+  it("leaves tiles without touch-none so touch swipes can scroll an overflowing grid", () => {
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+    const items = buildPinnedAgentGridItems(pins, agents, chats);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[3]!]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]')!;
+    expect(grid.querySelector(".touch-none")).toBeNull();
+  });
+
+  it("keeps the picker search input visible when pinning drops available choices from seven to six while a filter is active", () => {
+    const initialPinned = makeAgent("agent-pinned", "Pinned Lead");
+    const initialAvailable = [
+      makeAgent("agent-1", "Alpha"),
+      makeAgent("agent-2", "Bravo"),
+      makeAgent("agent-3", "Charlie"),
+      makeAgent("agent-4", "Delta"),
+      makeAgent("agent-5", "Echo"),
+      makeAgent("agent-6", "Foxtrot"),
+      makeAgent("agent-7", "Zebra"),
+    ];
+    const allAgents = [initialPinned, ...initialAvailable];
+
+    function StatefulHarness() {
+      const [pins, setPins] = useState<string[]>([agentChatPinKey(COMPANY_ID, initialPinned.id)]);
+      const items = buildPinnedAgentGridItems(pins, allAgents, []);
+      const pinnedKeySet = new Set(pins);
+      const available = allAgents.filter((agent) => !pinnedKeySet.has(agentChatPinKey(COMPANY_ID, agent.id)));
+      return (
+        <SidebarPinnedAgentGrid
+          items={items}
+          availableAgents={available}
+          canPin={true}
+          onPin={(key) => setPins((prev) => [...prev, key])}
+          onUnpin={(key) => setPins((prev) => prev.filter((item) => item !== key))}
+          onReorder={setPins}
+        />
+      );
+    }
+
+    function setInputValue(input: HTMLInputElement, value: string) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <StatefulHarness />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const openPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+    act(() => {
+      openPicker.click();
+    });
+
+    const searchInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Filter agents"]');
+    expect(searchInput).not.toBeNull();
+
+    act(() => {
+      setInputValue(searchInput!, "zebra");
+    });
+
+    const filteredOptions = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[data-slot="pin-agent-option"]'));
+    expect(filteredOptions).toHaveLength(1);
+    expect(filteredOptions[0]?.textContent).toContain("Zebra");
+
+    // Pin Zebra: available choices fall from 7 to 6 while "zebra" is still active.
+    act(() => {
+      filteredOptions[0]!.click();
+    });
+
+    const searchAfterPin = document.body.querySelector<HTMLInputElement>('input[aria-label="Filter agents"]');
+    expect(searchAfterPin).not.toBeNull();
+    expect(searchAfterPin?.value).toBe("zebra");
+
+    // Clearing the filter restores all 6 remaining choices.
+    act(() => {
+      setInputValue(searchAfterPin!, "");
+    });
+
+    const remainingOptions = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[data-slot="pin-agent-option"]'));
+    expect(remainingOptions).toHaveLength(6);
+    expect(document.body.querySelector<HTMLInputElement>('input[aria-label="Filter agents"]')).toBeNull();
+  });
+
+  it("caps initial picker mounts and stays within a linear work budget for a hundreds-of-agents roster", () => {
+    const totalAgents = 300;
+    const pinnedCount = 12;
+    const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) =>
+      makeAgent(`agent-${String(index).padStart(3, "0")}`, `Agent ${String(index).padStart(3, "0")}`, {
+        status: index === 0 ? "running" : index === 1 ? "error" : "idle",
+        title: `Role ${index}`,
+      }),
+    );
+    const largeChats = largeRoster.map((agent, index) => ({
+      conversationAgentId: agent.id,
+      isUnreadForMe: index < 3,
+      unreadMessageCount: index === 0 ? 2 : 0,
+    })) as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[];
+    const pins = largeRoster.slice(0, pinnedCount).map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
+
+    const maxPinKeyCalls = totalAgents * 3;
+    let pinKeyCalls = 0;
+    const realPinKey = AgentChatPinModule.agentChatPinKey;
+    vi.spyOn(AgentChatPinModule, "agentChatPinKey").mockImplementation((companyId, agentId) => {
+      pinKeyCalls += 1;
+      if (pinKeyCalls > maxPinKeyCalls) {
+        throw new Error(`Exceeded deterministic work limit (${maxPinKeyCalls} agentChatPinKey calls)`);
+      }
+      return realPinKey(companyId, agentId);
+    });
+
+    const items = buildPinnedAgentGridItems(pins, largeRoster, largeChats);
+    const availableAgents = largeRoster.slice(pinnedCount);
+    expect(items).toHaveLength(pinnedCount);
+    expect(items[1]?.hasError).toBe(true);
+    expect(pinKeyCalls).toBe(totalAgents);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={availableAgents}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(pinnedCount);
+    expect(container.querySelector('[aria-label="Agent 001 needs attention"]')).not.toBeNull();
+
+    const openPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+    act(() => {
+      openPicker.click();
+    });
+
+    const initialOptions = document.body.querySelectorAll('[data-slot="pin-agent-option"]');
+    expect(initialOptions).toHaveLength(PIN_PICKER_PAGE_SIZE);
+
+    const showMoreButton = document.body.querySelector<HTMLButtonElement>('[data-slot="pin-agent-show-more"]');
+    expect(showMoreButton?.textContent).toContain(`${availableAgents.length - PIN_PICKER_PAGE_SIZE} remaining`);
+
+    act(() => {
+      showMoreButton!.click();
+    });
+
+    expect(document.body.querySelectorAll('[data-slot="pin-agent-option"]')).toHaveLength(PIN_PICKER_PAGE_SIZE * 2);
+    expect(pinKeyCalls).toBeLessThanOrEqual(maxPinKeyCalls);
   });
 });

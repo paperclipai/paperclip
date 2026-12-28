@@ -45,9 +45,11 @@ import {
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
+  type SidebarPinnedAgentItem,
 } from "./SidebarPinnedAgentGrid";
 
 const NO_AGENTS: readonly Agent[] = [];
+const NO_PINNED_AGENT_GRID_ITEMS: readonly SidebarPinnedAgentItem[] = [];
 const NO_CHATS: readonly Issue[] = [];
 const NO_PROJECTS: readonly Project[] = [];
 const NO_RECENT_TASKS: never[] = [];
@@ -262,26 +264,27 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const projectList = projects ?? NO_PROJECTS;
   const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
   const pinnedAgentGridItems = useMemo(
-    () => (pinnedAgentGridEnabled ? buildPinnedAgentGridItems(pinnedNavigation.pins, agentList, chatList) : []),
+    () =>
+      pinnedAgentGridEnabled
+        ? buildPinnedAgentGridItems(pinnedNavigation.pins, agentList, chatList)
+        : NO_PINNED_AGENT_GRID_ITEMS,
     [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList],
   );
   const pinnedAgentGridKeys = useMemo(
     () => new Set(pinnedAgentGridItems.map((item) => item.key)),
     [pinnedAgentGridItems],
   );
-  const unpinnedGridAgents = useMemo(
-    () =>
-      pinnedAgentGridEnabled
-        ? agentList
-            .filter(
-              (agent) =>
-                agent.status !== "terminated" &&
-                !pinnedAgentGridKeys.has(agentChatPinKey(agent.companyId, agent.id)),
-            )
-            .sort((a, b) => a.name.localeCompare(b.name))
-        : [],
-    [pinnedAgentGridEnabled, agentList, pinnedAgentGridKeys],
-  );
+  const unpinnedGridAgents = useMemo(() => {
+    if (!pinnedAgentGridEnabled) return NO_AGENTS;
+    const unpinned: Array<{ agent: Agent; sortKey: string }> = [];
+    for (const agent of agentList) {
+      if (agent.status === "terminated") continue;
+      if (pinnedAgentGridKeys.has(agentChatPinKey(agent.companyId, agent.id))) continue;
+      unpinned.push({ agent, sortKey: agent.name.toLowerCase() });
+    }
+    unpinned.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+    return unpinned.map((entry) => entry.agent);
+  }, [pinnedAgentGridEnabled, agentList, pinnedAgentGridKeys]);
   const orderedPins = useMemo(() => {
     const items = buildPinnedNavigationItems(
       pinnedNavigation.pins,
