@@ -3675,8 +3675,6 @@ export function routineService(
         .where(and(eq(routines.companyId, companyId), eq(routines.assigneeAgentId, agentId)))
         .returning();
       if (released.length === 0) return;
-      // One read, one insert and one update for every released routine. The
-      // description is unchanged, so its document needs no new revision.
       const releasedIds = released.map((routine) => routine.id);
       const triggers = await executor
         .select()
