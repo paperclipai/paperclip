@@ -279,7 +279,7 @@ describe("Inbox received chat shares", () => {
       root.render(<QueryClientProvider client={client}><Inbox tab="mine" surfaceLabel="Inbox" /></QueryClientProvider>);
     });
     await vi.waitFor(() => expect(api.directChats).toHaveBeenCalled());
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    await vi.waitFor(() => expect(container.textContent).toContain("Loading messages"));
     expect(container.textContent).not.toMatch(/inbox zero/i);
 
     await act(async () => {
@@ -289,6 +289,15 @@ describe("Inbox received chat shares", () => {
       }]);
     });
     await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).not.toBeNull());
+  });
+
+  it("shows loaded tasks at once while conversations are still loading", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.directChats.mockImplementation(() => new Promise(() => {}));
+    await renderInbox();
+    expect(api.directChats).toHaveBeenCalled();
+    expect(container.querySelectorAll("[data-task]")).toHaveLength(1);
+    expect(container.textContent).not.toContain("Loading messages");
   });
 
   it("keeps the work for a full list of unread conversations linear", async () => {
