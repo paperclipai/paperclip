@@ -115,7 +115,7 @@ function pickRequestOptions(options?: RequestOptions): RequestOptions | undefine
 }
 
 /**
- * REST client for Paperclip Record Databases & Records (Web UI routes gated by `enableRecords`;
+ * REST client for Paperclip Record Databases & Records.
  * backend REST APIs remain active for agents even when the experimental UI toggle is off).
  * Always encodes `dbRef`, `colRef`, and `recordId` path segments so slash-path
  * database identifiers like `aeo/competitors` travel safely in URL segments.

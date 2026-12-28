@@ -13,18 +13,32 @@ type GrokChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
-export async function unreadGrokChatFeedbackIds(db: Pick<Db, "select">, binding: GrokChatBinding,
-  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">) {
+export async function unreadGrokChatFeedback(db: Pick<Db, "select">, binding: GrokChatBinding,
+  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">,
+  lockComments = false) {
   const commentId = sql`(${dotMailboxItems.references}->>'commentId')`;
-  const candidates = await db.select({ id: issueComments.id, body: issueComments.body }).from(dotMailboxItems)
+  const query = db.select({
+    id: issueComments.id,
+    body: issueComments.body,
+    updatedAt: issueComments.updatedAt,
+    plainText: sql<boolean>`${issueComments.schemaBlocks} = '[]'::jsonb
+      and ${issueComments.kvLabels} = '{}'::jsonb and ${issueComments.presentation} is null`,
+  }).from(dotMailboxItems)
     .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
         then ${commentId}::uuid end`,
       directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration)))
     .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
       eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
-      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`));
-  return candidates.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id);
+      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`))
+    .orderBy(issueComments.createdAt, dotMailboxItems.id);
+  const candidates = await (lockComments ? query.for("share", { of: issueComments }) : query);
+  return candidates.filter(comment => !isConversationReset(comment.body));
+}
+
+export async function unreadGrokChatFeedbackIds(db: Pick<Db, "select">, binding: GrokChatBinding,
+  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">) {
+  return (await unreadGrokChatFeedback(db, binding, assignmentId, issue)).map(comment => comment.id);
 }
 
 export async function deferRecordedGrokChatReply(tx: Pick<Db, "select" | "update">, binding: GrokChatBinding,
@@ -193,6 +207,47 @@ export async function publishActiveDotComment(db: Db, input: {
   return { assignmentId: assignment.id, consumed: item?.references.consumed === true };
 }
 
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+type FollowUpAssignment = Pick<typeof dotRunnerAssignments.$inferSelect, "id" | "companyId" | "agentId" | "runId">;
+
+function lockDeferredDotWakes(tx: DbTransaction, assignment: FollowUpAssignment) {
+  return tx.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, assignment.companyId), eq(agentWakeupRequests.agentId, assignment.agentId),
+    isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${assignment.id}`))
+    .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
+}
+
+async function consumeDotFollowUpComments(tx: DbTransaction, binding: GrokChatBinding,
+  assignment: FollowUpAssignment, wakes: ReadonlyArray<typeof agentWakeupRequests.$inferSelect>, ids: readonly string[]) {
+  if (!ids.length) return;
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${binding.id}`);
+  await tx.insert(dotMailboxItems).values(ids.map(id => ({
+    companyId: assignment.companyId, bindingId: binding.id, bindingGeneration: binding.generation,
+    assignmentId: assignment.id, kind: "follow_up" as const, sourceEventId: `dot-follow-up:${assignment.id}:${id}`,
+    references: { assignmentId: assignment.id, commentId: id, consumed: true },
+  }))).onConflictDoUpdate({ target: [dotMailboxItems.bindingId, dotMailboxItems.bindingGeneration, dotMailboxItems.sourceEventId],
+    set: { references: sql`${dotMailboxItems.references} || '{"consumed":true}'::jsonb` } });
+  const now = new Date();
+  const consumed = new Set(ids);
+  for (const wake of wakes) {
+    const queued = queuedCommentIdsFromWakePayload(wake.payload);
+    const remaining = queued.filter(id => !consumed.has(id));
+    if (remaining.length === queued.length) continue;
+    await tx.update(agentWakeupRequests).set({
+      ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
+        : { status: "coalesced", runId: assignment.runId, finishedAt: now }),
+      updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, assignment.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")));
+  }
+}
+
+export async function acknowledgeGrokChatFeedback(tx: DbTransaction, binding: GrokChatBinding,
+  assignment: FollowUpAssignment, ids: readonly string[]) {
+  await consumeDotFollowUpComments(tx, binding, assignment, await lockDeferredDotWakes(tx, assignment), ids);
+}
+
 /** A successful history receipt exposes exact comment IDs to Dot. Merely
  * writing a mailbox item, delivering its webhook, or reading its reference
  * does not consume a comment. Keep its wake deferred until this boundary.
@@ -216,10 +271,7 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
       conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
       executionRunId: issues.executionRunId }).from(issues).where(and(
       eq(issues.id,run.issueId),eq(issues.companyId,source.companyId))).for("update");
-    const wakes = await tx.select().from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, source.companyId), eq(agentWakeupRequests.agentId, source.agentId),
-      isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${source.id}`)).orderBy(agentWakeupRequests.createdAt,agentWakeupRequests.id).for("update");
+    const wakes = await lockDeferredDotWakes(tx, source);
     const [activeRun] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id,source.runId)).for("update");
     return withExternalAdmissionGuard(tx,source.companyId,source.agentId,async()=>{
@@ -262,29 +314,8 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
       const readRevision = typeof read.updatedAt === "string" ? Date.parse(read.updatedAt) : NaN;
       return Number.isFinite(readRevision) ? readRevision === comment.updatedAt.getTime() : comment.updatedAt <= operation.createdAt;
     });
-    if (!comments.length) return;
     // Materialize consumption even if the comment wake has not yet been admitted.
-    // Admission, event scanning and receipt reads all serialize on this binding.
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${binding.id}`);
-    for (const comment of comments) await tx.insert(dotMailboxItems).values({
-      companyId: source.companyId, bindingId: binding.id, bindingGeneration: binding.generation,
-      assignmentId: source.id, kind: "follow_up", sourceEventId: `dot-follow-up:${source.id}:${comment.id}`,
-      references: { assignmentId: source.id, commentId: comment.id, consumed: true },
-    }).onConflictDoUpdate({ target: [dotMailboxItems.bindingId, dotMailboxItems.bindingGeneration, dotMailboxItems.sourceEventId],
-      set: { references: sql`${dotMailboxItems.references} || '{"consumed":true}'::jsonb` } });
-    const now = new Date();
-    const consumed = new Set(comments.map(comment => comment.id));
-    for (const wake of wakes) {
-      const queued = queuedCommentIdsFromWakePayload(wake.payload);
-      const remaining = queued.filter(id => !consumed.has(id));
-      if (!queued.length || remaining.length === queued.length) continue;
-      await tx.update(agentWakeupRequests).set({
-        ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
-          : { status: "coalesced", runId: source.runId, finishedAt: now }),
-        updatedAt: now,
-      }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, source.companyId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution")));
-    }
+    await consumeDotFollowUpComments(tx, binding, source, wakes, comments.map(comment => comment.id));
     });
   });
 }
