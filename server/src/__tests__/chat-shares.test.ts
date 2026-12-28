@@ -352,6 +352,18 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const blocked = (await ctx.as(ctx.sender).post(base).send({ issueId: closed.issue.id, recipients })).body.blocked;
     expect(blocked).toHaveLength(1);
     expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
+
+    // A reply whose agent is recorded only as the derived author is shared with that agent as its speaker.
+    const [derived] = await db
+      .insert(issueComments)
+      .values({ companyId: ctx.companyId, issueId: open.issue.id, authorUserId: ctx.sender, authorType: "user", derivedAuthorAgentId: agent!.id, body: "Drafted by the agent." })
+      .returning();
+    const shared = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: open.issue.id, items: [{ type: "comment", id: derived!.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    expect(shared.status).toBe(201);
+    expect(shared.body.items[0].snapshot).toMatchObject({ authorType: "agent", authorAgentId: agent!.id, authorUserId: null });
   });
 
   it("reads access for a page of shares in a fixed number of statements, whatever the number of tasks", async () => {
