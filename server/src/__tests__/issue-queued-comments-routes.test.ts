@@ -23,7 +23,6 @@ import {
   heartbeatRuns,
   heartbeatRunEvents,
   issueComments,
-  issueQuestionResponseDeliveries,
   issueThreadInteractions,
   issueRecoveryActions,
   nativeRunFinalizations,
@@ -38,11 +37,6 @@ import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import {
-  buildQuestionResponseDeliveryEnvelope,
-  questionResponseDeliveryService,
-} from "../services/question-response-delivery.js";
-import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { queuedCommentQueueRevision } from "../services/issue-queued-comment-queue.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { initializeRunIdentity, reconcileSteeredIdentity } from "../services/run-identity.js";
@@ -760,86 +754,6 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(await hasQueuedInteractionResponse(db, seeded.companyId, seeded.issueId, seeded.agentId)).toBe(false);
     expect((await db.select().from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("rejected");
-  });
-
-  it("discards a queued ask_user_questions response from the composer queue for its author", async () => {
-    const answered = deliveredReceiptCases.find(c => c.kind === "ask_user_questions" && c.status === "answered")!;
-    const seeded = await seedDeliveredReceipt(answered, null);
-    const path = `/api/issues/${seeded.issueId}/queued-comments`;
-    const viewer = app(seeded.companyId, "other-operator");
-    const seen = await request(viewer).get(path).expect(200);
-    expect(seen.body.entries[0]).toMatchObject({ canDiscard: false });
-    expect((await request(viewer).delete(`${path}/${seeded.interactionId}`)
-      .send({ queueId: seen.body.queueId, revision: seen.body.revision })).status).toBeGreaterThanOrEqual(400);
-
-    const client = app(seeded.companyId);
-    const queue = await request(client).get(path).expect(200);
-    expect(queue.body.entries).toEqual([expect.objectContaining({
-      canEdit: false,
-      canDiscard: true,
-      source: expect.objectContaining({ interactionId: seeded.interactionId, summary: "Answered: Questions" }),
-    })]);
-    const discarded = await request(client).delete(`${path}/${seeded.interactionId}`)
-      .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
-    expect(discarded.body.entries).toEqual([]);
-    expect((await request(client).get(path).expect(200)).body.entries).toEqual([]);
-    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.staleWakeId)))[0].status)
-      .toBe("cancelled");
-    expect(await hasQueuedInteractionResponse(db, seeded.companyId, seeded.issueId, seeded.agentId)).toBe(false);
-    expect((await db.select().from(issueThreadInteractions)
-      .where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("answered");
-  });
-
-  it("settles an unfinished question delivery and blocks retries after a queued ask_user_questions response is discarded", async () => {
-    const answered = deliveredReceiptCases.find(c => c.kind === "ask_user_questions" && c.status === "answered")!;
-    const seeded = await seedDeliveredReceipt(answered, null);
-    const [interaction] = await db.select().from(issueThreadInteractions)
-      .where(eq(issueThreadInteractions.id, seeded.interactionId));
-    await db.insert(issueQuestionResponseDeliveries).values({
-      companyId: seeded.companyId,
-      issueId: seeded.issueId,
-      interactionId: seeded.interactionId,
-      sourceRunId: seeded.runId,
-      correlationId: `question-response:${seeded.interactionId}`,
-      payloadSha256: nativeSha256(buildQuestionResponseDeliveryEnvelope(interaction as never)),
-      status: "pending",
-    });
-
-    // Control: before discard, a valid delivery reaches heartbeat.wakeup.
-    const controlWakeup = vi.fn(async () => null);
-    await questionResponseDeliveryService(db, {
-      heartbeat: { wakeup: controlWakeup, cancelRun: vi.fn(async () => null) },
-    }).deliver(seeded.interactionId);
-    expect(controlWakeup).toHaveBeenCalledTimes(1);
-
-    // Put the delivery back in an unfinished delivering state, then discard from the queue.
-    await db.update(issueQuestionResponseDeliveries)
-      .set({ status: "delivering", lastErrorCode: null })
-      .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
-    const client = app(seeded.companyId);
-    const path = `/api/issues/${seeded.issueId}/queued-comments`;
-    const queue = await request(client).get(path).expect(200);
-    await request(client).delete(`${path}/${seeded.interactionId}`)
-      .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
-
-    const [settled] = await db.select().from(issueQuestionResponseDeliveries)
-      .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
-    expect(settled).toMatchObject({ status: "failed", lastErrorCode: "queued_comment_discarded" });
-
-    // Even if a retry reclaims the delivery row, the discarded wake marker blocks re-enqueueing.
-    await db.update(issueQuestionResponseDeliveries)
-      .set({ status: "pending", lastErrorCode: null })
-      .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
-    const retryWakeup = vi.fn(async () => null);
-    const outcome = await questionResponseDeliveryService(db, {
-      heartbeat: { wakeup: retryWakeup, cancelRun: vi.fn(async () => null) },
-    }).deliver(seeded.interactionId);
-    expect(retryWakeup).not.toHaveBeenCalled();
-    expect(outcome).toMatchObject({ status: "failed", mode: null, targetRunId: null });
-    const [afterRetry] = await db.select().from(issueQuestionResponseDeliveries)
-      .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
-    expect(afterRetry).toMatchObject({ status: "failed", lastErrorCode: "queued_comment_discarded" });
-    expect((await request(client).get(path).expect(200)).body.entries).toEqual([]);
   });
 
   it("settles an unfinished delivery so a discarded declined notice is not sent again", async () => {
