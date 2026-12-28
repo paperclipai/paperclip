@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DirectChatMessage } from "@paperclipai/shared";
 import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "@paperclipai/shared";
@@ -60,6 +60,11 @@ function SharedInChat({
       <ChatShareItems items={share.items} users={users} agentById={agentById} />
     </div>
   );
+}
+
+function subscribeToVisibility(onChange: () => void) {
+  document.addEventListener("visibilitychange", onChange);
+  return () => document.removeEventListener("visibilitychange", onChange);
 }
 
 /**
@@ -219,19 +224,25 @@ function DirectChatConversation() {
   // new message arrives, and that message stays unread until they reach it.
   const atEndRef = useRef(true);
   const [atEnd, setAtEnd] = useState(true);
+  // A conversation opened in a background tab is not read until the reader comes to it.
+  const visible = useSyncExternalStore(subscribeToVisibility, () => document.visibilityState !== "hidden");
   useEffect(() => {
+    if (!visible) return;
     if (!enabled || !newestId || !newestAt || !currentUserId || markedRef.current === newestId) return;
     if (!newestFromOther && markedRef.current !== null) return;
     // After the visit's first read, a message is read once the reader is at the end.
     if (markedRef.current !== null && !atEnd) return;
     markedRef.current = newestId;
     sendRead(newestAt);
-  }, [enabled, newestId, newestAt, newestFromOther, currentUserId, sendRead, atEnd]);
+  }, [enabled, newestId, newestAt, newestFromOther, currentUserId, sendRead, atEnd, visible]);
 
   // Opens at the share the Inbox row pointed to, loading earlier messages
   // until it is on the page; otherwise stays at the newest message.
   const endRef = useRef<HTMLDivElement | null>(null);
   const jumpedShareRef = useRef<string | null>(null);
+  // The share the link named, when the conversation does not hold it: a share
+  // older than conversations, or one sent another way. Its own page still opens it.
+  const [missingShareId, setMissingShareId] = useState<string | null>(null);
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = thread;
   // A failed request for earlier messages stops the search; the retry below restarts it.
   const earlierError = thread.isFetchNextPageError ? thread.error : null;
@@ -249,8 +260,9 @@ function DirectChatConversation() {
     } else if (hasNextPage) {
       if (!isFetchingNextPage && !earlierError) void fetchNextPage();
     } else {
-      // Not in this conversation, or no longer readable: stay at the newest message.
+      // Not in this conversation: stay at the newest message and offer the share's own page.
       jumpedShareRef.current = focusShareId;
+      setMissingShareId(focusShareId);
       endRef.current?.scrollIntoView({ block: "end" });
     }
   }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage, earlierError]);
@@ -325,6 +337,12 @@ function DirectChatConversation() {
           retrying={failure.query.isFetching}
         />
       ))}
+      {missingShareId ? (
+        <p role="status" className="shrink-0 pt-2 text-sm text-muted-foreground" data-testid="direct-chat-missing-share">
+          The shared messages you opened are not in this conversation.{" "}
+          <Link to={`/shares/${encodeURIComponent(missingShareId)}`} className="text-info underline">Open the shared messages</Link>
+        </p>
+      ) : null}
       {refreshError ? (
         <QueryErrorState
           size="inline"
