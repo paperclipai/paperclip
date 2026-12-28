@@ -9,6 +9,8 @@ import {
 } from "@/lib/run-answer-visibility";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
+import { SteeringReceiptLabels } from "./task-chat/TaskChatBubble";
+import { steeringReceiptLabels } from "@/lib/steering-receipts";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
@@ -103,6 +105,7 @@ import {
   reconcileSegmentRuntimeRequests,
   type SettledTurnMergeMeta,
 } from "@/components/task-chat/transcript-adapter";
+import { withNewestRuntime } from "@/components/task-chat/newest-runtime";
 import { TaskChatDescriptionBubble } from "@/components/task-chat/TaskChatDescriptionBubble";
 import {
   TaskChatLiveRunPill,
@@ -385,6 +388,10 @@ function isNativePaperclipRunnerRun(
   return (
     run?.runtimeMode === "native" && run.adapterType === "paperclip_runner"
   );
+}
+
+function endedRunStatus(entries: readonly TranscriptEntry[]) {
+  return entries.findLast(entry => entry.kind === "run_terminal")?.runState;
 }
 
 function acceptedSemanticResult(
@@ -764,8 +771,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     emptyMessage = "No messages yet.",
     companyId,
     linkedRuns: savedLinkedRuns,
-    liveRuns,
-    activeRun,
+    liveRuns: reportedLiveRuns,
+    activeRun: reportedActiveRun,
     onAttachImage,
     imageUploadHandler,
     mentions,
@@ -828,6 +835,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     interaction => !isOutdatedPlanConfirmation(interaction, planDocument),
   ), [storedInteractions, planDocument]);
   const linkedRuns = useMemo(() => savedLinkedRuns?.map(runBeforeUndo), [savedLinkedRuns]);
+  const [liveRuns, activeRun] = useMemo(() => withNewestRuntime(savedLinkedRuns, reportedLiveRuns, reportedActiveRun),
+    [savedLinkedRuns, reportedLiveRuns, reportedActiveRun]);
   const confirmedStoppedRunIds = useMemo(() => new Set((linkedRuns ?? []).filter((run) =>
     companyId && (run.runtimeMode === "legacy" || run.runtimeMode === "native") && isRunStopConfirmed({
       id: run.runId, companyId, status: run.status, runtimeMode: run.runtimeMode, resultJson: run.resultJson ?? null,
@@ -1368,12 +1377,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
   const {
     transcriptByRun: nativeTranscriptByRun,
+    steeringReceiptsByRun,
     errorsByRun: nativeTranscriptErrorsByRun,
     isInitialHydrating: nativeEventsAreInitiallyHydrating,
     hydratedRunIds: hydratedNativeRunIds,
     terminalHydratedRunIds,
     retry: retryNativeEvents,
   } = useNativeRunTranscripts(nativeRuns, { companyId });
+  const steeringReceiptLabelsById = useMemo(() => steeringReceiptLabels({
+    comments,
+    runId: liveRun?.id,
+    agentName: liveRun ? agentMap?.get(liveRun.agentId)?.name : null,
+    receipts: liveRun ? steeringReceiptsByRun?.get(liveRun.id) : undefined,
+  }), [agentMap, comments, liveRun, steeringReceiptsByRun]);
   const logRuns = useMemo(() => transcriptRuns.filter((run) =>
     !cachedSettledTranscripts.has(run.id) &&
     (!nativeRuns.some((nativeRun) => nativeRun.id === run.id && nativeRun.conversationOnly) ||
@@ -1999,10 +2015,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     // coalesce into one "Worked" row in the final pass (PAP-362).
     const turnMergeMetaById = new Map<string, SettledTurnMergeMeta>();
     let previousExecutionWaitKey: string | null = null;
-    for (const source of runs) {
+    for (const listedRun of runs) {
+      if (liveRun && listedRun.id === liveRun.id) continue;
+      const entries = transcriptByRun.get(listedRun.id) ?? [];
+      const source = isTerminalRunStatus(listedRun.status) || listedRun.id === settlingRun?.id
+        ? listedRun : { ...listedRun, status: endedRunStatus(entries) ?? listedRun.status };
       if (!isTerminalRunStatus(source.status)) continue;
-      if (liveRun && source.id === liveRun.id) continue;
-      const entries = transcriptByRun.get(source.id) ?? [];
       const meta = linkedRunMetaById.get(source.id);
       const credentialAccess = credentialAccessNotice(meta ? {
         ...meta,
@@ -4200,6 +4218,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         ) : null}
                       </div>
                     ) : (
+                      <SteeringReceiptLabels.Provider value={steeringReceiptLabelsById}>
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <TaskChatThreadView
                         items={initialPaintItems}
@@ -4346,6 +4365,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         className={isMobile ? undefined : "pt-3"}
                       />
                       </RunFileCardsContext.Provider>
+                      </SteeringReceiptLabels.Provider>
                     )}
                   </>
                 ) : null}

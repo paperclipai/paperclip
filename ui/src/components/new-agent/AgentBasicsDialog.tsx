@@ -100,7 +100,6 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
-  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -111,7 +110,6 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
-  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -817,19 +815,15 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
-                    <div className="flex flex-wrap items-center gap-4 pt-1">
-                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
-                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
-                          Hire from Microsoft Foundry
-                        </Button>
-                      )}
-                      {onInvite && (
-                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
-                          Invite an external agent
-                        </Button>
-                      )}
-                    </div>
+                  {onInvite && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      className="px-0 text-muted-foreground"
+                      onClick={onInvite}
+                    >
+                      Invite an external agent
+                    </Button>
                   )}
                 </div>
               ) : (

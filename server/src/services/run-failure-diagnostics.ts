@@ -20,7 +20,11 @@ import {
 import { redactCurrentUserText } from "../log-redaction.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
-import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
+import {
+  readNativeAcpxStalledToolDiagnostic,
+  readNativeModelRejectionDiagnostic,
+  readNativeTurnFailureDiagnostic,
+} from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
 import { readPluginTaskCheckpointStatus, readUnconfirmedPluginCheckpointStatus } from "./plugin-checkpoint-status-diagnostics.js";
@@ -504,7 +508,9 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     "stackPreview", "status", "statusCode", "requestId",
   ]);
   const provider = scalars(read(result, "terminalSessionFailure"), ["category", "title", "details"]);
-  const nativeProviderFailure = readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure"));
+  const nativeProviderFailure =
+    readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure")) ??
+    readNativeAcpxStalledToolDiagnostic(read(result, "nativeProviderFailure"));
   if (nativeProviderFailure) Object.assign(provider, nativeProviderFailure);
   const nativeTurnFailure = readNativeTurnFailureDiagnostic(read(result, "nativeTurnFailure"));
   if (nativeTurnFailure) Object.assign(provider, nativeTurnFailure);
