@@ -113,6 +113,32 @@ describe("selectHeartbeatRunFinalAgentMessage", () => {
     });
   });
 
+  describe("with several final messages in one turn", () => {
+    const final = (seq: number, text: string, turnId = "turn-1") =>
+      ({ seq, text, turnId, sourceEventId: `runner:${seq}`, channel: "final" as const });
+    const taglines = final(10, "Work that runs itself. Less chasing, more shipping.");
+    const sum = final(30, "17 times 23 is 391.");
+    const textOf = (candidates: ReturnType<typeof final>[], messageReadSeqs: number[]) =>
+      selectHeartbeatRunFinalAgentMessage({ candidates, messageReadSeqs })?.text;
+
+    it("keeps an answer written before a further message was read", () => {
+      expect(textOf([sum, taglines], [1, 20])).toBe(`${taglines.text}\n\n${sum.text}`);
+    });
+
+    it("keeps only the last text when no message was read in between", () => {
+      expect(textOf([sum, taglines], [1])).toBe(sum.text);
+    });
+
+    it("does not repeat an answer that the last text contains", () => {
+      const all = final(30, `${taglines.text} ${sum.text}`);
+      expect(textOf([all, taglines], [20])).toBe(all.text);
+    });
+
+    it("leaves out the answer of another turn", () => {
+      expect(textOf([sum, final(10, taglines.text, "turn-0")], [20])).toBe(sum.text);
+    });
+  });
+
   it("prefers an explicit final over a newer unknown-channel assistant message", () => {
     expect(
       selectHeartbeatRunFinalAgentMessage({

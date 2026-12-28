@@ -168,6 +168,7 @@ export { CursorCloudClient, CursorCloudClientError, isCursorCloudRunActive } fro
 export { archiveCursorCloudSessionCheckpoint } from "./drivers/cursor-cloud/checkpoint.js";
 
 export { readProviderFailure, type ProviderFailure } from "./contracts/provider-failure.generated.js";
+export { withEarlierAnswers } from "./drivers/earlier-answers.js";
 export { providerFailureFromError } from "./drivers/provider-failure.js";
 export { SAFE_ERROR_CAUSE_PATTERN, safeErrorCauseCode } from "./control-plane/safe-error-cause.js";
 export {
