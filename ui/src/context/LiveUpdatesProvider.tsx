@@ -94,7 +94,7 @@ import {
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
 import { directChatPath } from "../lib/direct-chat-path";
-import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
+import { applyCompanyPrefix, extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
 import { buildSameOriginWebSocketUrl } from "../lib/websocket-url";
@@ -2054,7 +2054,12 @@ function buildDirectChatToast(
   return {
     title: isShare ? `${name} shared messages with you` : `New message from ${name}`,
     tone: "info",
-    action: { label: "Open chat", href: directChatPath(authorId, shareId ?? undefined) },
+    // The link names the company the message or share arrived in, so it
+    // still opens that conversation after the viewer switches company.
+    action: {
+      label: "Open chat",
+      href: applyCompanyPrefix(directChatPath(authorId, shareId ?? undefined), extractCompanyPrefixFromPath(pathname)),
+    },
     dedupeKey: shareId ? `chat-share:${shareId}` : `direct-chat:${authorId}`,
   };
 }
