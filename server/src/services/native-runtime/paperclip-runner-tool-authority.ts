@@ -532,6 +532,8 @@ type ContextAccessSource = {
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
 
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options.";
+
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
   #skillLibraryCache = new SkillLibraryReadCache();
@@ -722,6 +724,7 @@ export class PaperclipRunnerToolAuthority {
         let descriptor = rawDescriptor;
         if (rawDescriptor.operationId === "request_human_input") {
           descriptor = withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true);
+          descriptor = { ...descriptor, description: `${descriptor.description} ${REQUEST_WORDING}` };
           if (this.binding.museRuntime) descriptor = withMuseQuestionGuidance(descriptor);
         }
         return {

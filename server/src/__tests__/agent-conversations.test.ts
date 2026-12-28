@@ -1397,7 +1397,7 @@ describe("chat prompt policy", () => {
   });
 
   it("tells chat overviews to state their observation time from the message timestamp", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in UTC, such as \"As of 15:26 UTC\"");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in the person's time zone when this prompt names it, such as \"As of 10:26 AM\", and otherwise in UTC, such as \"As of 15:26 UTC\"");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Use the time of the person's latest message, which this prompt lists with each new comment");
   });
 
