@@ -24,9 +24,11 @@ interface TaskChatComposerDockProps {
    * keep their state. Chat sharing uses it while its own dock is shown.
    */
   hidden?: boolean;
+  /** Keeps the dock on screen on mobile when a scroll hides the navigation bar and the composer. */
+  pinned?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, hidden = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, hidden = false, pinned = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (placeholder) return;
@@ -78,6 +80,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
     data-dock-hidden={hidden ? "true" : undefined}
+    data-dock-pinned={pinned ? "true" : undefined}
     inert={concealed || placeholder}
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
