@@ -21,6 +21,8 @@ import {
   computeWarmPluginCredentialKey,
   createTransferableAssignedMcpHandle,
   executePaperclipNativeSession,
+  hasIdleWarmPluginTaskSession,
+  prefetchPluginTaskDescriptionForRun,
   explainFastPathWarmSessionAttach,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
@@ -854,6 +856,8 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
     expect(mcpCloseCalls[0]).not.toHaveBeenCalled();
 
     // Turn 2 (warm direct attach): skips MCP discovery & credential prep, rebinds fresh runId & GitHub broker
+    prefetchPluginTaskDescriptionForRun(second.binding.runId, "task-direct-1", Promise.reject(new Error("describe unavailable")));
+    const describesBeforeTurn2 = runnerTask.mock.calls.filter(([op]) => op.kind === "describe").length;
     const turn2Start = performance.now();
     await executePaperclipNativeSession({
       ...sharedOptions,
@@ -863,6 +867,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       execution: second,
     });
     const turn2Ms = performance.now() - turn2Start;
+    expect(runnerTask.mock.calls.filter(([op]) => op.kind === "describe")).toHaveLength(describesBeforeTurn2 + 1);
 
     expect(observedExistingSessions[1]).toBe(warmSession);
     expect(createMcpSpy).toHaveBeenCalledTimes(1);
@@ -1470,6 +1475,11 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
 
     // Turn 2 (warm direct attach with rotated temp home + rotated leaseId):
     // skips MCP discovery & credential prep, registers handoff on lease-direct-2 BEFORE rebind
+    const describeCount = () => runnerTask.mock.calls.filter(([op]) => op.kind === "describe").length;
+    expect(hasIdleWarmPluginTaskSession("task-direct-1")).toBe(true);
+    expect(hasIdleWarmPluginTaskSession("task-direct-other")).toBe(false);
+    prefetchPluginTaskDescriptionForRun(turn2.binding.runId, "task-direct-1", runnerTask({ kind: "describe" }) as never);
+    const describesBeforeTurn2 = describeCount();
     await executePaperclipNativeSession({
       ...sharedOptions,
       managedAiCredentialHome: home2,
@@ -1478,6 +1488,7 @@ describe("executePaperclipNativeSession direct warm attach consumer", () => {
       db: createLeaseDb(turn2, turn1, "lease-direct-2"),
       execution: turn2,
     });
+    expect(describeCount()).toBe(describesBeforeTurn2);
     expect(observedExistingSessions[1]).toBe(warmSession);
     expect(createMcpSpy).toHaveBeenCalledTimes(1);
     expect(prepareCredsSpy).toHaveBeenCalledTimes(1);
