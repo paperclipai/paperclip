@@ -20,7 +20,14 @@ export interface ProjectCreationEnvironment {
   expectedStorageProviderPluginId?: string | null;
 }
 
-export async function projectEnvironmentOptions(db: Db, companyId: string, actor: ProjectCreationEnvironment = {}): Promise<ProjectEnvironmentOptions> {
+export async function projectEnvironmentOptionsWithProviders(
+  db: Db,
+  companyId: string,
+  actor: ProjectCreationEnvironment = {},
+): Promise<{
+  options: ProjectEnvironmentOptions;
+  providers: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
+}> {
   const svc = environmentService(db);
   const actorPreferredEnvironmentPromise = actor.agentId
     ? db
@@ -85,18 +92,35 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
   const defaultAvailable = preferred && groups.some(group => group.environments.some(environment => environment.id === preferred.id));
   const defaultEnvironmentId = defaultAvailable ? preferred!.id : groups.length === 1 ? groups[0].environments[0].id : null;
   return {
-    groups,
-    defaultEnvironmentId,
-    error: !defaultEnvironmentId && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
-      ? "The default environment cannot use project workspace storage. Select an available environment or repair the default environment configuration."
-      : null,
+    options: {
+      groups,
+      defaultEnvironmentId,
+      error: !defaultEnvironmentId && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
+        ? "The default environment cannot use project workspace storage. Select an available environment or repair the default environment configuration."
+        : null,
+    },
+    providers,
   };
 }
 
-export async function withDefaultProjectStorage(db: Db, companyId: string, rawPolicy: unknown, actor: ProjectCreationEnvironment = {}) {
+export async function projectEnvironmentOptions(db: Db, companyId: string, actor: ProjectCreationEnvironment = {}): Promise<ProjectEnvironmentOptions> {
+  return (await projectEnvironmentOptionsWithProviders(db, companyId, actor)).options;
+}
+
+export async function resolveDefaultProjectStorage(
+  db: Db,
+  companyId: string,
+  rawPolicy: unknown,
+  actor: ProjectCreationEnvironment = {},
+): Promise<{
+  policy: unknown;
+  providers: Awaited<ReturnType<typeof listProjectWorkspaceProviders>> | null;
+}> {
   const policy = parseProjectExecutionWorkspacePolicy(rawPolicy);
-  if (policy?.storageProviderPluginId !== undefined && !actor.environmentId && actor.expectedStorageProviderPluginId === undefined) return rawPolicy;
-  const options = await projectEnvironmentOptions(db, companyId, actor);
+  if (policy?.storageProviderPluginId !== undefined && !actor.environmentId && actor.expectedStorageProviderPluginId === undefined) {
+    return { policy: rawPolicy, providers: null };
+  }
+  const { options, providers } = await projectEnvironmentOptionsWithProviders(db, companyId, actor);
   const environmentId = actor.environmentId?.toLowerCase() ?? options.defaultEnvironmentId;
   const group = options.groups.find(value => value.environments.some(environment => environment.id === environmentId));
   if (actor.environmentId && !group) throw conflict("The selected environment is unavailable for this project. Select an available environment.", { code: "project_environment_unavailable" });
@@ -108,7 +132,14 @@ export async function withDefaultProjectStorage(db: Db, companyId: string, rawPo
   if (policy?.storageProviderPluginId !== undefined && policy.storageProviderPluginId !== pluginId) {
     throw conflict("The selected environment cannot use the requested project workspace storage.", { code: "project_environment_incompatible" });
   }
-  return pluginId || policy?.storageProviderPluginId !== undefined
-    ? { enabled: true, ...policy, storageProviderPluginId: pluginId }
-    : rawPolicy;
+  return {
+    policy: pluginId || policy?.storageProviderPluginId !== undefined
+      ? { enabled: true, ...policy, storageProviderPluginId: pluginId }
+      : rawPolicy,
+    providers,
+  };
+}
+
+export async function withDefaultProjectStorage(db: Db, companyId: string, rawPolicy: unknown, actor: ProjectCreationEnvironment = {}) {
+  return (await resolveDefaultProjectStorage(db, companyId, rawPolicy, actor)).policy;
 }
