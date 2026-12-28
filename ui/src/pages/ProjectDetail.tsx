@@ -1,5 +1,4 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
@@ -22,7 +21,8 @@ import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveSta
 import { InlineEditor } from "../components/InlineEditor";
 import { ProjectIconColorPicker } from "../components/ProjectIconColorPicker";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
-import { ProjectIssuesList, ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
+import { CanonicalTasksView, prefetchCanonicalProjectTasks } from "../components/CanonicalTasksView";
+import { ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
@@ -31,7 +31,6 @@ import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspace
 import { StarToggle } from "../components/StarToggle";
 import { projectRouteRef } from "../lib/utils";
 import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
-import { projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
 import {
   isProjectPluginTab,
   isProjectSettingsView,
@@ -105,7 +104,6 @@ export function ProjectDetail() {
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
   const projectLookupRef = project?.id ?? routeProjectRef;
   const resolvedCompanyId = project?.companyId ?? routeCompanyId ?? selectedCompanyId;
-  const showAgentCreatedTasks = useShowAgentCreatedTasks(resolvedCompanyId ?? null, "paperclip:project-issues-view");
   const membershipsQuery = useResourceMemberships(resolvedCompanyId);
   const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
   const projectMembershipState = project?.id
@@ -134,16 +132,10 @@ export function ProjectDetail() {
   // distinguish "contribution unavailable" from "not asked yet" on cold loads.
   const pluginTabDecisionLoaded = Boolean(resolvedCompanyId) && !pluginDetailSlotsLoading;
   const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
-  const projectIssuesQuery = useQuery({
-    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
-    queryFn: async ({ signal }) => {
-      const issues = await issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal });
-      if (showAgentCreatedTasks) queryClient.setQueryData(projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId).queryKey, issues, { updatedAt: Date.now() });
-      return issues;
-    },
-    enabled: Boolean(activeView === "tasks" && resolvedCompanyId && resolvedProjectId),
-  });
-  const projectIssuesView = useQueryView(projectIssuesQuery);
+  useEffect(() => {
+    if (project || activeView !== "tasks" || !resolvedCompanyId || !resolvedProjectId) return;
+    void prefetchCanonicalProjectTasks(queryClient, resolvedCompanyId, resolvedProjectId, workspace.userId);
+  }, [project, activeView, resolvedCompanyId, resolvedProjectId, queryClient, workspace.userId]);
   const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
   const pluginOperationsIssuesQuery = useQuery({
     queryKey: queryKeys.issues.listPluginOperationsByProject(
@@ -259,7 +251,7 @@ export function ProjectDetail() {
     if (projectView.kind === "error") return true;
     if (isLoading || projectView.kind === "reconnecting" || !project) return false;
     if (pluginTabFromSearch && !activePluginTab) return false;
-    if (activeView === "tasks") return projectIssuesView.kind !== "loading" && projectIssuesView.kind !== "reconnecting";
+    if (activeView === "tasks") return true;
     if (activeView === "plugin-operations") {
       return !project.managedByPlugin || (pluginOperationsView.kind !== "loading" && pluginOperationsView.kind !== "reconnecting");
     }
@@ -618,7 +610,11 @@ export function ProjectDetail() {
       )}
 
       {activeView === "tasks" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} projectName={project.name} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
+        <CanonicalTasksView
+          projectId={project.id}
+          projectName={project.name}
+          companyId={resolvedCompanyId}
+        />
       )}
 
       {activeView === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
