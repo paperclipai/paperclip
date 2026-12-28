@@ -4,6 +4,7 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agents,
   companyMemberships,
+  recordDatabaseNamespaces,
   recordDatabasePermissions,
   recordDatabases,
   teamMembers,
@@ -1278,15 +1279,52 @@ export async function getPermissionsForDatabase(
   database: RecordDatabaseRow,
   actor?: RecordServiceActor,
 ): Promise<RecordDatabasePermissionsResponse> {
-  const rows = await loadDatabasePermissionRows(db, database.companyId, database.id);
+  const segments = database.path.split("/").filter(Boolean);
+  const ancestorPrefixes: string[] = [];
+  for (let i = segments.length - 1; i >= 1; i -= 1) {
+    ancestorPrefixes.push(segments.slice(0, i).join("/"));
+  }
+
+  const [rows, ancestorNamespaces] = await Promise.all([
+    loadDatabasePermissionRows(db, database.companyId, database.id),
+    ancestorPrefixes.length > 0
+      ? db
+          .select({
+            path: recordDatabaseNamespaces.path,
+            accessMode: recordDatabaseNamespaces.accessMode,
+          })
+          .from(recordDatabaseNamespaces)
+          .where(
+            and(
+              eq(recordDatabaseNamespaces.companyId, database.companyId),
+              inArray(recordDatabaseNamespaces.path, ancestorPrefixes),
+            ),
+          )
+      : Promise.resolve<Array<{ path: string; accessMode: RecordDatabaseRow["accessMode"] }>>([]),
+  ]);
   const effective = await assertDatabasePermission(db, database, actor, "read", rows);
   const lowTrustWriteLockWarning = await computeLowTrustWriteLockWarning(db, database, rows);
+
+  let nearestParent: { path: string; accessMode: RecordDatabaseRow["accessMode"] } | null = null;
+  if (ancestorNamespaces.length > 0) {
+    const byPath = new Map(ancestorNamespaces.map((ns) => [ns.path, ns]));
+    for (const prefix of ancestorPrefixes) {
+      const found = byPath.get(prefix);
+      if (found) {
+        nearestParent = found;
+        break;
+      }
+    }
+  }
+
   return {
     databaseId: database.id,
     accessMode: database.accessMode,
     permissions: rows.map(mapPermissionRow),
     effectivePermissions: effective,
     lowTrustWriteLockWarning,
+    parentNamespaceAccessMode: nearestParent?.accessMode ?? null,
+    parentNamespacePath: nearestParent?.path ?? null,
   };
 }
 
