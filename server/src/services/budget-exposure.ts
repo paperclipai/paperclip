@@ -3,8 +3,6 @@ import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { agents, budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, projects, teamMembers, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
 import {
-  buildBlockingUnpricedCostEventSql,
-  buildTeamAgentsCteBodySql,
   buildTeamGroupLedgerSubquery,
   buildTeamGroupRunCapSubquery,
   type TeamWindowPolicyEntry,
@@ -255,7 +253,7 @@ function aliasSqlColumns(values: Record<string, SQL>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
 }
 
-function teamScopeMatchSql(
+export function teamScopeMatchSql(
   companyId: string,
   teamId: string,
   agentIdExpr: SQL,
@@ -369,7 +367,7 @@ function buildLedgerSubquery(
   return sql`select * from ${sql.join(relations, sql` cross join `)}`;
 }
 
-function browserExposureSql() {
+export function browserExposureSql() {
   // Hosted browser work is a separate paid operation from its parent run.
   // Its durable hold survives unknown POST outcomes and monthly rollover.
   const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
@@ -959,45 +957,4 @@ export function computeObservedSpends(
       result.push(...await readObservedSpends(db, policies.slice(offset, offset + batchSize), now, options));
     return result;
   }, { "budget.policy_count": policies.length });
-}
-
-export type UnpricedUsageSource = { agentId: string | null; model: string | null };
-
-export async function listUnpricedUsageSources(db: Db, policies: readonly SpendPolicy[], now = new Date()): Promise<UnpricedUsageSource[][]> {
-  const result: UnpricedUsageSource[][] = policies.map(() => []);
-  const billed = [...policies.entries()].filter(([, policy]) => policy.metric === "billed_cents");
-  if (billed.length === 0) return result;
-  const { hasBrowserHold, browserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown } = browserExposureSql();
-  const eventSelects = billed.map(([index, policy]) => {
-    const { start, end } = budgetWindow(policy.windowKind, now);
-    const inWindow = policy.windowKind === "lifetime" ? sql``
-      : sql`and ce.occurred_at >= ${start.toISOString()}::timestamptz and ce.occurred_at < ${end.toISOString()}::timestamptz`;
-    const eventScope = policy.scopeType === "agent" ? sql`and ce.agent_id = ${policy.scopeId}::uuid`
-      : policy.scopeType === "project" ? sql`and ce.project_id = ${policy.scopeId}::uuid`
-      : policy.scopeType === "team" ? sql`and (
-          ce.agent_id in (${buildTeamAgentsCteBodySql(policy.companyId, policy.scopeId)})
-          or ce.project_id in (select p.id from ${projects} p
-            where p.company_id = ${policy.companyId}::uuid and p.owner_team_id = ${policy.scopeId}::uuid))`
-      : sql``;
-    return sql`(select distinct ${index}::int as policy_index, ce.agent_id, ce.model from ${costEvents} ce
-      where ce.company_id = ${policy.companyId}::uuid ${inWindow} ${eventScope} and ${buildBlockingUnpricedCostEventSql()})`;
-  });
-  const browserSelects = billed.map(([index, policy]) => {
-    const scope = and(eq(browserUseRuns.companyId, policy.companyId), browserIndexPredicate,
-      sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`, unknown,
-      policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? sql`${browserProjectIdExpr} = ${policy.scopeId}` : undefined,
-      policy.scopeType === "team"
-        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${browserUseSessions.agentId}`, browserProjectIdExpr, true)
-        : undefined);
-    return sql`(select distinct ${index}::int as policy_index, ${browserUseSessions.agentId} as agent_id, null::text as model
-      from ${browserUseRuns}
-      inner join ${browserUseSessions} on ${browserUseSessions.id} = ${browserUseRuns.sessionId} and ${browserUseSessions.companyId} = ${browserUseRuns.companyId}
-      left join ${issues} on ${issues.id} = ${browserUseSessions.issueId} and ${issues.companyId} = ${browserUseSessions.companyId}
-      where ${scope})`;
-  });
-  const rows = await db.execute<{ policy_index: number; agent_id: string | null; model: string | null }>(
-    sql.join([...eventSelects, ...browserSelects], sql` union all `));
-  for (const row of rows) result[row.policy_index]!.push({ agentId: row.agent_id, model: row.model });
-  return result;
 }

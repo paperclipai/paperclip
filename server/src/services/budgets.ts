@@ -11,7 +11,6 @@ import { and, desc, eq, inArray, notInArray, sql, or, isNull, type SQL } from "d
 import type { Db } from "@paperclipai/db";
 
 import {
-  activityLog,
   agents,
   approvals,
   browserUseRuns,
@@ -50,8 +49,8 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, publishActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
-import { budgetWindow, computeObservedSpend, computeObservedSpends, listUnpricedUsageSources, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
-import { buildBlockingUnpricedCostEventSql, buildTeamAgentsCteBodySql } from "./budget-team-scope-sql.js";
+import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
+import { agentsWaitingForPricedUsage, listUnpricedUsageSources } from "./budget-unpriced-usage.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
@@ -603,28 +602,6 @@ async function unpricedUsageBlocksAgent(db: Db, policy: PolicyRow, agentId: stri
   if (sources!.some(source => source.agentId === agentId)) return "unpriced_usage" as const;
   if (sources!.length === 0 || !agentId) return null;
   return (await agentsWaitingForPricedUsage(db, [policy], agentId)).size > 0 ? "new_agent" as const : null;
-}
-
-async function agentsWaitingForPricedUsage(db: Db, policies: readonly Pick<PolicyRow, "id" | "companyId" | "scopeType" | "scopeId">[], agentId?: string) {
-  const waiting = new Map<string, Set<string>>();
-  if (policies.length === 0) return waiting;
-  const { companyId } = policies[0]!;
-  const rows = await db.execute<{ policy_id: string; agent_id: string }>(sql`
-    with unproven as materialized (
-      select ag.id from ${agents} ag
-      where ag.company_id = ${companyId}::uuid ${agentId ? sql`and ag.id = ${agentId}::uuid` : sql``}
-        and exists (select 1 from ${activityLog} created
-          where created.entity_type = 'agent' and created.entity_id = ag.id::text and created.company_id = ag.company_id
-            and created.action in ('agent.created', 'agent.hire_created') and created.actor_type = 'agent'
-            and coalesce(created.details->>'requiresApproval', 'false') <> 'true')
-        and not exists (select 1 from ${costEvents} ce
-          where ce.company_id = ag.company_id and ce.agent_id = ag.id and not ${buildBlockingUnpricedCostEventSql()})
-    )
-    ${sql.join(policies.map(policy => sql`(select ${policy.id}::text as policy_id, unproven.id as agent_id from unproven
-      ${policy.scopeType === "team" && !agentId
-        ? sql`where unproven.id in (${buildTeamAgentsCteBodySql(companyId, policy.scopeId)})` : sql``})`), sql` union all `)}`);
-  for (const row of rows) waiting.set(row.policy_id, (waiting.get(row.policy_id) ?? new Set()).add(row.agent_id));
-  return waiting;
 }
 
 async function unpricedUsagePolicies(db: Db, companyId: string) {
