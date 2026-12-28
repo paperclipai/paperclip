@@ -396,8 +396,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   router.get("/companies/:companyId/project-repositories", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const viewer = await repositoryViewer(req);
     const refresh = req.query.refresh === "true" || req.query.refresh === "1";
+    if (refresh) {
+      assertBoard(req);
+    }
+    const viewer = await repositoryViewer(req);
     res.json(
       refresh
         ? await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted, { refresh: true })

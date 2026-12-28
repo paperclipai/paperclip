@@ -760,6 +760,7 @@ async function gitHubReadGrantAccess(db: Db, companyId: string, connectionId: st
 }
 
 const GITHUB_REPOSITORY_CATALOG_TTL_MS = 60_000;
+const GITHUB_REPOSITORY_CATALOG_REFRESH_COOLDOWN_MS = 10_000;
 const GITHUB_PERSISTED_GRANT_CATALOG_TTL_MS = 5 * 60_000;
 const GITHUB_PERSISTED_GRANT_CATALOG_STALE_TTL_MS = 7 * 24 * 60 * 60_000;
 const GITHUB_CATALOG_FETCH_CONCURRENCY = 4;
@@ -808,6 +809,7 @@ interface GitHubRepositoryCatalogResult {
 interface GitHubRepositoryCatalogCacheEntry {
   companyId: string;
   expiresAt: number;
+  refreshedAt?: number;
   stale: boolean;
   value: GitHubRepositoryCatalogResult;
 }
@@ -829,6 +831,7 @@ interface GitHubRepositoryCatalogCacheState {
   activeBackgroundRefreshes: number;
   shuttingDown: boolean;
   companyGenerations: Map<string, number>;
+  entryGenerations: Map<string, { companyId: string; generation: number }>;
 }
 
 const githubRepositoryCatalogCaches = new WeakMap<Db, GitHubRepositoryCatalogCacheState>();
@@ -844,6 +847,7 @@ function getGitHubRepositoryCatalogCache(db: Db): GitHubRepositoryCatalogCacheSt
       activeBackgroundRefreshes: 0,
       shuttingDown: false,
       companyGenerations: new Map(),
+      entryGenerations: new Map(),
     };
     githubRepositoryCatalogCaches.set(db, state);
   }
@@ -941,6 +945,9 @@ function invalidateGitHubRepositoryCatalog(db: Db, companyId: string | null | un
   }
   for (const [key, pending] of cache.inflight) {
     if (pending.companyId === companyId) cache.inflight.delete(key);
+  }
+  for (const [key, entryGen] of cache.entryGenerations) {
+    if (entryGen.companyId === companyId) cache.entryGenerations.delete(key);
   }
 }
 
@@ -4984,28 +4991,45 @@ export function toolAccessService(
     const requiredIds = options?.requiredRepositoryIds;
     const refresh = options?.refresh === true;
 
+    const cached = cache.entries.get(cacheKey);
     if (refresh) {
-      cache.entries.delete(cacheKey);
-    } else {
-      const cached = cache.entries.get(cacheKey);
-      if (cached) {
-        if (cached.expiresAt > nowMs) {
-          const allowCachedEntry = !(requiredIds?.length && cached.stale);
-          const cachedRepoIds = allowCachedEntry && requiredIds?.length
-            ? new Set(cached.value.repositories.map((repository) => repository.id))
-            : null;
-          const satisfiesRequired =
-            allowCachedEntry &&
-            (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
-          if (satisfiesRequired) {
-            // Refresh LRU recency on cache hit.
-            cache.entries.delete(cacheKey);
-            cache.entries.set(cacheKey, cached);
-            return cloneGitHubRepositoryCatalogResult(cached.value);
-          }
-        } else {
+      if (
+        cached &&
+        cached.expiresAt > nowMs &&
+        cached.refreshedAt !== undefined &&
+        nowMs - cached.refreshedAt < GITHUB_REPOSITORY_CATALOG_REFRESH_COOLDOWN_MS
+      ) {
+        const allowCachedEntry = !(requiredIds?.length && cached.stale);
+        const cachedRepoIds = allowCachedEntry && requiredIds?.length
+          ? new Set(cached.value.repositories.map((repository) => repository.id))
+          : null;
+        const satisfiesRequired =
+          allowCachedEntry &&
+          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
+        if (satisfiesRequired) {
           cache.entries.delete(cacheKey);
+          cache.entries.set(cacheKey, cached);
+          return cloneGitHubRepositoryCatalogResult(cached.value);
         }
+      }
+      cache.entries.delete(cacheKey);
+    } else if (cached) {
+      if (cached.expiresAt > nowMs) {
+        const allowCachedEntry = !(requiredIds?.length && cached.stale);
+        const cachedRepoIds = allowCachedEntry && requiredIds?.length
+          ? new Set(cached.value.repositories.map((repository) => repository.id))
+          : null;
+        const satisfiesRequired =
+          allowCachedEntry &&
+          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
+        if (satisfiesRequired) {
+          // Refresh LRU recency on cache hit.
+          cache.entries.delete(cacheKey);
+          cache.entries.set(cacheKey, cached);
+          return cloneGitHubRepositoryCatalogResult(cached.value);
+        }
+      } else {
+        cache.entries.delete(cacheKey);
       }
     }
 
@@ -5021,7 +5045,8 @@ export function toolAccessService(
       return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
     }
 
-    const startGeneration = cache.companyGenerations.get(companyId) ?? 0;
+    const startCompanyGeneration = cache.companyGenerations.get(companyId) ?? 0;
+    const startEntryGeneration = cache.entryGenerations.get(cacheKey)?.generation ?? 0;
     let usedStalePersisted = false;
     const pending = listGitHubRepositories(companyId, userId, localTrusted, {
       ...options,
@@ -5032,22 +5057,30 @@ export function toolAccessService(
     }).then((result) => {
       if (
         result.failedConnectionCount === 0 &&
-        (cache.companyGenerations.get(companyId) ?? 0) === startGeneration
+        (cache.companyGenerations.get(companyId) ?? 0) === startCompanyGeneration &&
+        (cache.entryGenerations.get(cacheKey)?.generation ?? 0) === startEntryGeneration
       ) {
+        const completedAtMs = now().getTime();
         if (refresh) {
-          // Bump generation and evict other company entries so older in-flight
-          // non-refresh reads cannot overwrite this fresher snapshot and sibling
-          // viewers sharing an org grant observe the refreshed catalog.
-          cache.companyGenerations.set(companyId, startGeneration + 1);
-          for (const [key, entry] of cache.entries) {
-            if (entry.companyId === companyId) cache.entries.delete(key);
+          // Bump only this caller's entry generation so older in-flight
+          // non-refresh reads for the same caller cannot overwrite this fresher
+          // snapshot without evicting unrelated callers' cached catalogs.
+          cache.entryGenerations.delete(cacheKey);
+          cache.entryGenerations.set(cacheKey, {
+            companyId,
+            generation: startEntryGeneration + 1,
+          });
+          while (cache.entryGenerations.size > GITHUB_REPOSITORY_CATALOG_MAX_ENTRIES) {
+            const oldestGenKey = cache.entryGenerations.keys().next().value;
+            if (oldestGenKey === undefined) break;
+            cache.entryGenerations.delete(oldestGenKey);
           }
-        } else {
-          cache.entries.delete(cacheKey);
         }
+        cache.entries.delete(cacheKey);
         cache.entries.set(cacheKey, {
           companyId,
-          expiresAt: now().getTime() + GITHUB_REPOSITORY_CATALOG_TTL_MS,
+          expiresAt: completedAtMs + GITHUB_REPOSITORY_CATALOG_TTL_MS,
+          ...(refresh ? { refreshedAt: completedAtMs } : {}),
           stale: usedStalePersisted,
           value: result,
         });

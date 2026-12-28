@@ -23,9 +23,13 @@ export function useProjectRepositoryOptions(companyId: string, options?: { enabl
 export function useRefreshProjectRepositoryOptions(companyId: string) {
   const queryClient = useQueryClient();
   const mutation = useMutation({
-    mutationFn: (targetCompanyId: string) =>
-      projectsApi.repositoryOptions(targetCompanyId, { refresh: true }),
-    onSuccess: (data, targetCompanyId) => {
+    meta: { errorToast: true },
+    mutationFn: async (targetCompanyId: string) => {
+      await queryClient.cancelQueries({ queryKey: repositoryOptionsKey(targetCompanyId) });
+      return projectsApi.repositoryOptions(targetCompanyId, { refresh: true });
+    },
+    onSuccess: async (data, targetCompanyId) => {
+      await queryClient.cancelQueries({ queryKey: repositoryOptionsKey(targetCompanyId) });
       queryClient.setQueryData(repositoryOptionsKey(targetCompanyId), data);
     },
   });

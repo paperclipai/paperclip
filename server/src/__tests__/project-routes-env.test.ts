@@ -102,7 +102,7 @@ function registerModuleMocks() {
   }));
 }
 
-async function createApp() {
+async function createApp(actorOverride?: Record<string, unknown>) {
   const [{ projectRoutes }, { errorHandler }] = await Promise.all([
     vi.importActual<typeof import("../routes/projects.js")>("../routes/projects.js"),
     vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
@@ -110,7 +110,7 @@ async function createApp() {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).actor = {
+    (req as any).actor = actorOverride ?? {
       type: "board",
       userId: "board-user",
       companyIds: ["company-1"],
@@ -312,5 +312,15 @@ describe("project env routes", () => {
     const refreshRes = await request(app).get("/api/companies/company-1/project-repositories?refresh=true");
     expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
     expect(mockToolAccessService.listProjectRepositories).toHaveBeenLastCalledWith("company-1", "board-user", true, { refresh: true });
+
+    const agentApp = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+    const agentRefreshRes = await request(agentApp).get("/api/companies/company-1/project-repositories?refresh=true");
+    expect(agentRefreshRes.status, JSON.stringify(agentRefreshRes.body)).toBe(403);
   });
 });
