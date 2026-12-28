@@ -130,6 +130,7 @@ function Proposal({
   const [accessSearch, setAccessSearch] = useState("");
   const [addingAgentId, setAddingAgentId] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
+  const [failedAgentId, setFailedAgentId] = useState<string | null>(null);
   const [addAttempted, setAddAttempted] = useState(false);
   const [recentlyAddedAgentId, setRecentlyAddedAgentId] = useState<string | null>(null);
   const [createdTaskNotice, setCreatedTaskNotice] = useState<string | null>(null);
@@ -143,16 +144,18 @@ function Proposal({
   const mayerHasF500Access = memberAgentIds.includes("mayer");
   const isAddingCurrentAgent = addingAgentId === agent.id;
 
-  async function grantAgentToF500(targetAgentId: string, options?: { autoRetry?: boolean }) {
-    if (!canManage || addingAgentId) return;
+  async function grantAgentToF500(targetAgentId: string, options?: { autoRetry?: boolean }): Promise<boolean> {
+    if (!canManage || addingAgentId) return false;
     setAddingAgentId(targetAgentId);
     setAddError(null);
+    setFailedAgentId(null);
     await wait();
     setAddingAgentId(null);
     setAddAttempted(true);
     if (failAdd && !addAttempted) {
       setAddError("Couldn’t add project access. No permissions changed. Try again.");
-      return;
+      setFailedAgentId(targetAgentId);
+      return false;
     }
     setMemberAgentIds((current) => (current.includes(targetAgentId) ? current : [...current, targetAgentId]));
     setRecentlyAddedAgentId(targetAgentId);
@@ -161,6 +164,7 @@ function Proposal({
       await wait();
       setRecoveryRun("replied");
     }
+    return true;
   }
 
   function removeAgentFromF500(targetAgentId: string) {
@@ -175,10 +179,9 @@ function Proposal({
     setCreatedTaskNotice(`Created DEMO-43 in ${project.name} assigned to ${agent.name}.`);
   }
 
-  const candidateAgents = AGENTS.filter(
-    (item) =>
-      !memberAgentIds.includes(item.id) &&
-      item.name.toLowerCase().includes(accessSearch.trim().toLowerCase()),
+  const remainingAgents = AGENTS.filter((item) => !memberAgentIds.includes(item.id));
+  const candidateAgents = remainingAgents.filter((item) =>
+    item.name.toLowerCase().includes(accessSearch.trim().toLowerCase()),
   );
 
   const surfaceTabs = (
@@ -667,9 +670,11 @@ function Proposal({
                       type="button"
                       disabled={Boolean(addingAgentId)}
                       onClick={async () => {
-                        await grantAgentToF500(candidate.id);
-                        setAccessPickerOpen(false);
-                        setAccessSearch("");
+                        const granted = await grantAgentToF500(candidate.id);
+                        if (granted) {
+                          setAccessPickerOpen(false);
+                          setAccessSearch("");
+                        }
                       }}
                       className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-2 text-left text-xs transition-colors hover:bg-accent"
                     >
@@ -677,13 +682,39 @@ function Proposal({
                         <AgentAvatar agent={candidate} size={24} />
                         <span className="truncate font-medium text-foreground">{candidate.name}</span>
                       </span>
-                      <span className="text-muted-foreground">Add</span>
+                      <span className="text-muted-foreground">
+                        {addingAgentId === candidate.id ? "Adding…" : "Add"}
+                      </span>
                     </button>
                   ))
-                ) : (
+                ) : remainingAgents.length === 0 ? (
                   <p className="px-2 py-1 text-xs text-muted-foreground">All company agents already have access.</p>
+                ) : (
+                  <p className="px-2 py-1 text-xs text-muted-foreground">No matching agents found.</p>
                 )}
               </div>
+              {addError ? (
+                <div role="alert" className="space-y-1.5 rounded-md border border-destructive/40 bg-danger-surface px-2.5 py-2 text-xs text-destructive">
+                  <p>{addError}</p>
+                  {failedAgentId ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={Boolean(addingAgentId)}
+                      onClick={async () => {
+                        const granted = await grantAgentToF500(failedAgentId);
+                        if (granted) {
+                          setAccessPickerOpen(false);
+                          setAccessSearch("");
+                        }
+                      }}
+                    >
+                      Try again
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
               <p className="border-t border-border pt-2 text-xs text-muted-foreground">
                 Shared agents can retain private project context in memory across runs.
               </p>
