@@ -7,6 +7,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, isUuidLike, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
@@ -150,7 +151,7 @@ async function loadAudiences(tx: Connection, deliveryIds: readonly string[]) {
     .innerJoin(handoffs, and(eq(handoffs.taskId, deliveries.taskId), eq(handoffs.companyId, deliveries.companyId)))
     .innerJoin(issues, and(eq(issues.id, deliveries.taskId), eq(issues.companyId, deliveries.companyId)))
     .innerJoin(source, and(eq(source.id, handoffs.conversationId), eq(source.companyId, handoffs.companyId)))
-    .where(inArray(deliveries.id, [...deliveryIds])).orderBy(asc(deliveries.createdAt), asc(deliveries.id));
+    .where(inUuidArray(deliveries.id, deliveryIds)).orderBy(asc(deliveries.createdAt), asc(deliveries.id));
 }
 type Audience = Awaited<ReturnType<typeof loadAudiences>>[number];
 
@@ -187,7 +188,7 @@ function dueState(outcome: ChatTaskOutcome, facts: TaskGroupFacts | undefined): 
   if (outcome === "still_running") return facts.run ? "yes" : "no";
   if (facts.run || facts.retrying) return "later";
   if (outcome === "stopped") return facts.stopped ? "yes" : "no";
-  if (outcome === "blocked") return facts.openBlockers.length ? "no" : "yes";
+  if (outcome === "blocked") return facts.openBlockers.length && !facts.openBlockers.some(blocker => blocker.cancelled) ? "no" : "yes";
   return facts.agentReview ? "no" : "yes";
 }
 
@@ -201,9 +202,6 @@ async function taskResults(tx: Connection, companyId: string, entries: readonly 
   // Never copy worker-authored titles, comments or document bodies into the
   // source agent's instructions. These links and lifecycle facts are generated
   // by the server; the saved work remains on its normal access-controlled task.
-  const documented = new Set((await tx.selectDistinct({ taskId: issueDocuments.issueId }).from(issueDocuments)
-    .where(and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, taskIds)))).map(row => row.taskId));
-  const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
   // A bounded receipt projection gives the coordinator actual verdicts to link,
   // rather than asking it to infer whether the worker's prose needs another review.
   // These are historical decisions on their named versions, not publication authority.
@@ -214,9 +212,15 @@ async function taskResults(tx: Connection, companyId: string, entries: readonly 
     inArray(issueThreadInteractions.kind, ["request_confirmation", "request_item_verdicts"]),
     inArray(issueThreadInteractions.status, ["accepted", "answered"]),
   )).as("ranked_reviews");
-  const reviews = (await tx.select({ review: issueThreadInteractions }).from(issueThreadInteractions)
-    .innerJoin(ranked, eq(ranked.id, issueThreadInteractions.id)).where(lte(ranked.position, 20))
-    .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id))).map(row => row.review);
+  const [documentRows, [company], reviewRows] = await Promise.all([
+    tx.selectDistinct({ taskId: issueDocuments.issueId }).from(issueDocuments)
+      .where(and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, taskIds))),
+    tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)),
+    tx.select({ review: issueThreadInteractions }).from(issueThreadInteractions)
+      .innerJoin(ranked, eq(ranked.id, issueThreadInteractions.id)).where(lte(ranked.position, 20))
+      .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)),
+  ]);
+  const documented = new Set(documentRows.map(row => row.taskId)), reviews = reviewRows.map(row => row.review);
   return entries.map(({ task, outcome }) => taskResult(task, outcome, {
     url: `/${company!.prefix}/issues/${task.identifier ?? task.id}`, hasSavedDocuments: documented.has(task.id),
     reviews: reviews.filter(review => review.issueId === task.id),
@@ -475,11 +479,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
   source: "automation"; triggerDetail: "system"; reason: string; idempotencyKey: string; allowRunCoalescing: boolean;
   requestedByActorType: "system"; requestedByActorId: string; payload: Record<string, unknown>; contextSnapshot: Record<string, unknown>;
 }): Promise<{ id: string } | null> }) {
-  async function holdNews(row: Audience, waiting: string[]) {
-    const audiences = await loadAudiences(db, waiting);
-    const states = await dueStates(db, row.source, audiences);
-    const news = audiences.filter(audience => states.get(audience.delivery.id) === "yes");
-    if (!news.length) return null;
+  async function holdNews(row: Audience, news: Audience[]) {
     const pace = await loadChatPace(db, row.source, news.map(audience => audience.task.id));
     const timing = chatUpdateTiming(news.map(audience => ({ outcome: audience.delivery.outcome, since: audience.delivery.createdAt,
       askedIn: audience.handoff.sourceCommentId, heldFor: audience.delivery.heldFor })), pace, new Date());
@@ -579,8 +579,11 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .orderBy(asc(deliveries.createdAt), asc(deliveries.id));
       if (siblings.some(s => s.run && activeRuns.includes(s.run.status) &&
         !Array.isArray(s.run.contextSnapshot?.chatCompletionUpdates))) return;
-      const waiting = siblings.filter(s => !s.delivery.targetRunId).map(s => s.delivery.id);
-      if (!waiting.includes(id)) return;
+      const undispatched = await loadAudiences(db, siblings.filter(s => !s.delivery.targetRunId).map(s => s.delivery.id));
+      const states = await dueStates(db, row.source, undispatched);
+      const waiting = undispatched.filter(sibling => states.get(sibling.delivery.id) === "yes");
+      const head = waiting[0]?.delivery.id;
+      if (!head || !waiting.some(sibling => sibling.delivery.id === id)) return;
       const heldUntil = claimed.attempts === 0 ? await holdNews(row, waiting) : null;
       if (heldUntil) {
         await db.update(deliveries).set({ heldFor: heldUntil.heldFor, nextAttemptAt: heldUntil.until })
@@ -588,11 +591,11 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
             or(and(eq(deliveries.id, id), eq(deliveries.nextAttemptAt, claimed.nextAttemptAt)), lte(deliveries.nextAttemptAt, new Date()))));
         return;
       }
-      if (waiting[0] !== id) {
+      if (head !== id) {
         const released = await db.update(deliveries).set({ nextAttemptAt: new Date() })
-          .where(and(eq(deliveries.id, waiting[0]!), eq(deliveries.status, "pending"), eq(deliveries.attempts, 0), isNull(deliveries.targetRunId), isNotNull(deliveries.heldFor)))
+          .where(and(eq(deliveries.id, head), eq(deliveries.status, "pending"), eq(deliveries.attempts, 0), isNull(deliveries.targetRunId), isNotNull(deliveries.heldFor)))
           .returning({ id: deliveries.id });
-        if (released.length) await deliver(waiting[0]!);
+        if (released.length) await deliver(head);
         return;
       }
       // An earlier reply already reported this completion: no wake and no run.

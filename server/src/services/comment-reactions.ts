@@ -1,6 +1,7 @@
-import { and, asc, count, eq, inArray } from "drizzle-orm";
+import { and, asc, count, eq } from "drizzle-orm";
 import { heartbeatRuns, issueCommentReactions, type Db } from "@paperclipai/db";
 import type { CommentReaction } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { conflict, unprocessable } from "../errors.js";
 import { findLiveComment, turnMessageId } from "./comment-replies.js";
 
@@ -12,7 +13,7 @@ export async function loadCommentReactions(db: Connection, companyId: string, co
   const byComment = new Map<string, CommentReaction[]>();
   if (!commentIds.length) return byComment;
   const rows = await db.select().from(issueCommentReactions)
-    .where(and(eq(issueCommentReactions.companyId, companyId), inArray(issueCommentReactions.commentId, [...commentIds])))
+    .where(and(eq(issueCommentReactions.companyId, companyId), inUuidArray(issueCommentReactions.commentId, commentIds)))
     .orderBy(asc(issueCommentReactions.createdAt), asc(issueCommentReactions.id));
   for (const row of rows) {
     const reactions = byComment.get(row.commentId) ?? [];

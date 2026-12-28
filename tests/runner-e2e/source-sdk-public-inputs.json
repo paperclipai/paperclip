@@ -446,7 +446,7 @@
     "packages/shared/src/bridge-call-pairing.ts": "e6fc4bbbcbeec619c51fea5c78d23b9facbb239d",
     "packages/shared/src/browser-use.ts": "6ca671685f865fa1387ce9a16bbcdbba50695f04",
     "packages/shared/src/buffer-connectors.ts": "4db694fb81624e5bf84243daf6eabec7ec5c5773",
-    "packages/shared/src/chat-coordination.ts": "992a1ed787fc0bfc605be7bbdeb78fc102d4b8a3",
+    "packages/shared/src/chat-coordination.ts": "58ac71dac9c1d64af65b7db95f1e492e205a319f",
     "packages/shared/src/cliplab/LICENSE": "07a83c8665b8f5b6d80fea455bbc2622245ef5d9",
     "packages/shared/src/cliplab/PROVENANCE.md": "66a7b9b123dd60482c86ca1bc1393f9e5907a7fb",
     "packages/shared/src/cliplab/character.ts": "f338262f28ffc1930a1b94e973f97a9c9f32f27c",

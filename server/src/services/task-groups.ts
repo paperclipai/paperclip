@@ -16,7 +16,7 @@ export function personRequestKindCondition() {
 type FactRow = {
   id: string; parent_id: string | null; status: string; request_kind: string | null; run_status: string | null;
   stopped: boolean; retrying: boolean; next_check_at: string | Date | null; agent_review: boolean;
-  blockers: Array<{ identifier: string | null }> | null; assignee: TaskGroupFacts["assignee"]; ever_ran: boolean;
+  blockers: TaskGroupFacts["openBlockers"] | null; assignee: TaskGroupFacts["assignee"]; ever_ran: boolean;
 };
 
 async function loadFacts(db: Connection, companyId: string, taskIds: readonly string[], viewerUserId: string | null, readable: SQL, withSubtasks: boolean) {
@@ -47,10 +47,10 @@ async function loadFacts(db: Connection, companyId: string, taskIds: readonly st
         then task.monitor_next_check_at end as next_check_at,
       (task.execution_state->>'status' = 'pending'
         and task.execution_state#>>'{currentParticipant,type}' = 'agent') is true as agent_review,
-      (select json_agg(json_build_object('identifier', case when ${readable} then ${issues.identifier} end) order by ${issues.createdAt})
+      (select json_agg(json_build_object('identifier', case when ${readable} then ${issues.identifier} end, 'cancelled', ${issues.status} = 'cancelled') order by ${issues.createdAt})
         from issue_relations relation join issues on ${issues.id} = relation.issue_id
         where relation.company_id = ${companyId} and relation.related_issue_id = task.id and relation.type = 'blocks'
-          and ${issues.status} not in ('done', 'cancelled')) as blockers,
+          and ${issues.status} <> 'done') as blockers,
       case when task.assignee_user_id is not null then
           case when task.assignee_user_id = ${viewerUserId}::text then 'viewer' else 'other_person' end
         when task.assignee_agent_id is not null then 'agent' end as assignee,

@@ -5,12 +5,6 @@ use serde_json::Value;
 const MAX_RETAINED_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
-struct Answer {
-    text: String,
-    to_one_message: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 struct BeforeTool {
     tool_id: String,
     text: String,
@@ -18,8 +12,7 @@ struct BeforeTool {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EarlierTurnAnswers {
-    answers: Vec<Answer>,
-    unanswered_messages: usize,
+    answers: Vec<String>,
     since_last_tool: String,
     running_tools: BTreeSet<String>,
     seen_tools: BTreeSet<String>,
@@ -69,28 +62,17 @@ impl EarlierTurnAnswers {
     }
 
     pub(crate) fn before_next_message(&mut self) {
-        if self.keep_answer() {
-            self.unanswered_messages = 0;
-        }
-        self.unanswered_messages += 1;
-    }
-
-    fn keep_answer(&mut self) -> bool {
         self.before_last_tool = None;
         let text = std::mem::take(&mut self.since_last_tool);
         let answer = text.trim();
-        let retained: usize = self.answers.iter().map(|kept| kept.text.len()).sum();
+        let retained: usize = self.answers.iter().map(String::len).sum();
         if answer.is_empty()
             || !self.running_tools.is_empty()
             || retained + answer.len() > MAX_RETAINED_BYTES
         {
-            return false;
+            return;
         }
-        self.answers.push(Answer {
-            text: answer.to_owned(),
-            to_one_message: self.unanswered_messages == 1,
-        });
-        true
+        self.answers.push(answer.to_owned());
     }
 
     pub(crate) fn final_text(&mut self, text: String) -> String {
@@ -101,7 +83,7 @@ impl EarlierTurnAnswers {
             .map(|(index, answer)| {
                 let later: Vec<&str> = answers[index + 1..]
                     .iter()
-                    .map(|later| later.text.as_str())
+                    .map(String::as_str)
                     .chain(std::iter::once(text.as_str()))
                     .collect();
                 not_repeated(answer, &later)
@@ -146,8 +128,8 @@ fn paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn not_repeated(answer: &Answer, later_texts: &[&str]) -> String {
-    let paragraphs = paragraphs(&answer.text);
+fn not_repeated(answer: &str, later_texts: &[&str]) -> String {
+    let paragraphs = paragraphs(answer);
     let repeated: Vec<bool> = paragraphs
         .iter()
         .map(|text| later_texts.iter().any(|later| restates(later, text)))
@@ -160,10 +142,7 @@ fn not_repeated(answer: &Answer, later_texts: &[&str]) -> String {
             let leads_in = text.ends_with(':') && repeated.get(index + 1) == Some(&true);
             let only_a_question =
                 text.ends_with('?') && text.find(['.', '!', '?']) == Some(text.len() - 1);
-            let closes = (answer.to_one_message || only_a_question)
-                && *index == last
-                && *index > 0
-                && repeated[index - 1];
+            let closes = only_a_question && *index == last && *index > 0 && repeated[index - 1];
             !repeated[*index] && !leads_in && !closes
         })
         .map(|(_, text)| text.as_str())
