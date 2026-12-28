@@ -128,22 +128,28 @@ function ShareStep({ attachments, ...props }: Omit<Parameters<typeof ChatShareCo
 
 /**
  * Hosts the thread's composer dock. While messages are being picked it shows
- * the selection actions instead, and keeps the composer mounted but hidden so
- * a draft in progress survives.
+ * the selection actions instead, and asks the composer's own dock to hide.
+ *
+ * `children` renders the composer dock and is told whether to hide it. The
+ * host adds no element of its own: the dock stays a direct child of the
+ * thread, which the dock's layout rules select on, and it keeps one place in
+ * the tree in both states, so a draft or an upload in progress survives.
  */
 export function ChatShareDockHost({
   children,
   mobile,
   streamlined,
   ...dock
-}: Omit<Parameters<typeof ChatShareDock>[0], "mobile" | "streamlined"> & { mobile: boolean; streamlined: boolean; children: ReactNode }) {
+}: Omit<Parameters<typeof ChatShareDock>[0], "mobile" | "streamlined"> & {
+  mobile: boolean;
+  streamlined: boolean;
+  children: (hidden: boolean) => ReactNode;
+}) {
   const selection = useChatShareSelection();
   const active = selection != null && selection.stage !== "rest";
-  // The composer keeps one place in the tree in both states. Moving it would
-  // remount it and drop an upload or draft in progress.
   return (
     <>
-      <div className={active ? "hidden" : "contents"}>{children}</div>
+      {children(active)}
       {active ? (
         <TaskChatComposerDock mobile={mobile} streamlined={streamlined}>
           <ChatShareDock mobile={mobile} streamlined={streamlined} {...dock} />

@@ -4379,8 +4379,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             </div>
             {!noticeInDock && assigneeNotice}
             <ChatShareDockHost mobile={isMobile} streamlined={streamlinedUiEnabled} companyId={companyId} issueId={issueId} currentUserId={currentUserId} attachments={attachments}>
-            {showComposer ? (
-              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed}>
+            {(dockHidden) => showComposer ? (
+              <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} hidden={dockHidden}>
                 {prepareInitialContent ? (
                   <>
                     {composerAccessory}

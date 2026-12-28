@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { privateChatActivityCondition } from "./chat-share-activity.js";
 import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
@@ -3471,6 +3472,8 @@ export function buildHostServices(
           params.entityType ? eq(activityLog.entityType, params.entityType) : undefined,
           params.entityId ? eq(activityLog.entityId, params.entityId) : undefined,
           decisionFilter ? authorizationAuditDecisionCondition(decisionFilter) : undefined,
+          // A plugin is not one of the people of a share, so it reads no private share entries.
+          privateChatActivityCondition(null),
         ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
         const rows = await db
           .select()

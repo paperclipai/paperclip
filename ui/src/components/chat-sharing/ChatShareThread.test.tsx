@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TaskChatItem } from "../task-chat/task-chat-model";
 import { ChatShareMessageButton } from "./ChatShareMessageButton";
 import { ChatShareRow, ChatShareSelectionHeader } from "./ChatShareRows";
-import { ChatShareDock } from "./ChatShareThread";
+import { TaskChatComposerDock } from "../task-chat/TaskChatComposerDock";
+import { ChatShareDock, ChatShareDockHost } from "./ChatShareThread";
 import { ChatShareSelectionProvider } from "./selection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -47,6 +48,43 @@ describe("chat share thread", () => {
     act(() => root?.unmount());
     container?.remove();
     container = root = null;
+  });
+
+  it("keeps the composer dock a direct child of the thread, and hides it in place while sharing", () => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => root!.render(
+      <ChatShareSelectionProvider items={ITEMS}>
+        <div data-testid="task-chat-thread">
+          <ChatShareSelectionHeader />
+          <ChatShareRow item={ITEMS[0]!}><ChatShareMessageButton itemId={ITEMS[0]!.id} /></ChatShareRow>
+          <ChatShareDockHost companyId="c1" issueId="i1" currentUserId="u1" mobile={false} streamlined attachments={[]}>
+            {(hidden) => (
+              <TaskChatComposerDock mobile={false} streamlined hidden={hidden}><textarea aria-label="Draft" defaultValue="" /></TaskChatComposerDock>
+            )}
+          </ChatShareDockHost>
+        </div>
+      </ChatShareSelectionProvider>,
+    ));
+    const view = container;
+    // The dock's layout rules select it as a direct child of the thread.
+    const docks = () => [...view.querySelectorAll('[data-testid="task-chat-thread"] > [data-testid="task-chat-composer-dock"]')];
+    expect(docks()).toHaveLength(1);
+    const draft = view.querySelector("textarea")!;
+    draft.value = "half a thought";
+
+    click(view.querySelector('button[aria-label="Share message"]'));
+    expect(docks()).toHaveLength(2);
+    expect(docks()[0]!.classList.contains("hidden")).toBe(true);
+    expect(docks()[1]!.querySelector("[role=toolbar]")).not.toBeNull();
+    // The composer was not remounted: the same element still holds the draft.
+    expect(view.querySelector("textarea")).toBe(draft);
+    expect(draft.value).toBe("half a thought");
+
+    click([...view.querySelectorAll("button")].find((button) => button.textContent === "Cancel"));
+    expect(docks()).toHaveLength(1);
+    expect(docks()[0]!.classList.contains("hidden")).toBe(false);
   });
 
   it("adds nothing to the thread without the selection provider", () => {
