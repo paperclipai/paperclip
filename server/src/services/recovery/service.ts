@@ -221,7 +221,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
@@ -948,6 +948,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_PROVIDER_FAILED_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
@@ -3297,7 +3298,16 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : input.latestRun?.errorCode === "project_access_denied"
+                        ? parseObject(parseObject(input.latestRun.resultJson).projectAccessDenied).reason === "private_project"
+                          ? "Add this agent to the private project’s access members, then press Retry."
+                          : "Grant this agent access to the project, then press Retry."
+                        : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+                          ? (() => {
+                              const msg = workspaceProviderFailureMessage(readWorkspaceProviderFailure(input.latestRun.resultJson));
+                              return msg ? `${msg.replace(/[.!?]+$/, "")}.` : RETRY_FROM_SAVED_WORK_NEXT_ACTION;
+                            })()
+                          : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
       wakePolicy: isProviderQuotaWait
         ? {
             type: "monitor_only",
