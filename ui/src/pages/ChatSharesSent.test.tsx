@@ -89,10 +89,12 @@ describe("ChatSharesSent", () => {
     expect(row()).toContain("To An agent");
     expect(row()).toContain("Sent to its chat");
 
-    // Loaded without this agent: it was removed, which is not the same as unknown.
+    // Loaded without this agent: the name stays neutral, because a viewer who
+    // may not read agents also gets a list without it.
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="sent-shares-agents-error"] button')!.click());
     await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-agents-error"]')).toBeNull());
-    expect(row()).toContain("To A removed agent");
+    expect(row()).toContain("To An agent");
+    expect(row()).not.toContain("removed");
   });
 
   it("shows a failed lookup of people's names with a retry", async () => {

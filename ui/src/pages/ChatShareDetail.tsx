@@ -149,7 +149,7 @@ export function ChatShareDetail() {
             {share.recipients.map((recipient) => (
               <li key={`${recipient.type}:${recipient.id}`} className="flex items-center justify-between gap-2 text-xs">
                 {recipient.type === "agent" ? (
-                  <Identity name={agentById.get(recipient.id)?.name ?? (agents ? "A removed agent" : "An agent")} size="sm" />
+                  <Identity name={agentById.get(recipient.id)?.name ?? "An agent"} size="sm" />
                 ) : (
                   <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
                 )}

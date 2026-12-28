@@ -103,10 +103,11 @@ export function ChatSharesSent() {
   const agentsQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId && needsAgents });
   const agents = agentsQuery.data;
   const agentNames = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent.name])), [agents]);
-  // An agent missing from a loaded list was removed; before the list loads its name is only unknown.
+  // A neutral name when the agent is not in the list: the list is also empty
+  // for a viewer who may not read agents, so absence does not mean removal.
   const nameOf = (recipient: Pick<ChatShareRecipient, "type" | "id">) =>
     recipient.type === "agent"
-      ? agentNames.get(recipient.id) ?? (agents ? "A removed agent" : "An agent")
+      ? agentNames.get(recipient.id) ?? "An agent"
       : users.get(recipient.id)?.label ?? "Someone";
 
   const waiting = sharingEnabled && !!selectedCompanyId && sent.data === undefined && !sent.error;
