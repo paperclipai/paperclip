@@ -167,6 +167,27 @@ describe("DirectChatPeopleNav", () => {
     expect(container.querySelector('a[href="/chats/people/gone-199"]')).not.toBeNull();
   });
 
+  it("does not carry older conversations over to another company", async () => {
+    api.directory.mockResolvedValue(people(1));
+    const page = (company: string, from: number, count: number) => Array.from({ length: count }, (_unused, index) => {
+      const n = from + index;
+      const at = new Date(1_800_000_000_000 - n * 60_000).toISOString();
+      return { id: `${company}-chat-${n}`, companyId: company, userId: `${company}-gone-${n}`, unreadCount: 0, lastMessageAt: at,
+        lastMessage: { authorUserId: `${company}-gone-${n}`, body: `${company} message ${n}`, shareId: null, createdAt: at } };
+    });
+    api.list.mockImplementation(async (company: string, before?: string | null) => (before ? page(company, 200, 1) : page(company, 0, 200)));
+    await render(<DirectChatPeopleNav companyId="company-1" batchSize={300} />);
+    await act(async () => { [...container.querySelectorAll("button")].find((button) => button.textContent === "Show older conversations")!.click(); });
+    for (let turn = 0; turn < 4; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).toContain("company-1 message 200");
+
+    // The same sidebar, now on another company: nothing of the first one is listed.
+    await render(<DirectChatPeopleNav companyId="company-2" batchSize={300} />);
+    expect(container.textContent).toContain("company-2 message 0");
+    expect(container.textContent).not.toContain("company-1 message");
+    expect(container.textContent).toContain("Show older conversations");
+  });
+
   it("keeps the older-conversations button when a search matches nobody listed", async () => {
     api.directory.mockResolvedValue(people(1));
     api.list.mockResolvedValue(Array.from({ length: 200 }, (_unused, n) => ({

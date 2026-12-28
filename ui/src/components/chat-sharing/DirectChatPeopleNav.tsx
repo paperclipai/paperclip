@@ -77,8 +77,10 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
     initialPageParam: firstCursor ?? "",
     getNextPageParam: (page) => olderDirectChatsCursor(page) ?? undefined,
     enabled: enabled && firstCursor !== null && olderWanted,
-    // The pages read from the previous boundary stay listed until the new ones arrive.
-    placeholderData: (previous) => previous,
+    // The pages read from the previous boundary stay listed until the new ones
+    // arrive. Pages of another company are never carried over.
+    placeholderData: (previous, previousQuery) =>
+      previousQuery?.queryKey[1] === (companyId ?? "") ? previous : undefined,
     staleTime: 30_000,
   });
   const directory = directoryQuery.data;
