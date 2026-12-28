@@ -44,15 +44,16 @@ async function refreshScope(tx: Db, scope: Scope) {
   if (matchingOutage(signals, scope.companyId, scope.agentId, time(rows[0].db_now), WINDOW_MS)) {
     await tx.execute(sql`select open_scoped_outage(${scope.companyId}, ${scope.agentId})`);
   } else {
-    const success = signals.find(row => row.outcome === "success");
-    if (success) {
-      const [open] = [...await tx.execute(sql`select company_id from scoped_outage_brakes
-        where company_id=${scope.companyId} and agent_id=${scope.agentId} and opened
-          and next_probe_at <= ${new Date(success.finishedAt).toISOString()}::timestamptz for update`)];
-      if (open) {
-        await notifyQueuedRunDispatch(tx, scope);
-        await tx.execute(sql`select close_scoped_outage(${scope.companyId}, ${scope.agentId})`);
-      }
+    // The scoped locks above and this row lock preserve probe ownership through close.
+    // Other successes may interrupt failure matching, but cannot settle an active probe.
+    const [completedProbe] = [...await tx.execute(sql`select b.company_id from scoped_outage_brakes b
+      join heartbeat_runs r on r.id=b.bound_run_id::uuid
+        and r.company_id=${scope.companyId}::uuid and r.agent_id=${scope.agentId}::uuid
+      where b.company_id=${scope.companyId} and b.agent_id=${scope.agentId} and b.opened
+        and r.status='succeeded' and r.finished_at >= b.next_probe_at for update of b`)];
+    if (completedProbe) {
+      await notifyQueuedRunDispatch(tx, scope);
+      await tx.execute(sql`select close_scoped_outage(${scope.companyId}, ${scope.agentId})`);
     }
   }
 }
