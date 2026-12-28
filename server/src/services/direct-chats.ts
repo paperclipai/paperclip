@@ -2,6 +2,7 @@ import { and, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "dr
 import type { Db } from "@paperclipai/db";
 import { chatShareRecipients, companyMemberships, directChatMessages, directChats } from "@paperclipai/db";
 import type {
+  MarkDirectChatReadInput,
   DirectChatMessage,
   DirectChatSummary,
   DirectChatThread,
@@ -276,20 +277,33 @@ export function directChatService(db: Db) {
     },
 
     /**
-     * Marks the conversation read for the caller, and with it every share in
-     * it that was sent to them, so the Inbox and the conversation agree.
-     * `changed` is false when there was nothing unread.
+     * Marks the conversation read for the caller up to `through`, the newest
+     * message they have on screen (or up to now without it), and with it every
+     * share sent to them in that part, so the Inbox and the conversation
+     * agree. A message that arrived after `through` stays unread. The read
+     * time never moves back. `changed` is false when there was nothing unread.
      */
-    async markRead(companyId: string, userId: string, otherUserId: string): Promise<{ changed: boolean }> {
+    async markRead(
+      companyId: string,
+      userId: string,
+      otherUserId: string,
+      input: MarkDirectChatReadInput = {},
+    ): Promise<{ changed: boolean }> {
       await shares.assertEnabled();
       const [chat] = await db.select().from(directChats).where(pairCondition(companyId, userId, otherUserId));
       if (!chat) return { changed: false };
       const mineIsLow = chat.userLowId === userId;
       const lastReadAt = mineIsLow ? chat.userLowLastReadAt : chat.userHighLastReadAt;
+      // The client's time is a millisecond and the column is finer: one
+      // millisecond past it covers the message it names.
+      const through = input.through ? new Date(new Date(input.through).getTime() + 1) : null;
+      const boundary = through ? sql`least(now(), ${through.toISOString()}::timestamptz)` : sql`now()`;
+      const mine = mineIsLow ? directChats.userLowLastReadAt : directChats.userHighLastReadAt;
+      const readAt = sql`greatest(coalesce(${mine}, '-infinity'::timestamptz), ${boundary})`;
       const [, readShares] = await Promise.all([
         db
           .update(directChats)
-          .set(mineIsLow ? { userLowLastReadAt: sql`now()` } : { userHighLastReadAt: sql`now()` })
+          .set(mineIsLow ? { userLowLastReadAt: readAt } : { userHighLastReadAt: readAt })
           .where(eq(directChats.id, chat.id)),
         db
           .update(chatShareRecipients)
@@ -305,13 +319,21 @@ export function directChatService(db: Db) {
                 db
                   .select({ id: sql<string>`${directChatMessages.chatShareId}` })
                   .from(directChatMessages)
-                  .where(and(eq(directChatMessages.chatId, chat.id), sql`${directChatMessages.chatShareId} is not null`)),
+                  .where(
+                    and(
+                      eq(directChatMessages.chatId, chat.id),
+                      sql`${directChatMessages.chatShareId} is not null`,
+                      sql`${directChatMessages.createdAt} < ${boundary}`,
+                    ),
+                  ),
               ),
             ),
           )
           .returning({ id: chatShareRecipients.id }),
       ]);
-      return { changed: readShares.length > 0 || lastReadAt === null || lastReadAt < chat.lastMessageAt };
+      const movedForward = lastReadAt === null
+        || (lastReadAt < chat.lastMessageAt && (!through || lastReadAt < through));
+      return { changed: readShares.length > 0 || movedForward };
     },
   };
 }

@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
-import { listDirectChatMessagesQuerySchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
+import { listDirectChatMessagesQuerySchema, markDirectChatReadSchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { directChatService, logActivity } from "../services/index.js";
@@ -62,7 +62,10 @@ export function directChatRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
     const otherUserId = req.params.userId as string;
-    const { changed } = await svc.markRead(companyId, userId, otherUserId);
+    // A request with no body reads the conversation up to now.
+    const input = markDirectChatReadSchema.safeParse(req.body ?? {});
+    if (!input.success) throw badRequest("Invalid read request", input.error.issues);
+    const { changed } = await svc.markRead(companyId, userId, otherUserId, input.data);
     if (changed) {
       const actor = getActorInfo(req);
       // Names both people: the reader's other tabs, and the sender whose shares were just read.

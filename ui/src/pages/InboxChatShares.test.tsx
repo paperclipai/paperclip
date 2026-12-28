@@ -257,7 +257,7 @@ describe("Inbox received chat shares", () => {
 
     api.directChats.mockResolvedValue([chat(null)]);
     await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]')!.click());
-    expect(api.markDirectChatRead).toHaveBeenCalledWith("company-1", "user-2");
+    expect(api.markDirectChatRead).toHaveBeenCalledWith("company-1", "user-2", "2026-12-03T10:00:00.000Z");
     await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).toBeNull());
   });
 

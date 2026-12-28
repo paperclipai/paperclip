@@ -96,7 +96,7 @@ describe("DirectChat", () => {
     expect(container.querySelector("#direct-chat-share-share-1")).not.toBeNull();
     expect(container.textContent).toContain("Dana Sender");
     expect(api.markRead).toHaveBeenCalledTimes(1);
-    expect(api.markRead).toHaveBeenCalledWith("company-1", "user-2");
+    expect(api.markRead).toHaveBeenCalledWith("company-1", "user-2", shareMessage.createdAt);
   });
 
   it("says so when a share can no longer be opened, and reads the visit under my own newest message", async () => {
@@ -111,6 +111,20 @@ describe("DirectChat", () => {
     expect(api.markRead).toHaveBeenCalledTimes(1);
   });
 
+  it("shows a failed read with a retry that reads up to the newest message on screen", async () => {
+    api.getThread.mockResolvedValue(thread([shareMessage]));
+    api.markRead.mockRejectedValueOnce(new Error("boom")).mockResolvedValue({ changed: true });
+    await render();
+
+    expect(container.textContent).toContain("boom");
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => { retry.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(api.markRead).toHaveBeenCalledTimes(2);
+    expect(api.markRead).toHaveBeenLastCalledWith("company-1", "user-2", shareMessage.createdAt);
+    expect(container.textContent).not.toContain("boom");
+  });
+
   it("loads earlier messages until the share the Inbox pointed to is on the page", async () => {
     const newer: DirectChatMessage = { id: "m5", authorUserId: "user-2", body: "Later", shareId: null, share: null, createdAt: "2026-12-02T12:00:00.000Z" };
     api.getThread.mockImplementation(async (_company: string, _user: string, before?: string | null) =>
@@ -118,7 +132,7 @@ describe("DirectChat", () => {
     await render();
 
     expect(api.getThread).toHaveBeenCalledTimes(2);
-    expect(api.getThread).toHaveBeenLastCalledWith("company-1", "user-2", newer.createdAt);
+    expect(api.getThread.mock.calls.at(-1)!.slice(0, 3)).toEqual(["company-1", "user-2", newer.createdAt]);
     const card = container.querySelector("#direct-chat-share-share-1")!;
     expect(card).not.toBeNull();
     expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(card);
