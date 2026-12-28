@@ -12836,6 +12836,26 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(comments[0]?.metadata).toMatchObject({ version: 1 });
   });
 
+  it("escalates todo work without retrying when the latest run failed with project_access_denied", async () => {
+    const { agentId, issueId } = await seedStrandedIssueFixture({
+      status: "todo",
+      runStatus: "failed",
+      runErrorCode: "project_access_denied",
+      runError: "Project access denied for low-trust review boundary",
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.dispatchRequeued).toBe(0);
+    expect(result.escalated).toBe(1);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const runs = await selectRecoveryRunsByAgent(agentId);
+    expect(runs).toHaveLength(1);
+    const issue = await selectRecoveryIssueById(issueId);
+    expect(issue?.status).toBe("blocked");
+  });
+
   it("assigns open unassigned blockers back to their creator agent", async () => {
     const companyId = randomUUID();
     const creatorAgentId = randomUUID();

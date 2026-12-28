@@ -6273,6 +6273,33 @@ export function recoveryService(
           continue;
         }
 
+        if (isUnsuccessfulTerminalIssueRun(latestRun)) {
+          const classification = classifyContinuationFailure(latestRun);
+          const preparationRetry = latestRun.agentId === agentId
+            && await failedRunOwnsPreparationRetry(issue.companyId, latestRun.id);
+          const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+            && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun, companyId: issue.companyId }));
+          if (classification.kind === "non_retryable" && sweepOwnsFailure) {
+            result.skipped += 1;
+            continue;
+          }
+          if (classification.kind === "non_retryable" && !preparationRetry) {
+            const updated = await escalateStrandedAssignedIssue({
+              issue,
+              previousStatus: "todo",
+              latestRun,
+              notice: nonRetryableContinuationNotice(),
+            });
+            if (updated) {
+              result.escalated += 1;
+              result.issueIds.push(issue.id);
+            } else {
+              result.skipped += 1;
+            }
+            continue;
+          }
+        }
+
         if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
           if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;

@@ -110,6 +110,7 @@ import {
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "./run-lifecycle.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -686,6 +687,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }
+    if (run.errorCode && NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(run.errorCode)) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason: "This preflight failure requires fixing access or configuration before retrying.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
     const now = opts?.now ?? new Date();
     const preparationRecovery = parseObject(run.resultJson?.executionRecovery);
     const interruptedPreparation = ["interrupted", "failed"].includes(run.status) &&
@@ -983,6 +991,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.skillSelectionSnapshot;
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
+    delete retryContextSnapshot.executionPolicy;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
