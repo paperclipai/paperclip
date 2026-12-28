@@ -228,3 +228,6 @@ export const EMPTY_GRAPHIC_KIND: Record<ArtifactKindFilter, ArtifactKind> = {
   all: "file", upload: "file", file: "file", text: "code", preview: "link",
   pull_request: "pull_request", image: "image", video: "video", document: "document",
 };
+
+/** A chat has no task number; its files name the chat instead of its internal ID. */
+export const sourceLabel = (identifier: string) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(identifier) ? "Chat" : identifier;

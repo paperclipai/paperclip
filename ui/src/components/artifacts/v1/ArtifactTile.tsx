@@ -5,7 +5,7 @@ import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { cn } from "@/lib/utils";
 import { ArtifactFront } from "./ArtifactFront";
 import { ArtifactStack } from "./ArtifactStack";
-import { displayNameOf, type ArtifactSubject } from "./kinds";
+import { displayNameOf, sourceLabel, type ArtifactSubject } from "./kinds";
 import { MiddleTruncate } from "./MiddleTruncate";
 import { countLabel, updatedLabel } from "./when";
 
@@ -23,7 +23,7 @@ export function ArtifactTaskPill({ identifier }: { identifier: string }) {
       data-testid="artifact-v1-task-pill"
       className="artifact-pill pointer-events-auto relative z-10 rounded-full px-3 py-1 text-xs font-normal leading-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring"
     >
-      {identifier}
+      {sourceLabel(identifier)}
     </Link>
   );
 }

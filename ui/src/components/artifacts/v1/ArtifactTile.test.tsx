@@ -30,6 +30,13 @@ describe("ArtifactSingleTile", () => {
     expect(html).toContain("Updated Yesterday");
   });
 
+  it("calls the source of a chat's file Chat, not its internal ID", () => {
+    const id = "3156ddc9-ce82-46bd-b1c2-2428e7b05d77";
+    const html = renderToStaticMarkup(<ArtifactTileGrid><ArtifactSingleTile subject={{ ...image, taskIdentifier: id }} onClick={() => {}} now={now} /></ArtifactTileGrid>);
+    expect(html).toContain(">Chat</a>");
+    expect(html).not.toContain(`>${id}<`);
+  });
+
   it("drops the word Updated in the compact grid", () => {
     const html = renderToStaticMarkup(<ArtifactTileGrid layout="compact"><ArtifactSingleTile subject={image} onClick={() => {}} now={now} /></ArtifactTileGrid>);
     expect(html).toContain('data-artifact-layout="compact"');

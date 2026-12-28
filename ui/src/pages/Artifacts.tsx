@@ -10,7 +10,7 @@ import {
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
-import { EMPTY_GRAPHIC_KIND } from "@/components/artifacts/v1/kinds";
+import { EMPTY_GRAPHIC_KIND, sourceLabel } from "@/components/artifacts/v1/kinds";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -260,7 +260,7 @@ export function Artifacts() {
     if (viewingSelectedStack && selectedGroup) {
       setBreadcrumbs([
         { label: "Library", href: "/artifacts" },
-        { label: `${selectedGroup.issue.identifier} · ${selectedGroup.title}` },
+        { label: `${sourceLabel(selectedGroup.issue.identifier)} · ${selectedGroup.title}` },
       ]);
     } else {
       setBreadcrumbs([{ label: "Library" }]);
@@ -312,7 +312,7 @@ export function Artifacts() {
           </Link>
           {selectedGroup ? (
             <span className="truncate text-muted-foreground">
-              <span className="text-foreground/80">{selectedGroup.issue.identifier}</span>{" "}
+              <span className="text-foreground/80">{sourceLabel(selectedGroup.issue.identifier)}</span>{" "}
               {selectedGroup.title}
             </span>
           ) : null}
