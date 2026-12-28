@@ -16,6 +16,7 @@ import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "./issue-timers.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 
@@ -329,10 +330,15 @@ export async function buildExecutionContinuation(input: {
     !issue ||
     issue.assigneeAgentId !== input.agentId ||
     issue.status === "cancelled" ||
-    (issue.status === "done" && input.prospectiveTaskStatus !== "todo" && !await isCompletedOnboardingHandoffWake(db, {
-      companyId, issueId, agentId: input.agentId,
-      reason: string(input.context.wakeReason), contextSnapshot: input.context,
-    }))
+    (issue.status === "done" && input.prospectiveTaskStatus !== "todo" &&
+      !await isCompletedOnboardingHandoffWake(db, {
+        companyId, issueId, agentId: input.agentId,
+        reason: string(input.context.wakeReason), contextSnapshot: input.context,
+      }) &&
+      !await isAuthorizedIssueTimerWake(db, {
+        companyId, issueId, agentId: input.agentId,
+        reason: string(input.context.wakeReason), contextSnapshot: input.context,
+      }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   const rows = await db

@@ -1123,3 +1123,89 @@ it("closes the repository search popover on selection and hides Suggested repos 
     await harness.unmount();
   }
 });
+
+it("refreshes repositories through to GitHub when clicking the refresh button in the repo picker", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: false,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions)
+    .mockResolvedValueOnce({
+      repositories: [
+        {
+          id: "1",
+          fullName: "cryppadotta/existing",
+          url: "https://github.com/cryppadotta/existing",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    })
+    .mockResolvedValueOnce({
+      repositories: [
+        {
+          id: "1",
+          fullName: "cryppadotta/existing",
+          url: "https://github.com/cryppadotta/existing",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+        {
+          id: "2",
+          fullName: "cryppadotta/paperclip-ceo",
+          url: "https://github.com/cryppadotta/paperclip-ceo",
+          private: true,
+          connections: ["Cryppadotta GitHub"],
+        },
+      ],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search all repositories"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "paperclip-ceo");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain("No repositories match");
+
+    const refreshBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Refresh repositories"]')!;
+    await act(async () => {
+      refreshBtn.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(projectsApi.repositoryOptions).toHaveBeenLastCalledWith("company", { refresh: true });
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("cryppadotta/paperclip-ceo");
+    });
+  } finally {
+    await harness.unmount();
+  }
+});

@@ -3,6 +3,7 @@ import { ChatShareRow, ChatShareSelectionHeader } from "../chat-sharing/ChatShar
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
+import { IssueTimerInlineReceipt } from "../IssueTimersSurface";
 const LazyTaskChatProjectCreatedCard = lazy(() =>
   import("./TaskChatProjectCreatedCard").then((m) => ({
     default: m.TaskChatProjectCreatedCard,
@@ -188,6 +189,10 @@ interface TaskChatThreadViewProps {
   attachments?: IssueAttachment[];
   onOpenSkill?: (skillId: string, name: string) => void;
   onOpenBrowser?: (browserId: string) => void;
+  issueTimersBusy?: boolean;
+  issueTimerErrors?: Record<string, string>;
+  onCancelTimer?: (timerId: string) => void | Promise<unknown>;
+  onRescheduleTimer?: (timerId: string, fireAt: string) => void | Promise<unknown>;
   companyId?: string | null;
   /** Live or settling run currently rendered in `tail`, which owns its plugin embeds. */
   activeTailRunId?: string | null;
@@ -301,12 +306,28 @@ function renderItem(
   onOpenBrowser?: (browserId: string) => void,
   companyId?: string | null,
   pluginEmbedRunId?: string,
+  timerActions?: {
+    busy?: boolean;
+    errors?: Record<string, string>;
+    onCancel?: (timerId: string) => void | Promise<unknown>;
+    onReschedule?: (timerId: string, fireAt: string) => void | Promise<unknown>;
+  },
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
     case "task_handoff": return <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
+    case "timer":
+      return (
+        <IssueTimerInlineReceipt
+          timer={item.timer}
+          busy={timerActions?.busy}
+          error={timerActions?.errors?.[item.timer.id] ?? null}
+          onCancel={timerActions?.onCancel}
+          onReschedule={timerActions?.onReschedule}
+        />
+      );
     case "project_created": return <Suspense fallback={null}><LazyTaskChatProjectCreatedCard item={item} /></Suspense>;
     case "skill_created": return <Suspense fallback={null}><LazyTaskChatSkillCreatedCard item={item} onOpen={onOpenSkill} /></Suspense>;
     case "task_created": return <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={item} /></Suspense>;
@@ -571,6 +592,10 @@ export function TaskChatThreadView({
   attachments = EMPTY_ATTACHMENTS,
   onOpenSkill,
   onOpenBrowser,
+  issueTimersBusy,
+  issueTimerErrors,
+  onCancelTimer,
+  onRescheduleTimer,
   companyId,
   activeTailRunId,
 }: TaskChatThreadViewProps) {
@@ -611,6 +636,12 @@ export function TaskChatThreadView({
         runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
         retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, companyId,
         pluginEmbedRunByItemId.get(item.id),
+        {
+          busy: issueTimersBusy,
+          errors: issueTimerErrors,
+          onCancel: onCancelTimer,
+          onReschedule: onRescheduleTimer,
+        },
       );
     };
     const replayClass = (item: TaskChatItem) => replayMask
@@ -677,6 +708,7 @@ export function TaskChatThreadView({
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
+    issueTimersBusy, issueTimerErrors, onCancelTimer, onRescheduleTimer,
     companyId, replayMask, pluginEmbedRunByItemId,
   ]);
   const body = (

@@ -320,9 +320,6 @@ function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | 
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
-  if (isPrivateProjectAccessDenied(run)) {
-    return undefined;
-  }
   const detail = run.resultJson?.projectAccessDenied;
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
@@ -479,7 +476,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     if (input.workspaceSelectionAvailable === false) return { ...base, state: "failed" };
     const ready = input.projectAccessAllowed === true;
     const projectId = input.projectAccessProjectId === undefined ? deniedProject : input.projectAccessProjectId;
-    projectAccess = { agentId: run.agentId!, projectId: projectId === issue.projectId ? projectId : null, ready };
+    const reason = isPrivateProjectAccessDenied(run) ? "private_project" : "low_trust_boundary";
+    projectAccess = { agentId: run.agentId!, projectId: projectId === issue.projectId ? projectId : null, ready, reason };
     if (!ready) return { ...base, responsibility: "user", state: "waiting_for_user",
       userAction: "project_access", projectAccess };
   }
@@ -599,7 +597,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     };
   }
   if (run.status === "failed" && run.agentId === issue.assigneeAgentId
-      && run.errorCode === PROJECT_ACCESS_DENIED && isPrivateProjectAccessDenied(run)) {
+      && run.errorCode === PROJECT_ACCESS_DENIED && isPrivateProjectAccessDenied(run) && !projectAccess) {
     return {
       ...base,
       state: "failed",
