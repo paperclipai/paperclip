@@ -113,7 +113,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   // shell keeps its Inbox row even with the flag on.
   const combinedInboxTasks = streamlinedUiEnabled && experimentalSettings?.enableCombinedInboxTasks === true;
   const showWorkspacesLink = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const showRecords = experimentalSettings?.enableRecords === true;
   const goalsLinkPending = experimentalSettings === undefined;
   const showGoalsLink = experimentalSettings?.enableGoalsSidebarLink === true;
   // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
@@ -231,9 +230,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
           ) : null}
           <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
           <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
-          {showRecords ? (
-            <SidebarNavItem to="/records" label="Databases" icon={Database} />
-          ) : null}
+          <SidebarNavItem to="/records" label="Databases" icon={Database} />
           {showGoalsLink ? (
             <SidebarNavItem to="/goals" label="Goals" icon={Target} />
           ) : goalsLinkPending ? (

@@ -1468,6 +1468,7 @@ export type {
   ApprovalComment,
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,

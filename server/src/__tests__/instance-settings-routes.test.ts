@@ -647,6 +647,20 @@ describe("instance settings routes", () => {
         .send({ enableFastResponses: true }).expect(403);
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
     });
+
+    it("exempts retired enableRecords from hidden-setting rejection on legacy PATCH payloads", async () => {
+      vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental,instance.experimental.enableRecords");
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableRecords: true,
+        enableGoalsSidebarLink: false,
+      });
+      const app = createApp(localAdminActor());
+      await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableRecords: false })
+        .expect(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({ enableRecords: false });
+    });
   });
 
   it("allows local board users to read and update general settings", async () => {

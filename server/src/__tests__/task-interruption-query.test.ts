@@ -249,7 +249,8 @@ describe.skipIf(!support.supported)("task interruption latest run query", () => 
     expect(held?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
     expect(held?.retryWait?.message).not.toContain("budget to allow");
     const waiting = (await taskInterruptionPresentations(db, companyId, [todo])).get(todo.id);
-    expect(waiting?.retryWait).toMatchObject({ reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") });
+    expect(waiting).toMatchObject({ state: "waiting_for_user", responsibility: "user", userAction: "budget",
+      retryWait: { reason: "accounting.unpriced_usage", message: expect.stringContaining("has no price") } });
     // A budget hard stop keeps its budget label.
     await db.update(agentWakeupRequests).set({ payload: { issueId: task.id, taskRetry: { sourceRunId: runId },
       executionWait: { reason: "budget.blocked", message: "Company is paused because its budget hard-stop was reached." } } })
