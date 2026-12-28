@@ -912,13 +912,18 @@ describe("Codex ACPX runtime adapter", () => {
     expect(port.steeringCapability!()).toEqual({ steering: true, queuedFollowUp: false });
     const turn = port.startTurn({ text: "Initial", requestId: "turn-1" });
     wire("outbound", { id: 50, method: "session/prompt", params: { sessionId: "backend-1" } });
-    wire("inbound", { method: "session/update", params: { sessionId: "backend-1", update: { sessionUpdate: "tool_call", toolCallId: "t1" } } });
+    wire("inbound", { method: "session/update", params: { sessionId: "backend-1", update: { sessionUpdate: "tool_call", toolCallId: "t1",
+      _meta: { "x.ai/tool": { name: "run_terminal_command" } } } } });
+    expect(created.terminal).toBe(false);
     await port.steerActiveTurn!("One", "turn-1");
     await port.steerActiveTurn!("Two", "turn-1");
-    expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual(["One", "Two"].map((text) => ({
+    expect(runtime.requestExtension.mock.calls.map((call) => call[0])).toEqual(["One", "Two"].flatMap((text) => [{
       handle: HANDLE, method: "_x.ai/interject", sessionMode: "persistent",
       params: { sessionId: "backend-1", text, interjectionId: expect.stringMatching(/^paperclip-/) },
-    })));
+    }, {
+      handle: HANDLE, method: "_x.ai/terminal/background", sessionMode: "persistent",
+      params: { sessionId: "backend-1", terminalId: "t1" },
+    }]));
     release();
     const events = [];
     for await (const event of turn.events) events.push("userInputRead" in event ? "read" : event.type);

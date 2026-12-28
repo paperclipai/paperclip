@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { createGrokLiveSteering, grokInterjectRequest } from "./grok-live-steering.js";
+import { createGrokLiveSteering, grokBackgroundCommandRequest, grokInterjectRequest } from "./grok-live-steering.js";
 
 /** The message shapes come from Grok Build 1.0.13 runs against a local model. */
 function session() {
   const cancel = vi.fn();
-  const steering = createGrokLiveSteering(cancel);
+  const background = vi.fn();
+  const steering = createGrokLiveSteering({ cancelStrayTurn: cancel, backgroundCommand: background });
   steering.begin("s1");
   steering.observe("outbound", { id: 7, method: "session/prompt", params: { sessionId: "s1" } });
   const update = (value: Record<string, unknown>, sessionId = "s1") =>
@@ -12,10 +13,12 @@ function session() {
   const notify = (sessionUpdate: string) =>
     steering.observe("inbound", { method: "_x.ai/session_notification", params: { sessionId: "s1", update: { sessionUpdate } } });
   return {
-    steering, cancel, update,
+    steering, cancel, background, update,
     text: () => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hi" } }),
     callEnded: () => notify("response_completed"),
-    tool: () => update({ sessionUpdate: "tool_call", toolCallId: "t1" }),
+    tool: (name = "run_terminal_command") => update({ sessionUpdate: "tool_call", toolCallId: "t1", _meta: { "x.ai/tool": { name } } }),
+    permitted: () => steering.observe("inbound", { method: "_x.ai/session_notification",
+      params: { sessionId: "s1", update: { sessionUpdate: "interaction_resolved", tool_call_id: "t1" } } }),
     toolDone: () => update({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" }),
     reads: () => steering.takeReads().length,
   };
@@ -53,6 +56,40 @@ describe("Grok live steering", () => {
     expect(grok.reads()).toBe(1);
   });
 
+  it("moves a running command to the background when a message arrives", () => {
+    const grok = session();
+    grok.callEnded();
+    grok.tool();
+    grok.permitted();
+    expect(grok.background).not.toHaveBeenCalled();
+    grok.steering.steered();
+    expect(grok.background).toHaveBeenCalledExactlyOnceWith("s1", "t1");
+    expect(grokBackgroundCommandRequest("s1", "t1")).toEqual({ method: "_x.ai/terminal/background", params: { sessionId: "s1", terminalId: "t1" } });
+    grok.toolDone();
+    grok.steering.steered();
+    expect(grok.background).toHaveBeenCalledOnce();
+  });
+
+  it("moves a command to the background when it starts with a message still unread", () => {
+    const grok = session();
+    grok.text();
+    grok.steering.steered();
+    grok.callEnded();
+    grok.tool();
+    expect(grok.background).not.toHaveBeenCalled();
+    grok.permitted();
+    expect(grok.background).toHaveBeenCalledExactlyOnceWith("s1", "t1");
+  });
+
+  it("leaves other tools in the foreground", () => {
+    const grok = session();
+    grok.callEnded();
+    grok.tool("web_search");
+    grok.steering.steered();
+    grok.permitted();
+    expect(grok.background).not.toHaveBeenCalled();
+  });
+
   it("ignores the output of a subagent session", () => {
     const grok = session();
     grok.update({ sessionUpdate: "agent_message_chunk" }, "child");
@@ -70,6 +107,12 @@ describe("Grok live steering", () => {
     grok.steering.observe("inbound", { id: 7, result: { stopReason: "end_turn" } });
     expect(grok.steering.turnAnswered()).toBe(true);
     queue("interject-fallback-01a2b951");
+    expect(grok.cancel).toHaveBeenCalledExactlyOnceWith("s1");
+  });
+
+  it.each(["task-completed-t1", "notifications-01a2ba15"])("cancels the turn that Grok starts when a background command ends (%s)", (runningPromptId) => {
+    const grok = session();
+    grok.steering.observe("inbound", { method: "_x.ai/queue/changed", params: { sessionId: "s1", entries: [], runningPromptId } });
     expect(grok.cancel).toHaveBeenCalledExactlyOnceWith("s1");
   });
 });
