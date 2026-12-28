@@ -698,7 +698,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
           })
         : null;
       const hydrated =
-        registeredUrls.length > 0 || createdWorkspace !== null
+        registeredUrls.length > 0 || createdWorkspace !== null || Boolean(gitAuthorizationGrantId)
           ? await service.getById(project.id)
           : project;
       const activity = await persistActivity(tx as unknown as Db, {
