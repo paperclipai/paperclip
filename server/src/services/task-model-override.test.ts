@@ -107,6 +107,51 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
         model: "gemini-4-carbon-high",
       },
     });
+    expect(resolved?.applied.reasoningEffort).toBe("high");
+  });
+
+  it("clamps Antigravity reasoningEffort to supported catalog variants and uses catalog spelling", async () => {
+    const carbonMax = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-carbon-medium" },
+      },
+      { reasoningEffort: "max" },
+    );
+    expect(carbonMax?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-4-carbon-high",
+      },
+    });
+    expect(carbonMax?.applied.reasoningEffort).toBe("high");
+
+    const neonXhigh = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-medium" },
+      },
+      { reasoningEffort: "xhigh" },
+    );
+    expect(neonXhigh?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-4-neon-xhigh",
+      },
+    });
+    expect(neonXhigh?.applied.reasoningEffort).toBe("xhigh");
+
+    const proMedium = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.1-pro-low" },
+      },
+      { reasoningEffort: "medium" },
+    );
+    expect(proMedium?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-3.1-pro-low",
+      },
+    });
+    expect(proMedium?.applied.reasoningEffort).toBe("low");
   });
 
   it("resolves modelTier=frontier for Antigravity using the shipped generated catalog", async () => {

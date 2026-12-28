@@ -142,6 +142,14 @@ async function listCatalogModelsForAgent(
   }
 }
 
+const ANTIGRAVITY_CATALOG_FAMILIES = new Map(
+  ANTIGRAVITY_GENERATED_MODEL_CATALOG.families.map((family) => [family.id, family] as const),
+);
+
+function canonicalEffortForAntigravityLevel(level: string): string {
+  return level === "extra_high" ? "xhigh" : level;
+}
+
 function toAntigravityModelLevel(
   effort: TaskReasoningEffort,
   spelling: "server" | "account" | "legacy",
@@ -151,6 +159,46 @@ function toAntigravityModelLevel(
     return spelling === "account" ? "max" : "extra_high";
   }
   return effort;
+}
+
+function resolveAntigravityModelForEffort(
+  baseModel: string,
+  requestedEffort: TaskReasoningEffort,
+): { model: string; appliedEffort: string } | null {
+  const parsedAg = parseAntigravityModelId(baseModel);
+  if (!parsedAg) return null;
+
+  const catalogFamily = ANTIGRAVITY_CATALOG_FAMILIES.get(parsedAg.familyId);
+  if (catalogFamily && catalogFamily.levels.length > 0) {
+    const levelByCanonicalEffort = new Map<string, string>();
+    const supportedEfforts: string[] = [];
+    for (const catalogLevel of catalogFamily.levels) {
+      const canonical = canonicalEffortForAntigravityLevel(catalogLevel);
+      if (!levelByCanonicalEffort.has(canonical)) {
+        levelByCanonicalEffort.set(canonical, catalogLevel);
+        supportedEfforts.push(canonical);
+      }
+    }
+    const chosenEffort = selectSupportedReasoningEffort(supportedEfforts, requestedEffort);
+    const chosenCatalogLevel = chosenEffort ? levelByCanonicalEffort.get(chosenEffort) : null;
+    if (chosenEffort && chosenCatalogLevel) {
+      return {
+        model: `${catalogFamily.id}-${chosenCatalogLevel}${parsedAg.effortSuffix ? "-effort" : ""}`,
+        appliedEffort: chosenEffort,
+      };
+    }
+  }
+
+  const level = toAntigravityModelLevel(requestedEffort, parsedAg.spelling);
+  try {
+    return {
+      model: formatAntigravityModelId({ ...parsedAg, level }),
+      appliedEffort: canonicalEffortForAntigravityLevel(level),
+    };
+  } catch {
+    // Legacy IDs without a matching target level keep baseModel unchanged.
+    return null;
+  }
 }
 
 /**
@@ -193,17 +241,14 @@ export async function resolveTaskAssigneeAdapterOverrides(
   }
 
   // Antigravity encodes thinking level directly in Gemini model IDs.
+  let appliedAntigravityEffort: string | null = null;
   if (catalogAdapter === "antigravity" && requestedEffort) {
     const baseModel = resolvedModel ?? currentModel;
     if (baseModel) {
-      const parsedAg = parseAntigravityModelId(baseModel);
-      if (parsedAg) {
-        const level = toAntigravityModelLevel(requestedEffort, parsedAg.spelling);
-        try {
-          resolvedModel = formatAntigravityModelId({ ...parsedAg, level });
-        } catch {
-          // Legacy IDs without a matching target level keep baseModel unchanged.
-        }
+      const resolvedAg = resolveAntigravityModelForEffort(baseModel, requestedEffort);
+      if (resolvedAg) {
+        resolvedModel = resolvedAg.model;
+        appliedAntigravityEffort = resolvedAg.appliedEffort;
       }
     }
   }
@@ -233,7 +278,7 @@ export async function resolveTaskAssigneeAdapterOverrides(
     applied: {
       model: resolvedModel,
       modelTier: requestedTier,
-      reasoningEffort: resolvedEffort ?? (catalogAdapter === "antigravity" ? requestedEffort : null),
+      reasoningEffort: resolvedEffort ?? appliedAntigravityEffort,
     },
   };
 }
