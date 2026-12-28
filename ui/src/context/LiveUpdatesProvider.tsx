@@ -2953,6 +2953,8 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
+    // The event names the conversation, not its shares, so every open share page refreshes.
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.details(companyId) });
     return;
   }
 

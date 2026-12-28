@@ -774,6 +774,8 @@ export const queryKeys = {
   chatShares: {
     received: (companyId: string) => ["chat-shares", companyId, "received"] as const,
     sent: (companyId: string) => ["chat-shares", companyId, "sent"] as const,
+    /** Every share page of a company: the prefix of `detail`. */
+    details: (companyId: string) => ["chat-shares", companyId, "detail"] as const,
     detail: (companyId: string, shareId: string) => ["chat-shares", companyId, "detail", shareId] as const,
   },
   directChats: {
