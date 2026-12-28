@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -960,6 +960,68 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(replay.replayed).toBe(true);
     expect(replay.invocation.id).toBe(first.invocation.id);
   });
+
+  // PAPERCLIP-BACKEND-D7: one run sent a burst of parallel test calls. The
+  // invocation insert share-locks the company, agent, issue and run rows in
+  // that order, while each call's runner authorization locks the run row and
+  // then the agent row FOR UPDATE. The insert lost that cycle with 40P01.
+  it("keeps a run's invocation insert from losing to repeated run-then-agent lockers", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const issue = await createIssue(db, company.id);
+    const run = await createRun(db, company.id, agent.id, { issueId: issue.id });
+    const { connection, catalogEntry } = await createTool(db, company.id, { toolName: "get_file_contents", riskLevel: "read" });
+    await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "agent",
+      principalId: agent.id, permissionKey: "tools:use", scope: { toolName: "get_file_contents" } });
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      runContext: { heartbeatRunId: run.id, issueId: issue.id },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: "get_file_contents",
+        arguments: { path: "src" }, idempotencyKey: `test-call:${randomUUID()}` },
+    };
+    const svc = toolAccessPolicyService(db);
+    const decision = await svc.decide(input);
+    expect(decision).toMatchObject({ allowed: true, decision: "allow" });
+
+    let writeSettled = false;
+    let firstRunLocked!: () => void;
+    const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
+    // Each competitor holds the run row, waits until the insert is blocked on
+    // a row lock, and then asks for the agent row. Its longer deadlock_timeout
+    // makes the insert the loser of any cycle, as in the production event.
+    const competeOnce = (first: boolean) => db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).for("update");
+      if (first) firstRunLocked();
+      await vi.waitFor(async () => {
+        if (writeSettled) return;
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and pid <> ${self!.pid}`);
+        expect(waiting?.count).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 10 });
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agent.id)).for("update");
+    });
+    const competitors = (async () => {
+      for (let round = 0; round < 8 && !writeSettled; round += 1) await competeOnce(round === 0);
+    })();
+    await runLock;
+
+    const write = svc.recordInvocation(input, decision);
+    const settled = write.then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
+    const [competition] = await Promise.allSettled([competitors, settled]);
+
+    expect(competition.status).toBe("fulfilled");
+    expect(await settled).toBeNull();
+    const recorded = await write;
+    expect(recorded).toMatchObject({ replayed: false, invocation: { runId: run.id, agentId: agent.id,
+      issueId: issue.id, idempotencyKey: input.request.idempotencyKey, status: "authorized" } });
+    const rows = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+      .where(eq(toolInvocations.companyId, company.id));
+    expect(rows).toEqual([{ id: recorded.invocation.id }]);
+  }, 60_000);
 
   it("derives a canonical idempotency key for side-effecting calls without caller-supplied keys", async () => {
     const company = await createCompany(db);
