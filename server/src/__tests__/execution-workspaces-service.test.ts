@@ -919,7 +919,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
 
   describe("delivery reads after a pooled disconnect", () => {
     const issueTreeFields = "id,status,completedAt,cancelledAt,updatedAt";
-    const pullRequestProductFields = "id,url,externalId,title,summary,metadata";
+    const pullRequestProductFields = "companyId,issueId,url,externalId,title,summary,metadata";
 
     function disconnected() {
       return new Error("Failed query", {
@@ -984,6 +984,23 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
         workspaceReaperCooldownDays: 0,
       });
     }
+
+    it("rebuilds the batched pull request read after a pooled disconnect", async () => {
+      const companyId = randomUUID(), projectId = randomUUID(), issueId = randomUUID();
+      const completedAt = new Date("2020-01-01T00:00:00Z");
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+      await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Complete", status: "done", completedAt });
+      await db.insert(executionWorkspaces).values({
+        companyId, projectId, sourceIssueId: issueId, mode: "shared_workspace", strategyType: "project_primary",
+        providerType: "local_fs", name: "Primary", metadata: { createdByRuntime: false },
+        repoUrl: "https://github.com/paperclipai/paperclip.git", updatedAt: completedAt,
+      });
+      const flaky = flakyDeliveryDb(1);
+      const result = await serviceFor(flaky.db).sweepTerminalWorkspaces(50, undefined, { compact: false });
+      expect(result).toMatchObject({ checked: 1, archived: 0, skippedUndelivered: 1 });
+      expect(flaky.attempts.get(pullRequestProductFields)).toBe(2);
+    });
 
     it("rebuilds the issue tree and pull request reads in close readiness", async () => {
       const seeded = await seedTerminalWorkspace({ mergedPr: true });
