@@ -293,7 +293,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Status Cards have been removed; ignore historical on values.
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
-      enableRecords: parsed.data.enableRecords ?? false,
+      // Record Databases graduated from Experimental; ignore historical off values.
+      enableRecords: true,
       enableThreeColumnDecisionInbox: parsed.data.enableThreeColumnDecisionInbox ?? false,
       enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
@@ -362,7 +363,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableBetaSkills: false,
     enableStatusCards: false,
     enableResponsibilities: false,
-    enableRecords: false,
+    enableRecords: true,
     enableThreeColumnDecisionInbox: false,
     enableInstallableRoutines: false,
     enableFastResponses: true,
@@ -424,6 +425,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableExternalObjects"
+      || key === "enableRecords"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
       || key === "enableDottasRightTask"
@@ -725,6 +727,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableExternalObjects"
+          || key === "enableRecords"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
           || key === "enableDottasRightTask"

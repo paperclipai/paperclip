@@ -19,6 +19,7 @@ async function render(value: TaskPanelPeek | null) {
     <MemoryRouter><QueryClientProvider client={client}><TaskPanelPeekContext.Provider value={value}>
       <IssueLinkQuicklook issuePathId="ACM-2" to="/issues/ACM-2">other</IssueLinkQuicklook>
       <IssueLinkQuicklook issuePathId="ACM-1" to="/issues/ACM-1">current</IssueLinkQuicklook>
+      <IssueLinkQuicklook issuePathId="ACM-3" to="/issues/ACM-3#interaction-9">decision</IssueLinkQuicklook>
     </TaskPanelPeekContext.Provider></QueryClientProvider></MemoryRouter>,
   ));
 }
@@ -51,6 +52,14 @@ it("leaves a plain click, a modified Alt-click and a link to the task on the pag
   click("other", { altKey: true, metaKey: true });
   click("current", { altKey: true });
   expect(open).not.toHaveBeenCalled();
+});
+
+it("follows a link to one part of a task instead of opening the task in the panel", async () => {
+  await render({ ...peek, opensOnClick: true });
+  click("decision");
+  expect(open).not.toHaveBeenCalled();
+  click("other");
+  expect(open).toHaveBeenCalledExactlyOnceWith({ taskRef: "ACM-2", title: null });
 });
 
 it("does nothing on Alt-click where no task side panel can take the task", async () => {

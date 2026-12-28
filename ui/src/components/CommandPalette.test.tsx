@@ -198,6 +198,7 @@ describe("CommandPalette", () => {
       ["Routines", "/routines"],
       ["Routines Directory", "/routines/directory"],
       ["Artifacts", "/artifacts"],
+      ["Databases", "/records"],
       ["Skills", "/skills"],
       ["Skill Sources", "/skills/sources"],
       ["My Skills", "/skills/studio"],
@@ -241,13 +242,12 @@ describe("CommandPalette", () => {
     }
   });
 
-  it("respects feature flags for Teams, Databases, Workspaces, Responsibilities, and combined Inbox", async () => {
+  it("respects feature flags for Teams, Workspaces, Responsibilities, and combined Inbox", async () => {
     client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
     mocks.teamsEnabled = true;
     mocks.responsibilitiesEnabled = true;
     mocks.combinedInboxTasksEnabled = true;
     mocks.getExperimental.mockResolvedValue({
-      enableRecords: true,
       enableIsolatedWorkspaces: true,
     });
 
@@ -339,7 +339,6 @@ describe("CommandPalette", () => {
     await openPalette();
 
     expect(findItemByExactLabel("Teams")).toBeUndefined();
-    expect(findItemByExactLabel("Databases")).toBeUndefined();
     expect(findItemByExactLabel("Workspaces")).toBeUndefined();
 
     expect(findItemByExactLabel("Secrets")).toBeUndefined();
@@ -392,8 +391,6 @@ describe("CommandPalette", () => {
   });
 
   it("matches pages by common keywords like apps, audit, and records", async () => {
-    mocks.getExperimental.mockResolvedValue({ enableRecords: true });
-
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
