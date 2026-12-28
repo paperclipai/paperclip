@@ -138,6 +138,18 @@ describe("DirectChat", () => {
     expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(card);
   });
 
+  it("shows a failed settings read with a retry, not a missing conversation", async () => {
+    api.experimentalSettings.mockRejectedValueOnce(new Error("settings down")).mockResolvedValue({ enableChatSharing: true });
+    api.getThread.mockResolvedValue(thread([]));
+    await render();
+    expect(container.textContent).not.toContain("Conversation not found");
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    expect(retry).toBeDefined();
+    await act(async () => { retry.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    for (let turn = 0; turn < 4; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).toContain("No messages yet");
+  });
+
   it("keeps the messages and shows a notice when a refresh fails", async () => {
     const mine: DirectChatMessage = { id: "m2", authorUserId: "user-1", body: "Thanks", shareId: null, share: null, createdAt: "2026-12-01T13:00:00.000Z" };
     api.getThread.mockResolvedValueOnce(thread([mine])).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(thread([mine]));
