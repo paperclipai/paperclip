@@ -606,18 +606,23 @@ describe("follow-up context size", () => {
     } });
     const resumed = JSON.stringify(buildNativeModelEnvelope(execution, { resumedSession: true }));
     const fresh = JSON.stringify(buildNativeModelEnvelope(execution));
-    expect(fresh).toContain(history);
+    expect(fresh).not.toContain(history);
+    expect(fresh).toContain('\\"id\\":\\"old\\"');
+    expect(fresh).toContain('\\"bodyOmitted\\":true');
     expect(resumed.includes("DELIVERED_REVIEW_HISTORY")).toBe(false);
-    expect(resumed.length).toBeLessThan(fresh.length / 2);
+    expect(resumed).not.toContain('\\"id\\":\\"old\\"');
+    expect(resumed.length).toBeLessThan(fresh.length);
     expect(resumed).toContain("read_current_wake_comments");
     expect(resumed).not.toContain("fetch the issue if you need the latest brief");
     expect(resumed).toContain("Retain current review coverage.");
     expect(resumed).toContain("Explain the outcome.");
     expect(resumed).toContain(unseen.body);
     expect(delivery.delivered).toEqual({ current: current.updatedAt, unseen: unseen.updatedAt });
-    expect(delivery.bootstrap).toEqual({ ...delivery.delivered, old: current.updatedAt });
+    expect(delivery.bootstrap).toEqual(delivery.delivered);
     const unrelatedResume = buildNativeExecutionInput({ ...args, previousTurn: { ...args.previousTurn, runId: "different" } });
-    expect(JSON.stringify(buildNativeModelEnvelope(unrelatedResume, { resumedSession: true })).includes(history)).toBe(true);
+    const fallback = JSON.stringify(buildNativeModelEnvelope(unrelatedResume, { resumedSession: true }));
+    expect(fallback.includes(history)).toBe(false);
+    expect(fallback).toContain('\\"bodyOmitted\\":true');
     for (const mismatch of [{ companyId: "other-company" }, { issueId: "other-issue" }, { interruptedRunId: "interrupted" }]) {
       const fallback = buildNativeExecutionInput({ ...args, wakePayload: {
         ...wakePayload, executionContinuation: { ...wakePayload.executionContinuation, ...mismatch },
@@ -651,14 +656,16 @@ describe("follow-up context size", () => {
     const contract = buildNativeCompletionContract({ title: "Welcome", description: oldBody }, {
       immediateRequest: newBody, humanResponseId: "answer-id",
     });
-    expect(fresh).toContain(oldBody);
+    expect(fresh).not.toContain(oldBody);
+    expect(fresh).toContain(newBody);
+    expect(fresh).toContain('"bodyOmitted":true');
     expect(resumed).not.toContain("PREVIOUS_TASK_TEXT");
     expect(resumed.split(newBody)).toHaveLength(2);
     expect(resumed.split(answerText)).toHaveLength(2);
     expect(resumed).toContain("earlier history remains in this session");
     expect(JSON.stringify(contract)).not.toContain(oldBody);
     expect(JSON.stringify(contract)).not.toContain(answerText);
-    expect(resumed.length + JSON.stringify(contract).length).toBeLessThan(fresh.length);
+    expect(resumed.length).toBeLessThan(fresh.length);
   });
 
   it("bounds a long continuation to fit one runner turn and names the complete read", () => {

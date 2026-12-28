@@ -181,6 +181,7 @@ describe("boundExecutionContinuationForPrompt", () => {
     expect(continuationMessageRevisions(rendered!.messages)).toEqual({ whole: "2026-11-24T00:00:00.000Z" });
     expect(continuationMessageRevisions([message("delta", "New request"), { ...message("gone", ""), deleted: true }]))
       .toEqual({ delta: "2026-11-24T00:00:00.000Z" });
+    expect(continuationMessageRevisions([{ ...message("omitted", ""), bodyOmitted: true }])).toEqual({});
   });
 
   it("still shows a wake comment that the bounded history leaves out", () => {

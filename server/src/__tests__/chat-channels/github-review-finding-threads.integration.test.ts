@@ -331,7 +331,9 @@ describeEmbeddedPostgres("chat channels: github review finding threads and fallb
         runtimeContext: nativeRuntimeContextFixture(),
       });
       const resumed = JSON.stringify(buildNativeModelEnvelope(execution, { resumedSession: true }));
-      expect(JSON.stringify(buildNativeModelEnvelope(execution))).toContain("HISTORICAL_REVIEW_NOTE");
+      const fresh = JSON.stringify(buildNativeModelEnvelope(execution));
+      expect(fresh).not.toContain("HISTORICAL_REVIEW_NOTE");
+      expect(fresh).toContain('\\"bodyOmitted\\":true');
       expect(resumed).not.toContain("HISTORICAL_REVIEW_NOTE");
       expect(resumed).toContain("read_current_wake_comments");
       const binding = await resolveCurrentWakeCommentsBinding(db, { ...bindingInput, runId: commentOnlyRun.id });
