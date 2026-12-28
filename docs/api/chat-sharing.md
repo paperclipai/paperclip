@@ -107,7 +107,7 @@ A share to a person is also posted into the conversation between the sender and 
 GET /api/companies/{companyId}/direct-chats
 ```
 
-The caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage` and `unreadCount`. Message text in this list is cut to a short preview.
+The caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage`, `unreadCount` and `unreadText`. `unreadText` gives the number of unread text messages and the newest one, and is `null` when none is unread; a share in a conversation is not counted there. Message text in this list is cut to a short preview.
 
 ### Read a Conversation
 
