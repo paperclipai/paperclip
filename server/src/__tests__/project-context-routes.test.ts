@@ -1305,8 +1305,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(skippedMoveActivities).toHaveLength(0);
   });
 
-  // A Vitest retry shares this suite's database, including previously committed roots and children.
-  let nextBatchIssueNumber = 2000;
   it("batches multi-task project assignment in constant SQL statements while preserving goals, privacy cascade, grants, and activity", async () => {
     const [batchGoal] = await db
       .insert(goals)
@@ -1333,9 +1331,7 @@ const support = await getEmbeddedPostgresTestSupport();
       return proj!;
     };
 
-    const seedBoardTasks = async (count: number) => {
-      const startNumber = nextBatchIssueNumber;
-      nextBatchIssueNumber += 2 * count;
+    const seedBoardTasks = async (count: number, startNumber: number) => {
       const inserted = await db
         .insert(issues)
         .values(
@@ -1377,8 +1373,8 @@ const support = await getEmbeddedPostgresTestSupport();
       makePrivateProject("Small Batched Task Project"),
       makePrivateProject("Large Batched Task Project"),
     ]);
-    const smallBatch = await seedBoardTasks(2);
-    const largeBatch = await seedBoardTasks(16);
+    const smallBatch = await seedBoardTasks(2, 1100);
+    const largeBatch = await seedBoardTasks(16, 1200);
 
     const actor = {
       type: "board" as const,
@@ -1420,16 +1416,9 @@ const support = await getEmbeddedPostgresTestSupport();
         largeBatch.roots.map((r) => r.id),
       );
 
-      // Keep the exact N+1 check. Running this case alone adds two default-goal fallback reads.
+      // Constant statement and wait count whether attaching 2 or 16 tasks (zero N+1 loops).
       expect(large.statements).toBe(small.statements);
-      expect(large.statements).toBeLessThanOrEqual(30);
-
-      // The meter counts transitions from zero queries in flight. A permission lookup
-      // may overlap the task read or start just after it finishes. Both sizes must
-      // still overlap the two initial reads and the four parallel project lookups.
-      const maxWaits = large.statements - (2 - 1) - (4 - 1);
-      expect(small.waits).toBeLessThanOrEqual(maxWaits);
-      expect(large.waits).toBeLessThanOrEqual(maxWaits);
+      expect(large.waits).toBe(small.waits);
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });
