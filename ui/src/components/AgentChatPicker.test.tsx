@@ -128,6 +128,48 @@ describe("AgentChatPicker", () => {
     expect(optionNames().filter(Boolean)).toHaveLength(7);
   });
 
+  it("keeps the work for a company of hundreds linear through search and Show more", async () => {
+    const count = 400;
+    const people = Array.from({ length: count }, (_unused, index) => ({
+      id: `user-${index + 1}`, name: `Person ${index + 1}`, image: null, preview: "Start a conversation", unread: 0,
+    }));
+    // The picker lowers each name once for each search text, and mounts a few
+    // entries at a time. The counter throws if a render that changes neither
+    // the people nor the search filters again, or if the work grows with the
+    // square of the list.
+    const WORK_LIMIT = count * 3;
+    let lowered = 0;
+    const realLower = String.prototype.toLocaleLowerCase;
+    const lowerSpy = vi.spyOn(String.prototype, "toLocaleLowerCase").mockImplementation(function (this: string, ...args) {
+      if (++lowered > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realLower.apply(this, args as Parameters<typeof realLower>);
+    });
+    try {
+      renderPicker({ people, agents: [] });
+      const personOptions = () => optionNames().filter((name) => name.startsWith("Person"));
+      expect(personOptions()).toHaveLength(4);
+      const afterMount = lowered;
+
+      // Show more adds a batch without filtering the list again.
+      const more = () => Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.includes("more people"))!;
+      act(() => more().click());
+      expect(personOptions()).toHaveLength(12);
+      expect(lowered).toBe(afterMount);
+
+      // A search filters the 400 names once: "person 39" matches 39 and 390 to 399.
+      const input = document.body.querySelector<HTMLInputElement>("input")!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      await act(async () => {
+        setValue.call(input, "person 39");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(personOptions()).toHaveLength(11);
+      expect(lowered).toBeGreaterThan(afterMount);
+    } finally {
+      lowerSpy.mockRestore();
+    }
+  });
+
   it("shows a failed read of the people with a retry", () => {
     const onRetry = vi.fn();
     renderPicker({ people: [], peopleFailure: { message: "offline", onRetry } });
