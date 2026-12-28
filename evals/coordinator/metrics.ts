@@ -50,7 +50,9 @@ export function repeatedReports(trace: Trace) {
   for (const task of handedOff(trace)) {
     const done = task.statuses.find(entry => entry.status === "done");
     if (!done) continue;
-    const reports = agentMessages(trace).filter(message => message.at >= done.at && mentions(message, task));
+    // A kickoff or an answer from a turn that began before the task finished is not a report of its end.
+    const reports = agentMessages(trace).filter(message => message.at >= done.at && mentions(message, task) &&
+      !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
     repeated += reports.slice(1).filter((message, index) =>
       !personMessages(trace).some(asked => asked.at > reports[index]!.at && asked.at < message.at)).length;
   }

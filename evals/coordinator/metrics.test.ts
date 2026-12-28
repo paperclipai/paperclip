@@ -27,6 +27,12 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
   });
+  it("does not count a kickoff that arrives after a quick task finished", () => {
+    const trace = base();
+    trace.messages[1]!.at = 62_000;
+    trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-2 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });
+    expect(failed(trace)).not.toContain("no-repeated-report");
+  });
   it("does not confuse EV-2 with EV-20", () => {
     const trace = base();
     trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-20 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });

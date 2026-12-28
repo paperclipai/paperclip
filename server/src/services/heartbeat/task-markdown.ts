@@ -345,7 +345,7 @@ export function buildPaperclipTaskMarkdown(input: {
         if (input.onboardingGreeting) lines.push("", "Welcome turn:", ONBOARDING_CHAT_GREETING_DIRECTIVE);
       }
       if (input.personTimeZone) {
-        lines.push(`The person's time zone is ${input.personTimeZone} (from their browser). Read times and dates they give, such as "nine in the morning" or "today", in that zone, and save schedules such as routine triggers with that timezone; say the zone when you report a schedule.`);
+        lines.push(`The person's time zone is ${input.personTimeZone} (from their browser). Read times and dates they give, such as "nine in the morning" or "today", in that zone, write times in it too, and save schedules such as routine triggers with that timezone; say the zone when you report a schedule.`);
       }
       if (!compactGrokChatOffer && input.nativeRunner && input.coordinatorWorkspace && !input.onboardingChat) {
         lines.push("", "Coordinating from this conversation:", companyPages(COORDINATOR_CHAT_HANDOFF_DIRECTIVE));

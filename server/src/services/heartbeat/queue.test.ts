@@ -685,6 +685,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.targetRunId!));
     const prepared = await prepareChatCompletionTurn(db, run);
     expect(chatCompletionInstruction(prepared.contextSnapshot!)).toContain(`"outcome":"${status}"`);
+    expect(chatCompletionInstruction(prepared.contextSnapshot!)).toContain(`"url":"/${f.company.issuePrefix}/issues/${f.task.id}"`);
     expect(await agentReplyTarget(db, { companyId: f.company.id, issueId: f.issue.id }, run.id)).toBe(f.asked.id);
   });
 

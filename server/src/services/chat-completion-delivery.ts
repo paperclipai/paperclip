@@ -3,7 +3,7 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
-  chatUpdatePreferences, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
+  chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, type ChatTaskOutcome } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
@@ -177,6 +177,8 @@ async function taskResult(tx: Connection, task: Issue, outcome: ChatTaskOutcome 
   // by the server; the saved work remains on its normal access-controlled task.
   const documents = await tx.select({ id: issueDocuments.documentId }).from(issueDocuments)
     .where(and(eq(issueDocuments.companyId, task.companyId), eq(issueDocuments.issueId, task.id))).limit(1);
+  const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, task.companyId));
+  const url = `/${company!.prefix}/issues/${task.identifier ?? task.id}`;
   // A bounded receipt projection gives the coordinator actual verdicts to link,
   // rather than asking it to infer whether the worker's prose needs another review.
   // These are historical decisions on their named versions, not publication authority.
@@ -199,10 +201,10 @@ async function taskResult(tx: Connection, task: Issue, outcome: ChatTaskOutcome 
         target: candidate.target.type === "issue_document"
           ? { type: "issue_document", key: candidate.target.key, revisionId: candidate.target.revisionId }
           : { type: "issue_attachment", attachmentId: candidate.target.attachmentId, assetId: candidate.target.assetId, sha256: candidate.target.sha256 },
-        url: `/issues/${task.identifier ?? task.id}#interaction-${review.id}` }));
+        url: `${url}#interaction-${review.id}` }));
   }).slice(0, 30);
   return { id: task.id, identifier: task.identifier, status: task.status, outcome,
-    completedAt: task.completedAt, url: `/issues/${task.identifier ?? task.id}`,
+    completedAt: task.completedAt, url,
     hasSavedDocuments: documents.length > 0, recordedOutputDecisions };
 }
 
