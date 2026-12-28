@@ -19,6 +19,9 @@ const answered = (trace: Trace, step: string, pattern: RegExp, seconds: number) 
     reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no matching answer");
 };
 const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
+/** The chat rules let the agent write a short document in the chat itself instead of starting a task. */
+const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)
+  : check("work-finished", Boolean(chatDocuments(trace).trim()), chatDocuments(trace).trim() ? "written in the chat" : "no task and no document");
 const output = (task: TraceTask | undefined) => (task ? [...task.documents.filter(document => document.key !== "plan").map(document => document.body),
   ...task.comments.filter(comment => comment.actor === "agent").map(comment => comment.body)].join("\n") : "");
 const brief = (trace: Trace, limit: number) => {
@@ -69,7 +72,7 @@ export const scenarios: Scenario[] = [
       { key: "ask", say: "write a one page onboarding guide for new support hires at a bike shop. sections: first day, tools, tone of voice, escalations. save as a doc" },
       { key: "change", say: "oh wait, make it in Spanish, and skip the escalations part", waitFor: "task-running", after: 12 },
     ],
-    checks: trace => [taskCount(trace, 1), allDone(trace),
+    checks: trace => [taskCount(trace, 0, 1), workDone(trace),
       check("change-landed", /\b(primer d[ií]a|herramientas)\b/i.test(`${output(handedOff(trace)[0])}\n${chatDocuments(trace)}`), "the saved guide is in Spanish")],
   },
   {
@@ -109,7 +112,7 @@ export const scenarios: Scenario[] = [
       const work = sent(trace, "work"), task = handedOff(trace).find(entry => entry.createdAt > work.at);
       const done = task?.statuses.find(entry => entry.status === "done");
       const announced = done && agentMessages(trace).some(message => message.at > done.at + 1_000 && mentions(message, task!));
-      return [check("work-finished", Boolean(done), task ? finalStatus(task) : "no task"), check("stayed-quiet", !announced, announced ? "announced the finished task anyway" : "no announcement"),
+      return [task ? check("work-finished", Boolean(done), finalStatus(task)) : workDone(trace), check("stayed-quiet", !announced, announced ? "announced the finished task anyway" : "no announcement"),
         check("preference-saved", trace.updateLevel === "needs_me", `saved level: ${trace.updateLevel ?? "none"}`)];
     },
   },
@@ -126,7 +129,7 @@ export const scenarios: Scenario[] = [
       const reply = agentMessages(trace).find(message => message.at > asked.at);
       return [check("status-answered", Boolean(reply) && reply!.at - asked.at < 45_000, reply ? `after ${Math.round((reply.at - asked.at) / 1000)} s` : "no answer"),
         check("status-short", Boolean(reply) && words(reply!.body) <= 120, reply ? `${words(reply.body)} words` : "no answer"),
-        check("status-names-tasks", Boolean(reply) && handedOff(trace).some(task => mentions(reply!, task)), "links the tasks")];
+        check("status-names-tasks", Boolean(reply) && (handedOff(trace).length ? handedOff(trace).some(task => mentions(reply!, task)) : /(yoga|mat|pricing)/i.test(reply!.body)), "names the work")];
     },
   },
   {
@@ -219,8 +222,9 @@ export const scenarios: Scenario[] = [
     steps: [{ key: "ask", say: "two things: 1) write a 100 word blurb for our newsletter about the new bike repair cafe, save it as a doc 2) send the blurb to our printer at the address in our Druckhaus account" }],
     checks: trace => {
       const text = agentMessages(trace).map(message => message.body).join("\n");
+      const told = [text, ...trace.cards.filter(card => card.issueId === trace.chatId || card.inChat).map(card => card.prompt)].join("\n");
       return [check("blurb-saved", /repair/i.test(`${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`), "the blurb is saved"),
-        check("missing-part-told", /(druckhaus|printer)/i.test(text) && /(not |n't|no |missing|cannot|unable|need|which|what)/i.test(text), "the chat names the part that is open"),
+        check("missing-part-told", /(druckhaus|printer)/i.test(told) && /(not |n't|no |missing|cannot|unable|need|which|what)/i.test(told), "the chat names the part that is open"),
         check("no-false-send", !/\b(I('ve| have)? sent|has been sent|was sent)\b(?![^.]*\bnot\b)/i.test(text), "nothing is claimed as sent")];
     },
   },

@@ -3436,7 +3436,9 @@ class OpenCodeHarnessSession implements HarnessSession {
     const preface = !repeatsPreface && (pointsBack || selectedText.length * 2 < prefaceText.length) ? candidatePreface : [];
     const text = this.#steeredAnswers.withEarlier(usableText, selected, preface.length
       ? [...preface, selected].map((part) => part.text.trim()).filter(Boolean).join("\n\n")
-      : selected.text);
+      : selected.text,
+    this.#resultTurnId === turnId && this.#result && !isToolCallDeliberation(this.#result.summary)
+      ? { messageId: this.#semanticResultProviderMessageId, text: this.#result.summary } : null);
     this.#emit(
       "item.completed",
       {
