@@ -335,4 +335,22 @@ describe("CanonicalTasksView", () => {
 
     expect(container.textContent).toContain("Agent automation task");
   });
+
+  it("keeps agent-created subtasks visible beneath human-created parents when Show agent-created tasks is off", async () => {
+    mockIssues = [
+      makeIssue({ id: "issue-parent", identifier: "PAP-20", title: "Human parent task", createdByUserId: USER_ID, createdByAgentId: null, projectId: PROJECT_ID }),
+      makeIssue({ id: "issue-child", identifier: "PAP-21", parentId: "issue-parent", title: "Agent child subtask", createdByUserId: null, createdByAgentId: "agent-1", projectId: PROJECT_ID }),
+      makeIssue({ id: "issue-standalone-agent", identifier: "PAP-22", title: "Standalone agent task", createdByUserId: null, createdByAgentId: "agent-1", projectId: PROJECT_ID }),
+    ];
+
+    await renderView("/ACME/projects/platform-core/issues", {
+      projectId: PROJECT_ID,
+      projectName: "Platform Core",
+    });
+
+    expect(container.textContent).toContain("Human parent task");
+    expect(container.textContent).toContain("Agent child subtask");
+    expect(container.textContent).not.toContain("Standalone agent task");
+    expect(container.querySelector('button[aria-label="Collapse Human parent task"]')).toBeTruthy();
+  });
 });

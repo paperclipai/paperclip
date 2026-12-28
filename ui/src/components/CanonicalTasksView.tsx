@@ -230,6 +230,24 @@ function loadTaskLayout(
   return "list";
 }
 
+function includeVisibleSubtasks(
+  allItems: readonly TaskListItem[],
+  visibleItems: readonly TaskListItem[],
+): TaskListItem[] {
+  const included = new Set(visibleItems.map((item) => item.issue.id));
+  let added = true;
+  while (added) {
+    added = false;
+    for (const item of allItems) {
+      if (item.issue.parentId && included.has(item.issue.parentId) && !included.has(item.issue.id)) {
+        included.add(item.issue.id);
+        added = true;
+      }
+    }
+  }
+  return allItems.filter((item) => included.has(item.issue.id));
+}
+
 export interface CanonicalTasksViewProps {
   /** Optional custom view switcher control (e.g. TaskViewsMenu supplied by CoordinatorTaskViews). */
   viewControl?: ReactNode;
@@ -723,10 +741,15 @@ export function CanonicalTasksView({
     { enabled: managePageContentReady },
   );
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
+  const listItems = needsAttention
+    ? collection.matchingItems
+    : isProjectScoped && !collection.filters.showAgentCreatedTasks && !collection.filters.routineTasksOnly
+      ? includeVisibleSubtasks(collection.companyItems, collection.visibleItems)
+      : collection.visibleItems;
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId,
     listRef,
-    `${collection.visibleItems.map((item) => item.issue.id).join(",")}:${[...collection.collapsedIds].join(",")}:${collection.layout}`,
+    `${listItems.map((item) => item.issue.id).join(",")}:${[...collection.collapsedIds].join(",")}:${collection.layout}`,
     !pending && !error,
     recordsWithContext,
   );
@@ -817,7 +840,7 @@ export function CanonicalTasksView({
                 {collection.matchingItems.length ? (
                   <TaskList
                     key={isProjectScoped ? `${companyId}:${projectId}` : companyId}
-                    items={(needsAttention ? collection.matchingItems : collection.visibleItems).map(enrichItem)}
+                    items={listItems.map(enrichItem)}
                     allItems={collection.companyItems.map(enrichItem)}
                     preferenceLocation={userId ? { companyId, collectionKey: isProjectScoped ? `${LEGACY_PROJECT_COLLECTION_KEY}:${userId}` : `coordinator-tasks:${userId}` } : undefined}
                     collectionKey={JSON.stringify([companyId, projectId ?? null, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, collection.view, archivedView, collection.filters])}
