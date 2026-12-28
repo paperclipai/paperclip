@@ -19,6 +19,54 @@ type TelegramLifecycleEvent = {
   threadId: string;
 };
 
+const MAX_REPLY_QUOTE = 1_000;
+
+export function telegramReplyMetadata(raw: unknown, botUsername: string | null) {
+  const record = (value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const message = record(raw);
+  const saved = record(message?.telegramReply);
+  if (typeof saved?.label === "string" && typeof saved.value === "string") {
+    return [{ type: "key_value" as const, label: saved.label, value: saved.value }];
+  }
+  const reply = record(message?.reply_to_message);
+  if (!reply || reply.forum_topic_created) return [];
+  const text = [
+    record(message?.quote)?.text,
+    reply.text,
+    reply.caption,
+    normalizeTelegramRichMessage(reply)?.text,
+  ].find(
+    (value): value is string => typeof value === "string" && value.trim() !== "",
+  )?.trim();
+  const replyAuthor = record(reply.from);
+  const fromThisBot =
+    replyAuthor?.is_bot === true &&
+    (!botUsername ||
+      typeof replyAuthor.username !== "string" ||
+      replyAuthor.username.toLowerCase() === botUsername.replace(/^@/, "").toLowerCase());
+  const fromSender =
+    replyAuthor?.id !== undefined && replyAuthor.id === record(message?.from)?.id;
+  return [
+    {
+      type: "key_value" as const,
+      label: fromThisBot
+        ? "Replying to your message"
+        : fromSender
+          ? "Replying to their own message"
+          : "Replying to someone else's message",
+      value: !text
+        ? "(a message without text)"
+        : text.length > MAX_REPLY_QUOTE
+          ? // A cut emoji leaves half a surrogate pair, which jsonb rejects.
+            `${text.slice(0, MAX_REPLY_QUOTE - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`
+          : text,
+    },
+  ];
+}
+
 function telegramLifecycleActor(message: {
   from?: unknown;
   sender_chat?: unknown;
