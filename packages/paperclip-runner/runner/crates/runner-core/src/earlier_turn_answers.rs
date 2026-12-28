@@ -63,31 +63,78 @@ impl EarlierTurnAnswers {
         self.answers.push(answer.to_owned());
     }
 
-    /// Puts the earlier answers before the final text, unless a later one repeats them.
+    /// Puts the earlier answers before the final text, without what a later one repeats.
     pub(crate) fn final_text(&mut self, text: String) -> String {
         let answers = std::mem::take(self).answers;
-        let mut kept: Vec<&str> = answers
+        let mut kept: Vec<String> = answers
             .iter()
             .enumerate()
-            .filter(|(index, answer)| {
-                !answers[index + 1..]
+            .map(|(index, answer)| {
+                let later: Vec<&str> = answers[index + 1..]
                     .iter()
                     .chain(std::iter::once(&text))
-                    .any(|later| restates(later, answer))
+                    .map(String::as_str)
+                    .collect();
+                not_repeated(answer, &later)
             })
-            .map(|(_, answer)| answer.as_str())
+            .filter(|answer| !answer.is_empty())
             .collect();
         if kept.is_empty() {
             return text;
         }
         if !text.trim().is_empty() {
-            kept.push(text.trim());
+            kept.push(text.trim().to_owned());
         }
         kept.join("\n\n")
     }
 }
 
-fn words(text: &str) -> BTreeSet<String> {
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut found = vec![String::new()];
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            found.push(String::new());
+        } else if let Some(current) = found.last_mut() {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+        }
+    }
+    found
+        .iter()
+        .map(|paragraph| paragraph.trim().to_owned())
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect()
+}
+
+/// What of `answer` no later text repeats, without a lead-in or a closing
+/// question of a repeated part.
+fn not_repeated(answer: &str, later_texts: &[&str]) -> String {
+    let paragraphs = paragraphs(answer);
+    let repeated: Vec<bool> = paragraphs
+        .iter()
+        .map(|text| later_texts.iter().any(|later| restates(later, text)))
+        .collect();
+    let last = paragraphs.len().saturating_sub(1);
+    paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(index, text)| {
+            let leads_in = text.ends_with(':') && repeated.get(index + 1) == Some(&true);
+            let closes = text.find(['.', '!', '?']) == Some(text.len() - 1)
+                && text.ends_with('?')
+                && *index == last
+                && *index > 0
+                && repeated[index - 1];
+            !repeated[*index] && !leads_in && !closes
+        })
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
         .split(|character: char| !character.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -95,9 +142,14 @@ fn words(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether `later` already says what `earlier` said.
+/// Whether `later` already says what `earlier` said. A few words count only
+/// as the same phrase.
 fn restates(later: &str, earlier: &str) -> bool {
-    let (said, wanted) = (words(later), words(earlier));
-    let repeated = wanted.intersection(&said).count();
-    repeated * 5 >= wanted.len() * 4
+    let (later, earlier) = (words(later), words(earlier));
+    let said: BTreeSet<&String> = later.iter().collect();
+    let wanted: BTreeSet<&String> = earlier.iter().collect();
+    if wanted.len() < 4 {
+        return format!(" {} ", later.join(" ")).contains(&format!(" {} ", earlier.join(" ")));
+    }
+    wanted.intersection(&said).count() * 5 >= wanted.len() * 4
 }

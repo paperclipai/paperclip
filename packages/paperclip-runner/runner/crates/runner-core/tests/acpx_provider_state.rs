@@ -1042,3 +1042,22 @@ fn does_not_repeat_an_earlier_answer_that_the_final_text_contains() {
         repeated
     );
 }
+
+#[test]
+fn keeps_only_the_parts_of_an_earlier_answer_that_the_final_text_leaves_out() {
+    let list =
+        "1. Work that runs itself\n2. Your team, awake at night\n3. Less chasing, more shipping";
+    let earlier = format!(
+        "Here are three for you:\n\n{list}\n\n17 times 23 is 391.\n\nWho should they speak to most?"
+    );
+    let last = format!("Taglines\n\n{list}\n\nThe task is under way.");
+    assert_eq!(
+        final_text_after(&[said("one", &earlier), message_read(), said("two", &last)]),
+        format!("17 times 23 is 391.\n\nWho should they speak to most?\n\n{last}")
+    );
+    let earlier = format!("Here are three for you:\n\n{list}\n\nWho should they speak to most?");
+    assert_eq!(
+        final_text_after(&[said("one", &earlier), message_read(), said("two", &last)]),
+        last
+    );
+}

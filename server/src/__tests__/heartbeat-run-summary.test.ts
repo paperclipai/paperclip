@@ -134,6 +134,14 @@ describe("selectHeartbeatRunFinalAgentMessage", () => {
       expect(textOf([all, taglines], [20])).toBe(all.text);
     });
 
+    it("drops a repeated list with its lead-in and closing question, and keeps the rest", () => {
+      const list = "- Work that runs itself\n- Less chasing, more shipping";
+      const last = final(30, `Taglines\n\n${list}\n\nThe task is under way.`);
+      const earlier = (rest: string) => final(10, `Here are two:\n\n${list}\n\n${rest}Who should they speak to?`);
+      expect(textOf([last, earlier("")], [20])).toBe(last.text);
+      expect(textOf([last, earlier("17 times 23 is 391. ")], [20])).toContain("391");
+    });
+
     it("leaves out the answer of another turn", () => {
       expect(textOf([sum, final(10, taglines.text, "turn-0")], [20])).toBe(sum.text);
     });
