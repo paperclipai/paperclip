@@ -12,13 +12,18 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueRelations,
   issues,
   runIdentityContexts,
   statusDecisions,
   toolApplications,
   toolConnections,
 } from "@paperclipai/db";
-import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
+import {
+  loadConsolidatedReviewAttentionFacts,
+  loadSharedAttentionLivenessFacts,
+} from "../services/issue-review-attention-queries.js";
+import { issueService } from "../services/issues.js";
 import { listExternalReviewWaits } from "../services/native-runtime/external-review-wait.js";
 import {
   createAttentionServiceHarness,
@@ -398,5 +403,259 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     expect(queries.some((q) => q.query.includes("chat_actions"))).toBe(false);
     // Total statements: 1 candidates + 1 provenance walk + 1 chat_bound_run_auth_batch = 3!
     expect(queries).toHaveLength(3);
+  });
+
+  it("avoids detoasting agent_wakeup_requests.payload across thousands of deferred_issue_execution wakes in shared and consolidated liveness reads", async () => {
+    const { companyId, workerId } = await seedCompany("WKT");
+    const reviewIssueId = await insertIssue({
+      companyId,
+      identifier: "WKT-REV-1",
+      title: "Review covered by queued wake",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const blockedRootId = await insertIssue({
+      companyId,
+      identifier: "WKT-BLK-ROOT",
+      title: "Blocked root",
+      status: "blocked",
+      assigneeAgentId: workerId,
+    });
+    const explicitBlockerId = await insertIssue({
+      companyId,
+      identifier: "WKT-BLK-DEP",
+      title: "Explicit blocker with deferred wake",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: explicitBlockerId,
+      relatedIssueId: blockedRootId,
+      type: "blocks",
+    });
+    const blockedParentId = await insertIssue({
+      companyId,
+      identifier: "WKT-BLK-PARENT",
+      title: "Blocked parent",
+      status: "blocked",
+      assigneeAgentId: workerId,
+    });
+    const childBlockerId = await insertIssue({
+      companyId,
+      identifier: "WKT-BLK-CHILD",
+      title: "Child task with deferred wake",
+      status: "todo",
+      parentId: blockedParentId,
+      assigneeAgentId: workerId,
+    });
+    const recoveryOwnerIssueId = await insertIssue({
+      companyId,
+      identifier: "WKT-REC-LEAF",
+      title: "Leaf issue with active recovery wake",
+      status: "in_progress",
+      assigneeAgentId: workerId,
+    });
+    const recoveryBlockedRootId = await insertIssue({
+      companyId,
+      identifier: "WKT-REC-ROOT",
+      title: "Blocked root waiting on recovery wake",
+      status: "blocked",
+      assigneeAgentId: workerId,
+    });
+    await db.insert(issueRelations).values({
+      companyId,
+      issueId: recoveryOwnerIssueId,
+      relatedIssueId: recoveryBlockedRootId,
+      type: "blocks",
+    });
+    const recoveryActionId = randomUUID();
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryActionId,
+      companyId,
+      sourceIssueId: recoveryOwnerIssueId,
+      kind: "requeue_run",
+      status: "active",
+      ownerType: "agent",
+      ownerAgentId: workerId,
+      cause: "liveness_stall",
+      fingerprint: `wkt-${recoveryActionId}`,
+      evidence: {},
+      nextAction: "retry",
+    });
+
+    const toastBlob = Array.from(
+      { length: 4_500 },
+      (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0"),
+    ).join("");
+
+    // Seed 1,500 unrelated deferred_issue_execution wakes with 36KB incompressible TOASTed payloads
+    // (on non-candidate todo/in_progress/done tasks) plus 1,500 historical completed wakes.
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${workerId}::uuid,
+        'assignment',
+        CASE WHEN g <= 1500 THEN 'deferred_issue_execution' ELSE 'completed' END,
+        jsonb_build_object('issueId', gen_random_uuid()::text, 'blob', ${toastBlob}::text)
+      FROM generate_series(1, 3000) AS g
+    `);
+
+    const reviewWakeId = randomUUID();
+    const explicitBlockerWakeId = randomUUID();
+    const childBlockerWakeId = randomUUID();
+    const recoveryWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values([
+      {
+        id: reviewWakeId,
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: reviewIssueId, blob: toastBlob },
+      },
+      {
+        id: explicitBlockerWakeId,
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "deferred_issue_execution",
+        payload: { issueId: explicitBlockerId, blob: toastBlob },
+      },
+      {
+        id: childBlockerWakeId,
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "deferred_issue_execution",
+        payload: { issueId: childBlockerId, blob: toastBlob },
+      },
+      {
+        id: recoveryWakeId,
+        companyId,
+        agentId: workerId,
+        source: "assignment",
+        status: "queued",
+        payload: { issueId: recoveryOwnerIssueId, recoveryActionId },
+      },
+    ]);
+
+    await db.$client.unsafe("VACUUM ANALYZE issues, issue_relations, issue_recovery_actions, agent_wakeup_requests");
+
+    const { result: shared, queries: sharedQueries } = await captureClientQueries(db, () =>
+      loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: true,
+      }),
+    );
+    expect(sharedQueries).toHaveLength(1);
+
+    const wakeIds = new Set(shared.activeWakes.map((w) => w.id));
+    expect(wakeIds.has(reviewWakeId)).toBe(true);
+    expect(wakeIds.has(explicitBlockerWakeId)).toBe(true);
+    expect(wakeIds.has(childBlockerWakeId)).toBe(true);
+    expect(wakeIds.has(recoveryWakeId)).toBe(true);
+
+    // Exact blocker & review classification parity against standalone unpreloaded calls:
+    const svc = issueService(db);
+    const blockedRoots = [
+      { id: blockedRootId, companyId, parentId: null, identifier: "WKT-BLK-ROOT", title: "Blocked root", status: "blocked", executionRunId: null, assigneeAgentId: workerId, assigneeUserId: null },
+      { id: blockedParentId, companyId, parentId: null, identifier: "WKT-BLK-PARENT", title: "Blocked parent", status: "blocked", executionRunId: null, assigneeAgentId: workerId, assigneeUserId: null },
+      { id: recoveryBlockedRootId, companyId, parentId: null, identifier: "WKT-REC-ROOT", title: "Blocked root waiting on recovery wake", status: "blocked", executionRunId: null, assigneeAgentId: workerId, assigneeUserId: null },
+    ];
+    const standaloneBlockers = await svc.listBlockerAttentionBatch(companyId, blockedRoots);
+    const preloadedBlockers = await svc.listBlockerAttentionBatch(companyId, blockedRoots, db, {
+      preloaded: {
+        activeRuns: shared.activeRuns,
+        activeWakes: shared.activeWakes,
+        pendingInteractions: [],
+        pendingOrRevisionApprovals: [],
+        livenessEscalationIssues: shared.livenessEscalationIssues,
+        activeRecoveryActions: [
+          {
+            id: recoveryActionId,
+            companyId,
+            sourceIssueId: recoveryOwnerIssueId,
+            status: "active",
+            ownerType: "agent",
+            ownerAgentId: workerId,
+            ownerUserId: null,
+          },
+        ],
+        agents: [{ id: workerId, companyId, status: "idle" }],
+      },
+    });
+    for (const root of blockedRoots) {
+      expect(preloadedBlockers.attention.get(root.id)).toEqual(standaloneBlockers.attention.get(root.id));
+      expect(preloadedBlockers.attention.get(root.id)?.state).toBe("covered");
+    }
+
+    // Also verify consolidated standalone path across 65 review IDs (large enough that an unfenced
+    // `= ANY(ids)` would degrade to a Bitmap Heap Scan + TOAST detoast on PG17):
+    const extraReviewIds = Array.from({ length: 64 }, () => randomUUID());
+    const { result: consolidated, queries: consolidatedQueries } = await captureClientQueries(db, () =>
+      loadConsolidatedReviewAttentionFacts(db, companyId, [reviewIssueId, ...extraReviewIds], {
+        loadIssues: false,
+        loadAgents: false,
+        loadApprovals: false,
+        loadRecoveryActions: false,
+        loadActiveRuns: false,
+        loadActiveWakes: true,
+        loadRunLinkedToolWakes: false,
+        loadUndeliveredToolDeliveries: false,
+        loadInteractions: false,
+        loadStrandedRecoveryIssues: false,
+        loadLivenessEscalations: false,
+        skipUserNames: true,
+      }),
+    );
+    expect(consolidatedQueries).toHaveLength(1);
+    expect(consolidated.activeWakes.map((w) => w.id)).toEqual([reviewWakeId]);
+
+    const measureBuffers = async (queryText: string, params: unknown[], forceGeneric: boolean) =>
+      db.$client.begin(async (tx) => {
+        if (forceGeneric) {
+          await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+        }
+        const rows = (await tx.unsafe(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`,
+          params as never[],
+        )) as Array<{ "QUERY PLAN": Array<{ Plan?: Record<string, unknown> }> }>;
+        const plan = rows[0]?.["QUERY PLAN"]?.[0]?.Plan ?? {};
+        return {
+          buffers: Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0),
+          json: JSON.stringify(plan),
+        };
+      });
+
+    const sharedAuto = await measureBuffers(sharedQueries[0]!.query, sharedQueries[0]!.params, false);
+    const sharedGeneric = await measureBuffers(sharedQueries[0]!.query, sharedQueries[0]!.params, true);
+    const consolidatedGeneric = await measureBuffers(
+      consolidatedQueries[0]!.query,
+      consolidatedQueries[0]!.params,
+      true,
+    );
+    const controlUnfenced = await measureBuffers(
+      `SELECT id, payload ->> 'issueId' AS "issueId", payload ->> 'recoveryActionId' AS "recoveryActionId"
+       FROM agent_wakeup_requests
+       WHERE company_id = $1 AND status IN ('queued', 'deferred_issue_execution', 'claimed')`,
+      [companyId],
+      true,
+    );
+
+    expect(sharedAuto.json).toContain("agent_wakeup_requests_company_active_issue_idx");
+    expect(sharedGeneric.json).toContain("agent_wakeup_requests_company_active_issue_idx");
+    expect(sharedGeneric.json).toContain("agent_wakeup_requests_company_active_recovery_action_idx");
+    expect(sharedGeneric.json).toContain("agent_wakeup_requests_company_active_null_issue_idx");
+    expect(consolidatedGeneric.json).toContain("agent_wakeup_requests_company_active_issue_idx");
+
+    // Control scan detoasts all 1,503 36KB payloads (> 10,000 buffers), while both
+    // shared and consolidated index-fenced reads stay below 300 buffers (> 35x reduction).
+    expect(controlUnfenced.buffers).toBeGreaterThan(10_000);
+    expect(sharedAuto.buffers).toBeLessThan(300);
+    expect(sharedGeneric.buffers).toBeLessThan(300);
+    expect(consolidatedGeneric.buffers).toBeLessThan(300);
   });
 });
