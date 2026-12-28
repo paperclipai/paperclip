@@ -151,6 +151,9 @@ function DirectChatConversation() {
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = thread;
   // A failed request for earlier messages stops the search; the retry below restarts it.
   const earlierError = thread.isFetchNextPageError ? thread.error : null;
+  // A refresh that failed after messages were loaded: the messages stay, with
+  // a notice that they may be out of date.
+  const refreshError = thread.error && thread.data && !thread.isFetchNextPageError ? thread.error : null;
   const oldestId = messages[0]?.id ?? null;
   const seeking = !!focusShareId && jumpedShareRef.current !== focusShareId;
   useEffect(() => {
@@ -221,6 +224,16 @@ function DirectChatConversation() {
       <header className="flex shrink-0 items-center gap-2 border-b border-border py-3">
         <Identity name={otherName} avatarUrl={other?.image} />
       </header>
+      {refreshError ? (
+        <QueryErrorState
+          size="inline"
+          className="shrink-0 pt-2"
+          error={refreshError}
+          action="refresh this conversation"
+          onRetry={() => void thread.refetch()}
+          retrying={thread.isFetching}
+        />
+      ) : null}
       {markRead.error && newestAt ? (
         <QueryErrorState
           size="inline"
