@@ -242,6 +242,7 @@ describe("heartbeat retry module callbacks", () => {
     );
     expect(retry).toMatchObject({
       outcome: "not_scheduled",
+      errorCode: "non_retryable_preflight_failure",
       issueId: "issue",
     });
     expect(deps.appendRunEvent).not.toHaveBeenCalled();

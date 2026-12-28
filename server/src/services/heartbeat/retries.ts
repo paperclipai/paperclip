@@ -691,6 +691,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return {
         outcome: "not_scheduled" as const,
         reason: "This preflight failure requires fixing access or configuration before retrying.",
+        errorCode: "non_retryable_preflight_failure" as const,
         issueId: readNonEmptyString(run.contextSnapshot?.issueId),
       };
     }

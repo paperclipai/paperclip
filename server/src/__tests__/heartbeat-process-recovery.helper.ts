@@ -12836,24 +12836,64 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(comments[0]?.metadata).toMatchObject({ version: 1 });
   });
 
-  it("escalates todo work without retrying when the latest run failed with project_access_denied", async () => {
-    const { agentId, issueId } = await seedStrandedIssueFixture({
+  it.each(["project_access_denied", "permission_denied"] as const)(
+    "escalates todo work without retrying when the latest run failed with %s",
+    async (runErrorCode) => {
+      const { agentId, issueId } = await seedStrandedIssueFixture({
+        status: "todo",
+        runStatus: "failed",
+        runErrorCode,
+        runError: "Access denied for run preflight",
+      });
+      const heartbeat = heartbeatService(db);
+
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      expect(result.dispatchRequeued).toBe(0);
+      expect(result.escalated).toBe(1);
+      expect(result.issueIds).toEqual([issueId]);
+
+      const runs = await selectRecoveryRunsByAgent(agentId);
+      expect(runs).toHaveLength(1);
+      const issue = await selectRecoveryIssueById(issueId);
+      expect(issue?.status).toBe("blocked");
+    },
+  );
+
+  it("recovers todo work for a newly assigned agent even if the previous assignee failed with project_access_denied", async () => {
+    const { companyId, issueId, runId } = await seedStrandedIssueFixture({
       status: "todo",
       runStatus: "failed",
       runErrorCode: "project_access_denied",
-      runError: "Project access denied for low-trust review boundary",
+      runError: "Previous assignee lacked project access",
     });
-    const heartbeat = heartbeatService(db);
+    const newAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: newAgentId,
+      companyId,
+      name: `New Assignee ${newAgentId.slice(0, 8)}`,
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+    });
+    await db
+      .update(issues)
+      .set({ assigneeAgentId: newAgentId })
+      .where(eq(issues.id, issueId));
 
+    const heartbeat = heartbeatService(db);
     const result = await heartbeat.reconcileStrandedAssignedIssues();
-    expect(result.dispatchRequeued).toBe(0);
-    expect(result.escalated).toBe(1);
+
+    expect(result.escalated).toBe(0);
+    expect(result.dispatchRequeued).toBe(1);
     expect(result.issueIds).toEqual([issueId]);
 
-    const runs = await selectRecoveryRunsByAgent(agentId);
-    expect(runs).toHaveLength(1);
     const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("blocked");
+    expect(issue?.status).toBe("todo");
+    const newAgentRuns = await selectRecoveryRunsByAgent(newAgentId);
+    expect(newAgentRuns).toHaveLength(1);
+    expect(newAgentRuns[0]?.retryOfRunId).not.toBe(runId);
   });
 
   it("assigns open unassigned blockers back to their creator agent", async () => {
