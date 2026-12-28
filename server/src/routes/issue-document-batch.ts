@@ -4,11 +4,6 @@ import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/d
 import { issueDocumentBatchQuerySchema } from "@paperclipai/shared";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { documentService, ISSUE_DOCUMENT_BATCH_MAX_BYTES } from "../services/documents.js";
-import {
-  isLowTrustQuarantined,
-  sanitizeQuarantinedDocumentForHigherTrust,
-} from "../services/source-trust.js";
-import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { assertCompanyAccess } from "./authz.js";
 
 type ReadableIssue = Pick<typeof issues.$inferSelect,
@@ -78,70 +73,7 @@ export function registerIssueDocumentBatchRoute(router: Router, db: Db, options:
       ));
       const readable = await options.filterReadable(req, candidates);
       const byId = new Map(readable.map(issue => [issue.id, issue]));
-      const rawDocs = await documentService(db).getIssueDocumentsByKey(companyId, readable.map(issue => issue.id), key, includeBody);
-      let docs = rawDocs;
-      if (req.actor.type === "agent" && req.actor.agentId && rawDocs.some(doc => isLowTrustQuarantined(doc.sourceTrust))) {
-        const actorAgentId = req.actor.agentId;
-        const actorRunId = req.actor.runId ?? null;
-        const projectIds = [
-          ...new Set(
-            rawDocs
-              .filter(doc => isLowTrustQuarantined(doc.sourceTrust))
-              .map(doc => byId.get(doc.issueId)?.projectId)
-              .filter((projectId): projectId is string => typeof projectId === "string" && projectId.length > 0),
-          ),
-        ];
-        const [agent, run, projectRows] = await Promise.all([
-          db
-            .select({ companyId: agents.companyId, permissions: agents.permissions })
-            .from(agents)
-            .where(and(eq(agents.id, actorAgentId), eq(agents.companyId, companyId)))
-            .then(rows => rows[0] ?? null),
-          actorRunId
-            ? db
-                .select({
-                  companyId: heartbeatRuns.companyId,
-                  agentId: heartbeatRuns.agentId,
-                  contextSnapshot: heartbeatRuns.contextSnapshot,
-                })
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, actorRunId), eq(heartbeatRuns.companyId, companyId)))
-                .then(rows => rows[0] ?? null)
-            : Promise.resolve(null),
-          projectIds.length > 0
-            ? db
-                .select({
-                  id: projects.id,
-                  companyId: projects.companyId,
-                  executionWorkspacePolicy: projects.executionWorkspacePolicy,
-                })
-                .from(projects)
-                .where(and(eq(projects.companyId, companyId), inArray(projects.id, projectIds)))
-            : Promise.resolve([]),
-        ]);
-        const runVerified = !actorRunId || (run !== null && run.agentId === actorAgentId);
-        const runSnapshot = run?.contextSnapshot && typeof run.contextSnapshot === "object" && !Array.isArray(run.contextSnapshot)
-          ? (run.contextSnapshot as Record<string, unknown>)
-          : null;
-        const runExecutionPolicy = runSnapshot?.executionPolicy && typeof runSnapshot.executionPolicy === "object" && !Array.isArray(runSnapshot.executionPolicy)
-          ? (runSnapshot.executionPolicy as Record<string, unknown>)
-          : null;
-        const projectsById = new Map(projectRows.map(project => [project.id, project]));
-        docs = rawDocs.map(doc => {
-          if (!isLowTrustQuarantined(doc.sourceTrust)) return doc;
-          if (!runVerified) return sanitizeQuarantinedDocumentForHigherTrust(doc);
-          const issue = byId.get(doc.issueId);
-          if (!issue) return sanitizeQuarantinedDocumentForHigherTrust(doc);
-          const project = issue.projectId ? (projectsById.get(issue.projectId) ?? null) : null;
-          const resolution = resolveCoreTrustPreset({
-            companyId,
-            agent,
-            project,
-            run: run ? { companyId: run.companyId, executionPolicy: runExecutionPolicy } : null,
-          });
-          return resolution.kind === "low_trust_review" ? doc : sanitizeQuarantinedDocumentForHigherTrust(doc);
-        });
-      }
+      const docs = await documentService(db).getIssueDocumentsByKey(companyId, readable.map(issue => issue.id), key, includeBody);
       const byIssueId = new Map(docs.map(doc => [doc.issueId, doc]));
       const items = issueIds.filter(id => byId.has(id)).map(issueId => ({ issueId, document: byIssueId.get(issueId) ?? null }));
       const parts = [`{"key":${JSON.stringify(key)},"items":[`];

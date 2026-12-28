@@ -55,6 +55,8 @@ export interface IssueDocumentAnnotationsProps {
    */
   initialComposerAnchor?: PendingAnchor | null;
   onInitialComposerAnchorConsumed?: () => void;
+  /** Override the pathname used when copying an annotation deep link (e.g., right-panel tasks). */
+  annotationLinkPathname?: string;
 }
 
 export function IssueDocumentAnnotations({
@@ -75,6 +77,7 @@ export function IssueDocumentAnnotations({
   defaultFocusedThreadId,
   initialComposerAnchor,
   onInitialComposerAnchorConsumed,
+  annotationLinkPathname,
 }: IssueDocumentAnnotationsProps) {
   const selectionDebugEnabled = isSelectionDebugEnabled();
   if (selectionDebugEnabled) initializeSelectionDebug();
@@ -271,6 +274,7 @@ export function IssueDocumentAnnotations({
       desktopWidth={showDesktopGutter ? DESKTOP_ANNOTATION_PANEL_WIDTH : undefined}
       agentMap={agentMap}
       userProfileMap={userProfileMap}
+      annotationLinkPathname={annotationLinkPathname}
     />
   ) : null;
 
@@ -340,6 +344,7 @@ export function IssueDocumentAnnotations({
             newCommentDisabled={newCommentDisabled}
             agentMap={agentMap}
             userProfileMap={userProfileMap}
+            annotationLinkPathname={annotationLinkPathname}
           />
         ) : null}
       </section>

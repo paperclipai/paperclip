@@ -280,19 +280,3 @@ export function buildProjectWorkspaceSummaries(input: {
     return diff !== 0 ? diff : a.workspaceName.localeCompare(b.workspaceName);
   });
 }
-
-export type ProjectWorkspacesTabRoute = "pending" | "error" | "show" | "redirect";
-
-/**
- * Decides what the Workspaces tab does. Only a successful empty result may
- * redirect away; a failed request keeps the route so its Retry stays reachable.
- */
-export function resolveProjectWorkspacesTabRoute(input: {
-  decisionLoaded: boolean;
-  failed: boolean;
-  hasSummaries: boolean;
-}): ProjectWorkspacesTabRoute {
-  if (!input.decisionLoaded) return "pending";
-  if (input.failed) return "error";
-  return input.hasSummaries ? "show" : "redirect";
-}

@@ -186,6 +186,14 @@ vi.mock("../services/trust-preset-resolver.js", async (importOriginal) => {
   };
 });
 
+vi.mock("../services/low-trust-privacy.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/low-trust-privacy.js")>();
+  return {
+    ...actual,
+    assertLowTrustTaskWriteAllowed: vi.fn(async () => undefined),
+  };
+});
+
 function registerModuleMocks() {
   vi.doMock("../services/conversation-decision-receipts.js", () => ({
     conversationDecisionReceiptsService: () => mockDecisionReceipts,
@@ -2763,6 +2771,7 @@ describe("issue thread interaction routes", () => {
         },
         agentId: ASSIGNEE_AGENT_ID,
         runId: RUN_2,
+        source: "agent_key",
         userId: null,
         resolverPolicyRestriction: "anyone",
         suggestedTaskEffectsAuthorized: true,
@@ -4114,7 +4123,7 @@ describe("issue thread interaction routes", () => {
     });
   });
 
-  describe("request_decision_view experimental gate (enableInteractiveDecisionViews)", () => {
+  describe("request_decision_view interaction creation and submission", () => {
     const decisionViewBody = {
       kind: "request_decision_view",
       title: "Review Wave 1 copy",
@@ -4125,25 +4134,7 @@ describe("issue thread interaction routes", () => {
       },
     };
 
-    it("rejects creating request_decision_view with 404 when enableInteractiveDecisionViews is disabled", async () => {
-      mockGetExperimental.mockResolvedValueOnce({ enableInteractiveDecisionViews: false });
-      const app = await createApp({
-        type: "agent",
-        agentId: CREATED_AGENT_ID,
-        companyId: "company-1",
-        runId: RUN_1,
-      });
-
-      const res = await request(app)
-        .post(`/api/issues/${ISSUE_ID}/interactions`)
-        .send(decisionViewBody);
-
-      expect(res.status).toBe(404);
-      expect(mockInteractionService.create).not.toHaveBeenCalled();
-    });
-
-    it("allows creating request_decision_view when enableInteractiveDecisionViews is enabled", async () => {
-      mockGetExperimental.mockResolvedValueOnce({ enableInteractiveDecisionViews: true });
+    it("allows creating request_decision_view without an experimental flag gate", async () => {
       mockInteractionService.create.mockResolvedValueOnce({
         id: "dv-created-1",
         companyId: "company-1",

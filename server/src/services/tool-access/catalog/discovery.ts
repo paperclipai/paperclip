@@ -56,7 +56,7 @@ import { saveMcpNegotiation } from "../mcp-protocol-config.js";
 import { secretService } from "../../secrets.js";
 import { agentmailApi } from "../../agentmail-api.js";
 import { createRailwayClient, discoverRailwayWorkspace, isRailwayConnection, normalizeRailwayToolName, RAILWAY_TOOLS, RAILWAY_TOOL_PREFIX, RailwayError } from "../../railway.js";
-import { isPaperclipCloudConnectorStrategy } from "../../paperclip-cloud-connector.js";
+import { isPaperclipCloudConnectorStrategy } from "../../oauth-broker-types.js";
 import { vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
 
 import type { ToolAccessAudit } from "../audit.js";

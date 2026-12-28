@@ -78,7 +78,7 @@ const VIEWS_BY_KEY = new Map<TaskViewKey, TaskView>(
   TASK_VIEW_GROUPS.flatMap((group) => group.views.map((view) => [view.key, view] as const)),
 );
 
-export const DEFAULT_TASK_VIEW: TaskViewKey = "all";
+export const DEFAULT_TASK_VIEW: TaskViewKey = "mine";
 export const TASK_VIEW_PARAM = "view";
 export const TASK_LAST_VIEW_KEY = "paperclip:tasks:last-view";
 export const COORDINATOR_TASK_VIEW_V2_PREFIX = "paperclip:coordinator-task-view:v2";
@@ -148,6 +148,9 @@ export const ORGANIZATION_SCOPED_PARAMS = [
   "participantAgentId",
   "originKind",
   "q",
+  "updated",
+  "updatedFrom",
+  "updatedTo",
 ] as const;
 
 export const COORDINATOR_ORGANIZATION_SCOPED_PARAMS = [
@@ -313,7 +316,7 @@ export function evaluateMineRouteDecision(
     mode = storedContextMode;
   }
 
-  let storedView: TaskViewKey = constants.defaultView;
+  let storedView: TaskViewKey = "all";
   if (storage && typeof storage.getItem === "function") {
     try {
       const effectiveUserId =
@@ -342,8 +345,10 @@ export function evaluateMineRouteDecision(
         storedView = resolved ?? constants.defaultView;
       }
     } catch {
-      storedView = constants.defaultView;
+      storedView = mode === "streamlined" || mode === "coordinator" ? constants.defaultView : "all";
     }
+  } else if (mode === "streamlined" || (mode === "coordinator" && options?.userId)) {
+    storedView = constants.defaultView;
   }
 
   if (!pathname) {
@@ -392,9 +397,10 @@ export function evaluateMineRouteDecision(
 
 /**
  * Resolves which view a bare `/issues` or `/tasks` navigation will land on from
- * stored preferences when the active workspace mode and viewer are known,
- * failing closed to `DEFAULT_TASK_VIEW` (`"all"`) when the workspace mode is
- * inactive, organization-only, or unknown.
+ * stored preferences when the active workspace mode and viewer are known
+ * (defaulting to `DEFAULT_TASK_VIEW` (`"mine"`) when no preference is stored
+ * for an active Coordinator or Streamlined workspace), failing closed to
+ * `"all"` when the workspace mode is inactive, organization-only, or unknown.
  */
 export function resolveStoredBareIssuesView(
   options?: ResolveStoredBareIssuesViewOptions,

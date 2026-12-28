@@ -8,7 +8,7 @@ const mockIsServerTelemetryActive = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock("../telemetry.js", () => ({
   isServerTelemetryActive: mockIsServerTelemetryActive,
-  trackCloudPostHogEvent: mockTrackCloudPostHogEvent,
+  emitServerTelemetryPluginEvent: mockTrackCloudPostHogEvent,
 }));
 
 import {
@@ -38,7 +38,7 @@ function createTestApp(
 describe("POST /api/onboarding/telemetry", () => {
   beforeEach(() => {
     mockTrackCloudPostHogEvent.mockReset();
-    mockTrackCloudPostHogEvent.mockResolvedValue(true);
+    mockTrackCloudPostHogEvent.mockResolvedValue("accepted");
     mockIsServerTelemetryActive.mockReset();
     mockIsServerTelemetryActive.mockReturnValue(true);
   });
@@ -274,7 +274,7 @@ describe("POST /api/onboarding/telemetry", () => {
 
   it("signals X-Paperclip-Telemetry-Delivered: 0 when a plugin is the only server sender and refuses delivery", async () => {
     mockIsServerTelemetryActive.mockReturnValue(true);
-    mockTrackCloudPostHogEvent.mockResolvedValue(false);
+    mockTrackCloudPostHogEvent.mockResolvedValue("refused");
     const app = createTestApp({
       type: "board",
       userId: "paperclip-id:user-1",

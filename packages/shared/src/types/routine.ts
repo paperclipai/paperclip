@@ -73,6 +73,8 @@ export interface Routine {
   id: string;
   companyId: string;
   projectId: string | null;
+  ownerTeamId?: string | null;
+  visibility?: "open" | "private";
   configurationWarnings?: import("../runner-configuration-warnings.js").AgentConfigurationWarning[];
   folderId?: string | null;
   goalId: string | null;
@@ -120,6 +122,8 @@ export interface RoutineRevisionSnapshotRoutineV1 {
   id: string;
   companyId: string;
   projectId: string | null;
+  ownerTeamId?: string | null;
+  visibility?: "open" | "private";
   goalId: string | null;
   parentIssueId: string | null;
   title: string;

@@ -448,6 +448,12 @@ export function environmentRunOrchestrator(
       localEnvironmentId: input.localEnvironmentId,
     }));
 
+    // Enforce team/subject environment access control (agent ∩ responsibleUser).
+    await environmentsSvc.assertActorAccess(input.companyId, selectedEnvironment.id, {
+      agentId: input.agentId,
+      responsibleUserId: input.actingUserId ?? null,
+    });
+
     // The remote-sandbox warm default needs a provider that keeps reusable
     // leases. Probe it only for a run the default can apply to; every other
     // run resolves without it, exactly as before.
@@ -472,9 +478,20 @@ export function environmentRunOrchestrator(
         throw Object.assign(new Error(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH), { code: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH });
       }
       const errors: unknown[] = [];
-      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (_id, error) => { errors.push(error); });
-      const pendingLeaseIds = prior.filter(lease => lease.status === "pending_cleanup").map(lease => lease.id);
-      if (!errors.length && pendingLeaseIds.length > 0) {
+      const failedLeaseIds = new Set<string>();
+      await environmentRuntime.releaseRunLeases(input.heartbeatRunId, "released", (leaseId, error) => {
+        failedLeaseIds.add(leaseId);
+        errors.push(error);
+      });
+      const currentLeases = prior.length > 0
+        ? await db.select({ id: environmentLeases.id, status: environmentLeases.status }).from(environmentLeases).where(and(
+            eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, input.heartbeatRunId),
+          ))
+        : [];
+      const pendingLeaseIds = currentLeases
+        .filter(lease => lease.status === "pending_cleanup" && !failedLeaseIds.has(lease.id))
+        .map(lease => lease.id);
+      if (pendingLeaseIds.length > 0) {
         await environmentRuntime.settleRunPendingCleanup?.({
           companyId: input.companyId,
           heartbeatRunId: input.heartbeatRunId,
@@ -485,7 +502,10 @@ export function environmentRunOrchestrator(
       }
       // Same-run task resume requires every prior lease released with its receipt;
       // a stop recorded before a held release is not enough here.
-      if (errors.length || (prior.length && !await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId))) {
+      const allReleased = prior.length === 0
+        ? errors.length === 0
+        : await remoteExecutionHasReleased(db, input.companyId, input.heartbeatRunId);
+      if (!allReleased) {
         throw Object.assign(
           new Error(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED, { cause: errors[0] }),
           // A plain cleanup error as the cause must not hide this refusal in

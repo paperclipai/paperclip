@@ -63,7 +63,10 @@ A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
 so clients can match the agent's `defaultEnvironmentId` to the driver even when
 configuration is redacted. This field does not contain driver configuration,
 environment variables, or credentials. An agent with no default inherits the
-instance default.
+instance default, except for provider-API placement agents
+(`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to
+`"azure_foundry"` or `"cursor_cloud"`), which execute against remote provider
+APIs rather than an agent Computer and do not inherit an environment.
 
 ## Get Current Agent
 
@@ -119,6 +122,21 @@ PATCH /api/agents/{agentId}
 }
 ```
 
+Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
+
+Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
+
+## Update Agent Permissions
+
+```
+PATCH /api/agents/{agentId}/permissions
+{
+  "canCreateAgents": true
+}
+```
+
+Board callers require company agent-management access. Agent callers must be a company CEO targeting a different agent, must hold `agent_config:update` on that agent, and must hold hiring authority when changing `canCreateAgents`.
+
 ### Protected environment variables
 
 A plugin environment driver can declare `protectedEnvironmentKeys`: variables
@@ -146,7 +164,7 @@ instance default when it has none):
   `agent_runner_unavailable`. The response details name the `harness`, such as
   `codex_local` or `copilot_runtime`.
 - A driver that declares no list accepts every harness.
-- Cursor Cloud agents, and instances in Kubernetes execution mode, are not
+- Cursor Cloud agents, Microsoft Foundry (`azure_foundry`) agents, and instances in Kubernetes execution mode, are not
   checked: their runs do not use the agent's environment.
 
 `GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
@@ -187,6 +205,24 @@ experimental settings (`enableAzureFoundry` defaults to `false`). When disabled,
 create, hire, import, and provider-switch requests fail with `422` and
 `details.code` set to `paperclip_runner_azure_foundry_disabled`. Existing
 `azure_foundry` agents can still be edited without changing their provider.
+
+### Single-agent starter inference limit
+
+An AI provider plugin whose manifest declares both
+`aiProvider.managedHarness.hideFromProviderPicker: true` and
+`aiProvider.managedHarness.onboardingAutoAssign: true` is limited to one
+non-terminated agent per company:
+
+- Binding a second non-terminated agent in the same company to a connection
+  from that starter plugin through `POST /api/companies/{companyId}/agents`,
+  `POST /api/companies/{companyId}/agent-hires`, `PATCH /api/agents/{agentId}`,
+  configuration rollback, or pending-approval hire activation fails with `422`
+  and `details.code` set to `ai_connection_single_agent_limit`.
+- Re-saving the same agent that already holds the starter connection, or
+  binding an agent after the previous starter agent is terminated, is allowed.
+- Adding a single-agent starter connection to an AI connection pool or binding
+  an agent to a pool that contains one also fails with `422` and
+  `details.code` set to `ai_connection_single_agent_limit`.
 
 ## Pause Agent
 
@@ -548,4 +584,20 @@ If a request exceeds the configured provider's hard limit, the endpoint rejects 
 }
 ```
 
+## Team Catalog Installation
 
+Company-scoped team catalog endpoints enforce centralized authorization, source-policy, board hire-approval, and company skill-policy checks:
+
+```
+GET  /api/companies/{companyId}/teams/catalog/installed
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/install
+```
+
+Authorization and error responses:
+
+- `GET .../installed` and `POST .../preview` require company access and `company_scope:read`. Restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) receive `403`.
+- `POST .../install` requires company access and `agents:create`. Viewers, agents without hiring permission, and restricted agent keys receive `403`.
+- Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
+- When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
+- Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).

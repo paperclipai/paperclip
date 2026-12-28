@@ -273,6 +273,14 @@ Headers: X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID
 - **`message`** is one plain sentence in your own voice. Say "task" and "routine"; never "issue", cron, trigger or other internals.
 - The person sees a card with your offer and can accept or decline. Accepting creates the routine with you as its agent, in the task's project and under the task's responsibilities. You are not woken by their answer, so do not wait for it or mention the offer in other comments.
 
+### Recommend a vetted routine template (Installable Routines)
+
+When Installable Routines is enabled (`enableInstallableRoutines`), Paperclip exposes a vetted routine template catalog alongside bespoke routine offers:
+
+- **Search first:** Call `search_routine_templates` (`GET /api/companies/{companyId}/routine-templates?q=&category=&connection=&role=`) to see matching templates, their company-specific connection readiness, suggested agent, and `alreadyInstalled` status. Skip templates where `alreadyInstalled: true` unless the person explicitly asks for another copy.
+- **Inspect before recommending:** Call `get_routine_template` (`GET /api/companies/{companyId}/routine-templates/{templateRef}`) to read the full `instructions`, `setupFields` (with auto-filled defaults), and `defaultSchedule`.
+- **Drop an inline recommendation card:** Call `recommend_routine_template` (`POST /api/issues/{issueId}/routine-template-offers` with `templateRef`, one plain-language `reason`, `idempotencyKey`, and optional `title`, `assigneeAgentId`, `projectId`, `schedule`, `timezone`, `setupValues`, or `customizedInstructions`). The card is inline and non-blocking; the person can customize and install or dismiss it in one click without waking you.
+
 ### Areas and responsibilities
 
 A person's responsibilities are saved Paperclip records (experimental): each has an owner, an optional area, a bar (how success is measured) and the projects, tasks and routines filed under it. When a person talks about what they are responsible for, or asks you to map, sort or check work against their responsibilities, read them before asking:

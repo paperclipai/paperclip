@@ -17,6 +17,7 @@ export interface PooledScriptWorker {
 const idleWorkers = new Map<string, PooledScriptWorker>();
 let workerPoolTotalSpawns = 0;
 let workerPoolTotalReuses = 0;
+let workerPoolTotalMisses = 0;
 let exitHookRegistered = false;
 
 export function killScriptWorkerChild(child: ScriptChildProcess): void {
@@ -73,6 +74,10 @@ function ensureExitHook(): void {
 
 export function recordScriptWorkerSpawn(): void {
   workerPoolTotalSpawns += 1;
+}
+
+export function recordScriptWorkerPoolMiss(): void {
+  workerPoolTotalMisses += 1;
 }
 
 export function takeIdleScriptWorker(scopeKey: string): PooledScriptWorker | null {
@@ -146,6 +151,9 @@ export function getPaperclipScriptWorkerPoolStats(): {
   pidsByScope: Record<string, number>;
   totalSpawns: number;
   totalReuses: number;
+  spawns: number;
+  poolHits: number;
+  poolMisses: number;
 } {
   const pidsByScope: Record<string, number> = {};
   for (const [key, worker] of idleWorkers.entries()) {
@@ -158,5 +166,8 @@ export function getPaperclipScriptWorkerPoolStats(): {
     pidsByScope,
     totalSpawns: workerPoolTotalSpawns,
     totalReuses: workerPoolTotalReuses,
+    spawns: workerPoolTotalSpawns,
+    poolHits: workerPoolTotalReuses,
+    poolMisses: workerPoolTotalMisses,
   };
 }

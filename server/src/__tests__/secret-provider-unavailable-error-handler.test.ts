@@ -6,7 +6,7 @@ import { SecretProviderClientError } from "../secrets/types.js";
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 const RAW_NETWORK_TEXT = "fetch failed: connect ETIMEDOUT 198.51.100.7:443";

@@ -95,7 +95,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -104,8 +103,8 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: () => <div data-issues-list />,
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: () => <div data-issues-list />,
 }));
 vi.mock("@/components/PageSkeleton", () => ({
   PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,
@@ -142,16 +141,6 @@ function makeWorkspace(overrides: Partial<ProjectWorkspace> = {}): ProjectWorksp
     createdAt: new Date("2026-04-01T00:00:00.000Z"),
     updatedAt: new Date("2026-04-01T00:00:00.000Z"),
     ...overrides,
-  };
-}
-
-function makeProjectWithoutWorkspaces(): Project {
-  const project = makeProject();
-  return {
-    ...project,
-    codebase: { ...project.codebase, workspaceId: null, repoUrl: null },
-    workspaces: [],
-    primaryWorkspace: null,
   };
 }
 
@@ -620,49 +609,5 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
     );
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
     expect(container.textContent).not.toMatch(/failed|could not load/i);
-  });
-
-  it("keeps a pending summaries request alive when the Tasks tab still needs fallback discovery, and reuses it on return", async () => {
-    const project = makeProjectWithoutWorkspaces();
-    api.getProject.mockResolvedValue(project);
-    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
-    api.listAllIssues.mockResolvedValue([]);
-    let firstSignal: AbortSignal | undefined;
-    let resolveSummaries: ((value: ReturnType<typeof makeExecutionWorkspaceSummary>[]) => void) | undefined;
-    api.listExecutionWorkspaceSummaries.mockImplementationOnce(
-      (_companyId: string, _filters: unknown, options?: { signal?: AbortSignal }) =>
-        new Promise((resolve) => {
-          firstSignal = options?.signal;
-          resolveSummaries = resolve;
-        }),
-    );
-    api.listExecutionWorkspacesByIds.mockResolvedValue([makeExecutionWorkspace("exec-ws-1")]);
-
-    // 1. Workspaces tab with the summaries request pending (no project workspaces).
-    await renderPage();
-    await vi.waitFor(() => {
-      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
-    });
-
-    // 2. Tasks tab: the fallback probe reads the same summaries, so nothing is aborted.
-    route.pathname = "/ACME/projects/platform-core/issues";
-    await renderPage();
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(firstSignal?.aborted).toBe(false);
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
-
-    // 3. The request completes; returning to Workspaces reuses it.
-    await act(async () => {
-      resolveSummaries?.([makeExecutionWorkspaceSummary("exec-ws-1")]);
-    });
-    route.pathname = "/ACME/projects/platform-core/workspaces";
-    await renderPage();
-    await vi.waitFor(() => {
-      expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain("execution:exec-ws-1");
-    });
-    expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
-    expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
   });
 });

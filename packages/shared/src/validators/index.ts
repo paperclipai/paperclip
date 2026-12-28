@@ -87,9 +87,12 @@ export {
   environmentStatusSchema,
   environmentLeaseStatusSchema,
   environmentLeaseCleanupStatusSchema,
+  environmentAccessSubjectTypeSchema,
+  addEnvironmentAccessMemberSchema,
   createEnvironmentSchema,
   updateEnvironmentSchema,
   probeEnvironmentConfigSchema,
+  type AddEnvironmentAccessMember,
   type CreateEnvironment,
   type UpdateEnvironment,
   type ProbeEnvironmentConfig,
@@ -130,6 +133,12 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  sidebarPinnedNavigationPreferenceSchema,
+  upsertSidebarPinnedNavigationSchema,
+  type UpsertSidebarPinnedNavigation,
+  isSidebarPinKeyForCompany,
+  SIDEBAR_PIN_KEY_MAX_LENGTH,
+  SIDEBAR_PINS_MAX,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,
@@ -144,20 +153,6 @@ export {
   type UpdateDocumentResourceMembership,
   type UpdateResourceMembership,
 } from "./resource-memberships.js";
-export {
-  generateSummarySlotSchema,
-  summarySlotKeySchema,
-  summarySlotQuerySchema,
-  summarySlotScopeKindSchema,
-  summarySlotScopeSelectorSchema,
-  summarySlotStatusSchema,
-  writeSummarySlotSchema,
-  type GenerateSummarySlotInput,
-  type SummarySlotScopeSelectorInput,
-  type WriteSummarySlotInput,
-} from "./summary-slot.js";
-
-export * from "./status-card.js";
 
 export {
   externalObjectStatusCategorySchema,
@@ -398,6 +393,9 @@ export {
 
 export {
   projectDiscoverySchema,
+  projectContextFileUploadSchema,
+  projectContextArtifactLinkSchema,
+  projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
@@ -406,6 +404,9 @@ export {
   projectExecutionWorkspacePolicySchema,
   projectWorkspaceRuntimeConfigSchema,
   isProjectWorkspaceSourceConfigured,
+  type ProjectContextFileUploadInput,
+  type ProjectContextArtifactLinkInput,
+  type ProjectContextInput,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -477,6 +478,9 @@ export {
   issueCommentMetadataRowSchema,
   issueCommentMetadataSectionSchema,
   issueCommentMetadataSchema,
+  minichatContextKindSchema,
+  minichatContextParamSchema,
+  minichatPageContextSchema,
   addIssueCommentSchema,
   addIssueSwarmCommentSchema,
   sendChatMessageSchema,
@@ -616,8 +620,10 @@ export {
   companyArtifactGroupBySchema,
   companyArtifactGroupSchema,
   companyArtifactMediaKindSchema,
+  companyArtifactPickerItemSchema,
   companyArtifactSchema,
   companyArtifactSourceSchema,
+  companyArtifactsPickerResponseSchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   type CompanyArtifactsQuery,
@@ -830,8 +836,6 @@ export {
   createBoardApiKeySchema,
   currentUserProfileSchema,
   authSessionSchema,
-  browserTracingConfigSchema,
-  browserAnalyticsConfigSchema,
   updateCurrentUserProfileSchema,
   updateCompanyMemberSchema,
   updateCompanyMemberWithPermissionsSchema,
@@ -853,8 +857,6 @@ export {
   type CreateBoardApiKey,
   type CurrentUserProfile,
   type AuthSession,
-  type BrowserTracingConfig,
-  type BrowserAnalyticsConfig,
   type UpdateCurrentUserProfile,
   type UpdateCompanyMember,
   type UpdateCompanyMemberWithPermissions,
@@ -1084,3 +1086,4 @@ export * from "./agent-commentary.js";
 export * from "./task-workspace.js";
 export * from "./workspace-repository.js";
 export * from "./records.js";
+export * from "./routine-templates.js";

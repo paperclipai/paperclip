@@ -192,7 +192,7 @@ jobs:
       # push builds from the committed file, which every job checks out.
       - name: Keep the resolved lockfile for the build legs
         if: steps.lock.outputs.state == 'current' && github.event_name != 'push'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-image-lockfile
           path: pnpm-lock.yaml
@@ -274,7 +274,7 @@ jobs:
 
       - name: Download the resolved lockfile
         if: github.event_name != 'push'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-lockfile
           path: ${{ runner.temp }}/runner-image-lockfile
@@ -473,7 +473,7 @@ jobs:
 
       - name: Upload the verified images
         if: env.KEEP_IMAGE == 'true' && steps.published.outputs.exists != 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-image-${{ matrix.arch }}
           path: |
@@ -543,14 +543,14 @@ jobs:
 
       - name: Download the verified amd64 images
         if: steps.early.outputs.exists != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-amd64
           path: ${{ runner.temp }}/runner-image/amd64
 
       - name: Download the verified arm64 images
         if: steps.early.outputs.exists != 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-image-arm64
           path: ${{ runner.temp }}/runner-image/arm64

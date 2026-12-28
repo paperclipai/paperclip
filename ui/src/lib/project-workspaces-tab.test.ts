@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import type { ExecutionWorkspace, Issue, Project, ProjectWorkspace, WorkspaceRuntimeService } from "@paperclipai/shared";
 import {
   buildProjectWorkspaceSummaries,
-  resolveProjectWorkspacesTabRoute,
   selectProjectTabExecutionWorkspaceIds,
 } from "./project-workspaces-tab";
 
@@ -515,30 +514,5 @@ describe("selectProjectTabExecutionWorkspaceIds", () => {
       issues,
       summaries: executionWorkspaces.map(toSummary),
     })).toEqual(["isolated", "shared-secondary", "shared-unlinked", "shared-unlinked-issue-secondary", "unreferenced"]);
-  });
-});
-
-describe("resolveProjectWorkspacesTabRoute", () => {
-  it("waits while the decision is loading", () => {
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: false, failed: false, hasSummaries: false })).toBe("pending");
-  });
-
-  it("redirects only on a successful empty result", () => {
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: false })).toBe("redirect");
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: true })).toBe("show");
-  });
-
-  it("keeps the route on a failed request with no rows, so Retry renders", () => {
-    // Isolated workspaces on, no primary workspace, summary request failed:
-    // zero rows must not read as "nothing to show".
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: true, hasSummaries: false })).toBe("error");
-  });
-
-  it("recovers through Retry to the loaded tab or, if still empty, the redirect", () => {
-    const failed = { decisionLoaded: true, failed: true, hasSummaries: false };
-    const retrying = { decisionLoaded: true, failed: true, hasSummaries: false };
-    expect([failed, retrying].map(resolveProjectWorkspacesTabRoute)).toEqual(["error", "error"]);
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: true })).toBe("show");
-    expect(resolveProjectWorkspacesTabRoute({ decisionLoaded: true, failed: false, hasSummaries: false })).toBe("redirect");
   });
 });

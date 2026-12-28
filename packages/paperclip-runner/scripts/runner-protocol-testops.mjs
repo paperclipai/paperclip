@@ -5,10 +5,14 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { failureProjection, testopsClient } from "../../../tests/runner-e2e/chat-feature-testops-api.mjs";
+import { failureProjection } from "../../../tests/runner-e2e/chat-feature-testops-api.mjs";
 
 export const contract = JSON.parse(await readFile(new URL("./runner-protocol-testops-contract.json", import.meta.url), "utf8"));
 const fail = code => { throw new Error(`runner_testops_${code}`); };
+class ProtocolApiFailure extends Error {
+  constructor(code, status = null) { super(code); this.code = code; this.status = status; }
+}
+const apiFail = (code, status = null) => { throw new ProtocolApiFailure(code, status); };
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const sha = value => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 const json = value => `${JSON.stringify(value, null, 2)}\n`;
@@ -31,8 +35,46 @@ export function parseOfficialJobRunContext(stdout) {
   return { jobRunId: values.get("ALLURE_JOB_RUN_ID"), launchId: Number(values.get("ALLURE_LAUNCH_ID")) };
 }
 
+export function isValidTestopsEndpoint(value, expected) {
+  if (typeof value !== "string" || !value) return false;
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash || value !== parsed.origin) {
+    return false;
+  }
+  if (expected !== undefined && expected !== "") return value === expected;
+  return true;
+}
+
+export async function protocolTestopsClient(token, endpoint, fetchImpl = fetch) {
+  if (!isValidTestopsEndpoint(endpoint)) fail("endpoint_invalid");
+  if (!token) apiFail("testops_token_missing");
+  const auth = await fetchImpl(`${endpoint}/api/uaa/oauth/token`, {
+    method: "POST", redirect: "error", headers: { Accept: "application/json" },
+    body: new URLSearchParams({ grant_type: "apitoken", scope: "openid", token }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!auth.ok) apiFail("testops_auth_http", auth.status);
+  const value = await auth.json();
+  if (typeof value?.access_token !== "string" || !value.access_token) apiFail("testops_auth_invalid");
+  return async (route, timeoutMs = 30_000) => {
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30_000) apiFail("testops_route_invalid");
+    if (typeof route !== "string" || !route.startsWith("/api/") || route.includes("://")) apiFail("testops_route_invalid");
+    const response = await fetchImpl(`${endpoint}${route}`, {
+      method: "GET", redirect: "error",
+      headers: { Accept: "application/json", Authorization: `Bearer ${value.access_token}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) apiFail("testops_api_http", response.status);
+    if (response.status === 204) return null;
+    const text = await response.text();
+    if (Buffer.byteLength(text) > 2_000_000) apiFail("testops_response_too_large");
+    try { return JSON.parse(text); } catch { apiFail("testops_response_invalid"); }
+  };
+}
+
 export async function captureManualJobRunContext(env, exec = officialExec) {
-  if (env.RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID !== "" || env.ALLURE_ENDPOINT !== "https://paperclip.testops.cloud"
+  if (env.RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID !== "" || !isValidTestopsEndpoint(env.ALLURE_ENDPOINT, env.RUNNER_TESTOPS_EXPECTED_ENDPOINT)
     || env.ALLURE_PROJECT_ID !== String(contract.projectId)) fail("bootstrap_context");
   let stdout;
   try {
@@ -233,6 +275,12 @@ async function githubOutputs(values) {
 }
 async function readJson(file) { return JSON.parse(await readFile(file, "utf8")); }
 export function protocolTestOpsFailure(error) {
+  if (error instanceof ProtocolApiFailure) {
+    return {
+      code: error.code,
+      httpStatus: Number.isInteger(error.status) && error.status >= 100 && error.status < 600 ? error.status : null,
+    };
+  }
   const apiFailure = failureProjection(error, "metadata_inspection");
   return { code: /^runner_testops_[a-z_]{1,80}$/.test(error?.message) ? error.message
     : apiFailure.code === "unknown_failure" ? "runner_testops_execution_failed" : apiFailure.code,
@@ -243,7 +291,7 @@ async function main() {
   if (command === "selection") {
     const manualPlan = args[1] === undefined ? undefined : await readJson(args[1]);
     const env = manualPlan ? await captureManualJobRunContext(process.env) : process.env;
-    const selection = await inspectSelection(await testopsClient(env.ALLURE_TOKEN), env, manualPlan);
+    const selection = await inspectSelection(await protocolTestopsClient(env.ALLURE_TOKEN, env.ALLURE_ENDPOINT), env, manualPlan);
     await writeFile(args[0], json(selection), { mode: 0o600 });
     await githubOutputs({ allure_job_run_id: selection.allureJobRunId, full_plan: String(selection.fullPlan) });
     console.log(json({ selected: selection.cases.length, fullPlan: selection.fullPlan, launchId: selection.launchId }));
@@ -287,7 +335,7 @@ async function main() {
     console.log(json({ reported: rows.length, passed: rows.filter(row => row.result.status === "passed").length }));
   } else if (command === "verify") {
     const receipt = await readJson(args[0]);
-    const api = await testopsClient(process.env.ALLURE_TOKEN);
+    const api = await protocolTestopsClient(process.env.ALLURE_TOKEN, process.env.ALLURE_ENDPOINT);
     console.log(json(await verifyPublication(api, receipt)));
     if (receipt.results.some(row => row.status !== "passed")) process.exitCode = 1;
   } else fail("command");

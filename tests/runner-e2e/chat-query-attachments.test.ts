@@ -75,7 +75,7 @@ it("also matches the active TaskChatComposer for its one declared upload", () =>
   const source = readFileSync(new URL("../../ui/src/components/task-chat/TaskChatComposer.tsx", import.meta.url), "utf8");
   const escapeBody = source.match(/function escapeMarkdownLabel\(name: string\): string \{\s*([^}]+)\}/)![1]!;
   const escape = new Function("name", escapeBody);
-  const template = source.match(/const refLines = attachedRefs\s*\.map\(\(item\) => (`[^`]+`)\)/)![1]!;
+  const template = source.match(/const refLines = submittedRefs\s*\.map\(\(item\) => (`[^`]+`)\)/)![1]!;
   const production = new Function("trimmed", "attachedRefs", "escapeMarkdownLabel", "isImage", `return [trimmed,attachedRefs.map(item => ${template}).join("\\n")].filter(Boolean).join("\\n\\n")`) as (query: string, refs: Array<{ name: string; contentPath: string }>, escape: Function, isImage: Function) => string;
   // The composer marks images with `!`; the declared uploads are Markdown documents.
   expect(source).toContain("function isImage(item: ComposerAttachment)");
