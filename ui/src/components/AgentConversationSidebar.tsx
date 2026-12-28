@@ -53,13 +53,15 @@ export interface AgentConversationSidebarProps {
   onReorderPins?: (ids: string[]) => void;
   /** Rows for people, drawn above the agents; given the current search text. */
   renderPeople?: (search: string, closePicker?: () => void) => ReactNode;
+  /** The person whose conversation is open, named on the switcher in place of an agent. */
+  activePersonName?: string | null;
 }
 
 const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, renderPeople, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, renderPeople, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -108,7 +110,7 @@ export function AgentConversationSidebar({ agents, renderPeople, compact = false
       variant="ghost"
       size="sm"
       data-desktop-contextual-nav="agent-chat"
-      aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : "Choose an agent"}
+      aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : activePersonName ? `Switch chat. Currently ${activePersonName}` : "Choose an agent"}
       className="h-11 max-w-full justify-between gap-2 rounded-nav px-2 text-left text-foreground hover:bg-accent/60"
     >
       <span className="flex min-w-0 items-center gap-2">
@@ -130,7 +132,7 @@ export function AgentConversationSidebar({ agents, renderPeople, compact = false
           </span>
         )}
         <span className="truncate text-base font-semibold tracking-title text-foreground">
-          {activeAgent ? activeAgent.name : "Choose an agent"}
+          {activeAgent ? activeAgent.name : (activePersonName ?? "Choose an agent")}
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
@@ -160,7 +162,7 @@ export function AgentConversationSidebar({ agents, renderPeople, compact = false
         ) : (
           <Users className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         )}
-        <span className="truncate">{activeAgent ? activeAgent.name : "Choose an agent"}</span>
+        <span className="truncate">{activeAgent ? activeAgent.name : (activePersonName ?? "Choose an agent")}</span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
         {otherUnreadCount > 0 ? (

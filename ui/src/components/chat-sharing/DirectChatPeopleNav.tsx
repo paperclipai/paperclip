@@ -19,6 +19,18 @@ function initials(name: string): string {
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts.at(-1)?.[0] ?? "") : "")).toUpperCase();
 }
 
+/** The name of the person whose conversation is open, or null on any other page. */
+export function useActiveDirectChatPersonName(companyId: string | null): string | null {
+  const sharing = useChatSharingEnabled();
+  const { pathname } = useLocation();
+  const activeUserId = decodeURIComponent(pathname.split("/chats/people/")[1]?.split("/")[0] ?? "");
+  const enabled = sharing && !!companyId && !!activeUserId;
+  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
+  if (!enabled) return null;
+  const entry = directory?.users.find((candidate) => candidate.principalId === activeUserId);
+  return entry?.user?.name?.trim() || entry?.user?.email?.trim() || "Teammate";
+}
+
 /**
  * The people of the company in the chat list, above the agents: those the
  * viewer already talks to first, most recent first, then everyone else by

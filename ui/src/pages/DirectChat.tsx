@@ -277,9 +277,13 @@ function DirectChatConversation() {
             </div>
           );
         })}
-        <div ref={endRef} aria-hidden="true" />
+        {/* On a phone the page scrolls under the pinned composer and the navigation. */}
+        <div ref={endRef} aria-hidden="true" className="scroll-mb-40 md:scroll-mb-0" />
       </div>
-      <form onSubmit={submit} className="flex shrink-0 flex-col gap-2 border-t border-border py-3">
+      <form
+        onSubmit={submit}
+        className="mobile-nav-composer sticky bottom-(--tc-composer-bottom) z-20 flex shrink-0 flex-col gap-2 border-t border-border bg-background py-3 md:static"
+      >
         {send.error ? (
           <p role="alert" className="text-sm text-destructive">
             Couldn&apos;t send the message. {describeError(send.error).body}
