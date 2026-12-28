@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SentChatShareSummary } from "@paperclipai/shared";
+import * as inboxLib from "@/lib/inbox";
 import { ChatSharesSent, describeSentReadState } from "./ChatSharesSent";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -105,6 +106,43 @@ describe("ChatSharesSent", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="sent-shares-people-error"] button')!.click());
     await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-people-error"]')).toBeNull());
     expect(container.querySelector('[data-sent-share-row="share-1"]')!.textContent).not.toContain("Someone");
+  });
+
+  it("keeps the work for a long history linear as pages load", async () => {
+    const perPage = 100;
+    const pages = 3;
+    const page = (index: number) => ({
+      shares: Array.from({ length: perPage }, (_unused, row) => sent({
+        id: `share-${index}-${row}`, createdAt: new Date(1_800_000_000_000 - (index * perPage + row) * 60_000).toISOString(),
+      })),
+      nextBefore: index < pages - 1 ? `cursor-${index + 1}` : null,
+    });
+    api.sent.mockImplementation(async (_companyId: string, before: string | null) => page(before ? Number(before.split("-")[1]) : 0));
+    // Each row describes its items once per render. Loading a page renders the
+    // rows loaded so far, so three pages cost 100 + 200 + 300 rows, plus the
+    // renders for settings and names. The counter throws if a row is described
+    // again and again, or if the work grows with the square of the history.
+    const WORK_LIMIT = perPage * pages * 4;
+    let described = 0;
+    const realDescribe = inboxLib.describeChatShareItems;
+    const describeSpy = vi.spyOn(inboxLib, "describeChatShareItems").mockImplementation((counts) => {
+      if (++described > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realDescribe(counts);
+    });
+    try {
+      await render();
+      const rows = () => container.querySelectorAll("[data-sent-share-row]").length;
+      await vi.waitFor(() => expect(rows()).toBe(perPage));
+      for (let loaded = 2; loaded <= pages; loaded += 1) {
+        const older = [...container.querySelectorAll("button")].find((button) => /older|more/i.test(button.textContent ?? ""))!;
+        await act(async () => older.click());
+        await vi.waitFor(() => expect(rows()).toBe(perPage * loaded));
+      }
+      expect(container.querySelector('[data-sent-share-row="share-2-99"]')).not.toBeNull();
+      expect(described).toBeGreaterThan(0);
+    } finally {
+      describeSpy.mockRestore();
+    }
   });
 
   it("lists sent shares with their recipients and read state, and loads older ones on demand", async () => {
