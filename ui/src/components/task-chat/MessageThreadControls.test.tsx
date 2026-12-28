@@ -2,12 +2,14 @@
 
 import { act } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ComposerReplyTarget, MessageReplyButton, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { ComposerReplyTarget, createReplyDraft, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
 vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }) }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -31,6 +33,8 @@ function Thread({ name }: { name: string }) {
     </MessageThreadProvider>
   );
 }
+
+const createThreadControl = () => ({ draft: createReplyDraft(), composerRef: { current: null }, currentUserId: "me", react: vi.fn(), nameOf: () => "" });
 
 let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -75,4 +79,14 @@ it("offers reply and react only once the answer is saved", () => {
   };
   expect(labels("run-1:msg:4")).toEqual(["Copy message"]);
   expect(labels("6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77").length).toBeGreaterThan(1);
+});
+
+it.each([[undefined, "#comment-old"], ["/issues/PAP-2", "/issues/PAP-2#comment-old"]])("links to a reply's older message in its own thread (thread=%s)", async (threadHref, expected) => {
+  const control = { ...createThreadControl(), threadHref };
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <MessageReplyLine target={{ id: "old", authorName: "Mayer", excerpt: "Friday works." }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+  expect(container.querySelector('[data-testid="task-chat-reply-line"]')?.getAttribute("href")).toBe(expected);
 });

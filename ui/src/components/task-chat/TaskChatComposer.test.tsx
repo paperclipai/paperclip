@@ -664,6 +664,33 @@ beforeEach(() => {
     expect(localStorage.getItem(key)).toBe("Keep the unsent next request");
   });
 
+  it("sends each held reply to the message it was written for", async () => {
+    const settle: Array<() => void> = [];
+    const draft = createReplyDraft();
+    const sentTo: (string | undefined)[] = [];
+    const onAdd = vi.fn((...args: unknown[]) => new Promise<void>(resolve => { sentTo.push(draft.begin(args[4] as string)); settle.push(resolve); }));
+    const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+    render(<MessageThreadProvider control={control}><TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-replies" /></MessageThreadProvider>);
+    for (const id of ["one", "two", null]) {
+      act(() => draft.set(id ? { id, authorName: "Agent", excerpt: id } : null));
+      typeText(`To ${id}`);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+    }
+    act(() => draft.set({ id: "next", authorName: "Agent", excerpt: "next" }));
+    for (const count of [2, 3]) {
+      settle[count - 2]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(count);
+    }
+    settle[2]!();
+    await flushAsync();
+    expect(sentTo).toEqual(["one", "two", undefined]);
+    expect(draft.get()?.id).toBe("next");
+  });
+
   it("sends messages entered while one is saving, separately and in order", async () => {
     const settle: Array<() => void> = [];
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
