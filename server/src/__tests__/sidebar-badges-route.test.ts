@@ -734,7 +734,14 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     await ctx.db.insert(inboxDismissals).values({
       companyId, userId, itemKey: "dm:archived", dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
     });
-    expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId)).toEqual(["writer"]);
+    // A snooze hides a conversation only until it ends.
+    await chatWith("snoozed", { body: "Later" });
+    await chatWith("woken", { body: "Now again" });
+    await ctx.db.insert(inboxDismissals).values([
+      { companyId, userId, itemKey: "dm:snoozed", kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() + 3_600_000) },
+      { companyId, userId, itemKey: "dm:woken", kind: "snooze", dismissedAt: new Date(), snoozedUntil: new Date(Date.now() - 3_600_000) },
+    ]);
+    expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId).sort()).toEqual(["woken", "writer"]);
 
     const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
     const url = `/api/companies/${companyId}/sidebar-badges`;
@@ -755,7 +762,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     await settings.updateExperimental({ enableChatSharing: true });
     try {
       const warm = await request(app).get(url).expect(200);
-      expect(warm.body).toEqual({ inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, directChats: 1, unreadIssueIds: [] });
+      expect(warm.body).toEqual({ inbox: 3, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, directChats: 2, unreadIssueIds: [] });
 
       const onQueries: string[] = [];
       const concurrency = { active: 0, max: 0 };
