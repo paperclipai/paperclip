@@ -6917,6 +6917,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/budgets/agents/{agentId}/unpriced-usage",
+  tags: ["costs"],
+  summary: "Get the unpriced usage that pauses an agent",
+  description: "Lists the models with no known price and the company or team budget policies that block them.",
+  request: { params: z.object({ companyId: z.string(), agentId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/companies/{companyId}/budgets",
   tags: ["costs"],
