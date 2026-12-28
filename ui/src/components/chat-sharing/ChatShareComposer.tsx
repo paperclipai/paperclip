@@ -1,4 +1,6 @@
 import { useMemo, useRef, useState } from "react";
+import { useCompany } from "@/context/CompanyContext";
+import { applyCompanyPrefix } from "@/lib/company-routes";
 import { CHAT_SHARE_MAX_ITEMS, CHAT_SHARE_MAX_NOTE_LENGTH, CHAT_SHARE_MAX_RECIPIENTS, type ChatShareBlockReason } from "@paperclipai/shared";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
@@ -144,6 +146,9 @@ export function ChatShareComposer({
   // which the chat route uses to drop a repeat of the same message.
   const delivered = useRef({ people: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
 
+  const { companies } = useCompany();
+  const sentSharesHref = applyCompanyPrefix("/shares", companies.find((company) => company.id === companyId)?.issuePrefix);
+
   const send = useMutation({
     mutationFn: async () => {
       // Checked again at the moment of sending: the answer on screen may be old.
@@ -185,7 +190,9 @@ export function ChatShareComposer({
       pushToast({
         title: `Sent to ${listNames(reachable.map((person) => person.name))}`,
         tone: "success",
-        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: "/shares" } } : {}),
+        // The link names the company the share was sent in, so it still
+        // opens that company's sent shares after the viewer switches company.
+        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: sentSharesHref } } : {}),
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
       selection.cancel();
