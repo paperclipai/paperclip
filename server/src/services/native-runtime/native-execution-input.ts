@@ -318,7 +318,8 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     : [];
   const directReply = input.conversationMode === true && !externalChatTurn && executionMode !== "plan"
     && wake?.reason === "issue_commented"
-    && (input.provider === undefined || input.provider === "codex" || (input.provider === "acpx" && acpxProfile!.agent === "claude"));
+    && (input.provider === undefined || input.provider === "codex" || input.provider === "opencode"
+      || (input.provider === "acpx" && swarmRequest === undefined && ["claude", "grok", "antigravity"].includes(acpxProfile!.agent)));
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
