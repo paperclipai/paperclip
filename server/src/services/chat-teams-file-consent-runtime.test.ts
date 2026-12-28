@@ -403,24 +403,33 @@ describe("Teams opt-in file-consent runtime", () => {
     const held = new Promise<void>((resolve) => {
       release = resolve;
     });
-    h.callback.mockImplementationOnce(async () => {
-      await held;
-      return "recorded";
+    const persistenceStarted = new Promise<void>((resolve) => {
+      h.callback.mockImplementationOnce(async () => {
+        resolve();
+        await held;
+        return "recorded";
+      });
     });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     let responded = false;
     const pending = h.dispatch(invoke("accept")).then((response) => {
       responded = true;
       return response;
     });
     try {
-      await vi.waitFor(() => expect(h.callback).toHaveBeenCalledTimes(1), {
-        interval: 1,
-      });
+      await Promise.race([persistenceStarted, pending]);
+      expect(h.callback).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(24);
       expect(responded).toBe(false);
-      expect((await pending).status).toBe(503);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(responded).toBe(true);
+      const response = await pending;
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe("1");
       expect(h.post).not.toHaveBeenCalled();
     } finally {
       release();
+      vi.useRealTimers();
       await pending;
     }
   });
