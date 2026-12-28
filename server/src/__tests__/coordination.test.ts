@@ -2988,6 +2988,14 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(
       memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
     ).toBeUndefined();
+    // Personal company_open responsibilities enforce owner-only edits on /api/responsibilities/:id,
+    // so non-owners receive read-only effectivePermissions in the coordination overview.
+    expect(memberOverview.body.responsibility.effectivePermissions).toEqual({
+      read: true,
+      edit: false,
+      manage: false,
+    });
+    expect(memberOverview.body.responsibility.permissions).toBeUndefined();
 
     // 8. Owner-directed agent can update Standards on a restricted responsibility without explicit agent grant,
     // while undirected agents cannot edit/dismiss another owner's proposed responsibility or delete links/databases

@@ -784,6 +784,21 @@ export async function getResponsibilityCoordinationOverview(
     actor,
   );
 
+  // Personal company_open responsibilities enforce owner-only mutations on
+  // /api/responsibilities/:id, so keep advertised edit/manage permissions aligned.
+  const isPersonalCompanyOpen =
+    !responsibility.ownerTeamId && (responsibility.accessMode ?? "company_open") !== "restricted";
+  const isPersonalOwner =
+    !actor || (actor.actorType === "user" && Boolean(actor.userId && actor.userId === responsibility.ownerUserId));
+  const effectivePermissions =
+    isPersonalCompanyOpen && !isPersonalOwner
+      ? {
+          read: effective.read,
+          edit: false,
+          manage: false,
+        }
+      : effective;
+
   return {
     responsibility: {
       id: responsibility.id,
@@ -800,7 +815,7 @@ export async function getResponsibilityCoordinationOverview(
       standardsDocumentId: responsibility.standardsDocumentId ?? null,
       standardsRevisionNumber,
       evaluation,
-      ...(effective.manage
+      ...(effectivePermissions.manage
         ? {
             permissions: permRows.map((r) => ({
               id: r.id,
@@ -816,7 +831,7 @@ export async function getResponsibilityCoordinationOverview(
             })),
           }
         : {}),
-      effectivePermissions: effective,
+      effectivePermissions,
     },
     routines: routineSummaries,
     databases: databaseSummaries,

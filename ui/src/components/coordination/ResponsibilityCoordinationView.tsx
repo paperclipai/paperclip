@@ -21,7 +21,7 @@ import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
-import { EditBarDialog, RecordReading } from "@/components/responsibilities/ResponsibilityBarCard";
+import { RecordReading } from "@/components/responsibilities/ResponsibilityBarCard";
 import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import {
@@ -56,6 +56,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useNavigate } from "@/lib/router";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
+import { CoordinationBarEditorDialog } from "./CoordinationBarEditorDialog";
 import {
   DatabaseCoordinationDrawerContent,
   RecordCoordinationDrawerContent,
@@ -98,11 +99,6 @@ export function ResponsibilityCoordinationView({
     queryKey: queryKeys.coordination.responsibilityOverview(responsibilityId),
     queryFn: () => coordinationApi.getResponsibilityOverview(responsibilityId),
     enabled: Boolean(responsibilityId && companyId),
-  });
-  const detailQuery = useQuery({
-    queryKey: [...queryKeys.responsibilities.detail(responsibilityId), companyId],
-    queryFn: () => responsibilitiesApi.get(responsibilityId),
-    enabled: Boolean(responsibilityId && companyId && editBarOpen),
   });
   const overviewView = useQueryView(overviewQuery);
   usePageContentReady(!responsibilityId || !companyId || isQueryViewSettled(overviewView.kind));
@@ -928,27 +924,11 @@ export function ResponsibilityCoordinationView({
             </Dialog>
 
             {/* Edit bar dialog */}
-            {canEdit && editBarOpen ? (
-              <EditBarDialog
-                key={detailQuery.data ? "loaded" : "fallback"}
-                responsibility={
-                  detailQuery.data ?? {
-                    id: responsibility.id,
-                    title: responsibility.title,
-                    standard: null,
-                    metricKind: responsibility.evaluation?.metricSummary?.kind ?? "volume",
-                    metricName:
-                      responsibility.evaluation?.metricSummary?.name ??
-                      responsibility.evaluation?.name ??
-                      null,
-                    metricUnit: responsibility.evaluation?.metricSummary?.unit ?? null,
-                    metricTarget: responsibility.evaluation?.metricSummary?.target ?? null,
-                    metricLow: responsibility.evaluation?.metricSummary?.low ?? null,
-                    metricHigh: responsibility.evaluation?.metricSummary?.high ?? null,
-                    metricDirection: responsibility.evaluation?.metricSummary?.direction ?? "at_least",
-                    metricCurrent: responsibility.evaluation?.metricSummary?.current ?? null,
-                  }
-                }
+            {canEdit ? (
+              <CoordinationBarEditorDialog
+                responsibilityId={responsibility.id}
+                companyId={companyId}
+                title={responsibility.title}
                 open={editBarOpen}
                 onOpenChange={setEditBarOpen}
               />

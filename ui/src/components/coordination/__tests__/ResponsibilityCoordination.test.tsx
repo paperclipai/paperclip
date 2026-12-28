@@ -550,4 +550,109 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     const alertEl = document.querySelector('[role="alert"]');
     expect(alertEl?.textContent).toContain("Only the responsibility owner can change sharing mode");
   });
+
+  it("shows loading and retry states in the bar editor dialog before mounting the form", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableRecords: true,
+      enableResponsibilities: true,
+    });
+    mockCoordinationApi.getResponsibilityOverview.mockResolvedValue(
+      buildOverviewFixture({
+        evaluation: {
+          name: "Weekly launches",
+          valueLabel: "2 launches",
+          targetLabel: "3 launches",
+          health: "at_risk",
+          updatedAt: "2026-12-28T00:00:00Z",
+          metricSummary: {
+            kind: "volume",
+            name: "Launches",
+            unit: "launches",
+            target: 3,
+            low: null,
+            high: null,
+            direction: "at_least",
+            current: 2,
+            attainment: 0.67,
+            statusRule: "At least 3 launches",
+            updatedAt: new Date("2026-12-28T00:00:00Z"),
+            stale: false,
+          },
+        },
+      }),
+    );
+
+    let resolveDetail!: (value: unknown) => void;
+    let rejectDetail!: (reason: unknown) => void;
+    mockResponsibilitiesApi.get
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            resolveDetail = resolve;
+            rejectDetail = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDetail = resolve;
+          }),
+      );
+
+    await renderResponsibilityPage();
+
+    const editBarBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Edit bar"),
+    );
+    expect(editBarBtn).toBeDefined();
+    await act(async () => {
+      editBarBtn!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    // While pending, shows loading status and does not mount the form inputs yet.
+    expect(document.body.textContent).toContain("Loading bar details");
+    expect(document.querySelector('input[placeholder*="Metric"]')).toBeNull();
+
+    // When the read fails, shows an error alert and Retry button.
+    await act(async () => {
+      rejectDetail(new Error("Bar detail read failed"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Bar detail read failed");
+
+    const retryBtn = Array.from(document.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Retry",
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn!.click();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    await act(async () => {
+      resolveDetail({
+        id: "resp-1",
+        title: "Feature Launches",
+        standard: "Ship 3 verified launches every week.",
+        metricKind: "volume",
+        metricName: "Launches",
+        metricUnit: "launches",
+        metricTarget: 3,
+        metricLow: null,
+        metricHigh: null,
+        metricDirection: "at_least",
+        metricCurrent: 2,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(document.body.textContent).toContain("Save the bar");
+    const standardField = Array.from(document.querySelectorAll("textarea")).find((el) =>
+      el.value.includes("Ship 3 verified launches every week."),
+    );
+    expect(standardField).toBeDefined();
+  });
 });
