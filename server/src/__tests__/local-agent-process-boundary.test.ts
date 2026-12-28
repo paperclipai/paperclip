@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { readdir } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import express from "express";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -335,6 +335,43 @@ describe("process lookups under connection bursts", () => {
       expect(JSON.parse(await request())).toEqual({ type: "board" });
     } finally {
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("process lookups on a busy server", () => {
+  it("does not wait one event loop turn for each open file", async () => {
+    const files = await Promise.all(Array.from({ length: 600 }, () => open("/dev/null")));
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const accepted = new Promise<net.Socket>((resolve) => server.once("connection", resolve));
+    const client = net.connect(port, "127.0.0.1");
+    const socket = await accepted;
+    let turns = 0;
+    let busy = true;
+    const occupy = () => {
+      if (!busy) return;
+      turns += 1;
+      const until = performance.now() + 2;
+      while (performance.now() < until);
+      setImmediate(occupy);
+    };
+    try {
+      setImmediate(occupy);
+      const owners = await defaultLocalProcessInspector()!.findPeerPids([{
+        remoteAddress: socket.remoteAddress!, remotePort: socket.remotePort!,
+        localAddress: socket.localAddress!, localPort: socket.localPort!,
+      }]);
+      busy = false;
+      expect(owners).toEqual([process.pid]);
+      expect(turns).toBeLessThan(300);
+    } finally {
+      busy = false;
+      client.destroy();
+      socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+      await Promise.all(files.map((file) => file.close()));
     }
   });
 });
