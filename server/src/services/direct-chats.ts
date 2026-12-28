@@ -237,6 +237,27 @@ export function directChatService(db: Db) {
       await shares.assertEnabled();
       await assertPeer(companyId, userId, otherUserId);
       const clientRequestId = input.clientRequestId ?? null;
+      const toResult = (row: typeof directChatMessages.$inferSelect, created: boolean) => ({
+        chatId: row.chatId,
+        created,
+        message: { id: row.id, authorUserId: row.authorUserId, body: row.body, shareId: null, share: null, createdAt: row.createdAt.toISOString() },
+      });
+      if (clientRequestId) {
+        // A repeat of a request that already made its message changes nothing:
+        // it must not move the sender's read time past a reply they have not seen.
+        const [repeat] = await db
+          .select({ message: directChatMessages })
+          .from(directChatMessages)
+          .innerJoin(directChats, eq(directChats.id, directChatMessages.chatId))
+          .where(
+            and(
+              pairCondition(companyId, userId, otherUserId),
+              eq(directChatMessages.authorUserId, userId),
+              eq(directChatMessages.clientRequestId, clientRequestId),
+            ),
+          );
+        if (repeat) return toResult(repeat.message, false);
+      }
       return db.transaction(async (tx) => {
         const chatId = (await touchDirectChats(tx, { companyId, authorUserId: userId, peerUserIds: [otherUserId], authorIsReading: true })).get(otherUserId)!;
         const [inserted] = await tx
@@ -261,18 +282,7 @@ export function directChatService(db: Db) {
                 ),
               )
           )[0]!;
-        return {
-          chatId,
-          created: !!inserted,
-          message: {
-            id: row.id,
-            authorUserId: row.authorUserId,
-            body: row.body,
-            shareId: null,
-            share: null,
-            createdAt: row.createdAt.toISOString(),
-          },
-        };
+        return toResult(row, !!inserted);
       });
     },
 
