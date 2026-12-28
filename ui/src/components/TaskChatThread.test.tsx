@@ -5374,16 +5374,16 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(takeover()).not.toBeNull();
   });
 
-  it("keeps a plain confirmation reachable in the composer pending indicator on a not_creator review issue after a newer user message", async () => {
+  it.each(["not_creator", "human_only"] as const)("keeps a plain confirmation reachable in the composer pending indicator on a %s review issue after a newer user message", async (issueReviewPolicy) => {
     const plainReview = {
       ...genericPendingRequestConfirmationInteraction,
-      id: "not-creator-review-confirmation",
+      id: `${issueReviewPolicy}-review-confirmation`,
       title: "Approve deliverable",
       createdAt: old.createdAt,
       effectiveResolverPolicySource: "requested" as const,
     };
     const show = (comments = movedOn.slice(0, 0)) => render(
-      <TaskChatThread {...props} issueReviewPolicy="not_creator" comments={comments} interactions={[plainReview]} />,
+      <TaskChatThread {...props} issueReviewPolicy={issueReviewPolicy} comments={comments} interactions={[plainReview]} />,
     );
     show();
     expect(takeover()).not.toBeNull();

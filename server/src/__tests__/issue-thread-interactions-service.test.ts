@@ -2219,8 +2219,8 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(interactions.find((interaction) => interaction.id === replacement.id)?.status).toBe("pending");
   });
 
-  it("does not supersede a previous agent's required review confirmation on a not_creator issue", async () => {
-    const { companyId, issueId } = await seedConfirmationIssue("Not-creator review is not cross-agent superseded");
+  it.each(["not_creator", "human_only"] as const)("does not supersede a previous agent's required review confirmation on a %s issue", async (reviewPolicy) => {
+    const { companyId, issueId } = await seedConfirmationIssue(`${reviewPolicy} review is not cross-agent superseded`);
     const previousAgentId = randomUUID();
     const currentAssigneeId = randomUUID();
     await db.insert(agents).values([
@@ -2230,7 +2230,7 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
 
     const requiredReview = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
-      idempotencyKey: "confirmation:prev:required-review",
+      idempotencyKey: `confirmation:prev:required-review:${reviewPolicy}`,
       payload: { version: 1, prompt: "Review completed deliverable?" },
     }, { agentId: previousAgentId });
 
@@ -2238,13 +2238,13 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
       .update(issues)
       .set({
         assigneeAgentId: currentAssigneeId,
-        reviewPolicy: "not_creator",
+        reviewPolicy,
       })
       .where(eq(issues.id, issueId));
 
     const replacement = await interactionsSvc.create({ id: issueId, companyId }, {
       kind: "request_confirmation",
-      idempotencyKey: "confirmation:current:other",
+      idempotencyKey: `confirmation:current:other:${reviewPolicy}`,
       payload: { version: 1, prompt: "Follow-up confirmation?" },
     }, { agentId: currentAssigneeId });
 

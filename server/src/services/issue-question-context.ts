@@ -120,7 +120,7 @@ function historicalDeferrableInteractionExpr(alias: string): string {
       select 1 from issues review_issue
       where review_issue.id = ${a}.issue_id
         and review_issue.company_id = ${a}.company_id
-        and review_issue.review_policy = 'not_creator'
+        and review_issue.review_policy in ('not_creator', 'human_only')
     )
     and ${newerHumanCommentExistsExpr(a, authorizedCommentAuthorSql)})`;
 }

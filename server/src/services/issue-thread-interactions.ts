@@ -6478,6 +6478,7 @@ export function issueThreadInteractionService(
             Boolean(actor.agentId) &&
             issueRow.assigneeAgentId === actor.agentId &&
             issueRow.reviewPolicy !== "not_creator" &&
+            issueRow.reviewPolicy !== "human_only" &&
             data.addresseeAgentId == null &&
             !(data.kind === "request_confirmation" && data.payload.target?.type === "issue_document");
           const siblingCondition = and(

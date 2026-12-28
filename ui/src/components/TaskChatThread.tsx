@@ -544,7 +544,7 @@ function isGovernedPendingInteraction(
   issueReviewPolicy?: Issue["reviewPolicy"],
 ): boolean {
   if (
-    issueReviewPolicy === "not_creator" &&
+    (issueReviewPolicy === "not_creator" || issueReviewPolicy === "human_only") &&
     interaction.kind !== "ask_user_questions"
   ) {
     return true;
