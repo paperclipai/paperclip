@@ -189,4 +189,32 @@ describe("resolveModelUpgrade", () => {
       pinned: true,
     });
   });
+
+  it("normalizes supported Codex aliases like gpt-5.6 to gpt-5.6-sol", () => {
+    expect(resolveModelUpgrade("gpt-5.6", CODEX_MODELS)).toMatchObject({
+      recommendedModel: "gpt-6.2-sol",
+      familyKey: "openai:gpt-sol",
+      reason: "newer_version",
+    });
+  });
+
+  it("respects Antigravity legacy account thinking levels so upgrades never downgrade effort", () => {
+    const accountCatalog: ModelCatalogEntry[] = [
+      { id: "gemini-3.5-flash-low", label: "Gemini 3.5 Flash (Medium)" },
+      { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" },
+      { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)" },
+    ];
+    // On account catalogs, legacy `gemini-3.5-flash-low` means medium, so it upgrades to medium (never low).
+    expect(
+      resolveModelUpgrade("gemini-3.5-flash-low", accountCatalog, { antigravityCatalog: "account" }),
+    ).toMatchObject({
+      recommendedModel: "gemini-3.8-flash-medium",
+    });
+    // On server/API-key catalogs, `gemini-3.5-flash-low` means low, so it upgrades to low.
+    expect(
+      resolveModelUpgrade("gemini-3.5-flash-low", accountCatalog, { antigravityCatalog: "server" }),
+    ).toMatchObject({
+      recommendedModel: "gemini-3.8-flash-low",
+    });
+  });
 });

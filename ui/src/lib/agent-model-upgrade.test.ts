@@ -130,6 +130,42 @@ describe("agent-model-upgrade", () => {
       runtimeConfig: {},
     });
     expect(resolveAgentRosterModelUpgrade(localAgent, undefined)?.recommendedModel).toBe("gpt-6.2-sol");
+
+    // Antigravity Google subscription connections use account-specific discovery, not the API-key catalog.
+    const agSubConnId = "10000000-0000-4000-8000-000000000003";
+    const agSubGrantId = "20000000-0000-4000-8000-000000000003";
+    const agSubscriptionAgent = makeAgent({
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.5-flash-low" },
+      runtimeConfig: {
+        aiConnection: {
+          provider: "google",
+          method: "subscription",
+          mode: "shared",
+          connectionId: agSubConnId,
+          grantId: agSubGrantId,
+        },
+      },
+    });
+    const agSubAccounts = {
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [
+        {
+          id: agSubConnId,
+          grantId: agSubGrantId,
+          name: "Google Subscription",
+          provider: "google",
+          method: "subscription",
+          ownership: "shared",
+          status: "connected",
+          companyId: "company-1",
+          isDefault: false,
+        },
+      ],
+      pools: [],
+    } as unknown as AiConnectionList;
+    expect(resolveAgentRosterModelUpgrade(agSubscriptionAgent, agSubAccounts)).toBeNull();
   });
 
   it("indexes connections once in O(agents + connections) work at realistic roster size", () => {

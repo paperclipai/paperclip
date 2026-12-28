@@ -2620,7 +2620,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 emptyDetectHint="No model detected. Select or enter one manually."
               />
               {(() => {
-                const modelUpgrade = resolveModelUpgrade(currentModelId, models);
+                const modelUpgrade = resolveModelUpgrade(currentModelId, models, {
+                  antigravityCatalog:
+                    runnerAcpxAgent === "antigravity" && modelAiBinding?.method !== "api_key"
+                      ? "account"
+                      : "server",
+                });
                 if (!modelUpgrade) return null;
                 return (
                   <AgentModelUpgradeBanner

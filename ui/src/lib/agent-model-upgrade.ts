@@ -98,6 +98,13 @@ function resolveWithConnectionIndex(
     }
   }
 
+  // Antigravity subscription/account connections use account-specific model
+  // discovery rather than the static API-key catalog; do not advertise API-key
+  // upgrades on the roster for non-api_key Antigravity bindings.
+  if (harness === "antigravity_runtime" && binding && binding.method !== "api_key") {
+    return null;
+  }
+
   const catalog = builtInModelCatalogForHarness(harness);
   if (catalog.length === 0) return null;
   return resolveModelUpgrade(currentModel, catalog);

@@ -14,6 +14,8 @@
  *    or unmet CLI floor) without changing any parsing logic.
  */
 
+import { parseAntigravityModelId } from "./antigravity-models.js";
+
 export interface ModelCatalogEntry {
   id: string;
   label?: string;
@@ -79,6 +81,14 @@ const RETIRED_CLASS_BRIDGES: Readonly<Record<string, string>> = {
   "gpt-5-mini": "openai:gpt-luna",
 };
 
+/**
+ * Supported model ID aliases normalized before class resolution.
+ * Matches adapter-level alias normalization (e.g. Codex `gpt-5.6` -> `gpt-5.6-sol`).
+ */
+const MODEL_UPGRADE_ALIASES: Readonly<Record<string, string>> = {
+  "gpt-5.6": "gpt-5.6-sol",
+};
+
 const CLAUDE_FAMILIES = "fable|mythos|opus|sonnet|haiku";
 const CLAUDE_MODERN_RE = new RegExp(`^claude-(${CLAUDE_FAMILIES})-(\\d+)(?:[.-](\\d+))?$`);
 const CLAUDE_LEGACY_RE = new RegExp(`^claude-(\\d+)(?:[.-](\\d+))?-(${CLAUDE_FAMILIES})$`);
@@ -89,7 +99,6 @@ const GEMINI_RE = /^gemini-(\d+)(?:\.(\d+))?-(pro|flash-lite|flash|neon|carbon|h
 const GROK_RE = /^grok-(\d+)(?:\.(\d+))?(?:-(mini|fast|vision))?$/;
 
 const BEDROCK_PREFIX_RE = /^(?:(?:us|eu|apac|global|jp|au|us-gov)\.)?anthropic\./;
-const ANTIGRAVITY_LEVEL_RE = /^(.*)-(minimal|low|medium|high|extra_high|xhigh|max)(-effort)?$/;
 
 function stripRoutePrefix(raw: string): { routeScope: string; slug: string } {
   const lower = raw.trim().toLowerCase();
@@ -108,14 +117,17 @@ function stripRoutePrefix(raw: string): { routeScope: string; slug: string } {
   return { routeScope: "", slug: lower };
 }
 
-export function classifyModelForUpgrade(modelId: string): ParsedModelClass | null {
+export function classifyModelForUpgrade(
+  modelId: string,
+  options?: { antigravityCatalog?: "server" | "account" },
+): ParsedModelClass | null {
   const trimmed = modelId.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
   if (FLOATING_MODEL_ALIASES.has(lower)) return null;
 
   const { routeScope, slug: initialSlug } = stripRoutePrefix(trimmed);
-  let slug = initialSlug;
+  let slug = MODEL_UPGRADE_ALIASES[initialSlug] ?? initialSlug;
   if (!slug || FLOATING_MODEL_ALIASES.has(slug)) return null;
 
   const variantParts: string[] = [];
@@ -156,13 +168,16 @@ export function classifyModelForUpgrade(modelId: string): ParsedModelClass | nul
     slug = slug.slice(0, -"-preview".length);
   }
 
-  // Antigravity thinking-level suffix on Gemini models (e.g. gemini-3.8-flash-high)
+  // Antigravity thinking-level suffix on Gemini models (e.g. gemini-3.8-flash-high).
+  // Reuse parseAntigravityModelId so legacy account IDs (e.g. gemini-3.5-flash-low -> medium)
+  // preserve their true thinking level rather than silently downgrading.
   if (slug.startsWith("gemini-")) {
-    const levelMatch = slug.match(ANTIGRAVITY_LEVEL_RE);
-    if (levelMatch) {
-      slug = levelMatch[1]!;
-      const level = levelMatch[2] === "xhigh" ? "extra_high" : levelMatch[2]!;
-      variantParts.push(`level:${level}${levelMatch[3] ?? ""}`);
+    const agVariant = parseAntigravityModelId(slug, {
+      catalog: options?.antigravityCatalog ?? "server",
+    });
+    if (agVariant) {
+      slug = agVariant.familyId;
+      variantParts.push(`level:${agVariant.level}${agVariant.effortSuffix ? "-effort" : ""}`);
     }
   }
 
@@ -299,12 +314,15 @@ function isBetterCandidate(candidate: ParsedModelClass, best: ParsedModelClass):
 export function resolveModelUpgrade(
   currentModel: string | null | undefined,
   availableModels: readonly ModelCatalogEntry[],
-  options?: { exclusions?: ReadonlySet<string> },
+  options?: { exclusions?: ReadonlySet<string>; antigravityCatalog?: "server" | "account" },
 ): ModelUpgradeRecommendation | null {
   const normalizedCurrent = typeof currentModel === "string" ? currentModel.trim() : "";
   if (!normalizedCurrent || availableModels.length === 0) return null;
 
-  const parsedCurrent = classifyModelForUpgrade(normalizedCurrent);
+  const classifyOptions = options?.antigravityCatalog
+    ? { antigravityCatalog: options.antigravityCatalog }
+    : undefined;
+  const parsedCurrent = classifyModelForUpgrade(normalizedCurrent, classifyOptions);
   if (!parsedCurrent) return null;
 
   const exclusions = options?.exclusions ?? MODEL_UPGRADE_EXCLUSIONS;
@@ -325,7 +343,7 @@ export function resolveModelUpgrade(
     // Never recommend upgrading into a retired model.
     if (Object.prototype.hasOwnProperty.call(RETIRED_CLASS_BRIDGES, candidateSlug)) continue;
 
-    const parsedCandidate = classifyModelForUpgrade(candidateId);
+    const parsedCandidate = classifyModelForUpgrade(candidateId, classifyOptions);
     if (!parsedCandidate) continue;
     if (parsedCandidate.routeScope !== parsedCurrent.routeScope) continue;
     if (parsedCandidate.familyKey !== targetFamily) continue;
