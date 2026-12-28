@@ -4,7 +4,13 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import * as clipboard from "@/lib/clipboard";
+import type { IssueAttachment } from "@paperclipai/shared";
 import { TaskChatDescriptionBubble } from "./TaskChatDescriptionBubble";
+
+const artifactsFlag = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
+  useArtifactsV1Enabled: () => ({ enabled: artifactsFlag.enabled, loaded: true }),
+}));
 
 vi.mock("../coordinator/CoordinatorPresentation", () => ({
   useCoordinatorPresentation: () => false,
@@ -46,6 +52,7 @@ describe("TaskChatDescriptionBubble", () => {
       root.unmount();
     });
     container.remove();
+    artifactsFlag.enabled = false;
     vi.restoreAllMocks();
   });
 
@@ -144,4 +151,85 @@ describe("TaskChatDescriptionBubble", () => {
     expect(container.querySelector('[data-testid="task-chat-description-edit"]')).not.toBeNull();
     expect(container.querySelector('button[aria-label="Copy message"]')).toBeNull();
   });
+
+  it("shows thumbnails for images and chips for other files sent with a human first message", () => {
+    renderBubble({
+      brief: {
+        description: "Here is the screen I mean",
+        author: "human",
+        createdAt: "2026-01-05T10:00:00.000Z",
+        onSave: () => {},
+        attachments: [
+          firstMessageAttachment("shot", "image/png", "screen.png"),
+          firstMessageAttachment("log", "text/plain", "server.log"),
+        ],
+      },
+    });
+
+    const media = container.querySelector('[data-testid="task-chat-bubble-media"]');
+    expect(media).not.toBeNull();
+    const img = media!.querySelector("img");
+    expect(img?.getAttribute("src")).toBe("/api/attachments/shot/content?size=512");
+    expect(img?.getAttribute("alt")).toBe("screen.png");
+    const chips = container.querySelector('[data-testid="task-chat-bubble-attachments"]');
+    expect(chips?.textContent).toContain("server.log");
+  });
+
+  it("lists first-message files as artifact rows under the footer when Artifacts V1 is on", () => {
+    artifactsFlag.enabled = true;
+    renderBubble({
+      brief: {
+        description: "Here is the screen I mean",
+        author: "human",
+        createdAt: "2026-01-05T10:00:00.000Z",
+        onSave: () => {},
+        attachments: [firstMessageAttachment("shot", "image/png", "screen.png")],
+      },
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-bubble-media"]')).toBeNull();
+    const rows = container.querySelector('[data-testid="task-chat-bubble-artifacts-v1"]');
+    expect(rows).not.toBeNull();
+    expect(rows!.textContent).toContain("screen.png");
+  });
+
+  it("shows files without a text bubble when the first message is only files", () => {
+    renderBubble({
+      brief: {
+        description: "",
+        author: "human",
+        createdAt: "2026-01-05T10:00:00.000Z",
+        onSave: () => {},
+        attachments: [firstMessageAttachment("shot", "image/png", "screen.png")],
+      },
+    });
+
+    expect(container.querySelector('[data-testid="task-chat-bubble-media"] img')).not.toBeNull();
+    // The sender can still add text to a files-only first message.
+    expect(container.querySelector('[data-testid="task-chat-description-ghost"]')).not.toBeNull();
+    expect(container.querySelector(".bg-\\(--liveness-blue\\)")).toBeNull();
+  });
 });
+
+function firstMessageAttachment(id: string, contentType: string, originalFilename: string): IssueAttachment {
+  return {
+    id,
+    companyId: "company-1",
+    issueId: "issue-1",
+    issueCommentId: null,
+    issueLevel: true,
+    assetId: `asset-${id}`,
+    provider: "local",
+    objectKey: `key-${id}`,
+    contentType,
+    byteSize: 2048,
+    sha256: "0".repeat(64),
+    originalFilename,
+    createdByAgentId: null,
+    createdByUserId: "user-1",
+    createdAt: new Date("2026-01-05T10:00:02.000Z"),
+    updatedAt: new Date("2026-01-05T10:00:02.000Z"),
+    contentPath: `/api/attachments/${id}/content`,
+    openPath: `/api/attachments/${id}/content`,
+  };
+}

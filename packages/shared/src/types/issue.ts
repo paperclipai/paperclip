@@ -2055,6 +2055,12 @@ export interface IssueAttachment {
   issueCommentId: string | null;
   /** Immutable run attribution recorded when an agent uploads the attachment. */
   originatingRunId?: string | null;
+  /**
+   * True for a file added to the task itself (new-task files, the Artifacts
+   * tab, the description editor). False for comment files, including a reply
+   * draft's file before it is sent.
+   */
+  issueLevel?: boolean;
   assetId: string;
   provider: string;
   objectKey: string;

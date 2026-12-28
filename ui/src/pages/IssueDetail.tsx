@@ -306,6 +306,7 @@ import { useClassicTaskInterfaceEnabled } from "../hooks/useClassicTaskInterface
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { workModeMetaFor } from "../lib/work-mode-meta";
 import { buildIssueMediaGalleryItems } from "../lib/issue-attachments";
+import { descriptionAttachments } from "../components/task-chat/description-attachments";
 import { getPromotedOutputAttachmentIds } from "../lib/issue-output";
 import type { MarkdownExternalReferenceMap } from "../components/MarkdownBody";
 import { IssueReferenceActivitySummary } from "../components/IssueReferenceActivitySummary";
@@ -10036,6 +10037,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                             ? agentMap.get(issue.createdByAgentId)?.icon
                             : undefined,
                           createdAt: issue.createdAt,
+                          attachments: descriptionAttachments(attachments ?? [], issue),
                           onSave: (description) =>
                             updateIssue.mutateAsync({ description }),
                           mentions: mentionOptions,
