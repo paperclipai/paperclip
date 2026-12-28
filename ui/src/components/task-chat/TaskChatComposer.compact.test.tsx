@@ -270,9 +270,16 @@ describe("TaskChatComposer compact single-line empty mode", () => {
       modelAvatarTrigger.click();
     });
 
-    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
+    expect(document.body.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
     expect(document.body.querySelector('[role="listbox"][aria-label="Assignees"]')).toBeNull();
     expect(container.querySelector('[data-composer-compact="true"]')).not.toBeNull();
+
+    const backButton = document.body.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!;
+    act(() => {
+      backButton.click();
+    });
+    expect(document.body.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
 
     const closePicker = document.body.querySelector<HTMLButtonElement>('[aria-label="Close picker"]')!;
     act(() => {

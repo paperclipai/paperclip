@@ -853,8 +853,8 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     data-shortcut-platform={isMac ? "mac" : "other"}>
     {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
-      <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
+        <ToolbarSearch expandable query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
         <CoordinatorNeedsYouSortPopover sortOrder={sortOrder} onSortOrderChange={updateSortOrder} prioritizationActive={prioritizationActive}
           onResetPrioritization={resetPrioritization} resettingPrioritization={resettingPrioritization} />
         <div className="design-toolbar-filter">
