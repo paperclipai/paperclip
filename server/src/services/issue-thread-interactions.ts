@@ -6465,11 +6465,27 @@ export function issueThreadInteractionService(
             data.kind === "ask_user_questions"
               ? buildSupersededByNewerInteractionResult(row.id)
               : buildSupersededByNewerRequestResult(row.id);
+          const isCurrentIssueAssignee =
+            Boolean(actor.agentId) &&
+            issueRow.assigneeAgentId === actor.agentId &&
+            data.addresseeAgentId == null &&
+            !(data.kind === "request_confirmation" && data.payload.target?.type === "issue_document");
           const siblingCondition = and(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
-            eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            isCurrentIssueAssignee
+              ? or(
+                  eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+                  and(
+                    isNotNull(issueThreadInteractions.createdByAgentId),
+                    eq(issueThreadInteractions.effectiveResolverPolicySource, "requested"),
+                    isNull(issueThreadInteractions.addresseeAgentId),
+                    sql`not (coalesce(${issueThreadInteractions.payload}, '{}'::jsonb) ?| array['toolAction', 'secretProposal', 'connectionAuthorization', 'qualityReview', 'projectGitAuthorization'])`,
+                    sql`coalesce(${issueThreadInteractions.payload}->'target'->>'type', '') <> 'issue_document'`,
+                  ),
+                )
+              : eq(issueThreadInteractions.createdByAgentId, actor.agentId),
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,

@@ -2173,6 +2173,52 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(interactions.find((interaction) => interaction.id === otherKind.id)?.status).toBe("pending");
   });
 
+  it("supersedes a previous assignee's pending non-governed confirmation when the current assignee posts a replacement", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Reassigned confirmation supersedes previous assignee");
+    const previousAgentId = randomUUID();
+    const currentAssigneeId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(previousAgentId, companyId, "Previous agent", "engineer"),
+      activeCodexAgentRow(currentAssigneeId, companyId, "Current assignee", "engineer"),
+    ]);
+
+    const previousPlain = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: "confirmation:prev:plain",
+      payload: { version: 1, prompt: "Old manual steps?" },
+    }, { agentId: previousAgentId });
+    const previousGoverned = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: "confirmation:prev:governed",
+      payload: { version: 1, prompt: "Approve deploy?" },
+    }, { agentId: previousAgentId }, { supersedePendingSiblingInteractions: false });
+    await db
+      .update(issueThreadInteractions)
+      .set({ effectiveResolverPolicySource: "company_cap" })
+      .where(eq(issueThreadInteractions.id, previousGoverned.id));
+
+    // Reassign the issue to currentAssigneeId
+    await db.update(issues).set({ assigneeAgentId: currentAssigneeId }).where(eq(issues.id, issueId));
+
+    const replacement = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: "confirmation:current:replacement",
+      payload: { version: 1, prompt: "Sign in to my browser instead?" },
+    }, { agentId: currentAssigneeId });
+
+    const interactions = await interactionsSvc.listForIssue(issueId);
+    expect(interactions.find((interaction) => interaction.id === previousPlain.id)).toMatchObject({
+      status: "expired",
+      resolvedByAgentId: currentAssigneeId,
+      result: {
+        outcome: "superseded_by_newer_request",
+        supersededByInteractionId: replacement.id,
+      },
+    });
+    expect(interactions.find((interaction) => interaction.id === previousGoverned.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === replacement.id)?.status).toBe("pending");
+  });
+
   it("supersedes an agent's own older pending ask_user_questions without crossing agent, kind, or issue", async () => {
     const { companyId, goalId, issueId } = await seedConfirmationIssue("Question supersedes older sibling");
     const otherIssueId = randomUUID();
