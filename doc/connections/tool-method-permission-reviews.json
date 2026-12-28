@@ -1813,6 +1813,44 @@
       "liveProof": "not-run"
     },
     {
+      "app": "dns-doctor",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "domains:manage",
+        "monitoring:read"
+      ],
+      "capability": "write",
+      "supportedActions": "All 33 tools of DNS Doctor's hosted MCP server. monitoring:read covers the account reads (list_my_domains, get_alerts, get_readiness, get_lookalikes, list_email_tests, review_senders) and watch_record_change, mark_senders and close_alerts. domains:manage covers add_monitored_domain, check_domain_verification and get_domain_records. The domain checks, record lookups, propagation checks and DMARC record tools need no scope. No tool changes a DNS record; a person publishes every record.",
+      "evidence": [
+        "https://dnsdoctor.dev/.well-known/oauth-protected-resource/mcp",
+        "https://dnsdoctor.dev/.well-known/oauth-authorization-server",
+        "https://dnsdoctor.dev/.well-known/mcp/server-card.json",
+        "https://dnsdoctor.dev/learn/dmarc-mcp-server"
+      ],
+      "reviewedAt": "2026-12-28",
+      "liveProof": "not-run (protocol-only probe on 2026-12-28: RFC 9728 protected-resource metadata returned 200 with authorization server https://dnsdoctor.dev and scopes domains:manage and monitoring:read; RFC 8414 metadata returned 200 with client_id_metadata_document_supported true, PKCE S256, token endpoint auth method none and no registration_endpoint, so the client is a Client ID Metadata Document, not dynamic client registration; no browser sign-in through Paperclip was run)",
+      "evidenceLimit": "Public protocol metadata and the public server card only. Sign-in through Paperclip, an account-bound read and an account-bound write are not proven. The authorization server issues no refresh token; the access token is valid for 365 days."
+    },
+    {
+      "app": "dns-doctor",
+      "method": "public-mcp",
+      "auth": "none",
+      "policy": "endpoint",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Without sign-in the server answers the domain checks (scan_domain, get_report, check_record, check_propagation, check_dkim_selector, check_bimi, check_reverse_dns, check_lookalikes, check_domain_names, lookup_registration, count_spf_lookups, audit_spf_includes), the DMARC record tools (generate_dmarc_record, validate_dmarc_record, build_dmarc_upgrade, build_parked_domain_records, parse_dmarc_report), the email test (start_email_test, get_email_test), start_monitoring_signup and join_agent_mailbox_waitlist. scan_domain, get_report and build_dmarc_upgrade store a scan report on dnsdoctor.dev, start_email_test issues a single-use test address, and join_agent_mailbox_waitlist stores an email address the user gives. The account tools are listed but return a sign-in request.",
+      "evidence": [
+        "https://dnsdoctor.dev/.well-known/mcp/server-card.json",
+        "https://dnsdoctor.dev/learn/dmarc-mcp-server",
+        "https://dnsdoctor.dev/mcp"
+      ],
+      "reviewedAt": "2026-12-28",
+      "liveProof": "not-run (protocol-only probe on 2026-12-28: an anonymous initialize against https://dnsdoctor.dev/mcp returned serverInfo dns-doctor 1.26.0, and tools/list returned 33 tools, 23 with readOnlyHint true, 10 with readOnlyHint false and none with destructiveHint true; no connection through Paperclip was run)",
+      "evidenceLimit": "Direct protocol probe only. Paperclip discovery, the Permissions Test dialog and an agent run are not proven. Rate limits for requests without sign-in are set by DNS Doctor and can change."
+    },
+    {
       "app": "docuseal",
       "method": "rest-api-key",
       "auth": "api_key",

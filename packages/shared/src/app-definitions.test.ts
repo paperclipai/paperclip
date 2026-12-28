@@ -1035,7 +1035,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(334);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6795,6 +6795,55 @@ it("includes Supermetrics as a hosted MCP OAuth DCR and API key connector", () =
   expect(app!.reviewedTools?.read).toHaveLength(18);
   expect(app!.reviewedTools?.write).toHaveLength(12);
   expect(app!.agentInstructions?.id).toBe("supermetrics-default-v1");
+});
+
+it("exposes DNS Doctor in the app store with CIMD browser sign-in, a method without sign-in, reviewed tools, and Allowed defaults", () => {
+  const app = getAppStoreDefinition("dns-doctor");
+  expect(app).toBeDefined();
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/dns-doctor.svg");
+  expect(app!.docsUrl).toBe("https://dnsdoctor.dev/learn/dmarc-mcp-server");
+  expect(app!.reviewedTools).toMatchObject({
+    destructive: [],
+    unlisted: "write",
+    quarantineNewEntries: true,
+  });
+  expect(app!.reviewedTools?.read).toHaveLength(23);
+  expect(app!.reviewedTools?.write).toEqual([
+    "add_monitored_domain",
+    "build_dmarc_upgrade",
+    "check_domain_verification",
+    "close_alerts",
+    "get_report",
+    "join_agent_mailbox_waitlist",
+    "mark_senders",
+    "scan_domain",
+    "start_email_test",
+    "watch_record_change",
+  ]);
+  expect(app!.agentInstructions?.id).toBe("dns-doctor-default-v1");
+  expect(app!.methods).toHaveLength(2);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    riskTier: "S2",
+    defaults: {
+      serverUrl: "https://dnsdoctor.dev/mcp",
+      scopesHint: ["domains:manage", "monitoring:read"],
+    },
+  });
+  expect(app!.methods[0].oauthClientRegistration).toBeUndefined();
+  expect(app!.methods[1]).toMatchObject({
+    key: "public-mcp",
+    transport: "mcp_remote",
+    auth: "none",
+    ownershipModes: ["customer"],
+    riskTier: "S1",
+    defaults: { serverUrl: "https://dnsdoctor.dev/mcp" },
+  });
+  expect(getAvailableConnectionMethod(app!)?.key).toBe("mcp-oauth");
+  expect(recommendedDefaultsForApp(app!)).toEqual({ access: "all_agents", askFirstRiskLevels: [] });
 });
 
 it("assigns at least one discovery category to every store-visible app definition", () => {
