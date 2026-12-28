@@ -2471,6 +2471,9 @@ export function recoveryService(
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
+        // Table-qualified on purpose: inside a select list Drizzle renders columns
+        // unqualified, which would bind them to agent_wakeup_requests instead of
+        // the outer issue_thread_interactions row.
         discardedWake: sql<boolean>`exists (
           select 1
           from ${agentWakeupRequests}
@@ -2479,8 +2482,8 @@ export function recoveryService(
             and ${agentWakeupRequests.error} = ${QUEUED_MESSAGE_DISCARD_REASON}
             and ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}
             and ${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'
-            and ${agentWakeupRequests.payload} ->> 'interactionId' = ${issueThreadInteractions.id}::text
-            and ${agentWakeupRequests.payload} ->> 'interactionStatus' = ${issueThreadInteractions.status}
+            and ${agentWakeupRequests.payload} ->> 'interactionId' = issue_thread_interactions.id::text
+            and ${agentWakeupRequests.payload} ->> 'interactionStatus' = issue_thread_interactions.status
         )`,
       })
       .from(issueThreadInteractions)

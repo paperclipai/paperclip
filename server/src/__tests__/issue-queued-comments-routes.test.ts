@@ -38,7 +38,11 @@ import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
-import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
+import {
+  buildQuestionResponseDeliveryEnvelope,
+  questionResponseDeliveryService,
+} from "../services/question-response-delivery.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { queuedCommentQueueRevision } from "../services/issue-queued-comment-queue.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { initializeRunIdentity, reconcileSteeredIdentity } from "../services/run-identity.js";
@@ -789,15 +793,29 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
   it("settles an unfinished question delivery and blocks retries after a queued ask_user_questions response is discarded", async () => {
     const answered = deliveredReceiptCases.find(c => c.kind === "ask_user_questions" && c.status === "answered")!;
     const seeded = await seedDeliveredReceipt(answered, null);
+    const [interaction] = await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, seeded.interactionId));
     await db.insert(issueQuestionResponseDeliveries).values({
       companyId: seeded.companyId,
       issueId: seeded.issueId,
       interactionId: seeded.interactionId,
       sourceRunId: seeded.runId,
       correlationId: `question-response:${seeded.interactionId}`,
-      payloadSha256: "digest-placeholder",
-      status: "delivering",
+      payloadSha256: nativeSha256(buildQuestionResponseDeliveryEnvelope(interaction as never)),
+      status: "pending",
     });
+
+    // Control: before discard, a valid delivery reaches heartbeat.wakeup.
+    const controlWakeup = vi.fn(async () => null);
+    await questionResponseDeliveryService(db, {
+      heartbeat: { wakeup: controlWakeup, cancelRun: vi.fn(async () => null) },
+    }).deliver(seeded.interactionId);
+    expect(controlWakeup).toHaveBeenCalledTimes(1);
+
+    // Put the delivery back in an unfinished delivering state, then discard from the queue.
+    await db.update(issueQuestionResponseDeliveries)
+      .set({ status: "delivering", lastErrorCode: null })
+      .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
     const client = app(seeded.companyId);
     const path = `/api/issues/${seeded.issueId}/queued-comments`;
     const queue = await request(client).get(path).expect(200);
@@ -812,9 +830,11 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     await db.update(issueQuestionResponseDeliveries)
       .set({ status: "pending", lastErrorCode: null })
       .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
-    const wakeup = vi.fn(async () => null);
-    const outcome = await questionResponseDeliveryService(db, { wakeup } as never).deliver(seeded.interactionId);
-    expect(wakeup).not.toHaveBeenCalled();
+    const retryWakeup = vi.fn(async () => null);
+    const outcome = await questionResponseDeliveryService(db, {
+      heartbeat: { wakeup: retryWakeup, cancelRun: vi.fn(async () => null) },
+    }).deliver(seeded.interactionId);
+    expect(retryWakeup).not.toHaveBeenCalled();
     expect(outcome).toMatchObject({ status: "failed", mode: null, targetRunId: null });
     const [afterRetry] = await db.select().from(issueQuestionResponseDeliveries)
       .where(eq(issueQuestionResponseDeliveries.interactionId, seeded.interactionId));
