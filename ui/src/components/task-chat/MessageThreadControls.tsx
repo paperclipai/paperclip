@@ -175,7 +175,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
     </a>
   );
   return (
-    <div className={cn("relative -mb-1 flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6" : "mb-0 pr-9")}>
+    <div className={cn("relative -mb-1 flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6.5" : "mb-0 pr-10")}>
       <MessageConnector direction="down" side={side} />
       {target.preview ? (
         <TooltipProvider delayDuration={300}>
