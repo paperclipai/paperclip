@@ -472,7 +472,10 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     const value = read(result, field);
     if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) execution[field] = value;
   }
-  const closeSettlement = readNativeCloseSettlement(options.nativeCloseFailure);
+  // A failed predecessor retirement reports only its thrown error; the close
+  // settlement is that error's cause.
+  const closeSettlement = readNativeCloseSettlement(options.nativeCloseFailure)
+    ?? readNativeCloseSettlement(options.error);
   if (closeSettlement) Object.assign(execution, closeSettlement);
   Object.assign(execution, readAcpProcessTerminal(result));
   const pendingToolKinds = readAcpPendingToolKinds(read(result, "acpPendingToolKinds"));
