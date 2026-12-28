@@ -38,6 +38,14 @@ import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 
 const mockState = vi.hoisted(() => ({
   localRuntimeApiUrl: vi.fn(() => "http://127.0.0.1:43219"),
+  actualCreateTransport: undefined as
+    | ((options: Record<string, unknown>) => {
+        transport: {
+          request: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+          close?: () => Promise<void>;
+        };
+      })
+    | undefined,
   createTransport: vi.fn((options: Record<string, unknown>) => ({
     transport: { options },
   })),
@@ -70,6 +78,7 @@ vi.mock("../../runtime-api.js", async (importOriginal) => ({
 
 vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../vendor/paperclip-runner/index.js")>();
+  mockState.actualCreateTransport = actual.createRunnerdCodexTransport as unknown as typeof mockState.actualCreateTransport;
   return {
     ...actual,
     createNativeSessionBackend: mockState.createBackend,
@@ -842,6 +851,197 @@ databaseSuite("plugin resume and bootstrap cold fallback", () => {
     expect(transportOptions).not.toHaveProperty("resumeFrom");
   });
 
+  it("Bug 2 continuation: preserves prior lease identity when reused warm plugin task follow-up continues without resumeFrom", async () => {
+    useIsolatedPaperclipHome();
+    const base = await seedBase("bug2-reused-continuation");
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const lease1Id = randomUUID();
+    const lease2Id = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const now = new Date();
+    const future = new Date(now.getTime() + 600_000);
+
+    const exec1 = makeExecution({ ...base, runId: run1Id, lifecycleMode: "warm" });
+    const exec2 = makeExecution({ ...base, runId: run2Id, lifecycleMode: "warm" });
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: run1Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "succeeded",
+        finishedAt: now,
+        runnerInstanceId,
+        runnerProfileJson: { nativeExecutionInput: exec1 },
+      },
+      {
+        id: run2Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "running",
+        runnerInstanceId,
+        runnerProfileJson: { nativeExecutionInput: exec2 },
+      },
+    ]);
+    await db.insert(environmentLeases).values([
+      {
+        id: lease1Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run1Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "retained-reused-task",
+        status: "released",
+        leasePolicy: "reuse_by_environment",
+        releasedAt: now,
+        cleanupStatus: "skipped",
+        metadata: {
+          driver: "plugin",
+          pluginId: "fixture",
+          driverKey: "tasks",
+          runnerTaskLease: true,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: true,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: {
+            runnerId: runnerInstanceId,
+            leaseId: lease1Id,
+            runId: run1Id,
+            sessionId: base.normalizedSessionId,
+            turnId: `turn-${run1Id}`,
+            itemId: `item-${run1Id}`,
+          },
+        },
+      },
+      {
+        id: lease2Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run2Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "retained-reused-task",
+        status: "active",
+        leasePolicy: "reuse_by_environment",
+        expiresAt: future,
+        metadata: {
+          driver: "plugin",
+          pluginId: "fixture",
+          driverKey: "tasks",
+          runnerTaskLease: true,
+          runnerTaskReused: true,
+          runnerTaskPreviousLeaseId: lease1Id,
+        },
+      },
+    ]);
+
+    const root = scopedRunnerdStateRoot(exec2);
+    createdRunRoots.push(root);
+    ensurePrivateRoot(root, ["control-plane", "runner"]);
+    writeFileSync(
+      join(root, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v2",
+        identity: {
+          runnerInstanceId,
+          environmentLeaseId: lease1Id,
+          runId: run1Id,
+          normalizedSessionId: base.normalizedSessionId,
+          turnId: `turn-${run1Id}`,
+          itemId: `item-${run1Id}`,
+        },
+        tickets: {},
+        leases: {},
+        commands: [],
+        committedEvents: [],
+        ackedSourceSeq: 0,
+        connectionCount: 1,
+        commandDeliveryCounts: {},
+      }),
+      { mode: 0o600 },
+    );
+
+    const task = vi.fn(async (rawOp: unknown) => {
+      const op = rawOp as { kind: string };
+      if (op.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "retained-reused-task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            runnerInstanceId,
+            environmentLeaseId: lease1Id,
+            runId: run1Id,
+            normalizedSessionId: base.normalizedSessionId,
+            turnId: `turn-${run1Id}`,
+            itemId: `item-${run1Id}`,
+            lifecycle: "suspended",
+            outbox: [],
+            pendingTerminalDelivery: null,
+            pendingProviderCleanup: null,
+          },
+        };
+      }
+      return {
+        kind: "description",
+        launchPreparationVersion: 1,
+        projectAuthCheckVersion: 1,
+        warmTaskVersion: 1,
+        taskId: "retained-reused-task",
+        runner: { version: "1.0.0", digest: `sha256:${"a".repeat(64)}` },
+      };
+    });
+
+    const credHome = join(tmpdir(), `paperclip-cred-${randomUUID()}`);
+    ensurePrivateRoot(credHome, []);
+    createdRunRoots.push(credHome);
+    writeFileSync(join(credHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "sk-synthetic-fixture" }), { mode: 0o600 });
+
+    await createRunnerdBackend({
+      db,
+      execution: exec2,
+      runnerInstanceId,
+      runnerIngressAuthorized: true,
+      managedAiAccountIdentity: "acct-bug2-cont",
+      managedAiCredentialIdentity: "cred-bug2-cont",
+      managedAiCredentialHome: credHome,
+      runnerExecutionTarget: {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: ".",
+        leaseId: lease2Id,
+        reusableLeaseConfigured: true,
+        runnerTask: task,
+        sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "retained-reused-task" },
+      },
+      controllerPersistence: {
+        bootId: "successor-boot",
+        runnerArtifact: { version: "1.0.0", digest: `sha256:${"a".repeat(64)}` },
+      },
+    });
+
+    mockState.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const transportOptions = mockState.createTransport.mock.calls.at(-1)![0] as {
+      prpIdentity: Record<string, unknown>;
+    };
+    expect(transportOptions.prpIdentity).toMatchObject({
+      runId: run2Id,
+      environmentLeaseId: lease1Id,
+    });
+  });
+
   it("Bug 2 negative: refuses cold fallback when predecessor lease is still active (unstopped)", async () => {
     useIsolatedPaperclipHome();
     const base = await seedBase("bug2-neg-active");
@@ -1119,9 +1319,14 @@ databaseSuite("plugin resume and bootstrap cold fallback", () => {
           runtimeContext: { aggregateDigest: currentExec.runtimeContext.aggregateDigest },
         },
       });
+      controlPlane.persistPreparedLaunchConfiguration(onDiskIdentity, "cfg-active-reattach");
 
       const task = vi.fn(async (rawOp: unknown) => {
-        const operation = rawOp as { kind: string; identity?: Record<string, unknown> };
+        const operation = rawOp as { kind: string; configurationId?: string; identity?: Record<string, unknown> };
+        if (operation.kind === "check_project_auth") {
+          expect(operation.configurationId).toBe("cfg-active-reattach");
+          throw new Error("sentinel_adoption_authorized");
+        }
         environmentTaskOperationSchema.parse(operation);
         if (operation.kind === "status") {
           return { kind: "status", taskId: "fresh-active-task", phase: "running", executionStopped: false };
@@ -1193,6 +1398,9 @@ databaseSuite("plugin resume and bootstrap cold fallback", () => {
         readFileSync(join(root, "control-plane", "control-plane-state.json"), "utf8"),
       );
       expect(persistedOnDisk.identity.environmentLeaseId).toBe(expectedLeaseIdOnTask);
+      const realTransport = mockState.actualCreateTransport!(transportOptions as Record<string, unknown>);
+      await expect(realTransport.transport.request("thread/read", {})).rejects.toThrow("sentinel_adoption_authorized");
+      await realTransport.transport.close?.().catch(() => undefined);
     },
   );
 

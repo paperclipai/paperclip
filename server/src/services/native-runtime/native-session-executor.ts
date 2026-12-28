@@ -8092,13 +8092,51 @@ function reconcileControlPlaneIdentityLeaseId(
     const parsed = JSON.parse(
       readBoundedNativeFile(controlPlanePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8"),
     ) as Record<string, unknown>;
+    if (
+      parsed.completedWarmTransition !== undefined ||
+      parsed.warmTransition !== undefined ||
+      parsed.stagedRunAttachment !== undefined
+    ) {
+      return;
+    }
     const identity = parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)
       ? (parsed.identity as Record<string, unknown>)
       : null;
     if (!identity || identity.runId !== expectedRunId || identity.environmentLeaseId !== previousLeaseId) return;
+    const matchesReconciledTuple = (candidate: Record<string, unknown>, leaseId: unknown) =>
+      candidate.runnerInstanceId === identity.runnerInstanceId &&
+      candidate.runId === expectedRunId &&
+      candidate.normalizedSessionId === identity.normalizedSessionId &&
+      candidate.turnId === identity.turnId &&
+      candidate.itemId === identity.itemId &&
+      candidate.environmentLeaseId === leaseId;
+    let preparedLaunchConfigurations = parsed.preparedLaunchConfigurations;
+    if (Array.isArray(preparedLaunchConfigurations)) {
+      const hasNextBinding = preparedLaunchConfigurations.some((binding) => {
+        if (!binding || typeof binding !== "object" || Array.isArray(binding)) return false;
+        const bindingIdentity = (binding as Record<string, unknown>).identity;
+        return Boolean(
+          bindingIdentity &&
+          typeof bindingIdentity === "object" &&
+          !Array.isArray(bindingIdentity) &&
+          matchesReconciledTuple(bindingIdentity as Record<string, unknown>, nextLeaseId),
+        );
+      });
+      preparedLaunchConfigurations = preparedLaunchConfigurations.flatMap((binding) => {
+        if (!binding || typeof binding !== "object" || Array.isArray(binding)) return [binding];
+        const bindingRecord = binding as Record<string, unknown>;
+        const bindingIdentity = bindingRecord.identity;
+        if (!bindingIdentity || typeof bindingIdentity !== "object" || Array.isArray(bindingIdentity)) return [binding];
+        const candidate = bindingIdentity as Record<string, unknown>;
+        if (!matchesReconciledTuple(candidate, previousLeaseId)) return [binding];
+        if (hasNextBinding) return [];
+        return [{ ...bindingRecord, identity: { ...candidate, environmentLeaseId: nextLeaseId } }];
+      });
+    }
     const updated = {
       ...parsed,
       identity: { ...identity, environmentLeaseId: nextLeaseId },
+      ...(preparedLaunchConfigurations !== undefined ? { preparedLaunchConfigurations } : {}),
     };
     const tempPath = `${controlPlanePath}.tmp-${process.pid}-${randomUUID()}`;
     writeFileSync(tempPath, JSON.stringify(updated), { mode: 0o600 });
@@ -23571,9 +23609,7 @@ async function createRunnerdBackendWithinSessionClaim(
             criterionIds: input.execution.completionContract.contract.criteria.map(criterion => criterion.id) },
           resumeActiveTurnId: recovery?.persistedSession?.activeTurnId ?? null, resumeProviderSession: recovery?.persistedSession,
           prpIdentity: adoptionIdentity ?? { runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId,
-            environmentLeaseId: adopting || ownerInput.resumeFrom || input.relaunchReleased
-              ? (prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId)
-              : effectiveEnvironmentLeaseId,
+            environmentLeaseId: prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId,
             runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
             turnId: adopting ? prior!.turnId : `turn-${input.execution.binding.runId}`,
             itemId: adopting ? prior!.itemId : `item-${input.execution.binding.runId}` },
