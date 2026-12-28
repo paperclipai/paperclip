@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import * as TaskCollectionModule from "@/components/TaskCollection";
 import { CanonicalTasksView, includeVisibleAgentSubtasks, type CanonicalTasksViewProps } from "./CanonicalTasksView";
 import type { TaskListItem } from "@/components/TaskList";
 import type { Issue } from "@paperclipai/shared";
@@ -389,5 +390,38 @@ describe("CanonicalTasksView", () => {
     expect(expanded).toHaveLength(COUNT);
     // Strictly linear: <= 3 reads per node (1 to index children + at most 2 in ancestor pass), never O(N^2) = 90,000.
     expect(parentIdReads).toBeLessThanOrEqual(COUNT * 4);
+  });
+
+  it("keeps memoized task items stable across expand/collapse renders when data has not changed", async () => {
+    const buildSpy = vi.spyOn(TaskCollectionModule, "buildTaskListItems");
+    mockIssues = [
+      makeIssue({ id: "issue-parent", identifier: "PAP-30", title: "Parent task", createdByUserId: USER_ID, createdByAgentId: null, projectId: PROJECT_ID }),
+      makeIssue({ id: "issue-child", identifier: "PAP-31", parentId: "issue-parent", title: "Child subtask", createdByUserId: null, createdByAgentId: "agent-1", projectId: PROJECT_ID }),
+    ];
+
+    await renderView("/ACME/projects/platform-core/issues", {
+      projectId: PROJECT_ID,
+      projectName: "Platform Core",
+    });
+    const callsAfterMount = buildSpy.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    // Collapsing and expanding a parent task must NOT rebuild task items when underlying query data is unchanged.
+    const collapseButton = container.querySelector<HTMLButtonElement>('button[aria-label="Collapse Parent task"]');
+    expect(collapseButton).toBeTruthy();
+    await act(async () => {
+      collapseButton!.click();
+    });
+    await flush();
+
+    const expandButton = container.querySelector<HTMLButtonElement>('button[aria-label="Expand Parent task"]');
+    expect(expandButton).toBeTruthy();
+    await act(async () => {
+      expandButton!.click();
+    });
+    await flush();
+
+    expect(buildSpy.mock.calls.length).toBe(callsAfterMount);
+    buildSpy.mockRestore();
   });
 });

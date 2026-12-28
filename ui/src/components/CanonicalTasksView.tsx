@@ -554,11 +554,25 @@ export function CanonicalTasksView({
     refetchInterval: sharedLiveRuns.refetchInterval,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns.data, liveRuns.dataUpdatedAt);
-  const rawRecords = (needsAttention ? attentionTasks.flatMap((task) => task.data ?? []) : tasks.data?.pages.flatMap((page) => page.items) ?? []) as Issue[];
-  const records = projectId ? rawRecords.filter((issue) => issue.projectId === projectId) : rawRecords;
-  const unreadIds = new Set(view === "unread" ? records.map((issue) => issue.id) : []);
-  const parentIds = view === "unread" ? [...new Set(records.flatMap((issue) =>
-    issue.parentId && !unreadIds.has(issue.parentId) ? [issue.parentId] : []))].sort() : [];
+  const attentionDataStamp = needsAttention
+    ? attentionTasks.map((task) => task.dataUpdatedAt).join(",")
+    : "";
+  const records = useMemo(() => {
+    const raw = (needsAttention
+      ? attentionTasks.flatMap((task) => task.data ?? [])
+      : tasks.data?.pages.flatMap((page) => page.items) ?? []) as Issue[];
+    return projectId ? raw.filter((issue) => issue.projectId === projectId) : raw;
+  }, [needsAttention, attentionDataStamp, tasks.data?.pages, projectId]);
+  const unreadIds = useMemo(
+    () => new Set(view === "unread" ? records.map((issue) => issue.id) : []),
+    [view, records],
+  );
+  const parentIds = useMemo(
+    () => (view === "unread"
+      ? [...new Set(records.flatMap((issue) => (issue.parentId && !unreadIds.has(issue.parentId) ? [issue.parentId] : [])))].sort()
+      : []),
+    [view, records, unreadIds],
+  );
   const parentContext = useQuery({
     queryKey: [...queryKeys.issues.list(companyId!), "coordinator-unread-ancestors", projectId ?? null, userId, parentIds],
     enabled: !!companyId && parentIds.length > 0,
@@ -585,18 +599,31 @@ export function CanonicalTasksView({
       return parents;
     },
   });
-  const recordsWithContext = [...records, ...(view === "unread" ? parentContext.data ?? [] : [])];
-  const scopedRecords = needsAttention && workspaceIds.length
-    ? records.filter((issue) => workspaceIds.includes(issue.executionWorkspaceId ?? "") || workspaceIds.includes(issue.projectWorkspaceId ?? ""))
-    : recordsWithContext;
-  const items = buildTaskListItems({
-    issues: scopedRecords,
-    agents: agents.data,
-    projects: projects.data,
-    directoryUsers: directory.data?.users,
-    unreadIds,
-  });
-  const liveIssueIds = collectLiveIssueIds(liveRuns.data, records);
+  const workspaceIdsKey = workspaceIds.join(",");
+  const recordsWithContext = useMemo(
+    () => (view === "unread" && parentContext.data?.length ? [...records, ...parentContext.data] : records),
+    [view, records, parentContext.data],
+  );
+  const scopedRecords = useMemo(
+    () => (needsAttention && workspaceIds.length
+      ? records.filter((issue) => workspaceIds.includes(issue.executionWorkspaceId ?? "") || workspaceIds.includes(issue.projectWorkspaceId ?? ""))
+      : recordsWithContext),
+    [needsAttention, workspaceIdsKey, records, recordsWithContext],
+  );
+  const items = useMemo(
+    () => buildTaskListItems({
+      issues: scopedRecords,
+      agents: agents.data,
+      projects: projects.data,
+      directoryUsers: directory.data?.users,
+      unreadIds,
+    }),
+    [scopedRecords, agents.data, projects.data, directory.data?.users, unreadIds],
+  );
+  const liveIssueIds = useMemo(
+    () => collectLiveIssueIds(liveRuns.data, records),
+    [liveRuns.data, records],
+  );
   const collection = useTaskListCollection({
     items,
     companyId,
