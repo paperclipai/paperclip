@@ -247,12 +247,36 @@ async function isExpectedSymlink(target: string, source: string): Promise<boolea
   return path.resolve(path.dirname(target), linkedPath) === path.resolve(source);
 }
 
+async function isExpectedHardLink(target: string, source: string): Promise<boolean> {
+  if (process.platform !== "win32") return false;
+  const [targetStat, sourceStat] = await Promise.all([
+    fs.lstat(target, { bigint: true }).catch(() => null),
+    fs.stat(source, { bigint: true }).catch(() => null),
+  ]);
+  if (!targetStat?.isFile() || !sourceStat) return false;
+  return targetStat.dev === sourceStat.dev && targetStat.ino === sourceStat.ino;
+}
+
+async function createWindowsHardLink(target: string, source: string): Promise<boolean> {
+  try {
+    await fs.link(await fs.realpath(source), target);
+    return true;
+  } catch {
+    return isExpectedHardLink(target, source);
+  }
+}
+
 async function createExpectedSymlink(target: string, source: string): Promise<void> {
   try {
     await fs.symlink(source, target);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST" && await isExpectedSymlink(target, source)) return;
+    if (
+      code === "EEXIST" &&
+      (await isExpectedSymlink(target, source) || await isExpectedHardLink(target, source))
+    ) return;
+    const symlinkDenied = process.platform === "win32" && (code === "EPERM" || code === "EACCES");
+    if (symlinkDenied && await createWindowsHardLink(target, source)) return;
     throw error;
   }
 }
@@ -276,7 +300,7 @@ export async function ensureSymlink(target: string, source: string): Promise<voi
     // (and behave inconsistently on Windows). A directory at this path is not
     // a Paperclip-written stale copy and warrants operator inspection rather
     // than silent removal.
-    if (existing.isDirectory()) return;
+    if (existing.isDirectory() || await isExpectedHardLink(target, source)) return;
     await fs.unlink(target);
     await createExpectedSymlink(target, source);
     return;
@@ -711,7 +735,8 @@ export async function seedManagedCodexHome(
   if (!apiKey && seedFromShared && !credentialStoreEntry) {
     const authPath = path.join(targetHome, "auth.json");
     const existing = await fs.lstat(authPath).catch(() => null);
-    if (existing && !existing.isSymbolicLink()) {
+    const linkedToShared = await isExpectedHardLink(authPath, path.join(sourceHome, "auth.json"));
+    if (existing && !existing.isSymbolicLink() && !linkedToShared) {
       const targetBytes = await fs.readFile(authPath).catch(() => null);
       const targetIdentity = targetBytes ? readSubscriptionAccountId(targetBytes) : null;
       if (targetIdentity) {
