@@ -15,7 +15,7 @@ import { selectPriorityCandidatePage } from "../services/issue-updated-candidate
 import { issueService, type IssueFilters } from "../services/issues.js";
 import { projectService } from "../services/projects.js";
 import { parseTaskSearch } from "../services/task-search.js";
-import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 // The Mine list ranks candidates from the participation UNION
@@ -794,9 +794,16 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(await assertParity("offset-past-literal-no-fuzzy", { readCondition, q: "nebulawave telemetry", sortField: "created", sortDir: "desc", listProjection: "index" }, 5, 1)).toEqual([]);
       expect(await assertParity("empty-quoted-created", { readCondition, q: '""', sortField: "created", sortDir: "desc", listProjection: "index" }, 5)).toEqual([]);
 
+      const capturePlanQueries = async <T>(fn: (execDb: ReturnType<typeof createDb>) => Promise<T>) => {
+        const cap = await captureClientQueries(planDb, () =>
+          captureTransactionQueries(planDb, (txDb) => fn(txDb)),
+        );
+        return { result: cap.result.result, queries: [...cap.queries, ...cap.result.queries] };
+      };
+
       // Prove two-phase `selectSearchOrderCandidatePage` runs (no single-phase `task_search.score` fallback, no Phase-1 `LATERAL` probes).
-      const captured = await captureClientQueries(planDb, () =>
-        svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
+      const captured = await capturePlanQueries((execDb) =>
+        issueService(execDb).list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc", limit: 2 }),
       );
       expect(captured.result.map((row) => row.id)).toEqual([newerCommentOnlyId, newerSplitMatchId]);
       const phase1Query = captured.queries.find((q) => q.query.includes("remaining_probe AS MATERIALIZED"));
@@ -808,8 +815,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       const doneConditions = [eq(issues.companyId, companyId), eq(issues.status, "done"), readCondition];
       const prioritySql = sql`0`;
       const overflowOracle = await svc.list(companyId, { ...baseHourly, sortField: "created", sortDir: "desc" });
-      const overflowRun = await captureClientQueries(planDb, () =>
-        selectSearchCandidatePage(planDb, {
+      const overflowRun = await capturePlanQueries((execDb) =>
+        selectSearchCandidatePage(execDb, {
           companyId, taskSearch: parseTaskSearch("Hourly Sentry triage and repair"), baseConditions: doneConditions, priorityOrder: prioritySql,
           sortField: "created", sortDir: "desc", limit: 4, offset: 1, caps: { cutoffRemainingCap: 1, rareTokenProbeCap: 1 },
         }),
@@ -819,8 +826,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(overflowRun.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
 
       const prefixDescOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "desc", listProjection: "index" });
-      const prefixHit = await captureClientQueries(planDb, () =>
-        selectSearchCandidatePage(planDb, {
+      const prefixHit = await capturePlanQueries((execDb) =>
+        selectSearchCandidatePage(execDb, {
           companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
           sortField: "created", sortDir: "desc", limit: 2, offset: 1, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
         }),
@@ -830,8 +837,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(prefixHit.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(false);
 
       const prefixAscOracle = await svc.list(companyId, { readCondition, q: "prefixonly", status: "done", sortField: "created", sortDir: "asc", listProjection: "index" });
-      const prefixFallthrough = await captureClientQueries(planDb, () =>
-        selectSearchCandidatePage(planDb, {
+      const prefixFallthrough = await capturePlanQueries((execDb) =>
+        selectSearchCandidatePage(execDb, {
           companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: doneConditions, priorityOrder: prioritySql,
           sortField: "created", sortDir: "asc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 4 },
         }),
@@ -840,8 +847,8 @@ describeEmbeddedPostgres("Mine inbox participation candidates", () => {
       expect(prefixFallthrough.queries.some((q) => q.query.includes("prefix_ids AS MATERIALIZED"))).toBe(true);
       expect(prefixFallthrough.queries.some((q) => q.query.includes("literal_candidates AS MATERIALIZED"))).toBe(true);
 
-      const prefixExhausted = await captureClientQueries(planDb, () =>
-        selectSearchCandidatePage(planDb, {
+      const prefixExhausted = await capturePlanQueries((execDb) =>
+        selectSearchCandidatePage(execDb, {
           companyId, taskSearch: parseTaskSearch("prefixonly"), baseConditions: [eq(issues.companyId, companyId), eq(issues.status, "in_progress"), readCondition], priorityOrder: prioritySql,
           sortField: "created", sortDir: "desc", limit: 2, offset: 0, caps: { rareTokenProbeCap: 1, prefixBatchMax: 20, prefixBatchMin: 6 },
         }),

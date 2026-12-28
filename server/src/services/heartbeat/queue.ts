@@ -59,6 +59,7 @@ import {
   CHAT_COMPLETION_WAKE_REASON,
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../issue-timers.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
@@ -716,6 +717,7 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   "approval_approved",
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   "issue_recovery_action_restored",
+  "issue_timer_due",
 ]);
 
 
@@ -3994,13 +3996,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readNonEmptyString(enrichedContextSnapshot.annotationReactionUserId) === opts.requestedByActorId
       && readNonEmptyString(enrichedContextSnapshot.source) === "issue.document_annotation_reaction",
     );
+    const isVerifiedIssueTimerWake = () => Boolean(
+      reason === "issue_timer_due" &&
+      enrichedContextSnapshot.source === "issue.timer" &&
+      readNonEmptyString(parseObject(enrichedContextSnapshot.taskTimer).timerId) &&
+      typeof opts.idempotencyKey === "string" &&
+      opts.idempotencyKey.startsWith("issue-timer:"),
+    );
     const hasIndependentConversationWakeCause = () => Boolean(
       wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
-      isHumanAnnotationQuestionWake(),
+      isHumanAnnotationQuestionWake() ||
+      isVerifiedIssueTimerWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.
     // A run's merged context cannot establish which caller authored one receipt.
@@ -7280,10 +7290,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           companyId: candidate.companyId, issueId, agentId: candidate.agentId,
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
-        if (onboardingResultReport) completedOnboardingGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
+        const authorizedIssueTimerWake = targetIssue?.status === "done" && await isAuthorizedIssueTimerWake(db, {
+          companyId: candidate.companyId, issueId, agentId: candidate.agentId,
+          reason: candidate.reason, contextSnapshot: wakeContext,
+        });
+        if (onboardingResultReport || authorizedIssueTimerWake) completedOnboardingGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
         if (
           !targetIssue ||
-          (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
+          (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport && !authorizedIssueTimerWake) ||
           (targetIssue.assigneeAgentId !== candidate.agentId && !nativeReview) ||
           (candidate.reason === "native_completion_review" && !nativeReview)
         ) {

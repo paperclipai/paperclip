@@ -57,7 +57,9 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       }
       operation = `verify-${token.kind}-mention`;
       await chip.waitFor({ state: "visible", timeout: timeout() });
-      if (await chip.getAttribute("href") !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
+      operation = `read-${token.kind}-mention`;
+      if (await chip.getAttribute("href", { timeout: timeout() }) !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
+      operation = `restore-${token.kind}-caret`;
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       // Mention insertion leaves the caret after one editor-added space. Poll briefly
       // so main-thread load or post-click focus restoration cannot falsely trip the check,
@@ -71,7 +73,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
           return Boolean(selection?.isCollapsed && node?.nodeType === Node.TEXT_NODE
             && element.contains(node) && selection.anchorOffset > 0
             && node.textContent?.slice(selection.anchorOffset - 1, selection.anchorOffset) === " ");
-        });
+        }, undefined, { timeout: timeout() });
         if (hasInsertedSpace) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(1, caretDeadline - Date.now()))));
       }

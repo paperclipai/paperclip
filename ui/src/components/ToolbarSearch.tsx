@@ -9,9 +9,10 @@ import { Input } from "./ui/input";
 
 /** Shared collection search field: one surface, focus ring and clear affordance.
  *  Pass `expandable` to render a ghost-until-hover search icon that animates open on click. */
-export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, blurOnEnter, command, expandable = false, size = "default", className }: {
+export function ToolbarSearch({ query, onQueryChange, onSubmit, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, blurOnEnter, command, expandable = false, size = "default", className }: {
   query: string;
   onQueryChange: (value: string) => void;
+  onSubmit?: () => void;
   label: string;
   placeholder: string;
   clearLabel?: string;
@@ -69,6 +70,9 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
     tabIndex: isExpanded ? undefined : -1,
     "aria-hidden": !isExpanded || undefined,
     onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+      if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+        onSubmit?.();
+      }
       if (shouldBlurOnEnter && shouldBlurPageSearchOnEnter({ key: event.key, isComposing: event.nativeEvent.isComposing })) {
         event.preventDefault();
         event.currentTarget.blur();
