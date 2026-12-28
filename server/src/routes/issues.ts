@@ -10613,6 +10613,10 @@ export function issueRoutes(
       "Label not found",
     );
     if (!existing) return;
+    await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "label", id: existing.id, name: existing.name,
+      details: "The label is removed from every task. You cannot undo a delete.",
+    });
     const removed = await svc.deleteLabel(labelId);
     if (!removed) {
       res.status(404).json({ error: "Label not found" });
@@ -14031,6 +14035,9 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "work product", id: existing.id, name: existing.title,
+    });
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!removed) {
       res.status(404).json({ error: "Work product not found" });
@@ -24319,6 +24326,10 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+
+    await requireDeletionApproval(db, req.actor, {
+      companyId: attachment.companyId, kind: "file", id: attachment.id, name: attachment.originalFilename,
+    });
 
     let mcpCleanup: McpAttachmentCleanup | null = null;
     try {

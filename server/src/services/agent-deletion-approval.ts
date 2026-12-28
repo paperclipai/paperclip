@@ -1,23 +1,32 @@
 import type { Request } from "express";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
-import { conflict } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { projectToolContext } from "./project-tool-context.js";
 
-type DeletionTarget = { companyId: string; kind: "project" | "task"; id: string; name: string; details: string };
+type DeletionTarget = { companyId: string; kind: string; id: string; name: string | null; details?: string };
 
 /**
  * An agent deletes something permanently only after a person accepts a card
  * for exactly that item. The first attempt posts the card on the task the
  * agent works on, with the item's saved name rather than the agent's words.
  * The agent wakes on the answer and repeats the request. Returns the accepted
- * card's id, or null for a person, who needs no card.
+ * card's id, or null for a person, who needs no card. A lookup that finds
+ * nothing also returns null, so that the route answers as it does for a person.
  */
-export async function requireDeletionApproval(db: Db, actor: Request["actor"], target: DeletionTarget): Promise<string | null> {
+export async function requireDeletionApproval(
+  db: Db, actor: Request["actor"], deletion: DeletionTarget | (() => Promise<DeletionTarget | null>),
+): Promise<string | null> {
   if (actor.type !== "agent") return null;
+  const found = typeof deletion === "function" ? await deletion() : deletion;
+  if (!found) return null;
+  const target = { ...found, name: found.name?.trim() || found.id };
+  if (actor.source !== "agent_jwt" || !actor.runId) {
+    throw forbidden("Nothing was deleted. An agent deletes something permanently only while it works on a task, where a person can accept a card for it.");
+  }
   const { issue, run } = await projectToolContext(db, actor, false, "Permanent delete");
-  const key = `permanent-delete:${target.kind}:${target.id}`;
+  const key = `permanent-delete:${target.kind.replaceAll(" ", "-")}:${target.id}`;
   const cards = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, target.companyId),
     eq(issueThreadInteractions.createdByAgentId, actor.agentId!),
@@ -41,7 +50,7 @@ export async function requireDeletionApproval(db: Db, actor: Request["actor"], t
     payload: {
       version: 1,
       prompt: `Delete the ${target.kind} "${target.name}" permanently?`.slice(0, 1000),
-      detailsMarkdown: `Nothing has been deleted yet. ${target.details}`,
+      detailsMarkdown: `Nothing has been deleted yet. ${target.details ?? "You cannot undo a delete."}`,
       acceptLabel: "Delete",
       rejectLabel: "Keep it",
       target: { type: "custom", key, label: target.name.slice(0, 120) },
