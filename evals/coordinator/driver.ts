@@ -118,7 +118,10 @@ function reached(trace: Trace, state: WaitFor): boolean {
   const chatBusy = trace.runs.some(run => run.issueId === trace.chatId && active(run));
   if (state === "reply") return Boolean(last && trace.messages.some(message => message.actor === "agent" && message.at > last.at));
   if (state === "chat-idle") return Boolean(last) && !chatBusy && reached(trace, "reply");
-  if (state === "task-done") return trace.tasks.some(task => task.statuses.at(-1)?.status === "done");
+  if (state === "task-done") {
+    // The agent may write short documents in the chat itself. Then the work is done when the chat is idle.
+    return trace.tasks.length === 0 ? reached(trace, "chat-idle") : trace.tasks.some(task => task.statuses.at(-1)?.status === "done");
+  }
   if (state === "task-created") return trace.tasks.length > 0;
   if (state === "task-running") {
     // An agent that works in the chat itself never starts a task run; still send the follow-up while it matters.
