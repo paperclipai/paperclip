@@ -518,4 +518,40 @@ describe("CommandPalette", () => {
     expect(match).not.toBeNull();
     expect(match?.querySelector<HTMLAnchorElement>("a[href]")?.getAttribute("href")).toBe("/chats/codie");
   });
+
+  it("matches agents by partial urlKey substring", async () => {
+    mocks.listAgents.mockResolvedValue([
+      {
+        id: "agent-mira",
+        name: "Mira Vale",
+        urlKey: "mira-vale-2",
+        role: "engineer",
+        title: "Staff Engineer",
+        status: "idle",
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Mira Vale");
+    });
+
+    const input = await typeQuery("vale-2");
+    const match = document.body.querySelector<HTMLElement>('[data-testid="command-agent-match"]');
+    expect(match).not.toBeNull();
+    expect(match?.querySelector<HTMLAnchorElement>("a[href]")?.getAttribute("href")).toBe("/chats/mira-vale-2");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("/chats/mira-vale-2");
+  });
 });

@@ -131,7 +131,11 @@ function scoreAgentMatch(
   if (name.startsWith(q)) return Math.max(700, 900 - name.length);
   if (urlKey.length > 0 && urlKey.startsWith(q)) return Math.max(680, 880 - urlKey.length);
   const nameIdx = name.indexOf(q);
-  if (nameIdx >= 0) return 680 - nameIdx;
+  if (nameIdx >= 0) return Math.max(500, 680 - nameIdx);
+  if (urlKey.length > 0) {
+    const urlKeyIdx = urlKey.indexOf(q);
+    if (urlKeyIdx >= 0) return Math.max(450, 660 - urlKeyIdx);
+  }
   if (title.length > 0 && title.includes(q)) return 400;
   if (role.length > 0 && role.includes(q)) return 350;
   if (isSubsequence(q, name)) return 200;
@@ -347,27 +351,37 @@ export function CommandPalette({
     [agents],
   );
 
+  const searchableAgents = useMemo(
+    () =>
+      activeAgents.map((agent) => ({
+        agent,
+        name: agent.name.toLowerCase(),
+        urlKey: (agent.urlKey ?? "").toLowerCase(),
+        title: (agent.title ?? "").toLowerCase(),
+        role: (agent.role ?? "").toLowerCase(),
+      })),
+    [activeAgents],
+  );
+
   // Client-side typeahead ranking over all active agents so typing an agent's
   // name (even beyond the first 10) promotes them and jumps straight to chat.
   const matchedAgents = useMemo(() => {
     if (quickSearchQuery.length === 0) return [];
     const q = quickSearchQuery.toLowerCase();
-    return activeAgents
-      .map((agent) => ({
-        agent,
-        score: scoreAgentMatch(
-          agent.name.toLowerCase(),
-          (agent.urlKey ?? "").toLowerCase(),
-          (agent.title ?? "").toLowerCase(),
-          (agent.role ?? "").toLowerCase(),
-          q,
-        ),
-      }))
-      .filter((entry): entry is { agent: (typeof activeAgents)[number]; score: number } => entry.score !== null)
-      .sort((a, b) => b.score - a.score)
-      .slice(0, MAX_MATCHED_AGENTS)
-      .map((entry) => entry.agent);
-  }, [activeAgents, quickSearchQuery]);
+    const topMatches: Array<{ agent: (typeof activeAgents)[number]; score: number }> = [];
+    for (const entry of searchableAgents) {
+      const score = scoreAgentMatch(entry.name, entry.urlKey, entry.title, entry.role, q);
+      if (score === null) continue;
+      if (topMatches.length < MAX_MATCHED_AGENTS) {
+        topMatches.push({ agent: entry.agent, score });
+        topMatches.sort((a, b) => b.score - a.score);
+      } else if (score > topMatches[topMatches.length - 1]!.score) {
+        topMatches[topMatches.length - 1] = { agent: entry.agent, score };
+        topMatches.sort((a, b) => b.score - a.score);
+      }
+    }
+    return topMatches.map((entry) => entry.agent);
+  }, [searchableAgents, quickSearchQuery]);
 
   // Client-side typeahead ranking over the already-loaded projects. cmdk ranks
   // items by their `value` (which defaults to the rendered name) and would bury
