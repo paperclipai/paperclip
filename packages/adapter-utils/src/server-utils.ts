@@ -2479,7 +2479,7 @@ function renderPaperclipWakePromptBody(
   const normalized = normalizePaperclipWakePayload(value);
   if (!normalized) return "";
   const shownCommentGuidance = new Map<string, string>();
-  const renderCommentBody = (body: string, id: string | null) => {
+  const renderCommentBody = (body: string, id: string | null, record = true) => {
     if (!id || !normalized.commentGuidanceBoundaries) return body;
     const trimmed = body.trim();
     const digest = createHash("sha256").update(trimmed).digest("hex");
@@ -2488,7 +2488,7 @@ function renderPaperclipWakePromptBody(
     const guidance = trimmed.slice(0, boundary);
     const previousId = shownCommentGuidance.get(guidance);
     if (previousId === undefined || previousId === id) {
-      shownCommentGuidance.set(guidance, id);
+      if (record) shownCommentGuidance.set(guidance, id);
       return body;
     }
     return `Review guidance is shown with comment ${previousId}.${trimmed.slice(boundary)}`;
@@ -2812,10 +2812,25 @@ function renderPaperclipWakePromptBody(
     const selected: ExecutionContinuationEnvelope = resumedSession && resumeDelta ? { ...snapshot, messages: resumeDelta.messages,
       coverage: { ...snapshot.coverage, kind: "task_history_delta", baseRunId: resumeDelta.baseRunId },
     } : snapshot;
+    const shortenedMessages = Array.isArray(selected.messages) && normalized.commentGuidanceBoundaries
+      ? (() => {
+          const result = [...selected.messages];
+          for (let index = result.length - 1; index >= 0; index -= 1) {
+            const message = result[index]!;
+            if (message.deleted) continue;
+            const body = renderCommentBody(message.body, message.id);
+            if (body !== message.body) result[index] = { ...message, body };
+          }
+          return result;
+        })()
+      : selected.messages;
+    const prepared = shortenedMessages === selected.messages
+      ? selected
+      : { ...selected, messages: shortenedMessages };
     const runnerBound = options.boundContinuationForRunnerTurn;
     const continuation = runnerBound
-      ? boundExecutionContinuationForPrompt(selected, typeof runnerBound === "object" ? runnerBound : {})
-      : selected;
+      ? boundExecutionContinuationForPrompt(prepared, typeof runnerBound === "object" ? runnerBound : {})
+      : prepared;
     if (typeof runnerBound === "object") runnerBound.onBound?.(continuation);
     renderedContinuationMessages = continuation.messages ?? null;
     const omitted = continuation.coverage?.omitted;
@@ -2847,7 +2862,7 @@ function renderPaperclipWakePromptBody(
       : { ...requestContextBase, objective, ...(objectiveSource ? { objectiveSource } : {}) };
     const wakeCommentsInHistory = continuation.issueId === normalized.issue?.id
       ? normalized.comments.filter((comment) => comment.id && comment.body.trim() && continuation.messages.some((message) =>
-        message.id === comment.id && !message.deleted && message.body.trim() === comment.body.trim()))
+        message.id === comment.id && !message.deleted && message.body.trim() === renderCommentBody(comment.body, comment.id, false).trim()))
       : [];
     const shownAbove = new Set<string>();
     for (const [index, comment] of wakeCommentsInHistory.entries()) {
@@ -2865,7 +2880,7 @@ function renderPaperclipWakePromptBody(
       ...requestContext,
       messages: requestContext.messages.map((message) => {
         if (!shownAbove.has(message.id)) {
-          return { ...message, body: renderCommentBody(message.body, message.id) };
+          return message;
         }
         const { body: _body, ...metadata } = message;
         return { ...metadata, bodyShownAbove: true };
@@ -3522,7 +3537,7 @@ function renderPaperclipWakePromptBody(
       const message = continuationMessages.find(
         (candidate) => candidate.id === comment.id && !candidate.deleted,
       );
-      return !message || message.body.trim() !== comment.body.trim();
+      return !message || message.body.trim() !== renderCommentBody(comment.body, comment.id, false).trim();
     })
     .map((comment, index) => ({
     index,

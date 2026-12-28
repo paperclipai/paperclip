@@ -369,7 +369,12 @@ describe("GitHub score validation", () => {
 
 
 describe("GitHub task message guidance", () => {
-  it.each(["user", "system"] as const)("keeps all %s requests in a review that fits the provider", (authorType) => {
+  it.each([
+    ["user", {}],
+    ["system", {}],
+    ["user", { boundContinuationForRunnerTurn: true }],
+    ["system", { boundContinuationForRunnerTurn: true }],
+  ] as const)("keeps all %s requests in a review that fits the provider (%j)", (authorType, promptOptions) => {
     const policy = defaultGitHubReviewPolicy();
     policy.instructions = "Verify every finding against the change. ".repeat(1_050);
     const requests = Array.from({ length: 32 }, (_, index) => `Please examine review area [area-${index}].`);
@@ -394,8 +399,8 @@ describe("GitHub task message guidance", () => {
       commentIds: [current.id],
       comments: [current],
       commentGuidanceBoundaries: githubCommentGuidanceBoundaries(messages),
-      executionContinuation: { version: 1, issueId: "review-issue", messages },
-    });
+      executionContinuation: { version: 1, issueId: "review-issue", originCommentIds: [current.id], messages },
+    }, promptOptions);
     expect(prompt.length).toBeLessThanOrEqual(1_048_576);
     for (const request of requests) expect(prompt).toContain(request);
     expect(prompt).toContain(policy.instructions.trim());
