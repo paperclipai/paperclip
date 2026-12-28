@@ -23,6 +23,7 @@ import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { chatShareService } from "../services/chat-shares.js";
 import { activityService } from "../services/activity.js";
+import { agentActionAuditService } from "../services/agent-action-audit.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -170,6 +171,13 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(await feed("user-bystander", "chat_share")).toBe(0);
     expect(await feed("user-bystander")).toBe(0);
     expect(await feed(null, "chat_share")).toBe(0);
+    // The audit feed of every actor follows the same rule.
+    const audit = (viewer: string | null) =>
+      agentActionAuditService(db).list({ companyId: ctx.companyId, actorScope: "all", entityType: "chat_share", limit: 50, dashboardUserId: viewer })
+        .then((page) => page.items.length);
+    expect(await audit(ctx.sender)).toBeGreaterThan(0);
+    expect(await audit("user-bystander")).toBe(0);
+    expect(await audit(null)).toBe(0);
 
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);

@@ -15,7 +15,9 @@ export function isPrivateChatActivity(entityType: string): boolean {
  * entry is returned.
  */
 export function privateChatActivityCondition(viewerUserId?: string | null) {
-  const types = sql.join(PRIVATE_CHAT_ACTIVITY_ENTITY_TYPES.map((type) => sql`${type}`), sql`, `);
+  // Written into the statement as literals, like the other fixed entity-type
+  // filters of the activity readers, so the planner sees the same shape.
+  const types = sql.raw(PRIVATE_CHAT_ACTIVITY_ENTITY_TYPES.map((type) => `'${type.replace(/[^a-z_]/g, "")}'`).join(", "));
   const ordinary = sql`${activityLog.entityType} not in (${types})`;
   if (!viewerUserId) return sql<boolean>`${ordinary}`;
   return sql<boolean>`(${ordinary}
