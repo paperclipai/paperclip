@@ -604,6 +604,15 @@ export function prefetchPluginTaskDescriptionForRun(
   prefetchedPluginTaskDescriptions.set(runId, { taskId, promise: safePromise });
 }
 
+export function hasIdleWarmPluginTaskSession(taskId: string): boolean {
+  for (const entry of warmNativeSessions.values()) {
+    if (entry.pluginTaskId === taskId) {
+      return !entry.busy && !entry.released && entry.closeOnReleaseReason === undefined;
+    }
+  }
+  return false;
+}
+
 export function clearPrefetchedPluginTaskDescriptionForRun(runId: string): void {
   prefetchedPluginTaskDescriptions.delete(runId);
 }
@@ -8443,7 +8452,7 @@ async function migrateRunnerdStateRoot(input: {
         // different sandbox, where its Runner cannot be. Send the next attempt there.
         const target = input.runnerExecutionTarget;
         if (verification === "terminal_state_indeterminate" && target?.kind === "remote" && target.transport === "sandbox"
-          && !target.runnerTask && target.sandboxLeaseAcquisition?.outcome === "resumed") {
+          && target.sandboxLeaseAcquisition?.outcome === "resumed") {
           throw new NativePredecessorRetirementUnprovenError(identity.runId ?? null,
             target.sandboxLeaseAcquisition.providerLeaseId ?? null, refusal);
         }
@@ -16451,9 +16460,19 @@ async function executePaperclipNativeSessionAttempt(
           ? entry.warmAttachState?.pluginTaskDescription : undefined;
         const priorDescription = pluginTaskDescription?.taskId === taskTarget.sandboxLeaseAcquisition?.providerLeaseId
           ? pluginTaskDescription : (usedCachedEntryDescription = cachedEntryDescription !== undefined, cachedEntryDescription);
+        const prefetchedDescription = !priorDescription && entry && !entry.released && !input.restartRecovery
+          ? takePrefetchedPluginTaskDescriptionForRun(input.execution.binding.runId, taskTarget.sandboxLeaseAcquisition?.providerLeaseId)
+          : undefined;
+        const readPluginTaskDescription = async () => {
+          const prefetched = await prefetchedDescription;
+          if (prefetched && prefetched.taskId === entry?.pluginTaskId) return prefetched;
+          return executionContext
+            ? taskTarget.runnerTask!({ kind: "describe" }, { executionContext })
+            : taskTarget.runnerTask!({ kind: "describe" });
+        };
         const describePluginTask = async () => priorDescription ?? environmentTaskResultSchema.parse(await timeController("plugin_task_describe", () => (executionContext
-          ? executionContext.wait(() => taskTarget.runnerTask!({ kind: "describe" }, { executionContext }))
-          : taskTarget.runnerTask!({ kind: "describe" }))));
+          ? executionContext.wait(readPluginTaskDescription)
+          : readPluginTaskDescription())));
         const shouldOverlapWarmApps = !priorDescription && needsWarmAppCheck && (!entry?.busy || entry.instructionPreparationRunId === input.execution.binding.runId);
         if (shouldOverlapWarmApps) {
           prestartWakeBinding();

@@ -28322,6 +28322,120 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
+  it("wraps prior_owner_terminal_state_indeterminate in NativePredecessorRetirementUnprovenError when resuming a pluginTask sandbox", async () => {
+    const first = {
+      ...scopedNativeExecution("plugin-resumed-indeterminate"),
+      schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
+      provider: { kind: "codex", model: null, approvalPolicy: "never" },
+      session: {
+        ...execution.session, driverKind: "codex_app_server",
+        normalizedSessionId: "plugin-resumed-indeterminate", lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      },
+    } as NativeExecutionInput;
+    parseNativeExecutionInput(first);
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-followup` } };
+    const identity = {
+      runId: first.binding.runId, normalizedSessionId: first.session.normalizedSessionId!,
+      runnerInstanceId: "plugin-runner", environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item",
+    };
+    const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    await mkdir(join(scoped, "control-plane"), { recursive: true });
+    await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
+      ...durableControlPlaneState(identity),
+      commands: [{ type: "turn.start", status: "completed" }],
+      committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
+    }));
+    const db = leaseDb(next);
+    const ordinarySelect = db.select.bind(db);
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: {
+        id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded",
+        runnerProfileJson: { nativeExecutionInput: first },
+        processPid: null, processGroupId: null, processStartedAt: null,
+      },
+      owner: {
+        runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null, leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt,
+        controllerBootId: controller.bootId,
+      },
+    };
+    const priorUnconfirmedLease = {
+      id: "old-lease", companyId: first.binding.companyId, heartbeatRunId: first.binding.runId,
+      status: "failed", releasedAt: new Date(), cleanupStatus: "failed",
+      failureReason: "paperclip_runner_destroy_after_turn",
+      provider: "plugin:test:tasks", providerLeaseId: "old-task",
+      metadata: {
+        driver: "plugin", pluginLeaseCleanupMethod: "destroy",
+        runnerTaskExecutionStopped: true, runnerTaskSessionRetained: false, runnerTaskRetiring: true,
+        remoteExecutionTermination: {
+          schema: "paperclip.remote-termination.v1",
+          companyId: first.binding.companyId, runId: first.binding.runId, leaseId: "old-lease",
+          provider: "plugin:test:tasks", providerLeaseId: "old-task", state: "stopped", confirmedAt: new Date().toISOString(),
+        },
+      },
+    };
+    db.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "succeeded").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      if (fields && "providerLeaseId" in fields && "status" in fields) {
+        return { from: () => ({ where: async () => [priorUnconfirmedLease] }) };
+      }
+      if (fields === undefined) {
+        return {
+          from: (table: unknown) => table === environmentLeases
+            ? { where: async () => [priorUnconfirmedLease] }
+            : ordinarySelect().from(table as never),
+        };
+      }
+      return ordinarySelect(fields as never);
+    }) as Db["select"];
+
+    const resume = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("old-task");
+    const task = vi.fn(async (operation: any) => {
+      environmentTaskOperationSchema.parse(operation);
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "resumed-task",
+          state: durableRunnerState(identity, "ready"),
+        };
+      }
+      return {
+        kind: "description", taskId: "resumed-task", launchPreparationVersion: 1, projectAuthCheckVersion: 1, warmTaskVersion: 1,
+        runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+      };
+    });
+    state.createBackend.mockClear();
+    const home = join(isolatedStateDirectory, "plugin-resumed-indeterminate");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+    try {
+      const caught = await createRunnerdBackend({
+        db, execution: next, runnerInstanceId: "runner", runnerIngressAuthorized: true,
+        managedAiCredentialHome: home, managedAiCredentialIdentity: "revision", managedAiAccountIdentity: "account",
+        runnerEnvironment: { ANTHROPIC_API_KEY: "synthetic-fixture" },
+        runnerExecutionTarget: {
+          kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "resumed-lease", runnerTask: task,
+          sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "resumed-task" },
+        } as never,
+      }).catch(error => error);
+      expect(caught).toBeInstanceOf(NativePredecessorRetirementUnprovenError);
+      expect((caught as Error).message).toContain("prior_owner_terminal_state_indeterminate");
+      expect(nativeSessionFailureSourceCode(caught)).toBe("native_predecessor_retirement_unproven");
+      expect(state.createBackend).not.toHaveBeenCalled();
+    } finally {
+      resume.mockRestore();
+    }
+  });
+
   it.each([
     "retired-without-checkpoint",
     "retired-without-checkpoint-active-goal",
