@@ -29,6 +29,7 @@ import type {
   IssueAttachment,
   IssueCostSummary,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueQueuedCommentQueue,
   IssueDocument,
@@ -805,6 +806,7 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
@@ -814,6 +816,7 @@ export const issuesApi = {
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
       }),
       hasCommentReceipt,
     ),
@@ -821,6 +824,8 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  undoMessage: (id: string, commentId: string) =>
+    api.post<UndoIssueMessageResult>(`/issues/${id}/comments/${commentId}/undo`, {}),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,

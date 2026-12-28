@@ -433,6 +433,21 @@ describe("Grok subagent protocol guard", () => {
     expect(unknownProgress.method).toBe("_x.ai/session_notification");
   });
 
+  it("keeps a command completed when its output arrives after it moved to the background", () => {
+    const guard = createGrokSubagentProtocolGuard();
+    const update = (toolCallId: string, status: string, rawOutput: Record<string, unknown>) => {
+      const message = { method: "session/update", params: { sessionId: "sess-parent",
+        update: { sessionUpdate: "tool_call_update", toolCallId, status, rawOutput } as Record<string, unknown> } };
+      guard("inbound", message);
+      return message.params.update;
+    };
+    const output = { type: "Bash", output: [111, 107] };
+    expect(update("call-1", "in_progress", output).status).toBe("in_progress");
+    expect(update("call-1", "completed", { type: "BackgroundTaskStarted", task_id: "call-1" }).status).toBe("completed");
+    expect(update("call-1", "in_progress", output)).toMatchObject({ status: "completed", rawOutput: "ok" });
+    expect(update("call-2", "in_progress", output).status).toBe("in_progress");
+  });
+
   it("retains the latest 32 tools_used entries and decodes Grok Bash UTF-8 byte arrays", () => {
     const guard = createGrokSubagentProtocolGuard();
     guard("outbound", {

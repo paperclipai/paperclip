@@ -11,9 +11,9 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  CLOUD_TRIAL_DEFAULT_MODEL,
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   defaultMigrationTargetForProvider,
+  migrationTargetOverridesFromOptions,
   parseCloudTrialMigrationTargetsEnv,
   resolveCloudTrialModel,
 } from "@paperclipai/shared";
@@ -293,6 +293,8 @@ describe("cloud-trial-inference", () => {
 
     // Raw key MUST NOT be in sandbox env!
     expect(runtime.env.OPENROUTER_API_KEY).toBe("");
+    expect(runtime.env.PAPERCLIP_AI_PROXY_BASE_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
+    expect(runtime.env.PAPERCLIP_AI_PROXY_TOKEN).toBe(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN);
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).toMatch(/^pctrial_/);
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN).not.toContain("sk-or-v1-real-secret");
     expect(runtime.env.PAPERCLIP_OPENROUTER_PROXY_URL).toBe("http://127.0.0.1:3100/api/internal/cloud-inference/v1");
@@ -344,7 +346,8 @@ describe("cloud-trial-inference", () => {
     const okBody = (await okRes.json()) as { choices: Array<{ message: { content: string } }> };
     expect(okBody.choices[0]!.message.content).toBe("Hello from Luna!");
     expect(seenAuthHeaders[0]).toBe("Bearer sk-or-v1-real-secret-key-never-sent-to-sandbox");
-    expect(seenAttributionHeaders[0]).toBe("Paperclip");
+    // Non-OpenRouter upstream (loopback mock) must not receive automatic OpenRouter vendor headers
+    expect(seenAttributionHeaders[0]).toBeUndefined();
 
     fakeNow += 3 * 60 * 60_000;
     const renewedRes = await fetch(`${proxy.baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
@@ -379,36 +382,43 @@ describe("cloud-trial-inference", () => {
     await runtime.cleanup();
   });
 
-  it("normalizes starter model slugs consistently and maps providers including acpx Google/GitHub and deployment overrides", () => {
-    expect(resolveCloudTrialModel(undefined)).toBe(CLOUD_TRIAL_DEFAULT_MODEL);
+  it("normalizes starter model slugs and requires plugin, env, or explicit migration target models without hardcoded defaults", () => {
+    expect(resolveCloudTrialModel(undefined)).toBeNull();
+    expect(resolveCloudTrialModel("   ")).toBeNull();
     expect(resolveCloudTrialModel("openai/gpt-6-luna")).toBe("openrouter/openai/gpt-6-luna");
     expect(resolveCloudTrialModel("openrouter/openai/gpt-6-luna")).toBe("openrouter/openai/gpt-6-luna");
 
-    expect(defaultMigrationTargetForProvider("openai", "subscription")).toEqual({
+    // Fail-closed: no static vendor model catalog when neither plugin, env, nor explicit override supplies a model
+    for (const provider of ["openai", "anthropic", "google", "github", "xai", "openrouter"] as const) {
+      expect(defaultMigrationTargetForProvider(provider, "subscription")).toBeNull();
+    }
+
+    // Explicit user-supplied model maps cleanly onto the provider's Core harness
+    expect(defaultMigrationTargetForProvider("openai", "subscription", "gpt-6-custom")).toEqual({
       adapterType: "paperclip_runner",
       runnerProvider: "codex",
-      model: "gpt-6-luna",
+      model: "gpt-6-custom",
     });
-    expect(defaultMigrationTargetForProvider("anthropic", "subscription")).toEqual({
+    expect(defaultMigrationTargetForProvider("anthropic", "subscription", "claude-custom")).toEqual({
       adapterType: "paperclip_runner",
       runnerProvider: "claude",
-      model: "claude-sonnet-4-6",
+      model: "claude-custom",
     });
-    expect(defaultMigrationTargetForProvider("google", "subscription")).toEqual({
+    expect(defaultMigrationTargetForProvider("google", "subscription", "gemini-custom")).toEqual({
       adapterType: "paperclip_runner",
       runnerProvider: "acpx",
       acpxAgent: "antigravity",
-      model: "gemini-2.5-pro",
+      model: "gemini-custom",
     });
-    expect(defaultMigrationTargetForProvider("github", "subscription")).toEqual({
+    expect(defaultMigrationTargetForProvider("github", "subscription", "copilot-custom")).toEqual({
       adapterType: "paperclip_runner",
       runnerProvider: "acpx",
       acpxAgent: "copilot",
-      model: "gpt-5.6-luna",
+      model: "copilot-custom",
     });
-    expect(defaultMigrationTargetForProvider("xai", "subscription")).toEqual({
+    expect(defaultMigrationTargetForProvider("xai", "subscription", "grok-custom")).toEqual({
       adapterType: "grok_local",
-      model: "grok-4",
+      model: "grok-custom",
     });
 
     const overrides = parseCloudTrialMigrationTargetsEnv(
@@ -429,6 +439,38 @@ describe("cloud-trial-inference", () => {
       model: "gemini-3-pro",
     });
     expect(parseCloudTrialMigrationTargetsEnv("not-json")).toEqual({});
+
+    const pluginOverrides = migrationTargetOverridesFromOptions([
+      {
+        provider: "openai",
+        model: "gpt-6.5-plugin",
+        adapterType: "paperclip_runner",
+        runnerProvider: "codex",
+      },
+      {
+        provider: "openrouter",
+        model: "openrouter/anthropic/claude-sonnet-4-6",
+      },
+      {
+        provider: "unknown_provider",
+        model: "ignored-model",
+      },
+    ]);
+    expect(defaultMigrationTargetForProvider("openai", "subscription", undefined, pluginOverrides)).toEqual({
+      adapterType: "paperclip_runner",
+      runnerProvider: "codex",
+      model: "gpt-6.5-plugin",
+    });
+    expect(defaultMigrationTargetForProvider("openrouter", "api_key", undefined, pluginOverrides)).toEqual({
+      adapterType: "paperclip_runner",
+      runnerProvider: "opencode",
+      model: "openrouter/anthropic/claude-sonnet-4-6",
+    });
+    // Providers omitted from plugin options fail closed to null when no override model is supplied
+    expect(defaultMigrationTargetForProvider("anthropic", "subscription", undefined, pluginOverrides)).toBeNull();
+    // Empty/null plugin options produce empty overrides
+    expect(migrationTargetOverridesFromOptions(null)).toEqual({});
+    expect(migrationTargetOverridesFromOptions([])).toEqual({});
   });
 
   it("keeps resolved onboarding variant and trial inference state synced with overrides", () => {

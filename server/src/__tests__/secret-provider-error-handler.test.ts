@@ -6,7 +6,7 @@ import { SecretProviderClientError, type SecretProviderClientErrorCode } from ".
 
 const captureExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../sentry.js", () => ({ captureException: captureExceptionMock }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: captureExceptionMock }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => null }));
 
 const RAW_PROVIDER_TEXT = "AccessDeniedException: User arn:aws:iam::123456789012:user/runtime is not authorized";

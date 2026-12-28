@@ -1,7 +1,7 @@
 import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
-import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
+import { lazy, Suspense, useContext, useEffect } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
@@ -13,7 +13,6 @@ import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
 import { instanceSettingsApi } from "./api/instanceSettings";
 import { queryKeys } from "./lib/queryKeys";
-import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
 import {
@@ -46,7 +45,6 @@ import {
 } from "./lib/onboarding-route";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
 import { useCloudInstance } from "./hooks/useCloudInstance";
-import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
 import { cloudStackCreateUrl } from "./lib/cloudLinks";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 import { loadAgentChat, loadInbox, loadIssueDetail, loadIssues, preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
@@ -60,24 +58,23 @@ const PaperclipCloudOAuthHandoffPage = lazy(() => import("./pages/apps/Paperclip
 const McpConnectPage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.McpConnectPage })));
 const McpDevicePage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.McpDevicePage })));
 const AssistantConnectionsPage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.AssistantConnectionsPage })));
-const ProductionLayout = lazy(() => import("./components/Layout.production").then((module) => ({ default: module.Layout })));
 
-const TaskChatLab = lazy(() => import("./pages/TaskChatLab").then((module) => ({ default: module.TaskChatLab })));
 const Issues = lazy(loadIssues);
 const IssueDetail = lazy(loadIssueDetail);
 const AgentChats = lazy(() => import("./pages/AgentChats").then((module) => ({ default: module.AgentChats })));
 const AgentChat = lazy(loadAgentChat);
-const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
+const IssueChatLongThreadPerf = import.meta.env.DEV
+  ? lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })))
+  : null;
 const Inbox = lazy(loadInbox);
-const BootstrapSetupUxLab = lazy(() => import("./pages/BootstrapSetupUxLab").then((module) => ({ default: module.BootstrapSetupUxLab })));
-const ResponsibleUserDenialUxLab = lazy(() => import("./pages/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })));
-const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollaborationUxLab").then((module) => ({ default: module.CrossIssueCollaborationUxLab })));
+const ResponsibleUserDenialUxLab = import.meta.env.DEV
+  ? lazy(() => import("../storybook/support/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })))
+  : null;
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
 const DashboardLive = lazy(() => import("./pages/DashboardLive").then((module) => ({ default: module.DashboardLive })));
-const Timeline = lazy(() => import("./pages/Timeline").then((module) => ({ default: module.Timeline })));
 const Companies = lazy(() => import("./pages/Companies").then((module) => ({ default: module.Companies })));
 const AgentDetail = lazy(() => import("./pages/AgentDetailPage").then((module) => ({ default: module.AgentDetailPage })));
 const Projects = lazy(() => import("./pages/Projects").then((module) => ({ default: module.Projects })));
@@ -103,7 +100,6 @@ const Approvals = lazy(() => import("./pages/Approvals").then((module) => ({ def
 const ApprovalDetail = lazy(() => import("./pages/ApprovalDetail").then((module) => ({ default: module.ApprovalDetail })));
 const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then((module) => ({ default: module.CompanyActivity })));
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
-const Costs = lazy(() => import("./pages/Costs").then((module) => ({ default: module.Costs })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
 const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((module) => ({ default: module.DecisionQueuePage })));
 const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
@@ -114,6 +110,7 @@ const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPlug
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
 const CompanyTeams = lazy(() => import("./pages/CompanyTeams").then((module) => ({ default: module.CompanyTeams })));
+const TeamProfile = lazy(() => import("./pages/TeamProfile").then((module) => ({ default: module.TeamProfile })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
 const ProfileWizardRoute = lazy(() => import("./pages/tools/profiles/ProfileWizardRoute").then((module) => ({ default: module.ProfileWizardRoute })));
 const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDetailRoute").then((module) => ({ default: module.ProfileDetailRoute })));
@@ -148,19 +145,8 @@ const JoinRequestQueue = lazy(() => import("./pages/JoinRequestQueue").then((mod
 
 const CompanyExport = lazy(() => import("./pages/CompanyExport").then((module) => ({ default: module.CompanyExport })));
 
-const ProductionAgents = lazy(() => import("./pages/Agents.production").then((module) => ({ default: module.Agents })));
-const ProductionRoutines = lazy(() => import("./pages/Routines.production").then((module) => ({ default: module.Routines })));
-const ProductionCompanySkills = lazy(() => import("./pages/CompanySkills.production").then((module) => ({ default: module.CompanySkills })));
-const ProductionCompanyActivity = lazy(() => import("./pages/audit/CompanyActivity.production").then((module) => ({ default: module.CompanyActivity })));
-const ProductionOrgChart = lazy(() => import("./pages/OrgChart.production").then((module) => ({ default: module.OrgChart })));
-
-function ProductionSurface({ children }: { children: ReactNode }) {
-  return <Suspense fallback={<PaperclipLoading />}>{children}</Suspense>;
-}
-
-function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: boolean) {
-  // Combined Inbox + Task List (PAP-670) only exists in the streamlined shell.
-  const mergedTasks = streamlinedUiEnabled && combinedInboxTasksEnabled;
+function boardRoutes(combinedInboxTasksEnabled: boolean) {
+  const mergedTasks = combinedInboxTasksEnabled;
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
@@ -171,10 +157,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="responsibilities/:responsibilityId" element={<ResponsibilityDetail />} />
       </Route>
       <Route path="dashboard/live" element={<DashboardLive />} />
-      <Route
-        path="timeline"
-        element={streamlinedUiEnabled ? <AuditCompatibilityRedirect to="/activity/timeline" /> : <Timeline />}
-      />
+      <Route path="timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
       <Route path="onboarding" element={<OnboardingRoutePage />} />
       <Route path="companies" element={<Companies />} />
       <Route path="company/settings" element={<CompanySettings />} />
@@ -186,6 +169,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="company/settings/access" element={<CompanyAccessLegacyRoute />} />
       </Route>
       <Route element={<TeamsGate />}>
+        <Route path="teams/:teamId" element={<TeamProfile />} />
         <Route path="company/settings/teams" element={<CompanyTeams />} />
         <Route path="company/settings/teams/:teamId" element={<CompanyTeams />} />
       </Route>
@@ -207,10 +191,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           )}
         />
       </Route>
-      <Route element={<CloudManagedPageGate />}>
-        <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
-          <Route path="company/import" element={<CompanyImport />} />
-        </Route>
+      <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
+        <Route path="company/import" element={<CompanyImport />} />
       </Route>
       <Route element={<HiddenSettingsPageGate pageKey="company.secrets" />}>
         <Route path="company/settings/secrets" element={<Secrets />} />
@@ -291,28 +273,18 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="company/settings/:settingsRoutePath/*" element={<CompanySettingsPluginPage />} />
       <Route path="skills/sources" element={<SkillSources />} />
       <Route path="skills/sources/:sourceId" element={<SkillSources />} />
-      <Route path="skills/studio" element={streamlinedUiEnabled ? <CompanySkills collectionView="authored" /> : <SkillStudio />} />
+      <Route path="skills/studio" element={<CompanySkills collectionView="authored" />} />
       <Route path="skills/studio/new" element={<SkillStudio />} />
       <Route path="skills/studio/:skillId" element={<SkillStudio />} />
       <Route path="skills/:skillId/studio" element={<LegacySkillStudioRedirect />} />
-      <Route
-        path="skills/*"
-        element={streamlinedUiEnabled ? <CompanySkills /> : <ProductionSurface><ProductionCompanySkills /></ProductionSurface>}
-      />
+      <Route path="skills/*" element={<CompanySkills />} />
       <Route path="settings" element={<LegacySettingsRedirect />} />
       <Route path="settings/*" element={<LegacySettingsRedirect />} />
       <Route path="plugins/:pluginId" element={<PluginPage />} />
-      <Route
-        path="org"
-        element={streamlinedUiEnabled ? <Navigate to="/agents/all" replace /> : <ProductionSurface><ProductionOrgChart /></ProductionSurface>}
-      />
+      <Route path="org" element={<Navigate to="/agents/all" replace />} />
       <Route path="agents" element={<Navigate to="/agents/all" replace />} />
       {AGENT_FILTER_TABS.map((tab) => (
-        <Route
-          key={tab}
-          path={`agents/${tab}`}
-          element={streamlinedUiEnabled ? <Agents /> : <ProductionSurface><ProductionAgents /></ProductionSurface>}
-        />
+        <Route key={tab} path={`agents/${tab}`} element={<Agents />} />
       ))}
       <Route path="agents/new" element={<NewAgent />} />
       <Route path="agents/:agentId" element={<AgentDetail />} />
@@ -327,8 +299,12 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="projects/:projectId/workspaces/:workspaceId" element={<ProjectWorkspaceDetail />} />
       </Route>
       <Route path="projects/:projectId/workspaces" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/settings" element={<ProjectDetail />} />
       <Route path="projects/:projectId/configuration" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/context" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/repositories" element={<ProjectDetail />} />
       <Route path="projects/:projectId/budget" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/plugin-operations" element={<ProjectDetail />} />
       <Route element={<IsolatedWorkspacesRouteGate />}>
         <Route path="workspaces" element={<Workspaces />} />
       </Route>
@@ -356,10 +332,10 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
-      {import.meta.env.DEV ? (
+      {import.meta.env.DEV && IssueChatLongThreadPerf ? (
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
-      <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
+      <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
       <Route
         path="records"
@@ -397,30 +373,21 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="approvals/pending" element={<Approvals />} />
       <Route path="approvals/all" element={<Approvals />} />
       <Route path="approvals/:approvalId" element={<ApprovalDetail />} />
-      <Route path="activity" element={streamlinedUiEnabled ? <CompanyActivity /> : <ProductionSurface><ProductionCompanyActivity /></ProductionSurface>} />
+      <Route path="activity" element={<CompanyActivity />} />
       <Route path="activity/commentary" element={<AuditHub section="commentary" />} />
       <Route path="activity/runs" element={<AuditHub section="runs" />} />
       <Route path="activity/costs" element={<AuditHub section="costs" />} />
       <Route path="activity/budgets" element={<AuditHub section="budgets" />} />
       <Route path="activity/timeline" element={<AuditHub section="timeline" />} />
-      {streamlinedUiEnabled ? (
-        <>
-          <Route path="audit" element={<AuditCompatibilityRedirect to="/activity" forceAgentMode />} />
-          <Route path="audit/activity" element={<AuditCompatibilityRedirect to="/activity" />} />
-          <Route path="audit/runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
-          <Route path="audit/costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
-          <Route path="audit/budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-          <Route path="audit/timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
-          <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
-          <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
-          <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-        </>
-      ) : (
-        <>
-          <Route path="costs" element={<Costs />} />
-          <Route path="audit" element={<Navigate to="/activity?mode=agents" replace />} />
-        </>
-      )}
+      <Route path="audit" element={<AuditCompatibilityRedirect to="/activity" forceAgentMode />} />
+      <Route path="audit/activity" element={<AuditCompatibilityRedirect to="/activity" />} />
+      <Route path="audit/runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
+      <Route path="audit/costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
+      <Route path="audit/budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
+      <Route path="audit/timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
+      <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
+      <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
+      <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
       {/* Conference Room Chat surfaces (PAP-136/PAP-137): routes stay
           registered but redirect to the company home while the experimental
           flag is off. The board-level `artifacts` mount below is the new
@@ -430,10 +397,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="board-chat" element={<BoardChat />} />
         <Route path="artifacts" element={<Artifacts />} />
       </Route>
-      {/* Task chat dev harness — dev builds only. */}
-      {import.meta.env.DEV ? (
-        <Route path="dev/task-chat-lab" element={<TaskChatLab />} />
-      ) : null}
       <Route path="decisions" element={<WhatNeedsMe />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
@@ -787,19 +750,16 @@ export function App() {
   const { pathname, search } = useLocation();
   const queryClient = useContext(QueryClientContext);
   const { selectedCompanyId } = useCompany();
-  const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
-  const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
-  const streamlinedUiLoaded = classicStreamlinedUiLoaded && coordinatorWorkspaceLoaded;
-  const shellSelectionLoaded = resolveShellSelectionLoaded({ classicStreamlinedUiLoaded, coordinatorWorkspaceLoaded, coordinatorWorkspaceEnabled });
+  const shellSelectionLoaded = resolveShellSelectionLoaded({ classicStreamlinedUiLoaded: true, coordinatorWorkspaceLoaded, coordinatorWorkspaceEnabled });
   const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
   useEffect(() => {
-    if (!streamlinedUiLoaded || !combinedInboxTasksLoaded) return;
+    if (!coordinatorWorkspaceLoaded || !combinedInboxTasksLoaded) return;
     saveTasksBareRouteContext({
       userId,
       mode: coordinatorWorkspaceEnabled
         ? "coordinator"
-        : streamlinedUiEnabled && combinedInboxTasksEnabled
+        : combinedInboxTasksEnabled
           ? "streamlined"
           : "organization",
     });
@@ -807,8 +767,7 @@ export function App() {
     combinedInboxTasksEnabled,
     combinedInboxTasksLoaded,
     coordinatorWorkspaceEnabled,
-    streamlinedUiEnabled,
-    streamlinedUiLoaded,
+    coordinatorWorkspaceLoaded,
     userId,
   ]);
   useEffect(() => {
@@ -824,8 +783,8 @@ export function App() {
         userId,
         coordinatorEnabled: coordinatorWorkspaceLoaded ? coordinatorWorkspaceEnabled : undefined,
         combinedInboxTasksEnabled:
-          streamlinedUiLoaded && combinedInboxTasksLoaded
-            ? streamlinedUiEnabled && combinedInboxTasksEnabled
+          coordinatorWorkspaceLoaded && combinedInboxTasksLoaded
+            ? combinedInboxTasksEnabled
             : undefined,
       })
     ) {
@@ -840,8 +799,6 @@ export function App() {
     queryClient,
     search,
     selectedCompanyId,
-    streamlinedUiEnabled,
-    streamlinedUiLoaded,
     userId,
   ]);
 
@@ -865,13 +822,15 @@ export function App() {
           <Route path="chat-identity/confirm" element={<ChatIdentityConfirm />} />
           </Route>
         </Route>
-        <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
-        <Route path="ux-lab/bootstrap-setup" element={<BootstrapSetupUxLab />} />
-        <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
-        <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
+        {import.meta.env.DEV && IssueChatLongThreadPerf && ResponsibleUserDenialUxLab ? (
+          <>
+            <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
+            <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
+          </>
+        ) : null}
 
         <Route element={<CloudAccessGate />}>
-          <Route element={<ShellConfigurationGate loaded={shellSelectionLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} allowPendingAgentChatReveal={classicStreamlinedUiLoaded && classicStreamlinedUiEnabled} />}>
+          <Route element={<ShellConfigurationGate loaded={shellSelectionLoaded} allowPendingTaskDetail={!coordinatorWorkspaceLoaded} allowPendingAgentChatReveal />}>
           <Route index element={<CompanyRootRedirect />} />
           <Route path="onboarding" element={<OnboardingRoutePage />} />
           <Route path="instance" element={<LegacySettingsRedirect />} />
@@ -892,18 +851,15 @@ export function App() {
           <Route path="responsibilities" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities/:responsibilityId" element={<UnprefixedBoardRedirect />} />
           <Route path="audit" element={<UnprefixedBoardRedirect />} />
-          {streamlinedUiEnabled ? (
-            <>
-              <Route path="audit/*" element={<UnprefixedBoardRedirect />} />
-              <Route path="activity" element={<UnprefixedBoardRedirect />} />
-              <Route path="activity/*" element={<UnprefixedBoardRedirect />} />
-              <Route path="runs" element={<UnprefixedBoardRedirect />} />
-              <Route path="costs" element={<UnprefixedBoardRedirect />} />
-              <Route path="budgets" element={<UnprefixedBoardRedirect />} />
-            </>
-          ) : null}
+          <Route path="audit/*" element={<UnprefixedBoardRedirect />} />
+          <Route path="activity" element={<UnprefixedBoardRedirect />} />
+          <Route path="activity/*" element={<UnprefixedBoardRedirect />} />
+          <Route path="runs" element={<UnprefixedBoardRedirect />} />
+          <Route path="costs" element={<UnprefixedBoardRedirect />} />
+          <Route path="budgets" element={<UnprefixedBoardRedirect />} />
           <Route path="decisions" element={<UnprefixedBoardRedirect />} />
           <Route path="u/:userSlug" element={<UnprefixedBoardRedirect />} />
+          <Route path="teams/:teamId" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/new" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/:skillId" element={<UnprefixedBoardRedirect />} />
@@ -926,7 +882,12 @@ export function App() {
           <Route path="projects/:projectId/issues/:filter" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/workspaces" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/workspaces/:workspaceId" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/settings" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/configuration" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/context" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/repositories" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/budget" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/plugin-operations" element={<UnprefixedBoardRedirect />} />
           <Route path="workspaces" element={<UnprefixedBoardRedirect />} />
           <Route path="dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="apps" element={<UnprefixedBoardRedirect />} />
@@ -939,8 +900,8 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/runtime-logs" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
-          <Route path=":companyPrefix" element={streamlinedUiEnabled ? <Layout /> : <ProductionLayout />}>
-            {boardRoutes(streamlinedUiEnabled, combinedInboxTasksEnabled)}
+          <Route path=":companyPrefix" element={<Layout />}>
+            {boardRoutes(combinedInboxTasksEnabled)}
           </Route>
           <Route path="*" element={<NotFoundPage scope="global" />} />
           </Route>

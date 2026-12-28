@@ -113,8 +113,9 @@ describeAttentionEmbeddedPostgres("attention service", () => {
       .toEqual([questionId, confirmationId].sort());
     expect(feed.items.find((item) => item.subject.id === questionId)).toMatchObject({
       inlineResolvable: true,
-      relatedIssue: { id: issueId, identifier: "CHQ-1", href: "/CHQ/issues/CHQ-1" },
-      subject: { href: `/CHQ/issues/CHQ-1#interaction-${questionId}`, metadata: { kind: "ask_user_questions", issueId } },
+      relatedIssue: { id: issueId, identifier: "CHQ-1", href: `/CHQ/chats/${workerId}#interaction-${questionId}`,
+        metadata: { conversationAgentId: workerId, conversationAgentName: "Worker" } },
+      subject: { href: `/CHQ/chats/${workerId}#interaction-${questionId}`, metadata: { kind: "ask_user_questions", issueId } },
       detail: { kind: "questions", questionCount: 1, firstQuestionText: "Which screen should we redesign?" },
       resolverAudience: { effectiveResolverPolicy: "human_only" },
     });

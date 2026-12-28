@@ -1611,11 +1611,27 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return (await decideReadsForActors([actor], resources, options))[0];
   }
 
+  async function decideIssueActions(
+    actor: AuthorizationActor,
+    action: "issue:read" | "issue:mutate",
+    resources: ReadAuthorizationResource[],
+    options?: {
+      requireExistingIssues?: boolean;
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, { ...options, issueAction: action }))[0];
+  }
+
   async function decideReadsForActors(
     actors: AuthorizationActor[],
     resources: ReadAuthorizationResource[],
     options?: {
       requireExistingIssues?: boolean;
+      issueAction?: "issue:read" | "issue:mutate";
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1908,7 +1924,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }
           return batch.decide({
             actor: batchActors[index], resource,
-            action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+            action: resource.type === "issue"
+              ? (options?.issueAction ?? "issue:read")
+              : resource.type === "project"
+                ? "project:read"
+                : "company_scope:read",
           });
         };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
@@ -2371,6 +2391,42 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     );
   }
 
+  async function issueIdIsPrivateDescendantOfAny(
+    issueId: string,
+    ancestorIds: readonly string[],
+    companyId: string,
+  ) {
+    const uniqueAncestorIds = [...new Set(ancestorIds.filter(Boolean))];
+    if (uniqueAncestorIds.length === 0) return false;
+    const rows = await db.execute(sql`
+      WITH RECURSIVE ancestors(id, parent_id, privacy_parent_issue_id, depth) AS (
+        SELECT id, parent_id, privacy_parent_issue_id, 0
+        FROM issues
+        WHERE company_id = ${companyId}
+          AND id = ${issueId}
+          AND (visibility = 'private' OR privacy_root_issue_id IS NOT NULL)
+        UNION ALL
+        SELECT parent.id, parent.parent_id, parent.privacy_parent_issue_id, ancestors.depth + 1
+        FROM issues parent
+        JOIN ancestors
+          ON parent.id = COALESCE(ancestors.privacy_parent_issue_id, ancestors.parent_id)
+        WHERE parent.company_id = ${companyId}
+          AND (parent.visibility = 'private' OR parent.privacy_root_issue_id IS NOT NULL)
+          AND ancestors.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+      )
+      SELECT EXISTS(
+        SELECT 1 FROM ancestors
+        WHERE id = ANY(${sql.param(uniqueAncestorIds)}::uuid[])
+      ) AS is_descendant
+    `);
+    const first = Array.isArray(rows) ? rows[0] : null;
+    return Boolean(
+      first &&
+        typeof first === "object" &&
+        (first as Record<string, unknown>).is_descendant === true,
+    );
+  }
+
   async function issueResourceWithinLowTrustBoundary(
     boundary: LowTrustBoundaryWithCompany,
     resource: Extract<AuthorizationResource, { type: "issue" }>,
@@ -2383,18 +2439,43 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     };
     if (isIssueWithinLowTrustBoundary(boundary, candidate)) return true;
     if (candidate.id && boundary.rootIssueId) {
-      return issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId);
+      if (await issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId)) {
+        return true;
+      }
     }
-    // Only an explicit root scope includes descendants. A parent in a permitted
-    // project (or an exact issue-id scope) cannot authorize a child elsewhere.
-    if (!resource.parentIssueId || !boundary.rootIssueId) return false;
+    if (candidate.id && boundary.issueIds?.length) {
+      if (await issueIdIsPrivateDescendantOfAny(candidate.id, boundary.issueIds, boundary.companyId)) {
+        return true;
+      }
+    }
+    if (!resource.parentIssueId) return false;
     const parent = await loadIssue(resource.parentIssueId);
     if (!parent || parent.companyId !== boundary.companyId) return false;
-    // Root ancestry permits decomposition, not selection of an unrelated
-    // project. Projectless children remain possible for projectless roots.
-    if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
-    return parent.id === boundary.rootIssueId ||
-      issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId);
+    if (boundary.rootIssueId) {
+      // Root ancestry permits decomposition, not selection of an unrelated
+      // project. Projectless children remain possible for projectless roots.
+      if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
+      if (
+        parent.id === boundary.rootIssueId ||
+        await issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId)
+      ) {
+        return true;
+      }
+    }
+    if (boundary.issueIds?.length) {
+      if (
+        candidate.projectId &&
+        candidate.projectId !== parent.projectId &&
+        !(await projectWithinLowTrustBoundary(boundary, candidate.projectId))
+      ) {
+        return false;
+      }
+      return (
+        boundary.issueIds.includes(parent.id) ||
+        issueIdIsPrivateDescendantOfAny(parent.id, boundary.issueIds, boundary.companyId)
+      );
+    }
+    return false;
   }
 
   async function projectWithinLowTrustBoundary(
@@ -4297,6 +4378,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   return {
     decide,
     decideReads,
+    decideIssueActions,
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,

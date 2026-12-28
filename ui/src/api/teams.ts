@@ -22,6 +22,7 @@ type WireTeam = SharedTeam & {
   agentCount?: number;
   lowTrustAgentCount?: number;
   currentActorRole?: "lead" | "member" | null;
+  subjectRole?: "lead" | "member" | null;
 };
 
 type WireTeamMember = SharedTeamMember & {
@@ -47,17 +48,32 @@ function toTeamSummary(row: WireTeam): TeamSummary {
   const humanCount = hasBreakdown ? (row.humanCount ?? 0) : (row.memberCount ?? 0);
   const agentCount = hasBreakdown ? (row.agentCount ?? 0) : 0;
   const lowTrustAgentCount = row.lowTrustAgentCount ?? 0;
+  const standardTrustAgentCount =
+    row.standardTrustAgentCount ?? Math.max(0, agentCount - lowTrustAgentCount);
+  const agentTrustPosture =
+    row.agentTrustPosture ??
+    (standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+      ? "empty"
+      : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+        ? "mixed"
+        : lowTrustAgentCount > 0
+          ? "low_trust"
+          : "standard");
   return {
     id: row.id,
     companyId: row.companyId,
     name: row.name,
     slug: row.slug,
+    description: row.description ?? null,
     defaultVisibility: row.defaultResourceVisibility,
     isLowTrustPod: lowTrustAgentCount > 0,
+    agentTrustPosture,
     humanCount,
     agentCount,
+    standardTrustAgentCount,
     lowTrustAgentCount,
     currentActorRole: row.currentActorRole ?? null,
+    subjectRole: row.subjectRole ?? null,
     archivedAt: toNullableIsoString(row.archivedAt),
     createdAt: toIsoString(row.createdAt),
     updatedAt: toIsoString(row.updatedAt),
@@ -88,11 +104,20 @@ function encodeCompanyTeamsBase(companyId: string): string {
 export const teamsApi = {
   list: async (
     companyId: string,
-    opts?: { includeArchived?: boolean; breakGlass?: boolean } & RequestOptions,
+    opts?: {
+      includeArchived?: boolean;
+      breakGlass?: boolean;
+      subjectType?: "user" | "agent";
+      subjectId?: string;
+    } & RequestOptions,
   ): Promise<TeamsListResponse> => {
     const params = new URLSearchParams();
     if (opts?.includeArchived) params.set("includeArchived", "true");
     if (opts?.breakGlass) params.set("breakGlass", "true");
+    if (opts?.subjectType && opts?.subjectId) {
+      params.set("subjectType", opts.subjectType);
+      params.set("subjectId", opts.subjectId);
+    }
     const qs = params.toString();
     const rows = await api.get<WireTeam[]>(
       `${encodeCompanyTeamsBase(companyId)}${qs ? `?${qs}` : ""}`,

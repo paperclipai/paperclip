@@ -97,8 +97,14 @@ former private-package profile. Start a fresh session after upgrading that
 unreleased profile; do not silently reinterpret its saved identity.
 
 Instructions use Grok ACP session rules. Assigned skills live in the isolated
-Grok home. Steering and goals are unsupported. Token and cost values remain
-unknown when Grok does not report them; missing usage is not zero usage.
+Grok home. Goals are unsupported. A message sent during a turn goes through
+`_x.ai/interject` and reaches the next model call. Grok runs commands in its own
+shell, because it cannot move a command from the client terminal to the
+background. When a message arrives during a command, the runner sends
+`_x.ai/terminal/background` for that command, so Grok reads the message at once
+and then waits for the command. Grok starts a turn of its own for a message that
+arrives after the turn ended, and for a background command that ends after it;
+the runner cancels that turn. Token and cost values remain unknown when Grok does not report them; missing usage is not zero usage.
 
 ## Authentication
 

@@ -22,7 +22,7 @@ import { heartbeatsApi } from "../api/heartbeats";
 import { issuesApi } from "../api/issues";
 import { projectsApi } from "../api/projects";
 import { routinesApi } from "../api/routines";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageTabBar } from "../components/PageTabBar";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -558,7 +558,8 @@ function ExecutionWorkspaceIssuesList({
   );
 
   return (
-    <IssuesList
+    <TaskCollection
+      companyId={companyId}
       issues={issues}
       isLoading={isLoading}
       error={error}
@@ -566,8 +567,10 @@ function ExecutionWorkspaceIssuesList({
       projects={projectOptions}
       liveIssueIds={liveIssueIds}
       projectId={project?.id}
-      viewStateKey="paperclip:execution-workspace-issues-view"
-      baseCreateIssueDefaults={createIssueDefaults}
+      collectionKey="execution-workspace-issues"
+      ariaLabel={`${workspace.name} tasks`}
+      createIssueDefaults={createIssueDefaults}
+      emptyMessage="No tasks in this workspace."
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
     />
   );
@@ -1075,16 +1078,27 @@ export function ExecutionWorkspaceDetail() {
             </div>
             <h1 className="truncate text-xl font-semibold sm:text-2xl">{workspace.name}</h1>
           </div>
-          <WorkspaceServiceControlBar
-            services={serviceControlEntries}
-            onAction={(action, serviceKey) => {
-              runRuntimeControlRequests(
-                resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
-              );
-            }}
-            onViewLogs={() => handleTabChange("runtime_logs")}
-            onManageServices={() => handleTabChange("services")}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <WorkspaceServiceControlBar
+              services={serviceControlEntries}
+              onAction={(action, serviceKey) => {
+                runRuntimeControlRequests(
+                  resolveWorkspaceServiceControlRequests(runtimeControlSections, action, serviceKey),
+                );
+              }}
+              onViewLogs={() => handleTabChange("runtime_logs")}
+              onManageServices={() => handleTabChange("services")}
+            />
+            {workspaceVisibilityLoaded && !workspaceIsolationControlsVisible && workspace.status !== "archived" ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setCloseDialogOpen(true)}
+              >
+                {workspace.status === "cleanup_failed" ? "Retry close" : "Close workspace"}
+              </Button>
+            ) : null}
+          </div>
         </div>
         {runtimeActionErrorMessage ? <p className="text-sm text-destructive">{runtimeActionErrorMessage}</p> : null}
         {!runtimeActionErrorMessage && runtimeActionMessage ? <p className="text-sm text-muted-foreground">{runtimeActionMessage}</p> : null}

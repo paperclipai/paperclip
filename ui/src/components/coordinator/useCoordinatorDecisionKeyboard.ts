@@ -232,16 +232,20 @@ export function useCoordinatorDecisionKeyboard({
         return;
       }
 
+      const rows = new Set(Array.from(
+        sectionRef.current?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? [],
+        row => row.dataset.decisionRow,
+      ));
       const visibleItems = st.keyboardItems.filter((item) =>
-        isCardVisible(findCardElement(sectionRef.current, item.id)),
+        rows.has(item.id) || isCardVisible(findCardElement(sectionRef.current, item.id)),
       );
       if (visibleItems.length === 0) return;
 
       if (action === "next" || action === "previous") {
         event.preventDefault();
-        const currentIndex = st.selectedCardId
-          ? visibleItems.findIndex((item) => item.id === st.selectedCardId)
-          : -1;
+        const currentId = st.selectedCardId ?? sectionRef.current
+          ?.querySelector<HTMLElement>('[data-decision-row][aria-current="true"]')?.dataset.decisionRow;
+        const currentIndex = visibleItems.findIndex((item) => item.id === currentId);
         const offset = action === "next" ? 1 : -1;
         const nextIndex = currentIndex < 0
           ? action === "next"

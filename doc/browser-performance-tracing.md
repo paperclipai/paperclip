@@ -284,8 +284,8 @@ Resource: `service.name`, `service.version` (the UI build commit),
 Not sent: URLs, paths with ids, query strings, hashes, referrers, user agent,
 user, company, or task identifiers, titles, or content. Server spans carry no
 company identifier, so browser spans do not either. Uncaught browser errors are
-not sent here because Sentry already reports them
-([observability.md](observability.md#sentry-error-monitoring)).
+not sent here because error monitoring handles them separately
+([observability.md](observability.md#external-error-reporting-hooks)).
 
 Trace headers go only to this origin (`propagateTraceHeaderCorsUrls` is empty),
 and only on requests that start during a measured navigation, so no third

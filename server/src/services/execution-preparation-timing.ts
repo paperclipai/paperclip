@@ -315,8 +315,43 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   return operation ?? run();
 }
 
+type WorktreeState = "created" | "reused" | "none" | "recovery";
+type Attempt = { root: RunScope; state?: WorktreeState | "conflict" };
+const attempts = new AsyncLocalStorage<Attempt>();
+
+export function recordRunWorktree(runId: string, state: WorktreeState) {
+  const attempt = attempts.getStore();
+  if (!attempt || attempt.root.runId !== runId || attempt.root.ended ||
+      !["created", "reused", "none", "recovery"].includes(state)) return;
+  attempt.state = attempt.state && attempt.state !== state ? "conflict" : state;
+  try { attempt.root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, attempt.state); } catch {}
+}
+
+// A slow or failed diagnostic read must never delay execution or span completion.
+export function recordRunHistory(runId: string, attempt: "original" | "retry" | "recovery" | "unknown",
+  read: () => Promise<"first" | "follow_up" | "unknown">) {
+  const root = attempts.getStore()?.root;
+  if (!root || root.runId !== runId || root.ended) return;
+  try {
+    if (!root.span?.isRecording()) return;
+    root.span.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, attempt);
+  } catch { return; }
+  void Promise.resolve().then(read).then(value => {
+    if (!root.ended && ["first", "follow_up"].includes(value))
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, value);
+  }).catch(() => {});
+}
+
 export function withRunExecutionTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
-  return measure(runId, "task.execution_attempt", work, true);
+  return measure(runId, "task.execution_attempt", () => {
+    const root = ownership.getStore()!;
+    try {
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.attemptClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, "unknown");
+      root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.worktreeState, "unknown");
+    } catch {}
+    return attempts.run({ root }, work);
+  }, true);
 }
 
 export function withRunWorkspaceFinalizationTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {

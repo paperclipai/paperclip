@@ -165,10 +165,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // documented in doc/muse-personal-agent.md and the shared protocol contract.
   // Board connection/qualification management remains in this OpenAPI document.
   ...MUSE_PUBLIC_ROUTES.map(route => `${route.method} ${route.path}`),
-  // Inspection uses its own versioned Cloud-permit/managed-run protocol,
-  // documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
+  // Inspection uses an operator-trusted `inspection.authority.provide` plugin
+  // protocol, documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
   // Ordinary board sessions and agent API keys cannot invoke these endpoints.
-  "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
   "POST /api/customer-success/v1/read-v3",
@@ -665,11 +664,17 @@ describe("openapi routes", () => {
   });
   it("documents only writable agent update fields and lifecycle status requests", () => {
     const document = buildOpenApiSpec() as any;
-    const properties = document.paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema.properties;
+    const patchOperation = document.paths["/api/agents/{id}"].patch;
+    const properties = patchOperation.requestBody.content["application/json"].schema.properties;
     expect(properties).not.toHaveProperty("spentMonthlyCents");
+    expect(properties).not.toHaveProperty("instructionsBundle");
     expect(properties.status.enum).toEqual(["paused", "idle", "terminated"]);
     expect(properties).toHaveProperty("name");
     expect(properties).toHaveProperty("budgetMonthlyCents");
+    expect(patchOperation.responses["409"]).toBeDefined();
+    const createProperties =
+      document.paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema.properties;
+    expect(createProperties).toHaveProperty("instructionsBundle");
   });
 
   it("documents public Dot pairing capabilities while ordinary consent keeps board authentication", () => {

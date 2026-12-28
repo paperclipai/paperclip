@@ -100,11 +100,20 @@ export function resolveOpenCodeProviderRoute(
 ): OpenCodeProviderRoute | null {
   if (!modelProvider) return null;
   if (modelProvider === "openrouter") {
-    if (providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL) {
+    const aiProxyBaseUrl =
+      providerEnvironment.PAPERCLIP_AI_PROXY_BASE_URL?.trim()
+      || providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim();
+    if (aiProxyBaseUrl) {
+      const aiProxyToken =
+        providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN?.trim()
+          ? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+          : providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN
+            ?? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+            ?? "";
       return {
         protocol: "openai_compatible_gateway",
-        baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-        key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        baseUrl: aiProxyBaseUrl,
+        key: aiProxyToken,
         localBasePath: "/v1",
         overrideOpenAiCompatible: { name: "OpenRouter" },
       };

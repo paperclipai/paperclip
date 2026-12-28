@@ -5,6 +5,8 @@ import type { ProjectEnvironmentOptions } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { getManagedInstanceConfig } from "./managed-config.js";
+import { selectManagedExecutionEnvironment } from "./managed-plugin-environments.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { listProjectWorkspaceProviders, projectStorageForEnvironment } from "./project-workspace-provider.js";
 
@@ -54,7 +56,11 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
   if (forcedKubernetes) {
     preferred = environments.find(environment => environment.driver === "sandbox" && environment.metadata?.managedKubernetesSandbox === true);
   } else if (managedOnly && (!preferred || preferred.driver === "local")) {
-    preferred = environments.find(environment => environment.driver === "sandbox" && environment.metadata?.managedByPaperclip === true);
+    const pluginSpecs = getManagedInstanceConfig()?.pluginEnvironments;
+    const storageEligible = environments.filter(environment => projectStorageForEnvironment(environment, providers) !== null);
+    preferred =
+      selectManagedExecutionEnvironment(storageEligible, { companyId, bindings, pluginSpecs }) ??
+      selectManagedExecutionEnvironment(environments, { companyId, bindings, pluginSpecs });
   }
 
   const groups: ProjectEnvironmentOptions["groups"] = [];

@@ -38,6 +38,7 @@ export const SERIAL_SPECS = [
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
+  "undo-last-message.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;

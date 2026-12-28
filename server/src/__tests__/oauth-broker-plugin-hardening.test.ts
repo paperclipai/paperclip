@@ -495,7 +495,6 @@ describe("oauth-broker-plugin hardening", () => {
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      skipEnvLegacyFallback: true,
     });
     expect(connector).not.toBeNull();
 
@@ -752,8 +751,7 @@ describe("oauth-broker-plugin hardening", () => {
         await resolveOAuthBrokerConnector(dbNoConfig, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: autoInstallOnlyEnv,
+              env: autoInstallOnlyEnv,
         }),
       ).toBeNull();
       expect(
@@ -777,16 +775,14 @@ describe("oauth-broker-plugin hardening", () => {
       const connA = await resolveOAuthBrokerConnector(dbWithConfigA, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: autoInstallOnlyEnv,
+          env: autoInstallOnlyEnv,
       });
       expect(connA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(
         await resolveOAuthBrokerConnector(dbWithConfigA, {
           companyId: COMPANY_B,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: autoInstallOnlyEnv,
+              env: autoInstallOnlyEnv,
         }),
       ).toBeNull();
 
@@ -807,16 +803,14 @@ describe("oauth-broker-plugin hardening", () => {
       const grantedA = await resolveOAuthBrokerConnector(dbNoConfig, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: enabledCompaniesEnv,
+          env: enabledCompaniesEnv,
       });
       expect(grantedA?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(
         await resolveOAuthBrokerConnector(dbNoConfig, {
           companyId: COMPANY_B,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: enabledCompaniesEnv,
+              env: enabledCompaniesEnv,
         }),
       ).toBeNull();
 
@@ -836,8 +830,7 @@ describe("oauth-broker-plugin hardening", () => {
         await resolveOAuthBrokerConnector(dbDisabledA, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: enabledCompaniesEnv,
+              env: enabledCompaniesEnv,
         }),
       ).toBeNull();
     } finally {
@@ -886,8 +879,7 @@ describe("oauth-broker-plugin hardening", () => {
       const first = await resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: envA,
+          env: envA,
       });
       expect(first?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(readFileSpy).toHaveBeenCalled();
@@ -898,8 +890,7 @@ describe("oauth-broker-plugin hardening", () => {
         const next = await resolveOAuthBrokerConnector(db, {
           companyId: COMPANY_A,
           pluginWorkerManager: manager,
-          skipEnvLegacyFallback: true,
-          env: { ...envA },
+              env: { ...envA },
         });
         expect(next?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
         expect(
@@ -923,8 +914,7 @@ describe("oauth-broker-plugin hardening", () => {
       const switched = await resolveOAuthBrokerConnector(db, {
         companyId: COMPANY_A,
         pluginWorkerManager: manager,
-        skipEnvLegacyFallback: true,
-        env: { [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootB, PAPERCLIP_MANAGED_CONFIG: managedConfigRaw },
+          env: { [BUNDLED_CATALOG_ROOT_ENV_VAR]: rootB, PAPERCLIP_MANAGED_CONFIG: managedConfigRaw },
       });
       expect(switched?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
       expect(readFileSpy).toHaveBeenCalled();

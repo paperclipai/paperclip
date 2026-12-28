@@ -20,9 +20,14 @@ import {
 import { redactCurrentUserText } from "../log-redaction.js";
 import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
 import { redactSensitiveText, REDACTED_EVENT_VALUE } from "../redaction.js";
-import { readNativeModelRejectionDiagnostic, readNativeTurnFailureDiagnostic } from "./native-runtime/native-provider-failure.js";
+import {
+  readNativeAcpxStalledToolDiagnostic,
+  readNativeModelRejectionDiagnostic,
+  readNativeTurnFailureDiagnostic,
+} from "./native-runtime/native-provider-failure.js";
 import { readRemoteRunnerRecoveryDiagnostic, readRemoteRunnerRecoveryError } from "./native-runtime/remote-runner-recovery-diagnostics.js";
 import { readNativeSupervisorBusyError } from "./native-runtime/native-supervisor-busy-diagnostics.js";
+import { readPluginTaskCheckpointStatus, readUnconfirmedPluginCheckpointStatus } from "./plugin-checkpoint-status-diagnostics.js";
 import { readNativeStagedAttachmentError } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { readNativeHarnessRestoreError } from "./native-runtime/native-harness-restore-diagnostics.js";
 import { MANAGED_GIT_WORKTREE_REASON_CODES, PERSISTED_WORKSPACE_SOURCE_REASON_CODES, readManagedGitInspectionDiagnostic } from "./workspace-validation-diagnostics.js";
@@ -371,6 +376,13 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     const relaunchRefusals = readRemoteRunnerRecoveryDiagnostic(remoteRunnerRecovery)?.freshRelaunchRefusedBy;
     if (relaunchRefusals) execution.remoteRunnerFreshRelaunchRefusedBy = relaunchRefusals.join(",");
   }
+  const checkpointStatus = readUnconfirmedPluginCheckpointStatus(options.error) ??
+    readPluginTaskCheckpointStatus(read(result, "pluginTaskCheckpointStatus"));
+  if (checkpointStatus) {
+    execution.pluginCheckpointExecutionStopped = checkpointStatus.executionStopped;
+    execution.pluginCheckpointSessionStateAvailable = checkpointStatus.sessionStateAvailable ?? "unreported";
+    execution.pluginCheckpointPhase = checkpointStatus.phase ?? "not_status";
+  }
   const supervisorBusy = readNativeSupervisorBusyError(options.error);
   if (supervisorBusy) {
     execution.nativeSupervisorBusyStage = supervisorBusy.stage;
@@ -496,7 +508,9 @@ export function collectRunFailureDiagnostics(run: Run, options: RunFailureReport
     "stackPreview", "status", "statusCode", "requestId",
   ]);
   const provider = scalars(read(result, "terminalSessionFailure"), ["category", "title", "details"]);
-  const nativeProviderFailure = readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure"));
+  const nativeProviderFailure =
+    readNativeModelRejectionDiagnostic(read(result, "nativeProviderFailure")) ??
+    readNativeAcpxStalledToolDiagnostic(read(result, "nativeProviderFailure"));
   if (nativeProviderFailure) Object.assign(provider, nativeProviderFailure);
   const nativeTurnFailure = readNativeTurnFailureDiagnostic(read(result, "nativeTurnFailure"));
   if (nativeTurnFailure) Object.assign(provider, nativeTurnFailure);

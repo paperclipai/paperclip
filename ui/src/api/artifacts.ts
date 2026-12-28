@@ -3,6 +3,7 @@ import type {
   CompanyArtifact,
   CompanyArtifactGroupBy,
   CompanyArtifactMediaKind,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
 } from "@paperclipai/shared";
 
@@ -11,6 +12,8 @@ export type {
   CompanyArtifactGroup,
   CompanyArtifactGroupBy as ArtifactGroupBy,
   CompanyArtifactMediaKind as ArtifactMediaKind,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
   CompanyArtifactSource as ArtifactSource,
 } from "@paperclipai/shared";
@@ -89,5 +92,23 @@ export const artifactsApi = {
       ? api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path, { signal: options.signal })
       : api.get<CompanyArtifactsResponse | CompanyArtifact[]>(path));
     return normalizeArtifactsResponse(raw);
+  },
+
+  listPicker: async (
+    companyId: string,
+    params?: Pick<ListArtifactsParams, "q" | "limit" | "cursor" | "projectId" | "kind">,
+    options?: { signal?: AbortSignal },
+  ): Promise<CompanyArtifactsPickerResponse> => {
+    const search = new URLSearchParams();
+    search.set("view", "picker");
+    if (params?.kind && params.kind !== "all") search.set("kind", params.kind);
+    if (params?.projectId) search.set("projectId", params.projectId);
+    if (params?.q) search.set("q", params.q);
+    if (params?.limit != null) search.set("limit", String(params.limit));
+    if (params?.cursor) search.set("cursor", params.cursor);
+    const path = `/companies/${companyId}/artifacts?${search.toString()}`;
+    return options?.signal
+      ? api.get<CompanyArtifactsPickerResponse>(path, { signal: options.signal })
+      : api.get<CompanyArtifactsPickerResponse>(path);
   },
 };
