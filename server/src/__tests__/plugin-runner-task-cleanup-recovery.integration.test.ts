@@ -204,8 +204,13 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
   it("waits longer than 5s when another controller's in-flight pending_cleanup finishes before acquiring a recovery lease", async () => {
     const fixture = await seedRecoveryFixture("Long in-flight cleanup", "L");
     const realNow = Date.now;
+    let enteredSettle = false;
     let clockOffsetMs = 0;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
+    let observedJump = false;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => {
+      if (enteredSettle && clockOffsetMs > 0) observedJump = true;
+      return realNow() + clockOffsetMs;
+    });
     await db.insert(environmentLeases).values({
       id: fixture.oldLeaseId,
       companyId: fixture.companyId,
@@ -233,26 +238,6 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
       { id: fixture.oldLeaseId, companyId: fixture.companyId, heartbeatRunId: fixture.runId, provider: fixture.provider, providerLeaseId: "old-task" },
       { providerLeaseId: "old-task", state: "stopped" },
     );
-    // Advance past the former 5s wait budget before the other controller completes cleanup inside 30s.
-    const advanceTimer = setTimeout(() => {
-      clockOffsetMs = 6_000;
-    }, 80);
-    const finishTimer = setTimeout(() => {
-      void db.update(environmentLeases).set({
-        status: "released",
-        cleanupStatus: "success",
-        metadata: {
-          driver: "plugin",
-          pluginId: fixture.pluginId,
-          pluginKey: fixture.pluginId,
-          driverKey: "tasks",
-          agentId: fixture.agentId,
-          runnerTaskLease: true,
-          runnerTaskDispatched: false,
-          remoteExecutionTermination: receipt,
-        },
-      }).where(eq(environmentLeases.id, fixture.oldLeaseId)).then(() => {});
-    }, 180);
     try {
       const workers = {
         isRunning: () => true,
@@ -263,7 +248,44 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
           throw new Error(`Unexpected method ${method}`);
         },
       } as unknown as PluginWorkerManager;
-      const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+      const baseRuntime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+      const runtime = {
+        ...baseRuntime,
+        settleRunPendingCleanup: async (input: Parameters<NonNullable<typeof baseRuntime.settleRunPendingCleanup>>[0]) => {
+          enteredSettle = true;
+          // Jump past the prior 5s budget once settlePendingCleanupLease has entered its wait loop,
+          // then mark the lease released only after the waiter observes the jumped clock.
+          const jumpTimer = setTimeout(() => {
+            clockOffsetMs = 6_000;
+          }, 20);
+          let releaseUpdated = false;
+          const releasePoll = setInterval(() => {
+            if (!observedJump || releaseUpdated) return;
+            releaseUpdated = true;
+            clearInterval(releasePoll);
+            void db.update(environmentLeases).set({
+              status: "released",
+              cleanupStatus: "success",
+              metadata: {
+                driver: "plugin",
+                pluginId: fixture.pluginId,
+                pluginKey: fixture.pluginId,
+                driverKey: "tasks",
+                agentId: fixture.agentId,
+                runnerTaskLease: true,
+                runnerTaskDispatched: false,
+                remoteExecutionTermination: receipt,
+              },
+            }).where(eq(environmentLeases.id, fixture.oldLeaseId)).then(() => {});
+          }, 20);
+          try {
+            return await baseRuntime.settleRunPendingCleanup!(input);
+          } finally {
+            clearTimeout(jumpTimer);
+            clearInterval(releasePoll);
+          }
+        },
+      };
       const next = await environmentRunOrchestrator(db, { environmentRuntime: runtime }).acquireForRun({
         companyId: fixture.companyId,
         selectedEnvironmentId: fixture.environmentId,
@@ -277,9 +299,8 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
         recoverPluginTask: true,
       });
       expect(next.lease.providerLeaseId).toBe("new-task");
+      expect(observedJump).toBe(true);
     } finally {
-      clearTimeout(advanceTimer);
-      clearTimeout(finishTimer);
       nowSpy.mockRestore();
     }
   });
