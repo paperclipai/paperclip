@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DirectChatMessage, DirectChatThread } from "@paperclipai/shared";
+import * as inboxLib from "@/lib/inbox";
 import { DirectChat } from "./DirectChat";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -195,6 +196,59 @@ describe("DirectChat", () => {
       expect(scrolls()).toBe(scrolledUp);
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the work for a long conversation linear, and does none of it while typing", async () => {
+    const perPage = 100;
+    const pages = 3;
+    // Oldest first within a page; every third message is a share with a comment by an agent.
+    const page = (index: number): DirectChatThread => ({
+      chatId: "chat-1", userId: "user-2",
+      messages: Array.from({ length: perPage }, (_unused, row) => {
+        const n = (pages - 1 - index) * perPage + row;
+        const createdAt = new Date(1_800_000_000_000 + n * 60_000).toISOString();
+        return n % 3 === 0
+          ? { ...shareMessage, id: `m${n}`, shareId: `share-${n}`, createdAt,
+              share: { ...shareMessage.share!, id: `share-${n}`, items: [{ id: `i${n}`, type: "comment" as const, sourceId: `c${n}`, position: 0, snapshot: { ...snapshot, authorType: "agent" as const, authorUserId: null, authorAgentId: "agent-1" } }] } }
+          : { id: `m${n}`, authorUserId: n % 2 ? "user-1" : "user-2", body: `Message ${n}`, shareId: null, share: null, createdAt };
+      }),
+      nextBefore: index < pages - 1 ? `cursor-${index + 1}` : null,
+    });
+    api.getThread.mockImplementation(async (_company: string, _user: string, before?: string | null) => page(before ? Number(before.split("-")[1]) : 0));
+    // Each share card describes its items once per render of the messages.
+    // Loading a page renders the cards loaded so far. The counter throws if a
+    // card is described again and again, or if the work grows with the square
+    // of the conversation; typing must not describe any card at all.
+    const shares = Math.ceil((perPage * pages) / 3);
+    const WORK_LIMIT = shares * 4;
+    let described = 0;
+    const realDescribe = inboxLib.describeChatShareItems;
+    const describeSpy = vi.spyOn(inboxLib, "describeChatShareItems").mockImplementation((counts) => {
+      if (++described > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realDescribe(counts);
+    });
+    try {
+      await render();
+      const rows = () => container.querySelectorAll("[data-direct-chat-message]").length;
+      // The Inbox link in this test names a share that is not in the
+      // conversation, so the page loads every earlier page looking for it.
+      await vi.waitFor(() => expect(rows()).toBe(perPage * pages));
+      expect(container.querySelectorAll('[data-testid="direct-chat-share"]')).toHaveLength(shares);
+
+      const beforeTyping = described;
+      const field = container.querySelector("textarea")!;
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      for (const value of ["L", "Lu", "Lun", "Lunc", "Lunch"]) {
+        await act(async () => {
+          setValue.call(field, value);
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      }
+      expect(field.value).toBe("Lunch");
+      expect(described).toBe(beforeTyping);
+    } finally {
+      describeSpy.mockRestore();
     }
   });
 
