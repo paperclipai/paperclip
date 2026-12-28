@@ -159,6 +159,20 @@ describe("ChatShareDetail", () => {
     await vi.waitFor(() => expect(container.textContent).not.toContain("boom"));
   });
 
+  it("keeps the messages and shows failed lookups of names with a retry", async () => {
+    api.directory.mockRejectedValueOnce(new Error("people down"));
+    api.agents.mockRejectedValueOnce(new Error("agents down"));
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("people down"));
+    await vi.waitFor(() => expect(container.textContent).toContain("agents down"));
+    expect(container.querySelector("[data-chat-share-item]")).not.toBeNull();
+    for (const button of [...container.querySelectorAll("button")].filter((entry) => /retry|try again/i.test(entry.textContent ?? ""))) {
+      await act(async () => { button.click(); });
+    }
+    await vi.waitFor(() => expect(container.textContent).not.toContain("people down"));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("agents down"));
+  });
+
   it("says not found when the server has no such share", async () => {
     api.getShare.mockRejectedValue(new ApiError("Not found", 404, { error: "Not found" }));
     await render();
