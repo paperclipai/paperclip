@@ -12,6 +12,13 @@ struct Answer {
     to_one_message: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct BeforeTool {
+    tool_id: String,
+    text: String,
+    worked: bool,
+}
+
 /// The complete answers a model wrote before it read a further message of the
 /// same turn. The chat keeps only the final text of a turn, so that text has to
 /// hold them. Text beside a running tool is progress, and so is a short line
@@ -22,6 +29,9 @@ pub(crate) struct EarlierTurnAnswers {
     unanswered_messages: usize,
     since_last_tool: String,
     running_tools: BTreeSet<String>,
+    seen_tools: BTreeSet<String>,
+    reactions: BTreeSet<String>,
+    before_last_tool: Option<BeforeTool>,
     worked: bool,
 }
 
@@ -37,15 +47,28 @@ impl EarlierTurnAnswers {
 
     pub(crate) fn observe_tool(&mut self, tool: &Value) {
         let field = |name: &str| tool.get(name).and_then(Value::as_str).unwrap_or_default();
-        if ["title", "text"]
-            .iter()
-            .any(|name| field(name).contains("react_to_message"))
-        {
+        let id = field("toolCallId");
+        if names_reaction(field("title")) {
+            self.reactions.insert(id.to_owned());
+            self.running_tools.remove(id);
+            // Grok names the tool only when it ends, so its start looked like work.
+            if let Some(before) = self.before_last_tool.take_if(|before| before.tool_id == id) {
+                self.worked = before.worked;
+                self.since_last_tool.insert_str(0, &before.text);
+            }
+        }
+        if self.reactions.contains(id) {
             return;
         }
+        let text = std::mem::take(&mut self.since_last_tool);
+        if self.seen_tools.insert(id.to_owned()) {
+            self.before_last_tool = Some(BeforeTool {
+                tool_id: id.to_owned(),
+                text,
+                worked: self.worked,
+            });
+        }
         self.worked = true;
-        self.since_last_tool.clear();
-        let id = field("toolCallId");
         match field("status") {
             "completed" | "failed" | "cancelled" => {
                 self.running_tools.remove(id);
@@ -65,6 +88,7 @@ impl EarlierTurnAnswers {
     }
 
     fn keep_answer(&mut self) -> bool {
+        self.before_last_tool = None;
         let text = std::mem::take(&mut self.since_last_tool);
         let answer = text.trim();
         let retained: usize = self.answers.iter().map(|kept| kept.text.len()).sum();
@@ -106,6 +130,17 @@ impl EarlierTurnAnswers {
         }
         kept.join("\n\n")
     }
+}
+
+/// Whether the whole title is the reaction tool's name, with or without its
+/// server. A search that only mentions the name is work.
+fn names_reaction(title: &str) -> bool {
+    title
+        .trim()
+        .strip_suffix("react_to_message")
+        .is_some_and(|server| {
+            !server.contains(char::is_whitespace) && !server.ends_with(char::is_alphanumeric)
+        })
 }
 
 fn paragraphs(text: &str) -> Vec<String> {

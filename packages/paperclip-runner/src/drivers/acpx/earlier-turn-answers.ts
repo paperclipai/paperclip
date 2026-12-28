@@ -21,7 +21,7 @@ export class EarlierTurnAnswers {
   }
 
   observeTool(tool: { toolCallId?: string; status?: string; title?: string; text?: string }): void {
-    if (/react_to_message/.test(`${tool.title ?? ""} ${tool.text ?? ""}`)) return;
+    if (/^(\S*[^\p{L}\p{N}])?react_to_message$/u.test(tool.title?.trim() ?? "")) return;
     this.#worked = true;
     if (!tool.toolCallId) return;
     if (ENDED.has(tool.status ?? "")) this.#running.delete(tool.toolCallId);

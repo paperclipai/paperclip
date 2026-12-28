@@ -1089,3 +1089,32 @@ fn drops_the_closing_offer_of_a_repeated_answer_to_one_message() {
         format!("Yes, Friday works for the call.\n\n{last}")
     );
 }
+
+#[test]
+fn takes_a_search_for_the_reaction_tool_as_work() {
+    let title = "Search tools: \"write_document react_to_message paperclip_finish\"";
+    assert_eq!(
+        final_text_after(&[
+            message_read(),
+            said("one", "Writing the description and saving it here."),
+            tool("search", "search_tool", "in_progress"),
+            tool("search", title, "completed"),
+            message_read(),
+            said("two", "The description is ready."),
+        ]),
+        "The description is ready."
+    );
+}
+
+#[test]
+fn keeps_a_short_answer_before_a_reaction_that_is_named_only_at_its_end() {
+    let reaction = [
+        tool("react", "use_tool", "in_progress"),
+        tool("react", "paperclip__react_to_message", "completed"),
+        json!({"type":"tool_call","toolCallId":"react","status":"completed"}),
+    ];
+    let mut updates = vec![message_read(), said("one", "36.")];
+    updates.extend(reaction);
+    updates.extend([message_read(), said("two", "Canberra.")]);
+    assert_eq!(final_text_after(&updates), "36.\n\nCanberra.");
+}
