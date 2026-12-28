@@ -53,18 +53,15 @@ describe("DirectChatPeopleNav", () => {
     for (let turn = 0; turn < 4; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   }
 
-  it("mounts people in batches and closes a picker when one is opened", async () => {
+  it("mounts people in batches", async () => {
     api.directory.mockResolvedValue(people(10));
     api.list.mockResolvedValue([]);
-    const onNavigate = vi.fn();
-    await render(<DirectChatPeopleNav companyId="company-1" batchSize={4} onNavigate={onNavigate} />);
+    await render(<DirectChatPeopleNav companyId="company-1" batchSize={4} />);
 
     expect(container.querySelectorAll("a")).toHaveLength(4);
     const more = [...container.querySelectorAll("button")].find((button) => button.textContent?.includes("Show 4 more"))!;
     await act(async () => more.click());
     expect(container.querySelectorAll("a")).toHaveLength(8);
-    await act(async () => container.querySelector("a")!.click());
-    expect(onNavigate).toHaveBeenCalledTimes(1);
   });
 
   it("keeps a conversation with someone who has left the company", async () => {
