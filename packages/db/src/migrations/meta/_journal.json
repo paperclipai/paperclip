@@ -4107,15 +4107,29 @@
     {
       "idx": 588,
       "version": "7",
-      "when": 1798473539008,
-      "tag": "0588_wandering_loners",
+      "when": 1798472742143,
+      "tag": "0588_big_christian_walker",
       "breakpoints": true
     },
     {
       "idx": 589,
       "version": "7",
-      "when": 1798474937033,
-      "tag": "0589_loose_hellfire_club",
+      "when": 1798477328031,
+      "tag": "0589_past_ares",
+      "breakpoints": true
+    },
+    {
+      "idx": 590,
+      "version": "7",
+      "when": 1798481427766,
+      "tag": "0590_complete_lethal_legion",
+      "breakpoints": true
+    },
+    {
+      "idx": 591,
+      "version": "7",
+      "when": 1798481640589,
+      "tag": "0591_legal_ikaris",
       "breakpoints": true
     }
   ]
