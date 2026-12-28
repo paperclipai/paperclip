@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ANTIGRAVITY_GENERATED_MODEL_CATALOG } from "./antigravity-models.generated.js";
 import {
   resolveFrontierModel,
   selectSupportedReasoningEffort,
@@ -44,6 +45,24 @@ describe("resolveFrontierModel", () => {
     expect(resolveFrontierModel("gemini-4-neon-medium", catalog)).toEqual({
       model: "gemini-4-carbon-max",
       label: "Gemini 4 Carbon (Max)",
+      familyKey: "google:gemini-carbon",
+    });
+  });
+
+  it("ranks Antigravity extra_high (-xhigh) above high using the shipped catalog", () => {
+    const neonModels = ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.models.filter((entry) =>
+      entry.id.startsWith("gemini-4-neon-"),
+    );
+    expect(resolveFrontierModel("gemini-4-neon-low", neonModels)).toEqual({
+      model: "gemini-4-neon-xhigh",
+      label: "Gemini 4 Neon (XHigh)",
+      familyKey: "google:gemini-neon",
+    });
+    expect(
+      resolveFrontierModel("gemini-4-neon-medium", ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.models),
+    ).toEqual({
+      model: "gemini-4-carbon-high",
+      label: "Gemini 4 Carbon (High)",
       familyKey: "google:gemini-carbon",
     });
   });

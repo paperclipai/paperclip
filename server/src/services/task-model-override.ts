@@ -58,6 +58,8 @@ export function summarizeAgentModelRuntime(agent: AgentModelRuntimeTarget): Agen
     readTrimmedString(config.modelReasoningEffort) ??
     readTrimmedString(config.reasoningEffort) ??
     readTrimmedString(config.effort) ??
+    readTrimmedString(config.piThinkingLevel) ??
+    readTrimmedString(config.thinking) ??
     readTrimmedString(config.variant) ??
     null;
   return { harness, model, reasoningEffort };
@@ -68,6 +70,7 @@ function resolveCatalogAdapterType(adapterType: string, config: Record<string, u
   const provider = readTrimmedString(config.provider);
   const acpxAgent = readTrimmedString(config.acpxAgent);
   if (provider === "acpx") {
+    if (acpxAgent === "codex") return "codex_local";
     if (acpxAgent === "grok") return "grok_local";
     if (acpxAgent === "kimi") return "kimi_local";
     if (acpxAgent === "antigravity") return "antigravity";
@@ -85,22 +88,29 @@ function resolveEffortConfigKey(adapterType: string, config: Record<string, unkn
     const provider = readTrimmedString(config.provider);
     const acpxAgent = readTrimmedString(config.acpxAgent);
     if (provider === "codex" || !provider) return "modelReasoningEffort";
-    if (provider === "acpx" && acpxAgent === "claude") return "modelReasoningEffort";
+    if (provider === "acpx" && (acpxAgent === "claude" || !acpxAgent)) return "modelReasoningEffort";
     if (provider === "acpx" && acpxAgent === "grok") return "reasoningEffort";
-    if (provider === "acpx" && acpxAgent === "antigravity") return null; // encoded in Gemini model ID
-    if (provider === "acpx" && acpxAgent === "kimi") return "effort";
-    if (provider === "claude_managed") return "effort";
-    if (provider === "opencode") return "variant";
-    return "modelReasoningEffort";
+    if (provider === "acpx" && acpxAgent === "pi") return "piThinkingLevel";
+    // Antigravity encodes thinking level in Gemini model IDs; Runner OpenCode,
+    // Claude Managed, Cursor Cloud, and other ACPX agents do not accept a separate
+    // per-task effort key in native provider input.
+    return null;
   }
   if (adapterType === "codex_local") return "modelReasoningEffort";
   if (adapterType === "claude_local" || adapterType === "kimi_local") return "effort";
   if (adapterType === "grok_local") return "reasoningEffort";
   if (adapterType === "opencode_local") return "variant";
+  if (adapterType === "pi_local") return "thinking";
   return "reasoningEffort";
 }
 
-function supportedEffortsForCatalogAdapter(catalogAdapter: string, model: string | null): readonly string[] {
+function supportedEffortsForCatalogAdapter(
+  catalogAdapter: string,
+  model: string | null,
+  effortKey: string | null,
+): readonly string[] {
+  if (effortKey === "piThinkingLevel") return ["low", "high", "max"];
+  if (effortKey === "thinking") return ["low", "medium", "high", "xhigh"];
   if (!model) return [];
   if (catalogAdapter === "codex_local") return codexLocalReasoningEffortsForModel(model);
   if (catalogAdapter === "claude_local") return claudeLocalReasoningEffortsForModel(model);
@@ -113,7 +123,7 @@ async function listCatalogModelsForAgent(
   listModels: (type: string) => Promise<ModelCatalogEntry[]>,
 ): Promise<readonly ModelCatalogEntry[]> {
   if (catalogAdapter === "antigravity") {
-    return ANTIGRAVITY_GENERATED_MODEL_CATALOG.map((entry) => ({
+    return ANTIGRAVITY_GENERATED_MODEL_CATALOG.apiKey.models.map((entry) => ({
       id: entry.id,
       label: entry.label,
     }));
@@ -199,7 +209,7 @@ export async function resolveTaskAssigneeAdapterOverrides(
   const effortKey = resolveEffortConfigKey(adapterType, config);
   let resolvedEffort: string | null = null;
   if (effortKey && (requestedEffort || requestedTier === "frontier")) {
-    const supportedEfforts = supportedEffortsForCatalogAdapter(catalogAdapter, effectiveModel);
+    const supportedEfforts = supportedEffortsForCatalogAdapter(catalogAdapter, effectiveModel, effortKey);
     if (supportedEfforts.length > 0) {
       resolvedEffort = selectSupportedReasoningEffort(supportedEfforts, requestedEffort);
     } else if (requestedEffort) {

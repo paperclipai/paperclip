@@ -109,6 +109,93 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
     });
   });
 
+  it("resolves modelTier=frontier for Antigravity using the shipped generated catalog", async () => {
+    const resolved = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-medium" },
+      },
+      { modelTier: "frontier" },
+    );
+    expect(resolved?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-4-carbon-high",
+      },
+    });
+    expect(resolved?.applied.model).toBe("gemini-4-carbon-high");
+  });
+
+  it("routes ACPX Codex agents to codex_local catalog instead of claude_local", async () => {
+    const listModels = vi.fn(async () => [
+      { id: "gpt-6.1-sol", label: "GPT-6.1 Sol" },
+      { id: "gpt-6-astra", label: "GPT-6 Astra" },
+    ]);
+    const resolved = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-6.1-sol" },
+      },
+      { modelTier: "frontier" },
+      { listModels },
+    );
+    expect(listModels).toHaveBeenCalledWith("codex_local");
+    expect(resolved?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gpt-6-astra",
+      },
+    });
+  });
+
+  it("maps Runner Pi effort overrides onto piThinkingLevel with Pi-supported levels", async () => {
+    const listModels = vi.fn(async () => [
+      { id: "openrouter/anthropic/claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "openrouter/anthropic/claude-fable-4-7", label: "Claude Fable 4.7" },
+    ]);
+    const frontier = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4-6", piThinkingLevel: "low" },
+      },
+      { modelTier: "frontier" },
+      { listModels },
+    );
+    expect(frontier?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "openrouter/anthropic/claude-fable-4-7",
+        piThinkingLevel: "max",
+      },
+    });
+
+    const clamped = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4-6", piThinkingLevel: "low" },
+      },
+      { reasoningEffort: "medium" },
+    );
+    expect(clamped?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        piThinkingLevel: "low",
+      },
+    });
+  });
+
+  it("omits unsupported variant effort on Runner OpenCode while preserving model overrides", async () => {
+    const resolved = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "opencode", model: "openrouter/qwen/qwen3-coder-next" },
+      },
+      { model: "openrouter/anthropic/claude-fable-4-7", reasoningEffort: "high" },
+    );
+    expect(resolved?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "openrouter/anthropic/claude-fable-4-7",
+      },
+    });
+    expect(resolved?.applied.reasoningEffort).toBeNull();
+  });
+
   it("returns null when no override or modelTier=default is requested", async () => {
     expect(await resolveTaskAssigneeAdapterOverrides(null, {})).toBeNull();
     expect(await resolveTaskAssigneeAdapterOverrides(null, { modelTier: "default" })).toBeNull();

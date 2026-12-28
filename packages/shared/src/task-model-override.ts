@@ -35,7 +35,7 @@ const ANTIGRAVITY_THINKING_RANK: Readonly<Record<string, number>> = {
   low: 2,
   medium: 3,
   high: 4,
-  xhigh: 5,
+  extra_high: 5,
   max: 6,
 };
 

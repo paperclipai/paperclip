@@ -25,8 +25,10 @@ import type {
   InspectWorkFrontierQueryInput,
   InspectWorkFrontierResponse,
   IssueStatus,
+  ModelCatalogEntry,
   WorkFrontierItem,
 } from "@paperclipai/shared";
+import { listAdapterModels } from "../../adapters/registry.js";
 import { notFound } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
@@ -697,17 +699,30 @@ export async function createCoordinatedTasks(
       });
     }
   }
+  const catalogPromiseByAdapter = new Map<string, Promise<ModelCatalogEntry[]>>();
+  const listModelsCached = (type: string) => {
+    let pending = catalogPromiseByAdapter.get(type);
+    if (!pending) {
+      pending = listAdapterModels(type);
+      catalogPromiseByAdapter.set(type, pending);
+    }
+    return pending;
+  };
   const precomputedModelOverrides = await Promise.all(
     input.tasks.map(async (item) => {
       if (!item.assigneeAgentId) return null;
       if (!item.model && item.modelTier !== "frontier" && !item.reasoningEffort) return null;
       const targetAgent = agentById.get(item.assigneeAgentId) ?? null;
       if (!targetAgent) return null;
-      const resolved = await resolveTaskAssigneeAdapterOverrides(targetAgent, {
-        model: item.model,
-        modelTier: item.modelTier,
-        reasoningEffort: item.reasoningEffort,
-      });
+      const resolved = await resolveTaskAssigneeAdapterOverrides(
+        targetAgent,
+        {
+          model: item.model,
+          modelTier: item.modelTier,
+          reasoningEffort: item.reasoningEffort,
+        },
+        { listModels: listModelsCached },
+      );
       return resolved?.assigneeAdapterOverrides ?? null;
     }),
   );
