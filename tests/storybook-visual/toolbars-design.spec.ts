@@ -102,7 +102,7 @@ test("Skills and Artifacts use their shared production controls with local previ
   await preview.getByTestId("artifact-group-control").click();
   await page.getByTestId("artifact-group-option-parent_task").click();
   await expect(preview.getByRole("status")).toHaveText("Search: mockup · Group: parent_task · Type: image");
-  await preview.getByRole("button", { name: "Clear artifact search", exact: true }).click();
+  await preview.getByRole("button", { name: "Clear library search", exact: true }).click();
   await expect(preview.getByRole("textbox", { name: "Search library", exact: true })).toHaveValue("");
 });
 
@@ -121,7 +121,7 @@ test("canonical toolbars share control geometry and keep the requested keyboard 
   for (const toolbar of geometry) {
     expect(toolbar.searchHeight).toBe(44);
     expect(toolbar.gap).toBe("8px");
-    expect(toolbar.first).toBe(toolbar.name === "tasks" ? "Task view: All tasks" : toolbar.name === "skills" ? "Search installed skills" : toolbar.name === "routines" ? "New routine" : `Search ${toolbar.name}`);
+    expect(toolbar.first).toBe(toolbar.name === "tasks" ? "Task view: All tasks" : toolbar.name === "skills" ? "Search installed skills" : toolbar.name === "routines" ? "New routine" : toolbar.name === "artifacts" ? "Search library" : `Search ${toolbar.name}`);
     for (const control of toolbar.controls) {
       expect(control.height).toBe(toolbar.searchHeight);
       expect(control.border).toBe(toolbar.border);

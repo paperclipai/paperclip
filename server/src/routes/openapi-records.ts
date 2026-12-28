@@ -35,7 +35,7 @@ import {
 } from "@paperclipai/shared";
 
 const RECORD_DB_DISAMBIGUATION =
-  "Paperclip Record Database — a structured company table of business records, not an application SQL database. Always available to agents and API clients even when the enableRecords Web UI toggle is off.";
+  "Paperclip Record Database — a structured company table of business records, not an application SQL database.";
 
 const DB_REF_GUIDANCE =
   "Path parameter dbRef accepts a database UUID (id) or slash-path (pass the database UUID id when calling nested folder paths via call_api; HTTP/SDK/CLI clients may also URL-encode slash paths like aeo%2Fcompetitors).";

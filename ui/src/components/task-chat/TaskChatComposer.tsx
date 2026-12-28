@@ -45,6 +45,7 @@ import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
+import { useReplyDraft } from "./MessageThreadControls";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -500,6 +501,7 @@ export function TaskChatComposer({
   const sentModeGeneration = useRef(0);
   const sentAssignee = useRef<string | null>(null);
   const sentRunSettings = useRef<ComposerRunSettings | null>(null);
+  const replyDraft = useReplyDraft();
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
   const pendingMode = creation ? workMode : pendingModeOverride ?? workMode;
   const [pendingAssignee, setPendingAssignee] = useState<string | null>(null);
@@ -1466,6 +1468,7 @@ export function TaskChatComposer({
             .map((item) => item.attachmentId!),
         ),
       ];
+      const replyToCommentId = replyDraft?.get()?.id;
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
       request = {
@@ -1475,6 +1478,7 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
+        ...(replyToCommentId ? { replyToCommentId } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1599,6 +1603,7 @@ export function TaskChatComposer({
     const request = replayableRequest(submission, draftOwner);
     if (!submission || !request || !onAdd) return "rejected";
     const taskKey = draftKey;
+    replyDraft?.replay(submission.attemptId, request.replyToCommentId);
     const args = [
       request.body,
       request.reopen,

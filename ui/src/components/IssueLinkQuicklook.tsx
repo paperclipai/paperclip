@@ -258,6 +258,10 @@ export function IssueQuicklookCard({
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
+function linksToPartOfTask(to: RouterDom.To) {
+  return typeof to === "string" ? to.includes("#") : Boolean(to.hash);
+}
+
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
   React.ComponentProps<typeof RouterDom.Link> & {
@@ -449,7 +453,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
-        if (peekable && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
+        if (peekable && (event.altKey || !linksToPartOfTask(to)) && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
         onClick?.(event);
       }}
       {...props}

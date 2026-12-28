@@ -92,7 +92,10 @@ export const instanceExperimentalSettingsSchema = z.object({
   // rows, managed configs, and clients may still reference it.
   enableStatusCards: z.boolean().default(false),
   enableResponsibilities: z.boolean().default(false),
-  enableRecords: z.boolean().default(false),
+  // Deprecated compatibility key. Record Databases graduated from Experimental
+  // and are always enabled; older stored rows, managed configs, and clients may
+  // still send it.
+  enableRecords: z.boolean().default(true),
   enableThreeColumnDecisionInbox: z.boolean().default(false),
   enableInstallableRoutines: z.boolean().default(false),
   // Deprecated compatibility key. Fast responses graduated from Experimental

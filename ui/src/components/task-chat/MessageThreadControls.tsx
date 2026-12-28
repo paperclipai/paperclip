@@ -17,6 +17,7 @@ const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-m
 export function createReplyDraft() {
   let target: TaskChatReplyTarget | null = null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
+  const replayed = new Map<string, string | undefined>();
   const listeners = new Set<() => void>();
   const set = (next: TaskChatReplyTarget | null) => {
     target = next;
@@ -29,7 +30,11 @@ export function createReplyDraft() {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
+    replay(attemptId: string, replyToCommentId: string | undefined) {
+      if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
+    },
     begin(attemptId: string) {
+      if (replayed.has(attemptId)) return replayed.get(attemptId);
       if (!attempts.has(attemptId)) {
         attempts.set(attemptId, target);
         if (target) set(null);
@@ -91,6 +96,10 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
 
 export function MessageThreadProvider({ control, children }: { control: MessageThreadControl; children: ReactNode }) {
   return <MessageThreadContext.Provider value={control}>{children}</MessageThreadContext.Provider>;
+}
+
+export function useReplyDraft() {
+  return useContext(MessageThreadContext)?.draft;
 }
 
 export function useThreadComposerRef() {

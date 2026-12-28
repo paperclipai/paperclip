@@ -18,6 +18,8 @@ export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 export const COMPLETED_HANDOFF_READ_EVENT = "chat_handoff.completed_read";
 const MAX_ATTEMPTS = 5;
 const LEASE_MS = 60_000;
+const TURN_NEWS_LIMIT = 20;
+const TURN_SCAN_LIMIT = 200;
 const SETTLE_MS = 4_000;
 const STOPPED_PAGE_SIZE = 50;
 type Issue = typeof issues.$inferSelect;
@@ -382,13 +384,17 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
         eq(handoffs.agentId, run.agentId),
         inArray(deliveries.status, [...pending]),
         sql`(${deliveries.targetRunId} is null or ${deliveries.targetRunId} = ${run.id})`))
-      .orderBy(asc(deliveries.createdAt)).limit(20);
+      .orderBy(desc(inUuidArray(deliveries.id, initialIds)), asc(deliveries.createdAt), asc(deliveries.id))
+      .limit(TURN_SCAN_LIMIT);
     const news: Audience[] = [];
     const reported: string[] = [];
     const audiences = await loadAudiences(tx, rows.map(row => row.delivery.id));
     const states = await dueStates(tx, source, audiences);
     await supersede(tx, rows.map(row => row.delivery.id).filter(id => (states.get(id) ?? "no") === "no"));
-    for (const row of audiences.filter(audience => states.get(audience.delivery.id) === "yes")) {
+    const ready = audiences.filter(audience => states.get(audience.delivery.id) === "yes");
+    const woken = ready.filter(row => initialIds.includes(row.delivery.id));
+    const turn = [...woken, ...ready.filter(row => !initialIds.includes(row.delivery.id))].slice(0, TURN_NEWS_LIMIT);
+    for (const row of turn) {
       if (await deliverByEarlierReply(tx, row, run.id)) reported.push(row.delivery.id);
       else news.push(row);
     }
