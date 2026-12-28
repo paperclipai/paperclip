@@ -12317,6 +12317,41 @@ describe("native session cancellation", () => {
     }
   });
 
+  it("aborts cold assigned discovery when Stop reaches startup", async () => {
+    let discoveryStarted!: () => void;
+    const started = new Promise<void>(resolve => { discoveryStarted = resolve; });
+    let discoverySignal: AbortSignal | undefined;
+    state.createAssignedMcpTools.mockImplementationOnce(async options => {
+      discoverySignal = options.signal as AbortSignal | undefined;
+      discoveryStarted();
+      if (!discoverySignal) throw new Error("cold discovery signal missing");
+      await new Promise<void>((_resolve, reject) => {
+        if (discoverySignal.aborted) reject(discoverySignal.reason);
+        else discoverySignal.addEventListener("abort", () => reject(discoverySignal.reason), { once: true });
+      });
+      throw new Error("aborted discovery must reject");
+    });
+    const outcome = executePaperclipNativeSession({
+      db: leaseDb(execution), execution, runnerInstanceId: "runner-cold-discovery-stop", useRunnerd: true,
+      runnerEnvironment: { ...configuredEnvironmentProjection({}), PAPERCLIP_NATIVE_MCP_NAME: "assigned-cold-stop",
+        PAPERCLIP_NATIVE_MCP_URL: "http://127.0.0.1/mcp/gateways/assigned-cold-stop", PAPERCLIP_NATIVE_MCP_TOKEN: "cold-stop-fixture" },
+    }).catch(error => error);
+    let stopping: Promise<unknown> | undefined;
+    try {
+      await started;
+      stopping = cancelNativeSession(execution.binding.runId, "operator Stop during cold discovery", {
+        db: cancellationDb().db, scope: "run",
+      }).catch(error => error);
+      expect(await stopping).toMatchObject({ dispatched: false });
+      expect(await outcome).toMatchObject({ name: "NativeCancellationPendingRecoveryError", beforeProviderTurn: true });
+      expect(discoverySignal?.aborted).toBe(true);
+      expect(state.execute).not.toHaveBeenCalled();
+    } finally {
+      await stopping;
+      await outcome;
+    }
+  });
+
   it("acknowledges a timed-out Stop's durable intent when the late startup handle opens", async () => {
     const root = await mkdtemp(join(tmpdir(), "native-late-startup-ack-"));
     const previous = process.env.PAPERCLIP_RUNNER_STATE_DIR;

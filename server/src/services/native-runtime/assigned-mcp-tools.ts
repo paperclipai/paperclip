@@ -27,6 +27,7 @@ import {
   isIgnoringAssignedMcpNewUnboundProfileInsert,
 } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
+import { listInitialAssignedCatalog } from "./assigned-mcp-tool-discovery-retry.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   acquireDigestCatalogEntry,
@@ -463,53 +464,6 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
   });
 }
 
-const ASSIGNED_CATALOG_BUSY_BUDGET_MS = 10 * 60 * 1000;
-const ASSIGNED_CATALOG_BUSY_MAX_BACKOFF_MS = 15 * 1000;
-
-async function waitForAssignedCatalogRetry(delayMs: number, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, delayMs);
-    const onAbort = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      reject(signal?.reason);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function listInitialAssignedCatalog(input: {
-  gateway: ToolGatewayService;
-  gatewayPublicId: string;
-  bearerToken: string;
-  signal?: AbortSignal;
-}) {
-  const deadline = Date.now() + ASSIGNED_CATALOG_BUSY_BUDGET_MS;
-  let backoffMs = 1000;
-  for (;;) {
-    try {
-      input.signal?.throwIfAborted();
-      return await input.gateway.listToolsForNamedGateway({
-        gatewayPublicId: input.gatewayPublicId,
-        bearerToken: input.bearerToken,
-        signal: input.signal,
-      });
-    } catch (error) {
-      if (!(error instanceof ToolGatewayHttpError) || error.status !== 503 || error.reasonCode !== "tool_discovery_busy") throw error;
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) throw error;
-      const delayMs = Math.min(remainingMs, Math.floor(backoffMs / 2 + Math.random() * (backoffMs / 2 + 1)));
-      await waitForAssignedCatalogRetry(delayMs, input.signal);
-      if (Date.now() >= deadline) throw error;
-      backoffMs = Math.min(backoffMs * 2, ASSIGNED_CATALOG_BUSY_MAX_BACKOFF_MS);
-    }
-  }
-}
-
 async function loadAssignedCatalog(input: {
   gateway: ToolGatewayService;
   gatewayPublicId: string;
@@ -564,7 +518,14 @@ async function loadAssignedCatalog(input: {
         : "catalog_evicted_after_validate";
     }
   }
-  const listed = await measureRunPhase("assigned_mcp.list_tools", () => listInitialAssignedCatalog(input));
+  const listed = await measureRunPhase("assigned_mcp.list_tools", () => listInitialAssignedCatalog({
+    signal: input.signal,
+    listTools: signal => input.gateway.listToolsForNamedGateway({
+      gatewayPublicId: input.gatewayPublicId,
+      bearerToken: input.bearerToken,
+      signal,
+    }),
+  }));
   const { listing, reviewPublicationTools } = await measureRunPhase("assigned_mcp.prepare_listing", async () => {
     const entries: AssignedListingEntry[] = [];
     const listedNames = new Map<string, string>();

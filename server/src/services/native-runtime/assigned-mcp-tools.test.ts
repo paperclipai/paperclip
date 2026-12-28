@@ -661,7 +661,7 @@ describe("assigned MCP runner tools", () => {
       expect(first.has(name)).toBe(true);
     }
     expect(reversed.definitions().map(tool => tool.name)).toEqual([...projected].reverse());
-    expect(f.listToolsForNamedGateway).toHaveBeenCalledWith({ gatewayPublicId: f.gatewayPublicId, bearerToken: f.bearerToken });
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledWith({ gatewayPublicId: f.gatewayPublicId, bearerToken: f.bearerToken, signal: expect.any(AbortSignal) });
   });
 
   it("keeps the provider and action readable for fully namespaced gateway tools", async () => {

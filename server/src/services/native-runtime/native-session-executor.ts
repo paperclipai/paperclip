@@ -708,7 +708,7 @@ type NativeSessionStartup = {
   priorRestartDetach?: symbol;
   leaseOwner?: string;
   executionLeaseRenewal?: NativeExecutionLeaseRenewal;
-  providerPackSourceAbort: AbortController;
+  startupAbort: AbortController;
   /** A fresh claim whose preparation failed before any provider turn. */
   unstartedClaim?: { leaseOwner: string; attempt: number };
   /** A provider session handle was published; a turn may have followed it. */
@@ -11138,7 +11138,7 @@ async function restoreInterruptedStartHarness(input: {
   try {
     await restoreDurableHarnessForExecution(input.db, input.execution, root, { ...interruptedStartDownloadLimits, ...options });
   } catch (error) {
-    if (nativeSessionStartups.get(input.execution.binding.runId)?.providerPackSourceAbort.signal.aborted) throw error;
+    if (nativeSessionStartups.get(input.execution.binding.runId)?.startupAbort.signal.aborted) throw error;
     await input.onLog?.("stderr", "[paperclip-runner] The saved session could not be loaded in time after the restart; a new run continues the task.\n");
     throw new Error("runner_harness_state_mismatch: resumed_unavailable", { cause: error });
   }
@@ -11150,7 +11150,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   if (!storage) return;
   // Stop or lease loss during startup aborts this source, including before this
   // restore begins. Only a completed startup's signal is not reused.
-  const startupSignal = nativeSessionStartups.get(execution.binding.runId)?.providerPackSourceAbort.signal;
+  const startupSignal = nativeSessionStartups.get(execution.binding.runId)?.startupAbort.signal;
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
   const stop = completed ? undefined : startupSignal;
@@ -13671,7 +13671,7 @@ async function performNativeCancellation(
     && startup.sessionPublished !== true && startup.providerWorkMayPrecede !== true));
   if (startup) {
     startup.stopRequested = true;
-    startup.providerPackSourceAbort.abort(new NativeCancellationPendingRecoveryError());
+    startup.startupAbort.abort(new NativeCancellationPendingRecoveryError());
     startup.executionContext?.abort(new Error("native_session_cancelled"));
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
@@ -14068,7 +14068,7 @@ export async function executePaperclipNativeSession(input: {
   let resolveStartup!: (session: ActiveNativeSession | null) => void;
   let settle!: () => void;
   const startup: NativeSessionStartup = {
-    providerPackSourceAbort: new AbortController(),
+    startupAbort: new AbortController(),
     priorRestartDetach: nativeRunsDetachingForRestart.get(runId),
     providerWorkMayPrecede: Boolean(input.restartRecovery),
     settled: new Promise<void>(resolve => { settle = resolve; }),
@@ -14282,7 +14282,7 @@ export async function executePaperclipNativeSession(input: {
     throw error;
   } finally {
     try {
-      startup.providerPackSourceAbort.abort(new Error("native_execution_startup_completed"));
+      startup.startupAbort.abort(new Error("native_execution_startup_completed"));
       for (const lease of diagnosticLeases) lease.retire();
       let startupUnsettled = false;
       if (startup.executionContext) {
@@ -15414,7 +15414,7 @@ async function executePaperclipNativeSessionAttempt(
             controllerGeneration,
             confirmedDeadline: confirmedLeaseDeadline,
             onLost: () => {
-              startup.providerPackSourceAbort.abort(new Error("native_session_lease_lost"));
+              startup.startupAbort.abort(new Error("native_session_lease_lost"));
               startup.executionContext?.abort(new Error("native_session_lease_lost"));
               return input.runnerExecutionTarget?.kind === "remote"
                 ? detachNativeSessionsForRestart([input.execution.binding.runId], leaseOwner)
@@ -16805,6 +16805,7 @@ async function executePaperclipNativeSessionAttempt(
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
+      startupSignal: startupForAdmission?.startupAbort.signal,
       onAccountingEvent: producerUsage?.capture,
       controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? {
         bootId: controller.bootId,
@@ -17488,6 +17489,7 @@ async function executePaperclipNativeSessionAttempt(
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
+          startupSignal: startupForAdmission?.startupAbort.signal,
           onAccountingEvent: producerUsage?.capture,
           runnerInstanceId: effectiveRunnerInstanceId,
           controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? { bootId: controller.bootId } : undefined,
@@ -22040,6 +22042,7 @@ export async function createRunnerdBackend(input: {
   toolCatalogStartup?: NativeToolCatalogStartup;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
+  startupSignal?: AbortSignal;
   responsibilitiesEnabled?: boolean;
   installableRoutinesEnabled?: boolean;
   codeModeEnabled?: boolean;
@@ -22599,6 +22602,8 @@ async function createRunnerdBackendWithinSessionClaim(
     }
     return fallbackError;
   };
+  const discoverySignals = [input.startupSignal, input.executionContext?.signal]
+    .filter((signal): signal is AbortSignal => signal !== undefined);
   const [
     ,
     preparedWakeComments,
@@ -22647,7 +22652,7 @@ async function createRunnerdBackendWithinSessionClaim(
           issueId: input.execution.binding.issueId,
           expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
           refreshTools: input.refreshTools === true,
-          signal: input.executionContext?.signal,
+          signal: discoverySignals.length > 0 ? AbortSignal.any(discoverySignals) : undefined,
           workMode: input.execution.task.workMode,
           ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         }),
@@ -23965,7 +23970,7 @@ async function createRunnerdBackendWithinSessionClaim(
       stagedRemoteProviderPackRoot
     ) {
       const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
-      const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
+      const startupSignal = nativeSessionStartups.get(sourceRunId)?.startupAbort.signal;
       const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
       const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
       const prepared = await prepareRemoteProviderPackOnTarget({
