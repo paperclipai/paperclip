@@ -22,7 +22,10 @@ import { logger } from "./logger.js";
  * details and no counts leak. Admission is all-or-nothing: every bucket is
  * checked first and tokens are only spent when all dimensions admit, so a
  * rejected client's retries cannot drain the shared (global) allowance for
- * everyone else. The 429 `Retry-After` is the longest per-bucket wait — the
+ * everyone else. A rejected request also never creates a bucket: untouched
+ * keys evaluate as full, so a flood of rejected requests with distinct
+ * credentials cannot churn the LRU into resetting an evicted client's
+ * depleted bucket. The 429 `Retry-After` is the longest per-bucket wait — the
  * request needs a token in every dimension, so the longest wait is the honest
  * one. Per-key mapping for other signing modes (HMAC,
  * GitHub, Fireflies, timestamped-HMAC) is per-trigger, so per-publicId covers
@@ -284,30 +287,43 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
         : []),
       { dimension: "global", key: `global:${route}`, capacity: config.globalBurst, refillPerHour: config.globalRefillPerHour },
     ];
-    // Phase 1 — evaluate every applicable bucket without spending: a request
-    // that fails one dimension must not drain tokens from the others, or a
-    // rejected client could empty the shared global bucket via its retries.
-    const admitted: Array<{ bucket: FireRateLimitBucket }> = [];
+    // Phase 1 — evaluate every applicable bucket without spending or creating:
+    // a request that fails one dimension must not drain tokens from the others
+    // (a rejected client could otherwise empty the shared global bucket via its
+    // retries), and it must not materialize buckets either — an untouched key
+    // is at full capacity by definition, so it admits without a store entry.
+    // This keeps rejected traffic traceless: no spend, no LRU churn, and no
+    // eviction that could reset another client's depleted bucket.
+    const admitted: Array<{ key: string; capacity: number; refillPerHour: number; bucket: FireRateLimitBucket | null }> = [];
     let tripped: Tripped | null = null;
     for (const spec of dimensions) {
       const existing = store.get(spec.key);
-      const bucket = existing ?? createOrEvict(spec.key, spec.capacity, spec.refillPerHour, nowMs);
-      touch(spec.key, bucket, nowMs);
-      refill(bucket, nowMs);
-      if (bucket.tokens >= 1) {
-        admitted.push({ bucket });
+      if (!existing) {
+        admitted.push({ key: spec.key, capacity: spec.capacity, refillPerHour: spec.refillPerHour, bucket: null });
+        continue;
+      }
+      touch(spec.key, existing, nowMs);
+      refill(existing, nowMs);
+      if (existing.tokens >= 1) {
+        admitted.push({ key: spec.key, capacity: spec.capacity, refillPerHour: spec.refillPerHour, bucket: existing });
         continue;
       }
       // Several dimensions may be empty: the request needs a token in every
       // one of them, so the honest Retry-After is the longest wait.
-      const retryAfter = waitSecondsForToken(bucket);
+      const retryAfter = waitSecondsForToken(existing);
       if (!tripped || retryAfter > tripped.retryAfter) {
-        tripped = { dimension: spec.dimension, key: spec.key, bucket, retryAfter };
+        tripped = { dimension: spec.dimension, key: spec.key, bucket: existing, retryAfter };
       }
     }
     if (tripped) return { ok: false, tripped };
-    // Phase 2 — every dimension admitted: spend one token per bucket.
-    for (const { bucket } of admitted) bucket.tokens -= 1;
+    // Phase 2 — every dimension admitted: materialize any untouched bucket
+    // (at full capacity) and spend one token per bucket. Only admitted
+    // requests ever reach createOrEvict, so eviction pressure comes from real
+    // traffic only.
+    for (const admittedDim of admitted) {
+      const bucket = admittedDim.bucket ?? createOrEvict(admittedDim.key, admittedDim.capacity, admittedDim.refillPerHour, nowMs);
+      bucket.tokens -= 1;
+    }
     return { ok: true };
   }
 

@@ -282,7 +282,9 @@ describe("dimensions (T3)", () => {
     }
     const res = await fire(app, { publicId: "scan-4" }).expect(429);
     expect(res.body.details).toEqual({ reason: "rate_limited", dimension: "ip" });
-    expect([...limiter.store.keys()].filter((k) => k.startsWith("pub:"))).toHaveLength(4);
+    // Admitted scans materialize their pub bucket; the rejected scan-4 leaves
+    // no trace — per-IP admission is what bounds the scan.
+    expect([...limiter.store.keys()].filter((k) => k.startsWith("pub:"))).toHaveLength(3);
     expect([...limiter.store.keys()].filter((k) => k.startsWith("ip:"))).toHaveLength(1);
   });
 
@@ -313,8 +315,10 @@ describe("dimensions (T3)", () => {
     expect(res.body.details).toEqual({ reason: "rate_limited", dimension: "global" });
     expect(res.headers["retry-after"]).toBe("1"); // ceil(3600/3600)
     const keys = [...limiter.store.keys()];
-    expect(keys.filter((k) => k.startsWith("pub:"))).toHaveLength(4);
-    expect(keys.filter((k) => k.startsWith("ip:"))).toHaveLength(4);
+    // Only admitted requests materialize buckets: the rejected leak-4 leaves
+    // neither a pub: nor an ip: entry behind.
+    expect(keys.filter((k) => k.startsWith("pub:"))).toHaveLength(3);
+    expect(keys.filter((k) => k.startsWith("ip:"))).toHaveLength(3);
     expect(keys.filter((k) => k.startsWith("global:"))).toEqual([`global:${FIRE_ROUTE_PATH}`]);
   });
 
@@ -371,6 +375,32 @@ describe("dimensions (T3)", () => {
     await fire(app, { publicId: "capped" }).expect(429);
     expect(limiter.store.size).toBeLessThanOrEqual(4);
     expect(limiter.store.has("pub:capped")).toBe(true);
+  });
+
+  it("rejected traffic never evicts a depleted bucket — no limit reset via churn", async () => {
+    // Greptile follow-up: a rejected request must not create buckets, or a
+    // flood of rejected requests with distinct credentials could churn the
+    // LRU and hand an evicted client a fresh full-capacity bucket.
+    limiter = fireRateLimiter({
+      env: limiterEnv({ FIRE_RATE_LIMIT_PUBLICID_BURST: "1", FIRE_RATE_LIMIT_MAX_BUCKETS: "8" }),
+      now: () => 1_700_000_000_000, // fixed clock: no refill accrual during the test
+      sweepIntervalMs: 0,
+    });
+    const app = buildApp(limiter);
+    await fire(app, { publicId: "victim" }).expect(202); // pub:victim drained to 0
+    await fire(app, { publicId: "churn" }).expect(202); // pub:churn drained to 0
+    for (let i = 0; i < 20; i++) {
+      // Each churn request trips pub:churn before its fresh key:* dimension;
+      // the whole request must be traceless — no creation, no spend.
+      await fire(app, { publicId: "churn", authorization: `Bearer tok-${i}` }).expect(429);
+    }
+    const keys = [...limiter.store.keys()];
+    expect(keys.filter((k) => k.startsWith("key:"))).toEqual([]);
+    expect(limiter.store.size).toBe(4); // pub:victim, pub:churn, ip, global
+    expect(limiter.store.has("pub:victim")).toBe(true);
+    expect(limiter.store.get("pub:victim")?.tokens).toBe(0);
+    // The victim's limit is intact: still rejected, never granted a new bucket.
+    await fire(app, { publicId: "victim" }).expect(429);
   });
 
   it("idle sweep evicts buckets idle for more than 2x window", () => {
