@@ -92,6 +92,7 @@ import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, startsCompos
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
+import { useTaskChatDockHidden } from "./TaskChatComposerDock";
 import { useCompactComposerFlip } from "./useCompactComposerFlip";
 
 import { TaskChatPausedTakeover, type TaskComposerPause } from "./TaskChatPausedTakeover";
@@ -1093,8 +1094,11 @@ export function TaskChatComposer({
   const reducedMotion = usePrefersReducedMotion();
   const takeoverHeaderRef = useRef<HTMLDivElement | null>(null);
   const takeoverBodyRef = useRef<HTMLDivElement | null>(null);
+  // While messages are being picked to share, this composer's dock is hidden
+  // and the share dock stands in its place, so the question stops sizing the thread.
+  const dockHidden = useTaskChatDockHidden();
   const { scrubbedCompact, expandFromScrub } = useTakeoverScrollScrub({
-    active: takeoverVisible,
+    active: takeoverVisible && !dockHidden,
     mobile,
     reducedMotion,
     manualCollapsed: takeoverCollapsed,

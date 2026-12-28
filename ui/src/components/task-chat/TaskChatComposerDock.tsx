@@ -1,6 +1,17 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, type ReactNode } from "react";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
+
+const DockHiddenContext = createContext(false);
+
+/**
+ * Whether the dock this component sits in is hidden. A composer inside a
+ * hidden dock stops the work that sizes the thread around it, so the dock
+ * shown in its place can report its own height.
+ */
+export function useTaskChatDockHidden(): boolean {
+  return useContext(DockHiddenContext);
+}
 
 interface TaskChatComposerDockProps {
   children: ReactNode;
@@ -46,9 +57,11 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     };
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
     const measure = () => {
-      if (thread.dataset.takeoverScrollScrub === "true") return;
       // A hidden dock has no height; the dock shown in its place reports its own.
       if (dock.dataset.dockHidden === "true") return;
+      // An open question sizes the thread itself. While its dock is hidden
+      // that sizing is suspended, and this dock reports its height.
+      if (thread.dataset.takeoverScrollScrub === "true" && !thread.querySelector('[data-dock-hidden="true"]')) return;
       thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
     };
     measure();
@@ -82,6 +95,6 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
         "bg-background/80 pt-1 backdrop-blur supports-[backdrop-filter]:bg-background/60 dark:bg-transparent dark:backdrop-blur-none dark:supports-[backdrop-filter]:bg-transparent",
     )}
   >
-    {children}
+    <DockHiddenContext.Provider value={hidden}>{children}</DockHiddenContext.Provider>
   </div>;
 }

@@ -211,7 +211,8 @@ export function chatShareService(db: Db) {
             .select({
               id: issueComments.id,
               body: issueComments.body,
-              authorAgentId: issueComments.authorAgentId,
+              // A reply can name its agent in either field; the chat shows the first that is set.
+              authorAgentId: sql<string | null>`coalesce(${issueComments.authorAgentId}, ${issueComments.derivedAuthorAgentId})`,
               authorUserId: issueComments.authorUserId,
               createdAt: issueComments.createdAt,
             })
