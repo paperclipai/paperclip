@@ -51,8 +51,7 @@ describe("projectEnvironmentOptions instance default and ordering", () => {
     vi.clearAllMocks();
   });
 
-  it("ignores agentId and userId overrides without querying agents and uses the instance default", async () => {
-    let actorQueryCount = 0;
+  it("uses the instance default regardless of agentId or userId and pins its group first", async () => {
     mocks.getSettings.mockResolvedValue({
       defaultEnvironmentId: "env-default",
       general: { executionMode: "local" },
@@ -67,10 +66,7 @@ describe("projectEnvironmentOptions instance default and ordering", () => {
       pluginId: env.id === "env-azure" ? "plugin-azure" : "plugin-paperclip",
     }));
 
-    const db = createFakeDb(() => {
-      actorQueryCount += 1;
-      return Promise.resolve([{ environmentId: "env-azure" }]);
-    });
+    const db = createFakeDb(() => Promise.resolve([{ environmentId: "env-azure" }]));
 
     for (const actor of [{}, { agentId: "agent-1" }, { userId: "user-1" }]) {
       const result = await projectEnvironmentOptions(db, "company-1", actor);
@@ -81,7 +77,6 @@ describe("projectEnvironmentOptions instance default and ordering", () => {
       ]);
       expect(result.groups[0]?.environments.map((env) => env.id)).toEqual(["env-default"]);
     }
-    expect(actorQueryCount).toBe(0);
   });
 
   it("pins the default environment first within its own storage group and sorts siblings alphabetically", async () => {

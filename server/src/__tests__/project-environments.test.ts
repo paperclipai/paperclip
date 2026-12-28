@@ -15,17 +15,20 @@ import { projectRoutes } from "../routes/projects.js";
 import { errorHandler } from "../middleware/index.js";
 import { createPluginWorkspaceFixture } from "./helpers/plugin-workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("project environment compatibility", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
+  let meter: ReturnType<typeof meterDatabaseStatements>;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("project-environments");
     db = createDb(database.connectionString);
+    meter = meterDatabaseStatements(db, database.connectionString);
   }, 120_000);
-  afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
+  afterAll(async () => { meter?.uninstall(); await db?.$client.end(); await database?.cleanup(); });
   beforeEach(async () => { await db.execute(sql`truncate companies, plugins, environments, instance_settings cascade`); });
 
   async function fixture() {
@@ -112,6 +115,27 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     const localFallback = await projectEnvironmentOptions(db, f.companyId);
     expect(localFallback.defaultEnvironmentId).toBe(f.local.id);
     expect(localFallback.groups[0]?.environments[0]?.id).toBe(f.local.id);
+  });
+
+  it("does not query agents or user_company_preferences when resolving project environment options", async () => {
+    const f = await fixture();
+    await db.update(agents).set({ defaultEnvironmentId: f.computer.id }).where(eq(agents.id, f.input.agentId));
+    await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId: "person", primaryAgentId: f.input.agentId });
+
+    // Control: prove the database statement meter captures reads against the agents table.
+    meter.startLog();
+    await db.select({ id: agents.id }).from(agents).where(eq(agents.id, f.input.agentId));
+    const controlStatements = meter.stopLog();
+    expect(controlStatements.some((entry) => /\bfrom\s+"?agents"?\b/i.test(entry.sql))).toBe(true);
+
+    for (const actor of [{ userId: "person" }, { agentId: f.input.agentId }]) {
+      meter.startLog();
+      const options = await projectEnvironmentOptions(db, f.companyId, actor);
+      const statements = meter.stopLog();
+      expect(options.defaultEnvironmentId).toBe(f.sandbox.id);
+      expect(statements.length).toBeGreaterThan(0);
+      expect(statements.some((entry) => /\b(agents|user_company_preferences)\b/i.test(entry.sql))).toBe(false);
+    }
   });
 
   it("pins the selected storage, preserves explicit API choices, and rejects conflicting choices", async () => {
