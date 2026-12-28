@@ -24,7 +24,7 @@ import {
 } from "@/components/routine-page/RoutinePage";
 import { RoutineWebhookDialog } from "@/components/routine-page/RoutineWebhookDialog";
 import { MakeRoutinePublicAlertDialog, RoutineShareDialog } from "@/components/routine-page/RoutinePrivacyDialogs";
-import type { ResourceAccessCandidate, ResourceAccessEntity, ResourceEntityType } from "@/components/teams/types";
+import { useRoutinePrivacyAccess } from "@/components/routine-page/useRoutinePrivacyAccess";
 import {
   PartialRoutineSaveError,
   primarySchedule,
@@ -53,14 +53,6 @@ import { configurationWarningMessages } from "@/lib/configuration-warnings";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
-import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
-import {
-  agentVisibilityFromPermissions,
-  canManageRoutinePrivacy,
-  currentBoardAccessQueryOptions,
-  isSharedAgentVisibility,
-} from "@/lib/issuePrivacy";
-import { canShareWithTeam, isCompanyAdminAccess, teamsListQueryOptions } from "@/lib/teams-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
@@ -176,41 +168,6 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   );
 
   const { userId } = useResolvedViewerId({ enabled: Boolean(companyId) });
-  const { enabled: teamsEnabled } = useTeamsEnabled();
-  const boardAccessQuery = useQuery(currentBoardAccessQueryOptions({ enabled: Boolean(userId) }));
-  const isCompanyAdmin = useMemo(
-    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
-    [boardAccessQuery.data, companyId],
-  );
-  const isPrivateRoutine = routine?.visibility === "private";
-  const accessMembersKey = queryKeys.routines.accessMembers(routineId);
-  const accessMembersQuery = useQuery({
-    queryKey: accessMembersKey,
-    queryFn: ({ signal }) => routinesApi.listAccessMembers(routineId, { signal }),
-    enabled: Boolean(isPrivateRoutine && typeof routinesApi.listAccessMembers === "function"),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-  const accessMembersView = useQueryView(accessMembersQuery);
-  const teamsQuery = useQuery({
-    ...teamsListQueryOptions(companyId),
-    enabled: teamsEnabled && (shareOpen || Boolean(routine?.ownerTeamId)),
-  });
-  const teamsView = useQueryView(teamsQuery);
-  const isOwnerTeamLead = useMemo(() => {
-    if (!routine?.ownerTeamId) return false;
-    const ownerTeam = teamsQuery.data?.teams.find((team) => team.id === routine.ownerTeamId);
-    return ownerTeam?.currentActorRole === "lead";
-  }, [routine?.ownerTeamId, teamsQuery.data?.teams]);
-  const ownerTeamPermissionsLoading = Boolean(
-    routine?.ownerTeamId &&
-      teamsEnabled &&
-      (teamsView.kind === "loading" || teamsView.kind === "reconnecting"),
-  );
-  const canManagePrivacy = useMemo(
-    () => canManageRoutinePrivacy(routine, userId ?? null, boardAccessQuery.data, { isOwnerTeamLead }),
-    [boardAccessQuery.data, isOwnerTeamLead, routine, userId],
-  );
   const linksQuery = useQuery({
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
@@ -277,39 +234,18 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     onError: (error) => toastError("Couldn’t change the routine", error, "change the routine"),
   });
 
-  const setVisibility = useMutation({
-    mutationFn: (visibility: "open" | "private") => routinesApi.update(routineId, { visibility }),
-    onSuccess: async (_saved, visibility) => {
-      setMakePublicOpen(false);
-      pushToast({
-        title: visibility === "private" ? "Routine is now private" : "Routine is now public",
-        tone: "success",
-      });
-      await Promise.all([
-        refreshRoutine(),
-        queryClient.invalidateQueries({ queryKey: accessMembersKey }),
-      ]);
-    },
-    onError: (error) => toastError("Couldn’t change visibility", error, "change routine visibility"),
-  });
-
-  const addAccessMember = useMutation({
-    mutationFn: (payload: { subjectType: ResourceEntityType; subjectId: string }) =>
-      routinesApi.addAccessMember(routineId, payload),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: accessMembersKey });
-      pushToast({ title: "Access added", tone: "success" });
-    },
-    onError: (error) => toastError("Couldn’t add access", error, "add routine access"),
-  });
-
-  const removeAccessMember = useMutation({
-    mutationFn: (memberId: string) => routinesApi.removeAccessMember(routineId, memberId),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: accessMembersKey });
-      pushToast({ title: "Access removed", tone: "success" });
-    },
-    onError: (error) => toastError("Couldn’t remove access", error, "remove routine access"),
+  const privacy = useRoutinePrivacyAccess({
+    companyId,
+    routineId,
+    routine,
+    userId,
+    shareOpen,
+    allAgents: options.allAgents,
+    people: options.people,
+    refreshRoutine,
+    onVisibilityChanged: () => setMakePublicOpen(false),
+    pushSuccessToast: (title) => pushToast({ title, tone: "success" }),
+    toastError,
   });
 
   const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
@@ -525,7 +461,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     run: () => setRunOpen(true),
     versions: () => navigate(routinePath(routineId, "history")),
     audit: () => navigate(routinePath(routineId, "activity")),
-    makePrivate: () => setVisibility.mutate("private"),
+    makePrivate: () => privacy.setVisibility("private"),
     requestMakePublic: () => setMakePublicOpen(true),
     archive: () => setStatus.mutate("archived"),
     restore: () => setStatus.mutate("paused"),
@@ -535,14 +471,14 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     run: () => setRunOpen(true),
     versions: () => navigate(routinePath(routineId, "history")),
     audit: () => navigate(routinePath(routineId, "activity")),
-    makePrivate: () => setVisibility.mutate("private"),
+    makePrivate: () => privacy.setVisibility("private"),
     requestMakePublic: () => setMakePublicOpen(true),
     archive: () => setStatus.mutate("archived"),
     restore: () => setStatus.mutate("paused"),
   };
   const hasRoutine = Boolean(routine);
   const runPending = runRoutine.isPending;
-  const privacyPending = setVisibility.isPending || ownerTeamPermissionsLoading;
+  const { canManagePrivacy, privacyPending } = privacy;
   const actions = useMemo(
     () =>
       hasRoutine && routine && view === "routine" ? (
@@ -619,121 +555,6 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     [linkEntries, options.areaTitles, options.responsibilities, routineProjectId],
   );
 
-  const accessEntities = useMemo<ResourceAccessEntity[]>(() => {
-    const items: ResourceAccessEntity[] = [];
-    const seen = new Set<string>();
-    const agentsById = new Map(options.allAgents.map((candidate) => [candidate.id, candidate]));
-    const peopleById = new Map(options.people.map((person) => [person.id, person]));
-    const teamsById = new Map((teamsQuery.data?.teams ?? []).map((team) => [team.id, team]));
-
-    const addOwnerUser = (ownerId: string | null | undefined, ownerLabel: string) => {
-      if (!ownerId || seen.has(`user:${ownerId}`)) return;
-      seen.add(`user:${ownerId}`);
-      const person = peopleById.get(ownerId);
-      items.push({
-        id: `owner:user:${ownerId}`,
-        entityType: "user",
-        entityId: ownerId,
-        displayName: person?.name ?? "Routine owner",
-        avatarUrl: person?.avatarUrl ?? null,
-        isOwner: true,
-        ownerLabel,
-        accessLevel: "manage",
-      });
-    };
-
-    const addInheritedAgent = (agentId: string | null | undefined, ownerLabel: string) => {
-      if (!agentId || seen.has(`agent:${agentId}`)) return;
-      seen.add(`agent:${agentId}`);
-      const matchedAgent = agentsById.get(agentId);
-      const fallbackName =
-        routine?.assignee?.id === agentId ? routine.assignee.name : "Agent";
-      items.push({
-        id: `inherited:agent:${agentId}`,
-        entityType: "agent",
-        entityId: agentId,
-        displayName: matchedAgent?.name ?? fallbackName,
-        appearance: matchedAgent?.appearance ?? null,
-        isOwner: true,
-        ownerLabel,
-        accessLevel: "edit",
-      });
-    };
-
-    if (routine) {
-      addOwnerUser(routine.responsibleUserId, "Owner");
-      addOwnerUser(routine.createdByUserId, "Creator");
-      if (routine.ownerTeamId && !seen.has(`team:${routine.ownerTeamId}`)) {
-        seen.add(`team:${routine.ownerTeamId}`);
-        const ownerTeam = teamsById.get(routine.ownerTeamId);
-        items.push({
-          id: `inherited:team:${routine.ownerTeamId}`,
-          entityType: "team",
-          entityId: routine.ownerTeamId,
-          displayName: ownerTeam?.name ?? "Owner team",
-          memberCount: ownerTeam ? ownerTeam.humanCount + ownerTeam.agentCount : undefined,
-          isLowTrustPod: ownerTeam?.isLowTrustPod,
-          isOwner: true,
-          ownerLabel: "Owner team",
-          accessLevel: "manage",
-        });
-      }
-      addInheritedAgent(routine.assigneeAgentId, "Assigned agent");
-      addInheritedAgent(routine.createdByAgentId, "Creator");
-    }
-
-    for (const member of accessMembersQuery.data ?? []) {
-      const key = `${member.subjectType}:${member.subjectId}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const matchedAgent = member.subjectType === "agent" ? agentsById.get(member.subjectId) : undefined;
-      const matchedPerson = member.subjectType === "user" ? peopleById.get(member.subjectId) : undefined;
-      items.push({
-        id: member.id,
-        entityType: member.subjectType,
-        entityId: member.subjectId,
-        displayName: member.displayName || matchedAgent?.name || matchedPerson?.name || "Unknown",
-        avatarUrl: member.avatarUrl ?? matchedPerson?.avatarUrl ?? null,
-        appearance: matchedAgent?.appearance ?? null,
-        memberCount: member.memberCount ?? undefined,
-        isLowTrustPod: member.isLowTrustPod,
-        accessLevel: "edit",
-      });
-    }
-
-    return items;
-  }, [accessMembersQuery.data, options.allAgents, options.people, routine, teamsQuery.data?.teams]);
-
-  const accessCandidates = useMemo<ResourceAccessCandidate[]>(() => {
-    const peopleCandidates: ResourceAccessCandidate[] = options.people.map((person) => ({
-      entityType: "user",
-      entityId: person.id,
-      displayName: person.name,
-      avatarUrl: person.avatarUrl ?? null,
-    }));
-    const agentCandidates: ResourceAccessCandidate[] = options.allAgents
-      .filter((candidate) => candidate.status !== "terminated")
-      .map((candidate) => ({
-        entityType: "agent",
-        entityId: candidate.id,
-        displayName: candidate.name,
-        appearance: candidate.appearance ?? null,
-        isSharedAgent: isSharedAgentVisibility(agentVisibilityFromPermissions(candidate.permissions)),
-      }));
-    const teamCandidates: ResourceAccessCandidate[] = teamsEnabled
-      ? (teamsQuery.data?.teams ?? [])
-          .filter((team) => canShareWithTeam(team, isCompanyAdmin))
-          .map((team) => ({
-            entityType: "team",
-            entityId: team.id,
-            displayName: team.name,
-            memberCount: team.humanCount + team.agentCount,
-            isLowTrustPod: team.isLowTrustPod,
-          }))
-      : [];
-    return [...teamCandidates, ...peopleCandidates, ...agentCandidates];
-  }, [isCompanyAdmin, options.allAgents, options.people, teamsEnabled, teamsQuery.data?.teams]);
-
   // Keep a loaded routine on screen through a failed refetch; only a real
   // failure, or an outage before the first load, replaces the page.
   if (routineView.kind === "loading" || routineView.kind === "reconnecting") {
@@ -771,12 +592,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
       : []),
-    ...(isPrivateRoutine && accessMembersView.kind === "error"
-      ? [{ action: "load who has access to this routine", error: accessMembersView.error, retry: accessMembersView.retry, retrying: accessMembersView.isFetching }]
-      : []),
-    ...(teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error"
-      ? [{ action: "load teams for routine permissions", error: teamsView.error, retry: teamsView.retry, retrying: teamsView.isFetching }]
-      : []),
+    ...privacy.loadErrors,
     // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
     ...(editRequest.pending && responsibilitiesFlag.error
       ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
@@ -797,9 +613,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         project={project}
         responsibleUser={responsibleUser}
         responsibilities={pageResponsibilities}
-        accessPrincipals={accessEntities}
-        accessLoading={accessMembersView.kind === "loading" || accessMembersView.kind === "reconnecting"}
-        accessError={isPrivateRoutine && accessMembersView.kind === "error"}
+        accessPrincipals={privacy.accessEntities}
+        accessLoading={privacy.accessLoading}
+        accessError={privacy.accessError}
         onManageAccess={() => setShareOpen(true)}
         history={history}
         historyLoading={historyView.kind === "loading" || historyView.kind === "reconnecting"}
@@ -961,53 +777,39 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         onOpenChange={setShareOpen}
         routineTitle={routine.title}
         visibility={routine.visibility ?? "open"}
-        entities={accessEntities}
-        candidates={accessCandidates}
-        canManage={canManagePrivacy}
-        disabled={
-          setVisibility.isPending ||
-          addAccessMember.isPending ||
-          removeAccessMember.isPending ||
-          ownerTeamPermissionsLoading
-        }
+        entities={privacy.accessEntities}
+        candidates={privacy.accessCandidates}
+        canManage={privacy.canManagePrivacy}
+        disabled={privacy.shareDialogDisabled}
         error={
-          (isPrivateRoutine && accessMembersView.kind === "error") ||
-          (teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error") ? (
+          privacy.loadErrors.length > 0 ? (
             <div className="flex flex-col gap-2">
-              {isPrivateRoutine && accessMembersView.kind === "error" ? (
+              {privacy.loadErrors.map((failure) => (
                 <QueryErrorState
+                  key={failure.action}
                   size="inline"
-                  error={accessMembersView.error}
-                  action="load who has access to this routine"
-                  onRetry={accessMembersView.retry}
-                  retrying={accessMembersView.isFetching}
+                  error={failure.error}
+                  action={failure.action}
+                  onRetry={failure.retry}
+                  retrying={failure.retrying}
                 />
-              ) : null}
-              {teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error" ? (
-                <QueryErrorState
-                  size="inline"
-                  error={teamsView.error}
-                  action="load teams for routine permissions"
-                  onRetry={teamsView.retry}
-                  retrying={teamsView.isFetching}
-                />
-              ) : null}
+              ))}
             </div>
           ) : null
         }
         onAddEntity={({ entityType, entityId }) =>
-          addAccessMember.mutate({ subjectType: entityType, subjectId: entityId })
+          privacy.addAccessMember({ subjectType: entityType, subjectId: entityId })
         }
-        onRemoveEntity={(entity) => removeAccessMember.mutate(entity.id)}
+        onRemoveEntity={(entity) => privacy.removeAccessMember(entity.id)}
         onRequestMakePublic={() => setMakePublicOpen(true)}
-        onMakePrivate={() => setVisibility.mutate("private")}
+        onMakePrivate={() => privacy.setVisibility("private")}
       />
 
       <MakeRoutinePublicAlertDialog
         open={makePublicOpen}
         onOpenChange={setMakePublicOpen}
-        pending={setVisibility.isPending}
-        onConfirm={() => setVisibility.mutate("open")}
+        pending={privacy.visibilityMutationPending}
+        onConfirm={() => privacy.setVisibility("open")}
       />
     </div>
   );
