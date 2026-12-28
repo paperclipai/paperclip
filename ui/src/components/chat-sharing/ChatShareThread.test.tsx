@@ -46,10 +46,19 @@ describe("chat share thread", () => {
     act(() => {
       element!.dispatchEvent(new MouseEvent("click", { bubbles: true, ...init }));
     });
+  // The copy tests replace these two; each test gets the originals back.
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  const execCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+  const restore = (target: object, name: string, original: PropertyDescriptor | undefined) => {
+    if (original) Object.defineProperty(target, name, original);
+    else Reflect.deleteProperty(target, name);
+  };
   afterEach(() => {
     act(() => root?.unmount());
     container?.remove();
     container = root = null;
+    restore(navigator, "clipboard", clipboard);
+    restore(document, "execCommand", execCommand);
   });
 
   it("keeps the composer dock a direct child of the thread, and hides it in place while sharing", () => {
@@ -208,8 +217,7 @@ describe("chat share thread", () => {
 
   it("says so when the browser refuses the copy", async () => {
     Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) }, configurable: true });
-    const execCommand = vi.fn().mockReturnValue(false);
-    Object.defineProperty(document, "execCommand", { value: execCommand, configurable: true });
+    Object.defineProperty(document, "execCommand", { value: vi.fn().mockReturnValue(false), configurable: true });
     for (const mobile of [false, true]) {
       const view = mount(true, mobile);
       click(view.querySelectorAll('button[aria-label="Share message"]')[0]);
