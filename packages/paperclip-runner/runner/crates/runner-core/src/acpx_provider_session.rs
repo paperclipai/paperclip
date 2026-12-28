@@ -2480,25 +2480,62 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        assert!(
+        assert_eq!(
             verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
                 "claude"
             )
-            .unwrap()
-            .steering
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
         );
-        assert!(verified_turn_controls(
-            Some(&json!({"steering":true,"queuedFollowUp":true})),
-            "claude"
-        )
-        .is_err());
-        for agent in ["codex", "cursor", "copilot"] {
-            assert!(verified_turn_controls(
-                Some(&json!({"steering":true,"queuedFollowUp":false})),
-                agent
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "claude"
             )
-            .is_err());
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        for agent in ["codex", "cursor", "copilot"] {
+            assert_eq!(
+                verified_turn_controls(
+                    Some(&json!({"steering":true,"queuedFollowUp":true})),
+                    agent
+                )
+                .unwrap(),
+                AcpxTurnControlCapabilities {
+                    steering: false,
+                    queued_follow_up: false,
+                }
+            );
         }
     }
 
