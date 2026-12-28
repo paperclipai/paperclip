@@ -80,7 +80,8 @@ function SentRow({ share, nameOf }: { share: SentChatShareSummary; nameOf: (reci
 export function ChatSharesSent() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
-  const { data: experimentalSettings, isFetched: settingsFetched } = useQuery(experimentalSettingsQueryOptions);
+  const settingsQuery = useQuery(experimentalSettingsQueryOptions);
+  const { data: experimentalSettings, isFetched: settingsFetched } = settingsQuery;
   const sharingEnabled = experimentalSettings?.enableChatSharing === true;
 
   const sent = useInfiniteQuery({
@@ -117,6 +118,17 @@ export function ChatSharesSent() {
   }, [setBreadcrumbs]);
 
   if (!settingsFetched || waiting) return <PageSkeleton variant="list" />;
+  // A failed read of the settings is not the same as the feature being off.
+  if (experimentalSettings === undefined && settingsQuery.error) {
+    return (
+      <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
+        <p>Unable to load sent shares: {describeError(settingsQuery.error).body}</p>
+        <Button variant="outline" size="sm" disabled={settingsQuery.isFetching} onClick={() => void settingsQuery.refetch()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
   if (!sharingEnabled) return <p className="text-sm text-muted-foreground">Chat sharing is not turned on.</p>;
 
   return (

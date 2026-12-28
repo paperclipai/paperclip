@@ -165,6 +165,17 @@ describe("ChatSharesSent", () => {
     expect(api.sent).toHaveBeenLastCalledWith("company-1", "2026-11-01T00:00:00.000Z");
   });
 
+  it("shows a failed read of the settings with a retry, not as the feature being off", async () => {
+    api.experimentalSettings.mockRejectedValueOnce(new Error("settings down"));
+    api.sent.mockResolvedValue({ shares: [], nextBefore: null });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("settings down"));
+    expect(container.textContent).not.toContain("Chat sharing is not turned on");
+    expect(api.sent).not.toHaveBeenCalled();
+    await act(async () => { [...container.querySelectorAll("button")].find((button) => button.textContent === "Retry")!.click(); });
+    await vi.waitFor(() => expect(container.textContent).toContain("Nothing shared yet"));
+  });
+
   it("explains an empty list and requests nothing while Chat sharing is off", async () => {
     api.sent.mockResolvedValue({ shares: [], nextBefore: null });
     await render();
