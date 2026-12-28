@@ -11,6 +11,7 @@ import {
   instanceSettings,
   issueRelations,
   issues,
+  plugins,
   projectWorkspaces,
   projects,
 } from "@paperclipai/db";
@@ -75,6 +76,7 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     await db.delete(executionWorkspaces);
     await db.delete(projectWorkspaces);
     await db.delete(projects);
+    await db.delete(plugins);
     await db.delete(agents);
     await db.delete(instanceSettings);
     await db.delete(companies);
@@ -518,5 +520,99 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
       priority: "medium",
     } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
     expect(viaCreateGrandchild.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+  });
+
+  it("detaches an incompatible cross-project workspace source to a task directory", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const pluginId = randomUUID();
+    const pluginKey = `test.${pluginId}`;
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "test-storage",
+      version: "1.0.0",
+      apiVersion: 1,
+      status: "ready",
+      categories: ["workspace"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Storage",
+        description: "Storage",
+        author: "Test",
+        categories: ["workspace"],
+        capabilities: ["workspaces.manage", "environment.drivers.register"],
+        resourceLifecycle: ["project"],
+        workspaceProvider: { modes: ["isolated_workspace"], strategies: ["git_worktree"] },
+        environmentDrivers: [{
+          driverKey: "tasks",
+          supportsTasks: true,
+          freshWorkspaceVersion: 1,
+          displayName: "Agent Computer",
+          configSchema: { type: "object", properties: {} },
+        }],
+        entrypoints: { worker: "./worker.js" },
+      },
+    });
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Plugin project",
+      status: "in_progress",
+      executionWorkspacePolicy: { enabled: true, storageProviderPluginId: pluginId },
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Plugin workspace",
+      cwd: "/workspaces/plugin",
+      isPrimary: true,
+      sharedWorkspaceKey: "plugin-workspace-key",
+    });
+    await db.update(issues).set({
+      projectWorkspaceId: otherProjectWorkspaceId,
+      workspaceSelection: {
+        version: 1 as const,
+        source: "explicit" as const,
+        selection: {
+          kind: "configured_source" as const,
+          projectWorkspaceId: otherProjectWorkspaceId,
+          mode: "managed_isolated" as const,
+        },
+      },
+    }).where(eq(issues.id, fixture.parentIssueId));
+
+    const assigneeAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: assigneeAgentId,
+      companyId: fixture.companyId,
+      name: "Local worker",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child with incompatible storage",
+      status: "todo",
+      priority: "medium",
+      assigneeAgentId,
+      workspaceSelectionActor: { type: "agent", agentId: assigneeAgentId, companyId: fixture.companyId },
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBeNull();
+    expect(child.workspaceSelection).toMatchObject({
+      version: 1,
+      source: "task_default",
+      selection: { kind: "task_directory" },
+    });
   });
 });

@@ -12018,7 +12018,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       let child = await issueService(childDb).create(parent.companyId, {
         ...issueData,
         ...(storageCompatibilityChecked ? { storageCompatibilityChecked: true } : {}),
-        ...(inheritedWorkspaceIntent ? { inheritedWorkspaceIntent } : {}),
+        ...(inheritedWorkspaceIntent && !detachIncompatibleInheritedProjectWorkspace
+          ? { inheritedWorkspaceIntent }
+          : {}),
         ...(detachIncompatibleInheritedProjectWorkspace
           ? {
               workspaceSelection: { kind: "task_directory" as const },
