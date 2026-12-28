@@ -120,7 +120,7 @@ export function MessageReactButton({ messageId, reactions }: { messageId: string
           <SmilePlus className="h-3.5 w-3.5" />
         </button>
       </PopoverTrigger>
-      <PopoverContent className="flex w-auto gap-0.5 p-1" side="top" align="start" aria-label="Choose a reaction">
+      <PopoverContent className="flex w-auto gap-0.5 p-1" side="top" align="start" collisionPadding={8} aria-label="Choose a reaction">
         {QUICK_REACTIONS.map((emoji) => (
           <button key={emoji} type="button" aria-label={`React with ${emoji}`}
             className="inline-flex h-8 w-8 items-center justify-center rounded-md text-base hover:bg-accent focus-visible:bg-accent"
