@@ -974,7 +974,11 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       ownerActor,
     );
     const creatorActor: Express.Request["actor"] = {
-      ...agentActor(company.id, creatorAgent.id, { onBehalfOfUserId: ownerId }),
+      type: "agent",
+      companyId: company.id,
+      agentId: creatorAgent.id,
+      source: "agent_key",
+      onBehalfOfUserId: ownerId,
       onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
     };
     const creatorApp = createPhase2App(db, creatorActor);
