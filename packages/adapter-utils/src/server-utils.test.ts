@@ -3130,13 +3130,16 @@ describe("renderPaperclipWakePrompt", () => {
       commentIds: ["comment-1"], latestCommentId: "comment-1",
       commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
       comments: [comment(label)],
-      ...(continued ? { executionContinuation: { version: 1, issueId: "issue-1", objective: "That works fine",
+      ...(continued ? { executionContinuation: { version: 1, issueId: "issue-1", objective: "Launch",
         messages: [{ id: "comment-1", body: "That works fine", authorType: "user", authorId: "board-user-1", sourceTrust: "user", createdByRunId: null }] } } : {}),
       fallbackFetchNeeded: false,
     });
-    const line = `[Replying to your message: "Here is the \\"draft\\"\\nfor the launch."]\nThat works fine`;
-    expect(render("Replying to your message")).toContain(line);
-    expect(render("Replying to your message", true)).toContain(line);
+    const quote = `[Replying to your message: "Here is the \\"draft\\"\\nfor the launch."]`;
+    expect(render("Replying to your message")).toContain(`${quote}\nThat works fine`);
+    const continued = render("Replying to your message", true);
+    expect(continued).toContain(`Latest request from the user, message comment-1:\n${quote}\n\`\`\`text\nThat works fine\n`);
+    expect(continued.split(quote)).toHaveLength(2);
+    expect(continued.split("That works fine")).toHaveLength(2);
     expect(render("Reply to message")).not.toContain("Here is the");
   });
 

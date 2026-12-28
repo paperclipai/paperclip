@@ -39,6 +39,11 @@ describe("telegramReplyMetadata", () => {
     expect(value.endsWith("…")).toBe(true);
   });
 
+  it("does not cut an emoji in half", () => {
+    const value = row({ message_id: 1, from: bot, text: `${"a".repeat(998)}😀x` })[0]!.value;
+    expect(value).toBe(`${"a".repeat(998)}…`);
+  });
+
   it("returns nothing for a message that is not a reply", () => {
     expect(telegramReplyMetadata({ message_id: 2, from: sender }, "example_bot")).toEqual([]);
     expect(row({ message_id: 1, from: sender, forum_topic_created: { name: "Launch" } })).toEqual([]);

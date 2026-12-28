@@ -60,7 +60,8 @@ export function telegramReplyMetadata(raw: unknown, botUsername: string | null) 
       value: !text
         ? "(a message without text)"
         : text.length > MAX_REPLY_QUOTE
-          ? `${text.slice(0, MAX_REPLY_QUOTE - 1).trimEnd()}…`
+          ? // A cut emoji leaves half a surrogate pair, which jsonb rejects.
+            `${text.slice(0, MAX_REPLY_QUOTE - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`
           : text,
     },
   ];
