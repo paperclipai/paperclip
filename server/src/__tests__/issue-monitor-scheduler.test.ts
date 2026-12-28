@@ -1434,6 +1434,33 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(spoofWakeups).toHaveLength(1);
     expect(spoofWakeups[0]?.payload.timerId).toBe(spoofTimer.timer.id);
 
+    // 4c. Completed (`done`) tasks authorize genuine timer wakes without reviving `cancelled` tasks.
+    const { isAuthorizedIssueTimerWake } = await import("../services/issue-timers.js");
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, fixture.issueId));
+    const timerContext = {
+      source: "issue.timer",
+      issueId: fixture.issueId,
+      taskId: fixture.issueId,
+      wakeReason: "issue_timer_due",
+      taskTimer: { timerId: spoofTimer.timer.id, fireAt: spoofFireAt },
+    };
+    expect(await isAuthorizedIssueTimerWake(db, {
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      agentId: fixture.agentId,
+      reason: "issue_timer_due",
+      contextSnapshot: timerContext,
+    })).toBe(true);
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, fixture.issueId));
+    expect(await isAuthorizedIssueTimerWake(db, {
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      agentId: fixture.agentId,
+      reason: "issue_timer_due",
+      contextSnapshot: timerContext,
+    })).toBe(false);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, fixture.issueId));
+
     // 5. Batch dispatch fires multiple due timers in deterministic deadline order
     //    with constant O(1) PostgreSQL statements and waits regardless of batch size.
     const url = external ?? tempDb!.connectionString;
