@@ -98,7 +98,8 @@ describe("chat share composer", () => {
     expect(api.create).toHaveBeenCalledWith("c1", {
       issueId: "i1",
       items: [{ type: "comment", id: COMMENT }],
-      recipients: [{ type: "user", id: "maya" }],
+      // One record names the person and the agent; the agent still gets the excerpt in its chat.
+      recipients: [{ type: "user", id: "maya" }, { type: "agent", id: "buyer" }],
       note: null,
     });
     expect(api.ensure).toHaveBeenCalledWith("c1", "buyer");

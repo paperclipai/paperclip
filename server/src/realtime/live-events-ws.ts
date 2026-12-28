@@ -464,12 +464,12 @@ export function setupLiveEventsWebSocketServer(
         const recipientUserIds = Array.isArray(details.recipientUserIds) ? details.recipientUserIds : [];
         const isSender = event.payload.actorType === "user" && event.payload.actorId === viewerId;
         if (!viewerId || (!isSender && !recipientUserIds.includes(viewerId))) return null;
-        // A conversation has two people, so naming who wrote tells the other
-        // nothing new; it lets their client say who the message is from.
-        const author = String(event.payload.action).startsWith("direct_chat.")
-          ? { actorType: event.payload.actorType, actorId: event.payload.actorId } : {};
+        // Everyone who receives the event can already see who acted: the
+        // sender of a share or message, or the reader in the sender's read
+        // states. Naming them lets the client say who it is from.
         return { ...event, payload: {
-          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId, ...author,
+          action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
+          actorType: event.payload.actorType, actorId: event.payload.actorId,
         } };
       }
       if (context!.actor.source === "local_implicit") {

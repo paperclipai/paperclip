@@ -11,6 +11,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { describeChatShareItems } from "@/lib/inbox";
@@ -24,15 +25,25 @@ function listNames(names: string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-/** "Read", "Not opened yet", or "Read by 1 of 3": how far a share has got. */
-export function describeSentReadState(recipients: ReadonlyArray<Pick<ChatShareRecipient, "readAt">>): { label: string; allRead: boolean } {
-  const read = recipients.filter((recipient) => recipient.readAt !== null).length;
-  if (recipients.length === 0 || read === 0) return { label: "Not opened yet", allRead: false };
-  if (read === recipients.length) return { label: recipients.length === 1 ? "Read" : "Read by everyone", allRead: true };
-  return { label: `Read by ${read} of ${recipients.length}`, allRead: false };
+/**
+ * "Read", "Not opened yet", or "Read by 1 of 3": how far a share has got
+ * among the people it was sent to. An agent has no read state: it gets the
+ * share as a message in its chat, so a share to agents only says so.
+ */
+export function describeSentReadState(
+  recipients: ReadonlyArray<Pick<ChatShareRecipient, "readAt"> & { type?: ChatShareRecipient["type"] }>,
+): { label: string; allRead: boolean } {
+  const people = recipients.filter((recipient) => recipient.type !== "agent");
+  if (recipients.length > 0 && people.length === 0) {
+    return { label: recipients.length === 1 ? "Sent to its chat" : "Sent to their chats", allRead: false };
+  }
+  const read = people.filter((recipient) => recipient.readAt !== null).length;
+  if (people.length === 0 || read === 0) return { label: "Not opened yet", allRead: false };
+  if (read === people.length) return { label: people.length === 1 ? "Read" : "Read by everyone", allRead: true };
+  return { label: `Read by ${read} of ${people.length}`, allRead: false };
 }
 
-function SentRow({ share, nameOf }: { share: SentChatShareSummary; nameOf: (id: string) => string }) {
+function SentRow({ share, nameOf }: { share: SentChatShareSummary; nameOf: (recipient: Pick<ChatShareRecipient, "type" | "id">) => string }) {
   const state = describeSentReadState(share.recipients);
   const note = share.note?.trim();
   return (
@@ -45,7 +56,7 @@ function SentRow({ share, nameOf }: { share: SentChatShareSummary; nameOf: (id: 
         <MessageSquareShare className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="truncate text-sm font-medium">
-            To {listNames(share.recipients.map((recipient) => nameOf(recipient.id)))} · {describeChatShareItems(share)}
+            To {listNames(share.recipients.map((recipient) => nameOf(recipient)))} · {describeChatShareItems(share)}
           </span>
           <span className="truncate text-xs text-muted-foreground">
             <span className="font-mono">{share.issueIdentifier ?? share.issueId.slice(0, 8)}</span>{" "}
@@ -87,7 +98,11 @@ export function ChatSharesSent() {
 
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: shares.length > 0 }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
-  const nameOf = (id: string) => users.get(id)?.label ?? "Someone";
+  const needsAgents = shares.some((share) => share.recipients.some((recipient) => recipient.type === "agent"));
+  const { data: agents } = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId && needsAgents });
+  const agentNames = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent.name])), [agents]);
+  const nameOf = (recipient: Pick<ChatShareRecipient, "type" | "id">) =>
+    recipient.type === "agent" ? agentNames.get(recipient.id) ?? "An agent" : users.get(recipient.id)?.label ?? "Someone";
 
   const waiting = sharingEnabled && !!selectedCompanyId && sent.data === undefined && !sent.error;
   usePageContentReady(settingsFetched && !waiting);

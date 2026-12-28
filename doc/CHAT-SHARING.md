@@ -23,8 +23,9 @@ answer 404, and no share data is read.
   shows the sender, the note, a link to the source task and the shared items. A person can archive a
   share or mark it unread again.
 - **An agent** gets a message in the sender's direct chat with that agent: the note and the quoted
-  excerpt. It is an ordinary chat message from the sender and wakes the agent. No share record is stored
-  for an agent.
+  excerpt. It is an ordinary chat message from the sender and wakes the agent. The sender's client posts
+  it. The share record names the agent as a recipient, so the share appears on the sender's Sent shares
+  page as "Sent to its chat". An agent has no read state and gets no conversation message from the server.
 
 The sender finds what they shared at `/shares`, with each recipient's read state.
 
@@ -102,6 +103,8 @@ not in that person's own tabs and not in a tab that has the conversation open.
 The live event carries the author and no text. A share in a conversation is
 not counted as a text message, because it has its own Inbox row.
 
-Not built: attachments and mentions in a conversation, group conversations,
-and a share record for agent recipients (an agent still receives the share as
-a message in its own chat).
+A share to a person also shows a toast with the name of the sender and a link
+to the conversation at that share. Live events for shares and conversations
+name who acted and carry no content.
+
+Not built: attachments and mentions in a conversation, and group conversations.

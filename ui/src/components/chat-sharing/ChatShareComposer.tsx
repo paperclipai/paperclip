@@ -142,7 +142,8 @@ export function ChatShareComposer({
   // What this composer has already delivered, so a retry after a partial
   // failure sends only what is still owed. Each agent keeps one request id,
   // which the chat route uses to drop a repeat of the same message.
-  const delivered = useRef({ people: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
+  // `recorded` holds everyone already named on a share record, people and agents.
+  const delivered = useRef({ recorded: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
 
   const send = useMutation({
     mutationFn: async () => {
@@ -156,16 +157,18 @@ export function ChatShareComposer({
         throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
       }
       const done = delivered.current;
-      const toPeople = reachable.filter((person) => person.kind === "user" && !done.people.has(person.id));
+      // One record names every recipient. It delivers to people; an agent
+      // reads the share as the message posted to its chat below.
+      const toRecord = reachable.filter((person) => !done.recorded.has(person.id));
       const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
-      if (toPeople.length) {
+      if (toRecord.length) {
         await chatSharesApi.create(companyId, {
           issueId,
           items: refs,
-          recipients: toPeople.map((person) => ({ type: "user" as const, id: person.id })),
+          recipients: toRecord.map((person) => ({ type: person.kind, id: person.id })),
           note: note.trim() || null,
         });
-        for (const person of toPeople) done.people.add(person.id);
+        for (const person of toRecord) done.recorded.add(person.id);
       }
       if (!toAgents.length) return;
       const quoted = selectionText()
@@ -185,7 +188,7 @@ export function ChatShareComposer({
       pushToast({
         title: `Sent to ${listNames(reachable.map((person) => person.name))}`,
         tone: "success",
-        ...(reachable.some((person) => person.kind === "user") ? { action: { label: "View sent", href: "/shares" } } : {}),
+        action: { label: "View sent", href: "/shares" },
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
       selection.cancel();

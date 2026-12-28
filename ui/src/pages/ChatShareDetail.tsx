@@ -48,7 +48,8 @@ export function ChatShareDetail() {
 
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
-  const needsAgents = !!share?.items.some((item) => item.snapshot.authorAgentId);
+  const needsAgents = !!share
+    && (share.items.some((item) => item.snapshot.authorAgentId) || share.recipients.some((recipient) => recipient.type === "agent"));
   const { data: agents } = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId && needsAgents,
@@ -129,9 +130,15 @@ export function ChatShareDetail() {
           <ul data-testid="chat-share-recipients" className="flex list-none flex-col gap-1 p-0 pt-2 border-t border-border/60">
             {share.recipients.map((recipient) => (
               <li key={`${recipient.type}:${recipient.id}`} className="flex items-center justify-between gap-2 text-xs">
-                <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
+                {recipient.type === "agent" ? (
+                  <Identity name={agents?.find((agent) => agent.id === recipient.id)?.name ?? "An agent"} size="sm" />
+                ) : (
+                  <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
+                )}
                 <span className="text-muted-foreground">
-                  {recipient.readAt ? `Read ${new Date(recipient.readAt).toLocaleString()}` : "Not opened yet"}
+                  {recipient.type === "agent"
+                    ? "Sent to its chat"
+                    : recipient.readAt ? `Read ${new Date(recipient.readAt).toLocaleString()}` : "Not opened yet"}
                 </span>
               </li>
             ))}

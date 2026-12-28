@@ -382,9 +382,6 @@ export function chatShareService(db: Db) {
       await assertEnabled();
       const issue = await readableIssue(companyId, input.issueId, actor);
       const recipients = uniqueRecipients(input.recipients);
-      if (recipients.some((ref) => ref.type === "agent")) {
-        throw unprocessable("Sharing with agents is not available yet");
-      }
       const blocked = await blockedRecipients(issue, recipients);
       if (blocked.length) {
         throw unprocessable("Some recipients cannot open this task", { code: "chat_share_recipients_blocked", blocked });
@@ -412,7 +409,9 @@ export function chatShareService(db: Db) {
         await postShareToDirectChats(tx, {
           companyId,
           senderUserId: userId,
-          recipientUserIds: recipients.map((ref) => ref.id),
+          // An agent reads the share as a message in its own chat, which the
+          // sender's client posts; its row here is the record of the send.
+          recipientUserIds: recipients.filter((ref) => ref.type === "user").map((ref) => ref.id),
           shareId: row!.id,
         });
         return row!;

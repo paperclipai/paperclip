@@ -12,6 +12,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  directChatMessages,
   directChats,
   instanceSettings,
   issueComments,
@@ -333,6 +334,24 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const blocked = (await ctx.as(ctx.sender).post(base).send({ issueId: closed.issue.id, recipients })).body.blocked;
     expect(blocked).toHaveLength(1);
     expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
+
+    // A share to an agent and a person is one record: both are listed for the
+    // sender, only the person gets it in a conversation, and the agent has no read state.
+    const shares = `/api/companies/${ctx.companyId}/chat-shares`;
+    const both = [...recipients, { type: "user", id: ctx.recipient }];
+    const items = [{ type: "comment", id: open.comment.id }];
+    const created = await ctx.as(ctx.sender).post(shares).send({ issueId: open.issue.id, items, recipients: both });
+    expect(created.status).toBe(201);
+    const [sent] = (await ctx.as(ctx.sender).get(`${shares}/sent`)).body.shares;
+    expect(sent.recipients).toEqual(expect.arrayContaining([
+      { type: "agent", id: agent!.id, readAt: null },
+      { type: "user", id: ctx.recipient, readAt: null },
+    ]));
+    expect(await db.select().from(directChatMessages)).toHaveLength(1);
+    const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
+    expect(logged!.details).toMatchObject({ recipientUserIds: [ctx.recipient] });
+    // The private task still refuses the agent, so nothing is recorded for it.
+    expect((await ctx.as(ctx.sender).post(shares).send({ issueId: closed.issue.id, items: [{ type: "comment", id: closed.comment.id }], recipients })).status).toBe(422);
   });
 
   it("reads access for a page of shares in a fixed number of statements, whatever the number of tasks", async () => {

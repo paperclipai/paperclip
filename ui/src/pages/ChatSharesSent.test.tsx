@@ -71,6 +71,10 @@ describe("ChatSharesSent", () => {
     expect(describeSentReadState([{ readAt: "x" }])).toEqual({ label: "Read", allRead: true });
     expect(describeSentReadState([{ readAt: "x" }, { readAt: null }, { readAt: null }])).toEqual({ label: "Read by 1 of 3", allRead: false });
     expect(describeSentReadState([{ readAt: "x" }, { readAt: "y" }])).toEqual({ label: "Read by everyone", allRead: true });
+    // An agent has no read state: it is left out of the count, and a share to agents only says where it went.
+    expect(describeSentReadState([{ type: "user", readAt: "x" }, { type: "agent", readAt: null }])).toEqual({ label: "Read", allRead: true });
+    expect(describeSentReadState([{ type: "agent", readAt: null }])).toEqual({ label: "Sent to its chat", allRead: false });
+    expect(describeSentReadState([{ type: "agent", readAt: null }, { type: "agent", readAt: null }])).toEqual({ label: "Sent to their chats", allRead: false });
   });
 
   it("lists sent shares with their recipients and read state, and loads older ones on demand", async () => {

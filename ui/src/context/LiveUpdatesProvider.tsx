@@ -2021,10 +2021,20 @@ function buildJoinRequestToast(
   };
 }
 
+/** The name the company directory holds for a person, from the cache; a plain word when it is not loaded. */
+function cachedPersonName(queryClient: QueryClient, companyId: string, userId: string): string {
+  const directory = queryClient.getQueryData<{ users: Array<{ principalId: string; user?: { name?: string | null; email?: string | null } | null }> }>(
+    queryKeys.access.companyUserDirectory(companyId),
+  );
+  const person = directory?.users.find((entry) => entry.principalId === userId)?.user;
+  return person?.name?.trim() || person?.email?.trim() || "A teammate";
+}
+
 /**
- * A text message from a person. The event names its author and nothing of
- * the message, so the toast says who wrote and links to the conversation.
- * The author's own tabs get no toast, nor does a tab with that conversation open.
+ * A text message or a share from a person. The event names who sent it and
+ * nothing of the content, so the toast says who it is from and links to the
+ * conversation, opened at the share when there is one. The sender's own tabs
+ * get no toast, nor does a tab that has that conversation open.
  */
 function buildDirectChatToast(
   queryClient: QueryClient,
@@ -2033,21 +2043,19 @@ function buildDirectChatToast(
   currentActor: { userId: string | null; agentId: string | null },
   pathname: string,
 ): ToastInput | null {
-  if (readString(payload.action) !== "direct_chat.message_created") return null;
+  const action = readString(payload.action);
+  const isShare = action === "chat_share.created";
+  if (!isShare && action !== "direct_chat.message_created") return null;
   const authorId = readString(payload.actorId);
   if (readString(payload.actorType) !== "user" || !authorId || authorId === currentActor.userId) return null;
-  const href = directChatPath(authorId);
-  if (pathname.endsWith(href)) return null;
-  const directory = queryClient.getQueryData<{ users: Array<{ principalId: string; user?: { name?: string | null; email?: string | null } | null }> }>(
-    queryKeys.access.companyUserDirectory(companyId),
-  );
-  const author = directory?.users.find((entry) => entry.principalId === authorId)?.user;
-  const name = author?.name?.trim() || author?.email?.trim() || "A teammate";
+  if (pathname.endsWith(directChatPath(authorId))) return null;
+  const name = cachedPersonName(queryClient, companyId, authorId);
+  const shareId = isShare ? readString(payload.entityId) : null;
   return {
-    title: `New message from ${name}`,
+    title: isShare ? `${name} shared messages with you` : `New message from ${name}`,
     tone: "info",
-    action: { label: "Open chat", href },
-    dedupeKey: `direct-chat:${authorId}`,
+    action: { label: "Open chat", href: directChatPath(authorId, shareId ?? undefined) },
+    dedupeKey: shareId ? `chat-share:${shareId}` : `direct-chat:${authorId}`,
   };
 }
 

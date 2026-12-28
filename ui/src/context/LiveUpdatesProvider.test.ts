@@ -217,6 +217,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       });
       expect(build("user-2", "/PAP/inbox")).toBeNull();
       expect(build("user-1", "/PAP/chats/people/user-2")).toBeNull();
+      const share = { action: "chat_share.created", entityType: "chat_share", entityId: "share-1", actorType: "user", actorId: "user-2" };
+      const buildShare = (viewer: string, pathname: string) =>
+        __liveUpdatesTestUtils.buildDirectChatToast(client, "company-1", share, { userId: viewer, agentId: null }, pathname);
+      expect(buildShare("user-1", "/PAP/issues")).toMatchObject({
+        title: "Dana Sender shared messages with you", action: { label: "Open chat", href: "/chats/people/user-2?share=share-1" },
+      });
+      expect(buildShare("user-2", "/PAP/issues")).toBeNull();
+      expect(buildShare("user-1", "/PAP/chats/people/user-2")).toBeNull();
+      expect(__liveUpdatesTestUtils.buildDirectChatToast(
+        client, "company-1", { ...share, action: "chat_share.read" }, { userId: "user-1", agentId: null }, "/PAP/issues",
+      )).toBeNull();
       expect(__liveUpdatesTestUtils.buildDirectChatToast(
         client, "company-1", { ...payload, action: "direct_chat.read" }, { userId: "user-1", agentId: null }, "/PAP/inbox",
       )).toBeNull();

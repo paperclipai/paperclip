@@ -304,7 +304,7 @@ describe("authenticated activity notifications", () => {
         actorType: "user", actorId: "alice",
         details: { issueId: "task", itemCount: 2, recipientUserIds: ["bob"] },
       } });
-      const expected = { action: "chat_share.created", entityType: "chat_share", entityId: "share-1" };
+      const expected = { action: "chat_share.created", entityType: "chat_share", entityId: "share-1", actorType: "user", actorId: "alice" };
       expect(JSON.parse((await senderMessage)[0].toString()).payload).toEqual(expected);
       expect(JSON.parse((await recipientMessage)[0].toString()).payload).toEqual(expected);
       // A later event for the bystander proves the share was withheld, not just slow.
@@ -315,7 +315,9 @@ describe("authenticated activity notifications", () => {
       } });
       await bystanderMessage;
       expect(bystanderMessages).toHaveLength(1);
-      expect(bystanderMessages[0]!.payload).toEqual({ action: "chat_share.created", entityType: "chat_share", entityId: "share-2" });
+      expect(bystanderMessages[0]!.payload).toEqual({
+        action: "chat_share.created", entityType: "chat_share", entityId: "share-2", actorType: "user", actorId: "alice",
+      });
 
       // A message between two people names its author and carries no text or details.
       const messageForBob = once(recipient, "message");
