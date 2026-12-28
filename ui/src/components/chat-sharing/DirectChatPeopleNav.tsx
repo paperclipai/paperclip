@@ -8,7 +8,7 @@ import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useChatSharingEnabled } from "@/hooks/useChatSharingEnabled";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
@@ -44,6 +44,8 @@ export interface DirectChatPerson {
   /** The last message as a short line, or an invitation to start. Work content when `hasMessages`. */
   preview: string;
   hasMessages: boolean;
+  /** True when the preview is only the start of the message: it is masked in session replay. */
+  previewCut: boolean;
   unread: number;
 }
 
@@ -119,6 +121,7 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
             ? `${last.authorUserId === currentUserId ? "You: " : ""}${last.shareId ? "Shared messages" : (last.body ?? "")}`
             : "Start a conversation",
           hasMessages: !!last,
+          previewCut: !!last?.bodyCut,
           unread: chat?.unreadCount ?? 0,
         };
       });
@@ -192,7 +195,7 @@ export function DirectChatPeopleNav({
             </span>
             <span className="flex min-w-0 flex-1 flex-col gap-0.5">
               <span className="truncate text-sm font-semibold">{person.name}</span>
-              <span className={cn("truncate text-xs", unread > 0 ? "text-foreground" : "text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>
+              <span className={cn("truncate text-xs", unread > 0 ? "text-foreground" : "text-muted-foreground", person.hasMessages ? (person.previewCut ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS) : null)}>
                 {preview}
               </span>
             </span>

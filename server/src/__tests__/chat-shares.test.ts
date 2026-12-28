@@ -477,7 +477,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
     expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
     expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({
-      userId: ctx.recipient, unreadCount: 1, unreadText: { count: 1, latestBody: "Yes" },
+      userId: ctx.recipient, unreadCount: 1, unreadText: { count: 1, latestBody: "Yes", latestBodyCut: false }, lastMessage: { body: "Yes", bodyCut: false },
     });
     expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 0, unreadText: null });
     expect(await loadUnreadSidebarDirectChats(db, ctx.companyId, ctx.sender)).toMatchObject([{ userId: ctx.recipient }]);
@@ -517,6 +517,9 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(withLong.unreadText).toMatchObject({ count: 2 });
     expect(withLong.unreadText.latestBody).toHaveLength(280);
     expect(withLong.lastMessage.body).toHaveLength(280);
+    // The cut is reported, so the preview is masked in session replay.
+    expect(withLong.unreadText.latestBodyCut).toBe(true);
+    expect(withLong.lastMessage.bodyCut).toBe(true);
 
     expect((await ctx.as(third).get(chats)).body).toEqual([]);
     expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);

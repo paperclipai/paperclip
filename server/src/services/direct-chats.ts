@@ -134,6 +134,7 @@ export function directChatService(db: Db) {
             chatId: directChatMessages.chatId,
             authorUserId: directChatMessages.authorUserId,
             body: sql<string | null>`left(${directChatMessages.body}, ${DIRECT_CHAT_PREVIEW_LENGTH})`,
+            bodyCut: sql<boolean>`coalesce(char_length(${directChatMessages.body}) > ${DIRECT_CHAT_PREVIEW_LENGTH}, false)`,
             shareId: directChatMessages.chatShareId,
             createdAt: directChatMessages.createdAt,
           })
@@ -166,6 +167,7 @@ export function directChatService(db: Db) {
             .select({
               id: directChatMessages.id,
               preview: sql<string>`left(${directChatMessages.body}, ${DIRECT_CHAT_PREVIEW_LENGTH})`,
+              cut: sql<boolean>`char_length(${directChatMessages.body}) > ${DIRECT_CHAT_PREVIEW_LENGTH}`,
               createdAt: directChatMessages.createdAt,
             })
             .from(directChatMessages)
@@ -184,11 +186,11 @@ export function directChatService(db: Db) {
           userId: chat.userLowId === userId ? chat.userHighId : chat.userLowId,
           lastMessageAt: chat.lastMessageAt.toISOString(),
           lastMessage: last
-            ? { authorUserId: last.authorUserId, body: last.body, shareId: last.shareId, createdAt: last.createdAt.toISOString() }
+            ? { authorUserId: last.authorUserId, body: last.body, bodyCut: last.bodyCut, shareId: last.shareId, createdAt: last.createdAt.toISOString() }
             : null,
           unreadCount: unread?.count ?? 0,
           unreadText: unread?.textCount && latestText
-            ? { count: unread.textCount, latestBody: latestText.preview, latestAt: latestText.createdAt.toISOString() }
+            ? { count: unread.textCount, latestBody: latestText.preview, latestBodyCut: latestText.cut, latestAt: latestText.createdAt.toISOString() }
             : null,
         };
       });

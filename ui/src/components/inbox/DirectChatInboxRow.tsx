@@ -1,5 +1,5 @@
 import { MessageCircle } from "lucide-react";
-import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { directChatPath } from "@/lib/direct-chat-path";
 import type { UnreadDirectChat } from "@/lib/inbox";
 import { Link } from "@/lib/router";
@@ -35,7 +35,7 @@ export function DirectChatInboxRow({
 }) {
   const showUnreadSlot = unreadState !== null;
   const showUnreadDot = unreadState === "visible" || unreadState === "fading";
-  const { count, latestBody, latestAt } = chat.unreadText;
+  const { count, latestBody, latestBodyCut, latestAt } = chat.unreadText;
 
   return (
     <div className={cn("group py-2.5 pl-4 pr-2 sm:py-2", className)} data-direct-chat-row={chat.userId}>
@@ -80,7 +80,8 @@ export function DirectChatInboxRow({
               {senderName} sent {count === 1 ? "a message" : `${count} messages`}
             </span>
             <span className="mt-1 flex min-w-0 items-center gap-x-2 text-xs text-muted-foreground">
-              <span className={cn("min-w-0 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{latestBody}</span>
+              {/* A preview cut by the server can hold part of a credential that is no longer recognized. */}
+              <span className={cn("min-w-0 truncate", latestBodyCut ? ANALYTICS_MASK_CLASS : ANALYTICS_WORK_CONTENT_CLASS)}>{latestBody}</span>
               <span className="shrink-0">{timeAgo(latestAt)}</span>
             </span>
           </span>
