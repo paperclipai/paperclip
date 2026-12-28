@@ -54,6 +54,7 @@ import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
+import { PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY } from "../native-runtime/native-startup-retry.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkills, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -672,7 +673,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     );
   }
   const stripAiEnv = Boolean(aiBinding) || isCloudTrial;
-  const { resolvedConfig, configuredTaskEnvironment, secretKeys, secretManifest } =
+  const { resolvedConfig, configuredTaskEnvironment, providerCredentialFingerprint, secretKeys, secretManifest } =
     await time("configuration_secrets", () => resolveExecutionRunAdapterConfig({
       db,
       managedAiCredentials: stripAiEnv,
@@ -971,9 +972,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (resolvedShadowedSkills.length) {
     context.shadowedSkills = resolvedShadowedSkills;
   }
+  const providerCredentialFingerprintPatch = providerCredentialFingerprint
+    ? { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: providerCredentialFingerprint }
+    : null;
+  if (providerCredentialFingerprint) {
+    context[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY] = providerCredentialFingerprint;
+  }
   const mergedContextSnapshotPatch = {
     ...(aiConnectionSnapshotPatch ?? {}),
     ...(pendingSkillSnapshotPatch ?? {}),
+    ...(providerCredentialFingerprintPatch ?? {}),
   };
   const postWaveUpdates: Promise<unknown>[] = [];
   if (!isSyntheticPrewarm && Object.keys(mergedContextSnapshotPatch).length > 0) {

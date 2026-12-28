@@ -36,7 +36,7 @@ function limitEvidence(failure: ProviderFailure | null, observedAt: Date, source
  */
 export type ProviderLimitCredential =
   /** No managed AI connection: the harness signs in with the host's own account. */
-  | { kind: "host" }
+  | { kind: "host"; fingerprint?: string | null }
   /** The managed connection grants the next run may use. */
   | { kind: "grants"; grantIds: readonly string[] }
   /** A managed connection whose account is chosen only when the run starts. */
@@ -54,6 +54,38 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  */
 export const PROVIDER_QUOTA_SCOPE_CONTEXT_KEY = "providerQuotaScope";
 const QUOTA_SCOPE_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+
+/**
+ * The run-context key storing a non-secret fingerprint of the host sign-in a
+ * run resolved (after task overrides). Two agents sharing the same fingerprint
+ * share the same underlying host account, so a later success by either clears
+ * the other's limit hold. Runs without a fingerprint keep per-agent scoping.
+ */
+export const PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY = "providerCredentialFingerprint";
+const CREDENTIAL_FINGERPRINT_PATTERN = /^host:[a-z0-9_.-]{1,64}:[a-z0-9]{1,64}:subscription$/;
+
+export function buildHostCredentialFingerprint(input: {
+  harness: string;
+  effectiveHome: string;
+  sharedHome?: boolean;
+  hasApiKey?: boolean;
+}): string | null {
+  // Per-agent API keys must never share cooldown evidence across agents.
+  if (input.hasApiKey) return null;
+  const harness = input.harness.toLowerCase();
+  const homeTag = input.sharedHome
+    ? "shared"
+    : createHash("sha256").update(input.effectiveHome).digest("hex").slice(0, 16);
+  const fingerprint = `host:${harness}:${homeTag}:subscription`;
+  return CREDENTIAL_FINGERPRINT_PATTERN.test(fingerprint) ? fingerprint : null;
+}
+
+export function runProviderCredentialFingerprint(contextSnapshot: unknown): string | null {
+  const value = contextSnapshot && typeof contextSnapshot === "object"
+    ? (contextSnapshot as Record<string, unknown>)[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]
+    : undefined;
+  return typeof value === "string" && CREDENTIAL_FINGERPRINT_PATTERN.test(value) ? value : null;
+}
 
 /**
  * The quota scope a run drew on; null is the credential's default quota. A run
@@ -83,7 +115,9 @@ function quotaScopeEvidenceFilter(scope: string | null) {
 /** The credential a run used, from the account it recorded when it started. */
 export function runProviderLimitCredential(contextSnapshot: unknown): ProviderLimitCredential {
   const grantId = recordedGrantId(contextSnapshot);
-  return grantId ? { kind: "grants", grantIds: [grantId] } : { kind: "host" };
+  if (grantId) return { kind: "grants", grantIds: [grantId] };
+  const fingerprint = runProviderCredentialFingerprint(contextSnapshot);
+  return fingerprint ? { kind: "host", fingerprint } : { kind: "host" };
 }
 
 function recordedGrantId(contextSnapshot: unknown): string | null {
@@ -107,7 +141,13 @@ function evidenceApplies(evidenceGrantId: string | null, credential: ProviderLim
 /** Narrows the evidence read to the checked credential, so other accounts never crowd it out. */
 function credentialEvidenceFilter(credential: ProviderLimitCredential) {
   const recorded = sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'grantId'`;
-  if (credential.kind === "host") return [sql`${recorded} is null`];
+  if (credential.kind === "host") {
+    const filters = [sql`${recorded} is null`];
+    if (credential.fingerprint) {
+      filters.push(sql`${heartbeatRuns.contextSnapshot} ->> ${PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY} = ${credential.fingerprint}`);
+    }
+    return filters;
+  }
   if (credential.kind === "grants") return [inArray(recorded, [...credential.grantIds])];
   return [];
 }
@@ -165,7 +205,10 @@ export async function agentProviderLimitCooldown(db: Db, input: {
 }): Promise<AgentProviderLimitCooldown | null> {
   if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
   const now = input.now.getTime();
+  const sharedHostFingerprint = input.credential.kind === "host" ? (input.credential.fingerprint ?? null) : null;
   let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  let latestObservedAt: Date | null = null;
+  let latestFingerprint: string | null = sharedHostFingerprint;
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -174,12 +217,12 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       observedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`.mapWith(heartbeatRuns.updatedAt),
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`,
       retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`,
-      contextSnapshot: sql<unknown>`jsonb_build_object('aiConnection', ${heartbeatRuns.contextSnapshot} -> 'aiConnection')`,
+      contextSnapshot: sql<unknown>`jsonb_build_object('aiConnection', ${heartbeatRuns.contextSnapshot} -> 'aiConnection', '${sql.raw(PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY)}', ${heartbeatRuns.contextSnapshot} -> '${sql.raw(PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY)}')`,
     })
     .from(heartbeatRuns)
     .where(and(
       eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.agentId, input.agentId),
+      ...(sharedHostFingerprint ? [] : [eq(heartbeatRuns.agentId, input.agentId)]),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...credentialEvidenceFilter(input.credential),
@@ -232,9 +275,31 @@ export async function agentProviderLimitCooldown(db: Db, input: {
         : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
     }
     if (recorded) recorded.grantId = recordedGrantId(row.contextSnapshot);
-    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) latest = recorded;
+    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) {
+      latest = recorded;
+      latestObservedAt = row.observedAt;
+      latestFingerprint = runProviderCredentialFingerprint(row.contextSnapshot);
+    }
   }
   if (!latest || latest.resetAt <= now) return null;
+  // When the caller did not yet resolve a host fingerprint (for example, a
+  // scheduled wake checked before run preparation), a later success by another
+  // agent on the exact same recorded host fingerprint clears this limit hold.
+  if (!sharedHostFingerprint && input.credential.kind === "host" && latestFingerprint && latestObservedAt) {
+    const [recovered] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.status, "succeeded"),
+        sql`${heartbeatRuns.contextSnapshot} -> 'aiConnection' ->> 'grantId' is null`,
+        sql`${heartbeatRuns.contextSnapshot} ->> ${PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY} = ${latestFingerprint}`,
+        quotaScopeEvidenceFilter(input.quotaScope ?? null),
+        sql`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt}) > ${latestObservedAt.toISOString()}::timestamptz`,
+      ))
+      .limit(1);
+    if (recovered) return null;
+  }
   return {
     resetAt: new Date(Math.min(latest.resetAt, now + NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
     resetReported: latest.resetReported,

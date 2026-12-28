@@ -123,6 +123,7 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-local/server";
+import { buildHostCredentialFingerprint } from "../native-runtime/native-startup-retry.js";
 import { mergeExecutionEnv, readRoutineExecutionEnvironment } from "../execution-environment-bindings.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 
@@ -617,16 +618,25 @@ export async function resolveExecutionRunAdapterConfig(input: {
   // adapter can probe once the sandbox is up — and on managed cloud hosts a
   // host-side login never exists at all. The adapter's execute-time gate
   // remains the authority there; it probes the sandbox before failing.
+  let providerCredentialFingerprint: string | null = null;
   if (
     !input.managedAiCredentials && (input.adapterType ?? null) === "codex_local" &&
     (input.environmentDriver ?? null) !== "sandbox"
   ) {
     const resolvedEnv = parseObject(resolvedConfig.env);
+    const configuredCodexHome = readNonEmptyString(resolvedEnv.CODEX_HOME);
+    const configuredApiKey = readNonEmptyString(resolvedEnv.OPENAI_API_KEY);
     const readiness = await evaluateCodexCredentialReadiness({
       env: process.env,
       companyId: input.companyId,
-      configuredCodexHome: readNonEmptyString(resolvedEnv.CODEX_HOME),
-      configuredApiKey: readNonEmptyString(resolvedEnv.OPENAI_API_KEY),
+      configuredCodexHome,
+      configuredApiKey,
+    });
+    providerCredentialFingerprint = buildHostCredentialFingerprint({
+      harness: "codex_local",
+      effectiveHome: readiness.effectiveHome,
+      sharedHome: readiness.managed && !configuredCodexHome,
+      hasApiKey: Boolean(configuredApiKey),
     });
     if (readiness.managed && !readiness.ready) {
       throw new ConfigurationIncompleteFailure(
@@ -657,6 +667,7 @@ export async function resolveExecutionRunAdapterConfig(input: {
     configuredTaskEnvironment: Object.fromEntries(
       Object.entries(parseObject(resolvedConfig.env)).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
     ),
+    providerCredentialFingerprint,
     secretKeys,
     secretManifest: [
       ...(environmentEnvResolution.manifest ?? []),
