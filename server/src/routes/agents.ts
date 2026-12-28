@@ -6927,6 +6927,31 @@ function inlineAgentFileMimeType(filename: string): string | null {
       hasOwn(patchData, "adapterType") ||
       hasOwn(patchData, "adapterConfig");
     assertNoAgentProcessAdapterMutation(req, requestedAdapterType, touchesAdapterConfiguration);
+    // An agent runs in its own environment, or else in the instance default
+    // environment. With neither, or with a local one, it runs its commands on
+    // the Paperclip host. Moving an agent there from an isolated place (a
+    // sandbox, plugin or SSH environment, or a provider API) needs the
+    // host-command grant, so a sandboxed run cannot take an agent out of its
+    // sandbox. Judge the adapter config the server will save, and run this
+    // before anything is saved or installed, so a refused PATCH leaves no
+    // secret or provider behind. An unknown environment is left to the
+    // selection checks.
+    const assertAgentMayLeaveSandbox = async (nextAdapterType: string, nextAdapterConfig: Record<string, unknown>) => {
+      if (req.actor.type !== "agent") return;
+      const runsOnHost = async (adapterType: string, adapterConfig: Record<string, unknown>, environmentId: string | null) => {
+        if (isProviderApiPlacementAgent({ adapterType, adapterConfig })) return false;
+        const effectiveId = environmentId ?? (await instanceSettings.get()).defaultEnvironmentId ?? null;
+        return effectiveId === null || (await environmentsSvc.getById(effectiveId))?.driver === "local";
+      };
+      const nextEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
+        ? (typeof patchData.defaultEnvironmentId === "string" ? patchData.defaultEnvironmentId : null)
+        : existing.defaultEnvironmentId ?? null;
+      if (await runsOnHost(nextAdapterType, nextAdapterConfig, nextEnvironmentId)
+        && !await runsOnHost(existing.adapterType, asRecord(existing.adapterConfig) ?? {}, existing.defaultEnvironmentId ?? null)
+        && !(hostCommandsAllowed || await agentMayConfigureHostCommands(req, existing.companyId))) {
+        throw forbidden(`Only an operator, or an agent with ${AGENT_HOST_COMMAND_GRANT_KEY}, can move an agent out of its sandbox onto the Paperclip host.`);
+      }
+    };
     if (touchesAdapterConfiguration) {
       assertExternalInstructionsAdmin(req, existing);
       const existingAdapterConfig = asRecord(existing.adapterConfig) ?? {};
@@ -7011,6 +7036,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           });
         }
       }
+      await assertAgentMayLeaveSandbox(requestedAdapterType, rawEffectiveAdapterConfig);
       const existingRunnerProvider =
         existing.adapterType === "paperclip_runner"
           ? existingAdapterConfig.provider
@@ -7076,27 +7102,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       patchData.defaultEnvironmentId = null;
     }
-    // An agent runs in its own environment, or else in the instance default
-    // environment. With neither, or with a local one, it runs its commands on
-    // the Paperclip host. Moving an agent there from an isolated place (a
-    // sandbox, plugin or SSH environment, or a provider API) needs the
-    // host-command grant, so a sandboxed run cannot take an agent out of its
-    // sandbox. Judge the patch as it will be saved, after the server's own
-    // changes to it. An unknown environment is left to the selection checks.
-    if (req.actor.type === "agent" && (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId"))) {
-      const runsOnHost = async (adapterType: string, adapterConfig: Record<string, unknown>, environmentId: string | null) => {
-      if (isProviderApiPlacementAgent({ adapterType, adapterConfig })) return false;
-        const effectiveId = environmentId ?? (await instanceSettings.get()).defaultEnvironmentId ?? null;
-        return effectiveId === null || (await environmentsSvc.getById(effectiveId))?.driver === "local";
-      };
-      const nextEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
-        ? (typeof patchData.defaultEnvironmentId === "string" ? patchData.defaultEnvironmentId : null)
-        : existing.defaultEnvironmentId ?? null;
-      if (await runsOnHost(requestedAdapterType, nextAiConfig, nextEnvironmentId)
-        && !await runsOnHost(existing.adapterType, asRecord(existing.adapterConfig) ?? {}, existing.defaultEnvironmentId ?? null)
-        && !(hostCommandsAllowed || await agentMayConfigureHostCommands(req, existing.companyId))) {
-        throw forbidden(`Only an operator, or an agent with ${AGENT_HOST_COMMAND_GRANT_KEY}, can move an agent out of its sandbox onto the Paperclip host.`);
-      }
+    if (!touchesAdapterConfiguration && hasOwn(patchData, "defaultEnvironmentId")) {
+      await assertAgentMayLeaveSandbox(requestedAdapterType, asRecord(existing.adapterConfig) ?? {});
     }
     if (touchesAdapterConfiguration || hasOwn(patchData, "defaultEnvironmentId")) {
       await assertAntigravityCandidateCoversEnvironment(existing.companyId, requestedAdapterType, nextAiConfig,

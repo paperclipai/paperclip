@@ -3183,6 +3183,23 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
+    it("refuses a sandbox exit before saving any secret from the patch", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
+      mockEnvironmentService.getById.mockImplementation(async (id: string) => (id === "sandbox-env"
+        ? { id, companyId, driver: "sandbox", config: {} }
+        : { id, companyId, driver: "local", config: {} }));
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666661", adapterConfig: { apiKey: "plain-key" } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("out of its sandbox");
+      expect(mockSecretService.normalizeAdapterConfigForPersistence).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
     it("does not ask for the host-command grant to move a peer to another sandbox", async () => {
       mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
       mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666662", companyId, driver: "sandbox", config: {} });
