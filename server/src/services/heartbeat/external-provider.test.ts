@@ -20,6 +20,44 @@ function execution(provider: "muse" | "openai_dot" | "grok_bot" | "codex") {
 }
 
 describe("shared external heartbeat classification", () => {
+  it.each([
+    ["gemini_local", "antigravity"], ["codex_local", "openai_dot"],
+    ["claude_local", "claude"], ["grok_local", "grok_bot"],
+  ])("refuses an explicit unavailable interactive request on %s before local fallback", (adapterType, provider) => {
+    const agent = { adapterType, adapterConfig: {} };
+    expect(() => heartbeatExternalProvider({ agent, run: { runtimeMode: "legacy",
+      runnerProfileJson: { interactiveAssignment: { provider } } } })).toThrow(/interactive_client_unavailable/);
+    expect(heartbeatExternalProvider({ agent, run: { runtimeMode: "legacy", runnerProfileJson: null } })).toBeNull();
+  });
+
+  it.each([null, {}, { provider: "grok_bot" }, { provider: "antigravity" }])(
+    "refuses a malformed or mismatched request instead of dispatching the configured provider: %j", interactiveAssignment => {
+      expect(() => heartbeatExternalProvider({
+        agent: { adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } },
+        run: { runtimeMode: "legacy", runnerProfileJson: { interactiveAssignment } },
+      })).toThrow(/interactive_provider_mismatch/);
+    },
+  );
+
+  it("preserves the admitted local execution when a later interactive request changes", () => {
+    expect(heartbeatExternalProvider({
+      agent: { adapterType: "codex_local", adapterConfig: {} },
+      run: { runtimeMode: "native", runnerProfileJson: {
+        interactiveAssignment: { provider: "openai_dot" }, nativeExecutionInput: execution("codex"),
+      } },
+    })).toBeNull();
+  });
+
+  it("selects an explicit supported request and keeps the admitted provider after recovery", () => {
+    const agent = { adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } };
+    expect(heartbeatExternalProvider({ agent, run: { runtimeMode: "legacy",
+      runnerProfileJson: { interactiveAssignment: { provider: "openai_dot" } } } })).toBe("openai_dot");
+    expect(heartbeatExternalProvider({ agent: { adapterType: "codex_local", adapterConfig: {} },
+      run: { runtimeMode: "native", runnerProfileJson: {
+        interactiveAssignment: { provider: "grok_bot" }, nativeExecutionInput: execution("openai_dot"),
+      } } })).toBe("openai_dot");
+  });
+
   it.each(["muse", "openai_dot", "grok_bot"] as const)("keeps %s external on fresh admission and after a configured provider change", provider => {
     const agent = { adapterType: "paperclip_runner", adapterConfig: { provider } };
     expect(heartbeatExternalProvider({ agent, run: { runtimeMode: "legacy", runnerProfileJson: null } })).toBe(provider);

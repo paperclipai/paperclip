@@ -1,3 +1,4 @@
+import { configuredExternalProvider } from "./external-agent-placement.js";
 import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agents, authUsers, companyMemberships, dotAgentBindings, instanceUserRoles, mcpOauthGrants,
@@ -104,7 +105,7 @@ export async function authorizeExternalBotBinding(db: Db, principal: McpPrincipa
   const { binding, agent, membership, grantUserId } = row;
   if (!await externalBotEnabled(db, binding.providerKind)) throw new McpOAuthError("access_denied", "This external provider is disabled.", 409);
   if (!membership || membership.membershipRole === "viewer" || !agent
-      || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== binding.providerKind
+      || configuredExternalProvider(agent) !== binding.providerKind
       || ["terminated", "pending_approval"].includes(agent.status)
       || (!options.allowPaused && (requireReady ? agent.status === "paused" : !canConfigureAgentConnection(agent)))) {
     throw new McpOAuthError("access_denied", "Agent connection authority is unavailable.", 409);
