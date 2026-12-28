@@ -73,6 +73,7 @@ import {
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../issue-timers.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
 import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
 import {
@@ -137,6 +138,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
+import { discardedInteractionWakeExists } from "../queued-interaction-response.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
@@ -2470,6 +2472,7 @@ export function recoveryService(
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
+        discardedWake: discardedInteractionWakeExists(companyId, issueId),
       })
       .from(issueThreadInteractions)
       .where(
@@ -5951,7 +5954,7 @@ export function recoveryService(
           acceptedContinuationInteraction.id,
         );
 
-        if (!successfulRunSinceResolution) {
+        if (!successfulRunSinceResolution && !acceptedContinuationInteraction.discardedWake) {
           if (
             recoveryNow.getTime() - acceptedInteractionResolvedAt.getTime() <
             INTERACTION_CONTINUATION_RECOVERY_GRACE_MS
@@ -7347,13 +7350,22 @@ export function recoveryService(
       readNonEmptyString(runContext.goalControlRequestId) !== null;
     const issueId = issueIdFromRunContext(run.contextSnapshot);
     const preservesTerminalIssueReport = isTerminalSessionGoalControl ||
-      (issueId !== null && await isCompletedOnboardingHandoffWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        reason: readNonEmptyString(runContext.wakeReason),
-        contextSnapshot: runContext,
-      }));
+      (issueId !== null && (
+        await isCompletedOnboardingHandoffWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        }) ||
+        await isAuthorizedIssueTimerWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        })
+      ));
     let issueTerminalStatus: "succeeded" | "cancelled" | null =
       preservesTerminalIssueReport
         ? null

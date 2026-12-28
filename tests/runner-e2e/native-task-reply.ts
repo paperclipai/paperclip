@@ -122,3 +122,13 @@ export async function readBoundTaskFinalReply(input: {
   return { runId: input.runId, agentId: input.agentId, observedAfterReload: true,
     source, sourceBody, finalEvent, ...match };
 }
+
+export async function verifyRedirectAfterReload(page: Page, marker: string, anchor: string | null, deadlineAt: number) {
+  if (!anchor) throw new Error("redirect_anchor_missing");
+  await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadlineAt - Date.now()) });
+  const bubbles = page.getByTestId("task-chat-thread").getByTestId("task-chat-agent-bubble");
+  await expect.poll(async () => {
+    const replies = await bubbles.evaluateAll(observeTaskReplyElements);
+    return replies.filter(reply => reply.visible && reply.body === marker).map(reply => reply.anchor);
+  }, { timeout: Math.max(1, deadlineAt - Date.now()) }).toEqual([anchor]);
+}
