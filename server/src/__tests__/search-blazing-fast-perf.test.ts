@@ -24,7 +24,9 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { captureClientQueries, captureTransactionQueries, flattenRawPlan } from "./helpers/query-plan.js";
 import { companySearchService } from "../services/company-search.js";
+import { hasUsableTrigramLiteral, probeBroadDocumentArtifactSearch } from "../services/company-artifact-search.js";
 import { issueService } from "../services/issues.js";
+import { hasUsableWordTrigram } from "../services/task-search-probe.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANY_SEARCH_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -333,7 +335,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     const zeroHitProbeIndexes = await explainUsedIndexes(
       zeroHitProbe!.query,
       zeroHitProbe!.params,
-      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL enable_seqscan = off"],
+      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL cpu_tuple_cost = 0.5"],
     );
     expect(zeroHitProbeIndexes.has("documents_latest_body_search_idx")).toBe(true);
     expect(zeroHitCap.result.result).toHaveLength(0);
@@ -341,6 +343,71 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     // 4c. Fuzzy /search reuses issue_masks instead of detoasting issues.description on fuzzy_candidates.
     expect(fuzzyMainQuery!.query).toContain("FROM fuzzy_candidates fc");
     expect(fuzzyMainQuery!.query).toContain("FROM issue_masks GROUP BY id");
+
+    // 4d. Punctuation-only queries do not count as usable word trigrams and do not raise cpu_tuple_cost.
+    expect(hasUsableWordTrigram("!!!")).toBe(false);
+    expect(hasUsableTrigramLiteral("%!!!%")).toBe(false);
+    expect(hasUsableWordTrigram("abc")).toBe(true);
+    expect(hasUsableTrigramLiteral("%abc%")).toBe(true);
+    const punctCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "!!!", scope: "all", limit: 20 })),
+      ),
+    );
+    const punctQueries = [...punctCap.queries, ...punctCap.result.queries];
+    expect(punctQueries.some((q) => /cpu_tuple_cost/i.test(q.query))).toBe(false);
+
+    // 4e. Small company alongside the 4,000-issue company keeps company_id inside document body scans.
+    const smallCompanyId = randomUUID();
+    await db.insert(companies).values({ id: smallCompanyId, name: "Tiny Co", issuePrefix: "TINY" });
+    const smallAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: smallAgentId, companyId: smallCompanyId, name: "Tiny Bot", role: "engineer", status: "idle", adapterType: "process",
+    });
+    const smallDocId = randomUUID();
+    const smallIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: smallIssueId, companyId: smallCompanyId, identifier: "TINY-1", title: "Tiny task", description: "plain",
+      status: "todo", priority: "medium", assigneeAgentId: smallAgentId,
+    });
+    await db.insert(documents).values({
+      id: smallDocId, companyId: smallCompanyId, title: "Tiny note", latestBody: "agent small body", createdByAgentId: smallAgentId,
+    });
+    await db.insert(issueDocuments).values({ companyId: smallCompanyId, issueId: smallIssueId, documentId: smallDocId, key: "tiny" });
+    const smallProbeBroad = await probeBroadDocumentArtifactSearch(db, smallCompanyId, "%agent%", { agentAuthoredOnly: true });
+    expect(smallProbeBroad).toBe(false);
+    const smallSearchCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(smallCompanyId, companySearchQuerySchema.parse({ q: "agent", scope: "all", limit: 20 })),
+      ),
+    );
+    const smallSearchQueries = [...smallSearchCap.queries, ...smallSearchCap.result.queries];
+    // No OFFSET 0 barrier strips company_id from the document body scan.
+    expect(smallSearchQueries.some((q) => /\bOFFSET\s+0\b/i.test(q.query))).toBe(false);
+    expect(smallSearchCap.result.result.countsByType.document).toBe(1);
+
+    // 4f. Busy issue with a long comment history keeps comment_masks token-filtered (indexed) on rare queries.
+    const busyIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: busyIssueId, companyId, identifier: "BNCH-99999", title: "Busy ultrararethread issue",
+      description: "plain", status: "todo", priority: "medium", assigneeAgentId: agentId, projectId,
+    });
+    const busyComments: Array<typeof issueComments.$inferInsert> = Array.from({ length: 250 }, (_, idx) => ({
+      companyId,
+      issueId: busyIssueId,
+      authorAgentId: agentId,
+      body: idx === 0 ? "agent ultrararethread hit" : makeToastPayload(90000 + idx, 100, "unrelated conversation noise"),
+    }));
+    await db.insert(issueComments).values(busyComments);
+    const busyCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        issueService(txDb).list(companyId, { ...listBase, q: "agent ultrararethread" }),
+      ),
+    );
+    const busyMainQuery = busyCap.result.queries.find((q) => q.query.includes("comment_masks AS MATERIALIZED"));
+    expect(busyMainQuery).toBeDefined();
+    expect(busyMainQuery!.query).toContain("c.body ILIKE");
+    expect(busyCap.result.result.some((row) => row.id === busyIssueId)).toBe(true);
 
     // 5. Statement metering proves overlapped enrichment wave on /search scope=issues and minimal queries on scope=agents.
     const meteredDb = createDb(connectionString, { maxConnections: 6 });

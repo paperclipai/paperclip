@@ -47,8 +47,14 @@ export function computeFuzzyTrgmThreshold(search: TaskSearch): number | null {
   return minThreshold;
 }
 
+const USABLE_WORD_TRIGRAM = /[\p{L}\p{N}]{3}/u;
+
+export function hasUsableWordTrigram(value: string): boolean {
+  return USABLE_WORD_TRIGRAM.test(value);
+}
+
 export function hasUsableTrigramToken(search: TaskSearch): boolean {
-  return search.tokens.some((token) => token.length >= 3);
+  return search.tokens.some((token) => hasUsableWordTrigram(token));
 }
 
 /**
@@ -135,16 +141,12 @@ export async function probeRareTokenCandidateSuperset(
                AND ${taskSearchTermMatch(sql`c.body`, taskSearch, index)}
              LIMIT ${capPlusOne})`,
         sql`(SELECT ${index}::int AS ord, 'db'::text AS src, d.issue_id::text AS id
-             FROM (
-               SELECT id, company_id
-               FROM documents
-               WHERE ${taskSearchTermMatch(sql`latest_body`, taskSearch, index)}
-               ${taskSearch.tokens[index]!.length >= 3 ? sql`OFFSET 0` : sql``}
-             ) body
-             JOIN issue_documents d ON d.document_id = body.id AND d.company_id = body.company_id
+             FROM issue_documents d
+             JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
              WHERE ${tokenEligible}
-               AND body.company_id = ${companyId}
                AND d.company_id = ${companyId}
+               AND body.company_id = ${companyId}
+               AND ${taskSearchTermMatch(sql`body.latest_body`, taskSearch, index)}
              LIMIT ${capPlusOne})`,
       );
     }
@@ -181,17 +183,19 @@ export async function probeRareTokenCandidateSuperset(
     ${sql.join(toastBranches, sql` UNION ALL `)}
   `;
 
-  // PostgreSQL ignores TOAST detoasting cost when comparing Seq Scan vs GIN on
-  // small-heap TOASTed tables like `documents` (e.g. 1,500 rows in 29 pages).
-  // Temporarily disabling seqscan for this GIN-backed probe prevents full-table
-  // TOAST decompression on selective/0-hit terms.
-  const disableSeqScan = options?.inTransaction === true && hasUsableTrigramToken(taskSearch);
-  if (disableSeqScan) {
-    await db.execute(sql`SET LOCAL enable_seqscan = off`);
+  // PostgreSQL's default `cpu_tuple_cost` (0.01) ignores TOAST detoasting cost
+  // per heap tuple on `documents.latest_body ILIKE`, causing full-company scans
+  // on small-heap TOASTed tables. Raising `cpu_tuple_cost` locally (without
+  // scaling GIN's `cpu_index_tuple_cost`) lets the planner choose
+  // `BitmapAnd(company_id, documents_latest_body_search_idx)` on large companies
+  // while keeping small companies on `company_id` indexes.
+  const preferTrigramIndex = options?.inTransaction === true && hasUsableTrigramToken(taskSearch);
+  if (preferTrigramIndex) {
+    await db.execute(sql`SET LOCAL cpu_tuple_cost = 0.5`);
   }
   const probeRows = await db.execute(probeQuery);
-  if (disableSeqScan) {
-    await db.execute(sql`SET LOCAL enable_seqscan = on`);
+  if (preferTrigramIndex) {
+    await db.execute(sql`SET LOCAL cpu_tuple_cost = DEFAULT`);
   }
   const rawRows = Array.isArray(probeRows)
     ? probeRows
