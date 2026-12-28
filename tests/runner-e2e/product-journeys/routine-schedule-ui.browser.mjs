@@ -23,20 +23,24 @@ const stubs = {
   "@/components/environment-variables-editor": "export const EnvironmentVariablesEditor = () => null;",
   "@/components/ScheduleEditor": `export const ScheduleEditor = () => null;
     export const describeSchedule = () => 'Every minute';`,
+  "@/hooks/useCloudHarnessPolicy": `export const useCloudHarnessPolicy = () => ({ isCloudHarnessAllowed: () => true });`,
+  "./composer-run-settings.css": "",
 };
 const compiled = await build({
   absWorkingDir: root,
   stdin: { resolveDir: uiRoot, loader: "tsx", contents: `
     import React, { useState } from 'react';
     import { createRoot } from 'react-dom/client';
+    import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
     import { RoutineEditDialog, EMPTY_ROUTINE_FORM_DRAFT } from './src/components/routine-page/RoutineEditDialog';
     import { RoutinePage } from './src/components/routine-page/RoutinePage';
-    const agent = { id: 'owned-agent', name: 'Owned QA agent' };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const agent = { id: 'owned-agent', name: 'Owned QA agent', role: 'general', adapterType: 'process', adapterConfig: {} };
     const project = { id: 'owned-project', name: 'Owned QA project' };
-    function Form() { return <RoutineEditDialog mode="create" open initial={EMPTY_ROUTINE_FORM_DRAFT}
-      onOpenChange={() => {}} agents={[{id:'other-agent',name:'Other agent'},agent]}
+    function Form({ withCompany = true }) { return <QueryClientProvider client={queryClient}><RoutineEditDialog mode="create" open companyId={withCompany ? 'company-1' : undefined} initial={EMPTY_ROUTINE_FORM_DRAFT}
+      onOpenChange={() => {}} agents={[{id:'other-agent',name:'Other agent',role:'general',adapterType:'process',adapterConfig:{}},agent]}
       projects={[{id:'other-project',name:'Other project'},project]} people={[]} secrets={[]}
-      onSave={draft => { window.saved = draft; window.saves++; }} />; }
+      onSave={draft => { window.saved = draft; window.saves++; }} /></QueryClientProvider>; }
     function Detail() {
       const [enabled,setEnabled] = useState(false);
       const routine = { id:'owned-routine', title:'Schedule control', status:'active', assigneeAgentId:agent.id,
@@ -47,19 +51,21 @@ const compiled = await build({
         onSetTriggerPaused={async (id, paused) => { await fetch('/api/routine-triggers/'+id,
           {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!paused})}); setEnabled(!paused); }} />;
     }
-    window.saves=0; window.show = mode => createRoot(document.getElementById('root')).render(mode==='form'?<Form/>:<Detail/>);
+    window.saves=0; window.show = mode => createRoot(document.getElementById('root')).render(mode==='form'?<Form/>:mode==='legacy-form'?<Form withCompany={false}/>:<Detail/>);
   ` },
   bundle: true, write: false, format: "iife", jsx: "automatic",
   plugins: [{ name: "unrelated-ui-boundaries", setup(builder) {
     builder.onResolve({ filter: /.*/ }, args => {
-      // React is owned by ui, not by the repository root in an isolated pnpm install.
-      if (/^react(?:-dom)?(?:\/|$)/.test(args.path)) return { path: uiRequire.resolve(args.path) };
+      // React and TanStack Query are owned by ui, not by the repository root in an isolated pnpm install.
+      if (/^(?:react(?:-dom)?|@tanstack\/react-query)(?:\/|$)/.test(args.path)) return { path: uiRequire.resolve(args.path) };
+      if (args.path.endsWith(".css")) return { path: args.path, namespace: "css-stub" };
       if (stubs[args.path]) return { path: args.path, namespace: "fixture" };
       if (args.path.startsWith("@/")) {
         const base = path.join(root, "ui/src", args.path.slice(2));
         return { path: [base, base+".ts", base+".tsx"].find(existsSync) ?? base };
       }
     });
+    builder.onLoad({ filter: /.*/, namespace: "css-stub" }, () => ({ contents: "", loader: "js" }));
     builder.onLoad({ filter: /.*/, namespace: "fixture" }, args => ({ contents: stubs[args.path], loader: "tsx", resolveDir: uiRoot }));
   } }],
 });
@@ -81,6 +87,13 @@ try {
   assert.equal(saved.draft.projectId,'owned-project');
   assert.equal(saved.draft.description,input.prompt);
   assert.equal(saved.draft.schedule,null,'creation must not start a schedule');
+  await mount('legacy-form');
+  await fillRoutineCreateForm(page,input);
+  await page.getByRole('button',{name:'Create routine',exact:true}).click();
+  const legacySaved = await page.evaluate(() => ({draft:window.saved,count:window.saves}));
+  assert.equal(legacySaved.count,1);
+  assert.equal(legacySaved.draft.assigneeAgentId,'owned-agent');
+  assert.equal(legacySaved.draft.projectId,'owned-project');
   await mount('form');
   await assert.rejects(fillRoutineCreateForm(page,{...input,agentName:'Missing agent'}));
   assert.equal(await page.evaluate(() => window.saves),0,'a missing agent cannot submit or silently use another owner');

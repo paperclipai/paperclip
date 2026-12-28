@@ -24,7 +24,7 @@ import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
 import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
-import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
+import type { ActivityEvent, Issue, IssueQueuedCommentQueue, IssueTimer, TaskBrowser } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-runner/task-comment-presentation";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
@@ -240,6 +240,7 @@ import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
+const EMPTY_TIMERS: IssueTimer[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
 const EMPTY_WORK_PRODUCTS: NonNullable<TaskChatThreadProps["workProducts"]> = [];
 const EMPTY_ATTACHMENTS: NonNullable<TaskChatThreadProps["attachments"]> = [];
@@ -799,6 +800,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     threadHeader,
     browsers = EMPTY_BROWSERS,
     onOpenBrowser,
+    issueTimers = EMPTY_TIMERS,
+    issueTimersBusy = false,
+    issueTimerErrors,
+    onCancelTimer,
+    onRescheduleTimer,
     hasOlderComments = false,
     issueBrief,
     feedbackVotes,
@@ -1246,6 +1252,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         adapterType: r.adapterType ?? "",
         runtimeMode: r.runtimeMode,
         hasStoredOutput: r.hasStoredOutput,
+        hasLog: r.hasLog,
+        logRef: r.logRef,
         logBytes: r.logBytes,
       });
     }
@@ -1869,6 +1877,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         },
       });
     }
+    for (const timer of issueTimers) {
+      if (toMs(timer.createdAt) < historyStart) continue;
+      const id = `timer:${timer.id}`;
+      entries.push({
+        id,
+        ms: toMs(timer.createdAt),
+        order: 2,
+        item: {
+          id,
+          kind: "timer",
+          timer,
+          timestamp: timer.createdAt,
+        },
+      });
+    }
     return entries.sort(
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
@@ -1879,6 +1902,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     routineEditItems,
     createdTaskItems,
     browsers,
+    issueTimers,
     hasOlderComments,
     comments,
     projectedComments,
@@ -4258,6 +4282,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         retryFailedRunId={retryFailedRunId}
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
+                        issueTimersBusy={issueTimersBusy}
+                        issueTimerErrors={issueTimerErrors}
+                        onCancelTimer={onCancelTimer}
+                        onRescheduleTimer={onRescheduleTimer}
                         companyId={companyId}
                         activeTailRunId={tailRunId}
                         tail={

@@ -9,7 +9,8 @@ it("updates the saved routine to use the current offer and completion contract",
   expect(prompt).toContain("set includeAssignment to true");
   expect(prompt).toContain("Stop if offerAvailable is false");
   expect(prompt).toContain("On older servers");
-  expect(prompt).toContain("paperclip_grok_accept before working");
+  expect(prompt).toContain("compact direct chat offer explicitly supports paperclip_grok_accept_and_reply");
+  expect(prompt).toContain("Otherwise use paperclip_grok_accept before working");
   expect(prompt).toContain("Use the current assignment’s completionInstructions, even if older routine wording differs.");
   expect(prompt).not.toContain("then pass that same report to paperclip_grok_finish");
 });
