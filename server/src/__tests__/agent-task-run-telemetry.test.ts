@@ -734,6 +734,8 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "paperclip_runner_attachment_staging_count_denied", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "native_log_source_coverage_unproven", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "runner_remote_process_identity_unavailable", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "native_session_supervisor_busy", providerFailureCategory: null }, "platform_error"],
+    [{ errorCode: "acpx_stalled_tool", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "adapter_failed", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "timeout", providerFailureCategory: null }, "agent_error"],
     [{ errorCode: "some_future_code", providerFailureCategory: null }, "unknown"],

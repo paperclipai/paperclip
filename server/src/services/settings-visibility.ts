@@ -28,6 +28,7 @@ export function hasExperimentalFeatureGrant(
 ): boolean {
   if (actor.type !== "board" || !actor.userId || actor.supportSession) return false;
   if (actor.source !== "session" && actor.source !== "cloud_tenant") return false;
+  if (actor.source === "cloud_tenant" && actor.experimentalFeatureGrants?.includes(key)) return true;
   const raw = env.PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS;
   if (!raw) return false;
   try {

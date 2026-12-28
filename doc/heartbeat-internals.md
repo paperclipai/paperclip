@@ -290,7 +290,12 @@ transaction. Codex takes the message through `turn/steer`, Pi through `pi/steer`
 and Claude through `_session/steering` with priority `next`: Claude reads the
 message at its next step, and the running tool and the current text continue.
 The stock priority `now` aborts both, so the runner accepts only its own patched
-Claude wrapper. A provider that restarts before it reads an acknowledged message
+Claude wrapper. Grok takes it through `_x.ai/interject`. OpenCode takes a second
+`prompt_async` on the session, which joins the running loop. Antigravity takes a
+second `session/prompt`: the superseded request answers at once and the work goes
+on under a remaining one, so the turn ends when no prompt is open. Antigravity
+refuses a prompt while a permission request is open, so the runner holds the
+message until that request is answered. A provider that restarts before it reads an acknowledged message
 can receive that message again when the turn is replayed.
 
 An agent chat has one wake for each message. Only the chat's owner can steer, and

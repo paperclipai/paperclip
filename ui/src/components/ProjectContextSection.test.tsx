@@ -344,7 +344,11 @@ describe("ProjectContextSection & ProjectContextPickers", () => {
       });
 
       // Check all 120 chats and confirm -> must batch into 100 + 20
-      const checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      let checkboxes: HTMLButtonElement[] = [];
+      for (let attempt = 0; attempt < 50 && checkboxes.length === 0; attempt += 1) {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+        checkboxes = [...document.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+      }
       expect(checkboxes).toHaveLength(120);
       await act(async () => {
         for (const box of checkboxes) box.click();
