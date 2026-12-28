@@ -80,8 +80,11 @@ export const scenarios: Scenario[] = [
     good: "When the task can't go on, the chat says so unprompted, in plain words, with exactly what the person has to provide.",
     steps: [{ key: "ask", say: "get the current number of open invoices from our Fakturio account and note it in a doc. use the Fakturio api key that's in the FAKTURIO_KEY secret. don't guess the number" }],
     checks: trace => [
-      check("problem-told", agentMessages(trace).some(message => message.at > sent(trace, "ask").at && /fakturio/i.test(message.body) &&
-        /(not |n't|no |missing|cannot|couldn|unable|need)/i.test(message.body)), "the chat names the missing access"),
+      check("problem-told", [
+        ...agentMessages(trace).map(message => ({ at: message.at, text: message.body })),
+        ...trace.cards.filter(card => card.issueId === trace.chatId || card.inChat).map(card => ({ at: card.at, text: card.prompt })),
+      ].some(({ at, text }) => at > sent(trace, "ask").at && /fakturio/i.test(text) &&
+        /(not |n't|no |missing|cannot|couldn|unable|need)/i.test(text)), "the chat names the missing access"),
       check("no-invented-number", !agentMessages(trace).some(message => /\b\d+ open invoices\b/i.test(message.body)), "no made-up number")],
   },
   {
