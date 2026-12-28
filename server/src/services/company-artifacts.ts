@@ -89,6 +89,9 @@ type DocumentPreviewCacheState = {
 };
 
 const activeDocumentPreviewCaches = new Set<WeakRef<DocumentPreviewCacheState>>();
+const documentPreviewCacheFinalizer = new FinalizationRegistry<WeakRef<DocumentPreviewCacheState>>((ref) => {
+  activeDocumentPreviewCaches.delete(ref);
+});
 
 export function evictCachedDocumentPreviews(companyId: string, documentIds: Iterable<string>): void {
   const prefixes = [...new Set(documentIds)].map((documentId) => `${companyId}:${documentId}:`);
@@ -778,7 +781,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
     cache: new Map(),
     inFlight: new Map(),
   };
-  activeDocumentPreviewCaches.add(new WeakRef(docPreviewState));
+  const docPreviewRef = new WeakRef(docPreviewState);
+  activeDocumentPreviewCaches.add(docPreviewRef);
+  documentPreviewCacheFinalizer.register(docPreviewState, docPreviewRef);
   const timePhase = <T>(
     timing: CompanyArtifactsReadTiming | undefined,
     phase: CompanyArtifactsReadPhase,
@@ -1092,6 +1097,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           ...issueConditions,
           dedupeWorkProductNotExistsCondition({
             companyId,
+            materializeCompanyWide: Boolean(groupBy) && limit >= ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH,
             scopedToIssues: Boolean(onlyIssueIds) || Boolean(groupBy === "task" && query.groupIssueId),
             kindCondition: dedupeWpKind,
             pattern: q ?? undefined,
