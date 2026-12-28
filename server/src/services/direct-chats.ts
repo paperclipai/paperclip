@@ -7,7 +7,7 @@ import type {
   DirectChatMessage,
   DirectChatSummary,
   DirectChatThread,
-  ListDirectChatMessagesQuery,
+  ListDirectChatMessagesQuery, ListDirectChatsQuery,
   SendDirectChatMessageInput,
 } from "@paperclipai/shared";
 import { DIRECT_CHAT_LIST_LIMIT, DIRECT_CHAT_PAGE_SIZE } from "@paperclipai/shared";
@@ -71,32 +71,55 @@ export function directChatService(db: Db) {
   }
 
   return {
-    /** The caller's conversations, most recently active first. */
-    async list(companyId: string, userId: string): Promise<DirectChatSummary[]> {
+    /**
+     * One page of the caller's conversations, most recently active first. A
+     * page of `limit` entries or more may have older ones after it: they are
+     * the page whose `before` is the `lastMessageAt` of entry number `limit`.
+     */
+    async list(companyId: string, userId: string, query: ListDirectChatsQuery = {}): Promise<DirectChatSummary[]> {
       await shares.assertEnabled();
+      const limit = query.limit ?? DIRECT_CHAT_LIST_LIMIT;
+      const mine = or(
+        and(eq(directChats.companyId, companyId), eq(directChats.userLowId, userId)),
+        and(eq(directChats.companyId, companyId), eq(directChats.userHighId, userId)),
+      );
       const chats = await db
         .select()
         .from(directChats)
-        .where(
-          or(
-            and(eq(directChats.companyId, companyId), eq(directChats.userLowId, userId)),
-            and(eq(directChats.companyId, companyId), eq(directChats.userHighId, userId)),
-          ),
-        )
-        .orderBy(desc(directChats.lastMessageAt))
-        .limit(DIRECT_CHAT_LIST_LIMIT);
+        .where(and(mine, query.before ? lt(directChats.lastMessageAt, new Date(query.before)) : undefined))
+        .orderBy(desc(directChats.lastMessageAt), desc(directChats.id))
+        .limit(limit);
       if (!chats.length) return [];
-      if (chats.length === DIRECT_CHAT_LIST_LIMIT) {
-        // The list is cut at its limit. A conversation below the cut that holds
-        // unread text still has an Inbox row and a badge count, so it is added.
+      const full = chats.length === limit;
+      if (full) {
+        // The cursor is a millisecond and the column is finer. Conversations in
+        // the last row's millisecond join this page, so the next page starts
+        // strictly before it and never repeats or skips a conversation.
+        const last = chats.at(-1)!.lastMessageAt.getTime();
+        chats.push(...await db
+          .select()
+          .from(directChats)
+          .where(
+            and(
+              mine,
+              gte(directChats.lastMessageAt, new Date(last)),
+              lt(directChats.lastMessageAt, new Date(last + 1)),
+              sql`${directChats.id} <> all(${sql.param(chats.map((chat) => chat.id))}::uuid[])`,
+            ),
+          )
+          .orderBy(desc(directChats.lastMessageAt), desc(directChats.id)));
+      }
+      if (full && !query.before) {
+        // The first page is cut at its limit. A conversation below the cut that
+        // holds unread text still has an Inbox row and a badge count, so it is
+        // added after the page's own entries.
         const myLastReadAt = sql`coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`;
         chats.push(...await db
           .select()
           .from(directChats)
           .where(
             and(
-              eq(directChats.companyId, companyId),
-              or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
+              mine,
               sql`${directChats.id} <> all(${sql.param(chats.map((chat) => chat.id))}::uuid[])`,
               sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.body} is not null and ${directChatMessages.createdAt} > ${myLastReadAt})`,
             ),
