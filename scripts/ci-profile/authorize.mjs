@@ -9,6 +9,11 @@ export const getGithub = (endpoint) => JSON.parse(execFileSync("gh", ["api", end
   encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30_000,
 }));
 
+export const queryGithub = (query, variables) => JSON.parse(execFileSync("gh", [
+  "api", "graphql", "-f", `query=${query}`,
+  ...Object.entries(variables).flatMap(([name, value]) => ["-f", `${name}=${value}`]),
+], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30_000, stdio: ["ignore", "pipe", "ignore"] })).data;
+
 // This is deliberately the CI infrastructure owner list, not the union of
 // unrelated documentation owners. Unsupported teams/ambiguous rules deny access.
 export function ciOwners(contents) {
@@ -21,17 +26,50 @@ export function ciOwners(contents) {
   return rules[0].slice(1).map((owner) => owner.slice(1));
 }
 
-export function trustedOwnerIds(get = getGithub, trustedSha) {
+function personId(id, type) {
+  if (type !== "User" || !Number.isSafeInteger(id) || id <= 0) {
+    throw new Error("Cannot resolve a CI CODEOWNER identity");
+  }
+  return id;
+}
+
+function queriedOwnerIds(query, sha) {
+  const { repository: source } = query(`query($expression:String!){
+    repository(owner:"paperclipai",name:"paperclip"){
+      databaseId object(expression:$expression){... on Blob{text isTruncated}}
+    }
+  }`, { expression: `${sha}:.github/CODEOWNERS` });
+  if (source?.databaseId !== repositoryId || typeof source.object?.text !== "string" || source.object.isTruncated !== false) {
+    throw new Error("Cannot read trusted CODEOWNERS");
+  }
+  const logins = ciOwners(source.object.text);
+  const users = query(
+    `query(${logins.map((_, index) => `$u${index}:String!`).join(",")}){${
+      logins.map((_, index) => `u${index}:user(login:$u${index}){__typename databaseId login}`).join(" ")}}`,
+    Object.fromEntries(logins.map((login, index) => [`u${index}`, login])),
+  );
+  return logins.map((login, index) => {
+    const user = users[`u${index}`];
+    if (user?.login?.toLowerCase() !== login.toLowerCase()) throw new Error("Cannot resolve a CI CODEOWNER identity");
+    return personId(user.databaseId, user.__typename);
+  });
+}
+
+export function trustedOwnerIds(get = getGithub, trustedSha, query = get === getGithub ? queryGithub : undefined) {
   const sha = trustedSha || get(`/repos/${repository}/git/ref/heads/master`).object.sha;
   if (!/^[a-f\d]{40}$/.test(sha)) throw new Error("Invalid trusted CODEOWNERS revision");
+  if (query) {
+    try {
+      return queriedOwnerIds(query, sha);
+    } catch {
+      console.error("CI CODEOWNERS query failed; using the REST lookup.");
+    }
+  }
   const file = get(`/repos/${repository}/contents/.github/CODEOWNERS?ref=${sha}`);
   if (file.encoding !== "base64") throw new Error("Cannot read trusted CODEOWNERS");
   return ciOwners(Buffer.from(file.content, "base64").toString("utf8")).map((login) => {
     const user = get(`/users/${login}`);
-    if (user.type !== "User" || !Number.isSafeInteger(user.id) || user.id <= 0) {
-      throw new Error("Cannot resolve a CI CODEOWNER identity");
-    }
-    return user.id;
+    return personId(user.id, user.type);
   });
 }
 
