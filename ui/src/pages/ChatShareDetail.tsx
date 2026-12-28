@@ -106,13 +106,15 @@ export function ChatShareDetail() {
   const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);
 
-  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
+  const directory = directoryQuery.data;
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const needsAgents = !!share?.items.some((item) => item.snapshot.authorAgentId);
-  const { data: agents } = useQuery({
+  const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId && needsAgents,
   });
+  const agents = agentsQuery.data;
 
   const waitingForShare = sharingEnabled && !!selectedCompanyId && !isQueryViewSettled(shareView.kind);
   usePageContentReady(!shareId || (settingsSettled && !waitingForShare));
@@ -183,6 +185,25 @@ export function ChatShareDetail() {
 
   return (
     <div className="space-y-6 max-w-3xl">
+      {/* The messages stay; a failed lookup of names is said, with a retry. */}
+      {directoryQuery.error && !directory ? (
+        <QueryErrorState
+          size="inline"
+          error={directoryQuery.error}
+          action="load people's names"
+          onRetry={() => void directoryQuery.refetch()}
+          retrying={directoryQuery.isFetching}
+        />
+      ) : null}
+      {needsAgents && agentsQuery.error && !agents ? (
+        <QueryErrorState
+          size="inline"
+          error={agentsQuery.error}
+          action="load agent names"
+          onRetry={() => void agentsQuery.refetch()}
+          retrying={agentsQuery.isFetching}
+        />
+      ) : null}
       {markRead.error && share ? (
         <QueryErrorState
           size="inline"
