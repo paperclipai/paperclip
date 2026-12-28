@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, companies, companyMemberships, createDb, environments, goals, issues, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@paperclipai/db";
+import { activityLog, agents, companies, companyMemberships, createDb, environments, goals, heartbeatRuns, issues, issueThreadInteractions, projectAccessMembers, projectGoals, projects, projectWorkspaces } from "@paperclipai/db";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -56,6 +56,10 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(issueThreadInteractions);
+    await db.delete(issues);
+    await db.delete(heartbeatRuns);
+    await db.delete(agents);
     await db.delete(companyMemberships);
     await db.delete(projects);
     await db.delete(companies);
@@ -123,6 +127,46 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
     expect(res.body.id).toBe(activeProjectId);
     expect(res.body).not.toHaveProperty("legacyEnvironmentId");
     expect(res.body).not.toHaveProperty("environmentId");
+  });
+
+  it("deletes a project for an agent only after a person accepts its card", async () => {
+    const { activeProjectId, archivedProjectId, companyId } = await seed();
+    const agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Clean up", status: "in_progress", workMode: "standard", assigneeAgentId: agentId });
+    const app = async () => {
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { issueId } });
+      return createApp(db, { type: "agent", agentId, companyId, runId, source: "agent_jwt" });
+    };
+    const cards = () => db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    const remains = async (id: string) => (await db.select().from(projects).where(eq(projects.id, id))).length === 1;
+    const answer = (id: string, status: string, resolvedByUserId: string | null) =>
+      db.update(issueThreadInteractions).set({ status, resolvedByUserId, resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, id));
+
+    const first = await app();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const refused = await request(first).delete(`/api/projects/${activeProjectId}`);
+      expect(refused.status).toBe(409);
+      expect(refused.body.details).toMatchObject({ code: "delete_confirmation_required", status: "awaiting_confirmation" });
+    }
+    const [card] = await cards();
+    expect(await cards()).toHaveLength(1);
+    expect(card).toMatchObject({ status: "pending", effectiveResolverPolicy: "human_only", payload: { prompt: 'Delete the project "Active Project" permanently?' } });
+
+    await answer(card.id, "rejected", "user-1");
+    expect((await request(first).delete(`/api/projects/${activeProjectId}`)).body.details.status).toBe("declined");
+    await answer(card.id, "accepted", null);
+    expect((await request(first).delete(`/api/projects/${activeProjectId}`)).status).toBe(409);
+    expect(await remains(activeProjectId)).toBe(true);
+
+    await answer(card.id, "accepted", "user-1");
+    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.status, "pending"));
+    const next = await app();
+    expect((await request(next).delete(`/api/projects/${archivedProjectId}`)).status).toBe(409);
+    expect(await remains(archivedProjectId)).toBe(true);
+    expect((await request(next).delete(`/api/projects/${activeProjectId}`)).status).toBe(200);
+    expect(await remains(activeProjectId)).toBe(false);
   });
 });
 

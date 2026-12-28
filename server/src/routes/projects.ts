@@ -33,6 +33,7 @@ import {
   removeProjectContextFolder,
   removeProjectContextItem,
 } from "../services/project-context.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -1787,6 +1788,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
+    const confirmationInteractionId = await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "project", id: existing.id, name: existing.name,
+      details: "The project and its settings are deleted. You cannot undo a delete; archiving a project can be undone.",
+    });
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
@@ -1802,6 +1807,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       action: "project.deleted",
       entityType: "project",
       entityId: project.id,
+      ...(confirmationInteractionId ? { runId: actor.runId, details: { confirmationInteractionId } } : {}),
     });
 
     res.json(project);
