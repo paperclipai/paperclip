@@ -116,7 +116,7 @@ import { taskDateGroup, taskDateGroupSeparator, type TaskDateGroup } from "../li
 import { deriveOriginatingActor, ISSUE_STATUSES, ISSUE_DISPLAY_STATUSES, type Issue, type IssueDisplayStatus, type IssueStatus, type Project } from "@paperclipai/shared";
 import { Badge } from "@/components/ui/badge";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
-const ISSUE_SEARCH_DEBOUNCE_MS = 250;
+const ISSUE_SEARCH_DEBOUNCE_MS = 120;
 const ISSUE_SEARCH_RESULT_LIMIT = 200;
 const ISSUE_BOARD_COLUMN_RESULT_LIMIT = 200;
 type IssuesListNavEntry =
@@ -566,11 +566,20 @@ function IssueSearchInput({
     return () => window.clearTimeout(timeoutId);
   }, [draftValue, onDebouncedChange]);
 
+  const flushSearch = useCallback(() => {
+    if (!onDebouncedChange || draftValue === lastCommittedValueRef.current) return;
+    lastCommittedValueRef.current = draftValue;
+    startTransition(() => {
+      onDebouncedChange(draftValue);
+    });
+  }, [draftValue, onDebouncedChange]);
+
   return (
     <ToolbarSearch
       expandable
       query={draftValue}
       onQueryChange={setDraftValue}
+      onSubmit={flushSearch}
       label="Search tasks"
       placeholder="Search tasks…"
       pageSearchTarget
