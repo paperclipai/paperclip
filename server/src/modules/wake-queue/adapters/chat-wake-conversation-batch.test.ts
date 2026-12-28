@@ -5,6 +5,7 @@ import { agentWakeupRequests, chatConversations, chatDeliveries, chatMessageLink
   issueComments, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { seedBoundChatAuthorization } from "../../../__tests__/helpers/bound-chat-authorization.js";
+import { conversationResetCondition, isConversationReset } from "../../../services/agent-conversations.js";
 import { authorizeChatConversationForBoundRun } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { mergeCoalescedContextSnapshot } from "../../../services/heartbeat/run-preparation.js";
 import { saveUndeliveredUserComments } from "../../../services/work-intent-outbox.js";
@@ -267,10 +268,27 @@ describe.skipIf(!support.supported)("chat wake batches stay within one conversat
       return id;
     };
 
-    it("joins the messages that already wait, and never across a waiting reset", async () => {
-      const oldOne = await say("old one"), oldTwo = await say("old two"), reset = await say(" /new ");
+    it.each([" /new ", "\u00a0/new\u00a0"])("joins the messages that already wait, and never across a waiting reset (%j)", async (command) => {
+      const oldOne = await say("old one"), oldTwo = await say("old two"), reset = await say(command);
       const freshOne = await say("fresh one"), freshTwo = await say("fresh two");
       expect((await deferredWakes()).map(wake => wake.commentIds)).toEqual([[oldOne, oldTwo], [reset], [freshOne, freshTwo]]);
+    });
+
+    it("reads the same comments as a reset in SQL as in JavaScript", async () => {
+      const bodies = Array.from({ length: 0xffff }, (_, index) => index + 1).filter((code) => code < 0xd800 || code > 0xdfff)
+        .map((code) => `${String.fromCharCode(code)}/new${String.fromCharCode(code)}`);
+      const rows = await db.execute<{ body: string }>(sql`select command.body from unnest(${sql.param(bodies)}::text[]) as command(body)
+        where ${conversationResetCondition(sql`command.body`)}`);
+      expect(Array.from(rows, (row) => row.body).sort()).toEqual(bodies.filter(isConversationReset).sort());
+    });
+
+    it("reads a batch longer than one statement's parameter limit", async () => {
+      const commentId = await message(null, "one more thing");
+      const wakeCommentIds = Array.from({ length: 70_000 }, () => randomUUID());
+      const batch = await db.transaction((tx) => createWakeAdmissionReader(tx, f.companyId).readConversationBatch({ companyId: f.companyId,
+        issueId: f.issueId, commentId, chatConversationId: null, activeRunContext: { wakeCommentIds } }))
+        .catch(() => "query refused"); // the real error repeats every parameter
+      expect(batch).toEqual({ joinsSavedWake: true, joinsActiveRun: false });
     });
 
     it("keeps an agent's own comment out of the person's batch", async () => {

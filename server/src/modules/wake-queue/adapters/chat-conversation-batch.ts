@@ -1,6 +1,7 @@
 import { and, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, chatMessageLinks, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { conversationResetCondition } from "../../../services/agent-conversations.js";
 import { withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
 
 // A reviewed chat run attests exactly one conversation. A wake records its
@@ -46,7 +47,7 @@ export function waitingConversationReset(companyId: string, issueId: string, wak
     and ${wake}.payload ->> 'issueId' = ${issueId}
     and exists (select 1 from issue_comments command
       where command.company_id = ${companyId}::uuid and command.issue_id = ${issueId}::uuid
-        and command.author_user_id is not null and btrim(command.body, E' \\t\\r\\n') = '/new'
+        and command.author_user_id is not null and ${conversationResetCondition(sql`command.body`)}
         and ${ids} @> to_jsonb(command.id::text)))`;
 }
 

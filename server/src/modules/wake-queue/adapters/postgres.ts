@@ -55,6 +55,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
+import { inUuidArray } from "../../../database-id-filter.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
@@ -1156,7 +1157,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
           createdByRunId: issueComments.createdByRunId })
         .from(issueComments)
         .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-          inArray(issueComments.id, [commentId, ...activeIds])))
+          inUuidArray(issueComments.id, [commentId, ...activeIds])))
         .then((rows) => [...rows].sort((left, right) => Number(right.id === commentId) - Number(left.id === commentId)));
       if (message?.id !== commentId || !message?.authorUserId || message.createdByRunId || isConversationReset(message.body))
         return { joinsSavedWake: false, joinsActiveRun: false };
