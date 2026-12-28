@@ -133,7 +133,7 @@ describe("ProjectSettingsSidebar", () => {
     expect(links).toEqual([
       { text: "Back to Platform Core", href: "/ACME/projects/platform-core" },
       { text: "General", href: "/ACME/projects/platform-core/configuration" },
-      { text: "Codebase & env", href: "/ACME/projects/platform-core/repositories" },
+      { text: "Context", href: "/ACME/projects/platform-core/repositories" },
       { text: "Workspaces", href: "/ACME/projects/platform-core/workspaces" },
       { text: "Budgets", href: "/ACME/projects/platform-core/budget" },
     ]);

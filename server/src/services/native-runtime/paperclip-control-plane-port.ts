@@ -127,6 +127,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   readonly #onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
   readonly #onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
   readonly #onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+  readonly #materializeInlineImages?: (text: string) => Promise<string>;
   readonly #nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
   readonly #taskSessionPublication?: NativeTaskSessionPublicationContext;
   readonly #taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
@@ -169,6 +170,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       onEventPersistence?: (event: PrpEvent, startedAtMs: number, endedAtMs: number) => Promise<void>;
       onCommittedEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
       onDuplicateEvent?: (event: PrpEvent, cursor: number) => Promise<void>;
+      materializeInlineImages?: (text: string) => Promise<string>;
       nativeRecovery?: { compatibility: NativeControllerCompatibility; owner: NativeRunnerCheckpointOwner };
       taskSessionPublication?: NativeTaskSessionPublicationContext;
       taskSessionPublicationOwner?: NativeRunnerCheckpointOwner;
@@ -186,6 +188,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#onEventPersistence = options.onEventPersistence;
     this.#onResultCommitted = options.onResultCommitted;
     this.#onDuplicateEvent = options.onDuplicateEvent;
+    this.#materializeInlineImages = options.materializeInlineImages;
     this.#nativeRecovery = options.nativeRecovery;
     this.#taskSessionPublication = options.taskSessionPublication ? structuredClone(options.taskSessionPublication) : undefined;
     this.#taskSessionPublicationOwner = options.taskSessionPublicationOwner;
@@ -490,6 +493,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       }
     }
     event = redactRunnerApiEvent(event);
+    const canonicalEvent = event;
     const observerKey = JSON.stringify([event.sourceInstanceId, event.sourceEventId]);
     const input: AppendHeartbeatRunEventInput = {
       companyId: this.#binding.companyId,
@@ -504,7 +508,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         sourceEventId: event.sourceEventId,
         sourceSeq: event.sourceSeq,
         protocolSchemaVersion: event.schemaVersion,
-        canonicalPayload: event as unknown as Record<string, unknown>,
+        canonicalPayload: canonicalEvent as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
     };
@@ -515,6 +519,12 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     // Every other event commits after each delta appended before it.
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     this.#streamedSinceBoundary = false;
+    this.#assertActive(options);
+    const materialized = await this.#materializeEventInlineImages(event);
+    if (materialized !== event) {
+      event = materialized;
+      input.payload = { prpEvent: event as unknown as Record<string, unknown> };
+    }
     this.#assertActive(options);
     const pendingObservation = this.#deferredEventObservers.get(observerKey);
     const persisted = await appendHeartbeatRunEvent(this.#db, input);
@@ -662,6 +672,27 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     return this.#streamingTail;
   }
 
+  async #materializeEventInlineImages(event: PrpEvent): Promise<PrpEvent> {
+    if (
+      !this.#materializeInlineImages ||
+      (event.eventType !== "item.delta" && event.eventType !== "item.completed") ||
+      event.payload.kind !== "agentMessage" ||
+      typeof event.payload.text !== "string" ||
+      !event.payload.text.includes(".paperclip/inline-images/")
+    ) {
+      return event;
+    }
+    const rewrittenText = await this.#materializeInlineImages(event.payload.text);
+    if (rewrittenText === event.payload.text) return event;
+    return {
+      ...event,
+      payload: {
+        ...event.payload,
+        text: rewrittenText,
+      },
+    };
+  }
+
   /**
    * One transaction for the batch. Each committed row is then observed in
    * order; an observer failure rejects only that delta's receipt, and the
@@ -671,6 +702,18 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     let receipts: AppendHeartbeatRunEventResult[];
     try {
       const assertWritable = () => { for (const pending of batch) this.#assertActive(pending.options); };
+      assertWritable();
+      for (const pending of batch) {
+        const materialized = await this.#materializeEventInlineImages(pending.event);
+        if (materialized !== pending.event) {
+          pending.event = materialized;
+          pending.input = {
+            ...pending.input,
+            payload: { prpEvent: materialized as unknown as Record<string, unknown> },
+          };
+        }
+      }
+      assertWritable();
       receipts = await appendHeartbeatRunEventBatch(this.#db, batch.map(pending => pending.input), assertWritable);
       assertWritable();
     } catch (error) {

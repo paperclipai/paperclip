@@ -221,9 +221,11 @@ the keyboard.
 The message scroller drives both bars, measured from the latest message. The
 composer overlays the bottom of the thread above the navigation so reading back
 through the thread slides both bars away together on the compositor without
-resizing the scroller or shifting the reading position. Moving back toward the
-latest message, or reaching it, brings both back with zero layout jump. An open
-keyboard keeps the composer in flow above the keyboard.
+resizing the scroller or shifting the reading position. Scrolling downward
+mid-thread keeps both bars hidden so they never rise back up over earlier text;
+returning to the latest message brings both back cleanly into the reserved
+bottom space with zero layout jump. An open keyboard keeps the composer in flow
+above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,
@@ -332,11 +334,18 @@ Task rows show a quiet `Waiting` instead of the pulsing `Live`, and live counts
 count only started runs.
 This is presentation only; queue and execution authority stay unchanged. A saved
 message that starts this queued turn stays in history, including when it reopens an older
-task. This placement is not a consumption receipt. In Agent Chat, later follow-ups
-stay in the conversation as normal bubbles with a “Waiting for agent…” delivery
-status and their existing edit, order and discard controls. Automatic delivery
-does not require choosing Steer or Interrupt. Regular task threads keep later
-follow-ups in the compact composer queue.
+task. This placement is not a consumption receipt. A message sent while
+a run is working joins that turn when the harness can take it (Codex, Claude and Pi on
+Paperclip Runner), in tasks and in Agent Chat. Show it at once as a normal bubble at the
+point where it was sent, with no countdown, queue row or extra click, and deliver
+messages in the order sent. The turn does not look restarted: its timer keeps
+running, and a tool that is still running stays visible as running below the message.
+Fall back to the queue when the harness cannot take the
+message, when the turn stays unavailable, or when delivery fails; also for `/new`,
+`/swarm` and messages with attachments, which need their own turn. In the queue, regular
+task threads use the compact composer rows with Steer or Interrupt. Agent Chat keeps
+queued messages in the conversation as normal bubbles with a “Waiting for agent…”
+delivery status and their existing edit, order and discard controls.
 
 Queued messages render Markdown and show compact local attachment thumbnails.
 Keep paragraph boundaries and wrap thumbnails and controls within narrow rows.

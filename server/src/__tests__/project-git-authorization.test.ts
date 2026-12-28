@@ -20,6 +20,7 @@ import { issueRecoveryActionService } from "../services/issue-recovery-actions.j
 import { ensureProjectGitAuthorization, requestProjectGitAuthorization } from "../services/project-git-authorization-request.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { errorHandler } from "../middleware/index.js";
 import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -947,6 +948,108 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         ownerType: "board", evidence: { latestRunId: f.input.runId }, nextAction: "Inspect the retained workspace" });
       expect(await f.service.resolvePreparationBlock(f.input.companyId, f.input.issueId, f.project.id)).toBe(false);
       expect((await recovery.getActiveForIssue(f.input.companyId, f.input.issueId))?.id).toBe(active.id);
+    });
+
+    it("includes agent-scoped personal GitHub connections without a company install, orders healthy defaults first, and resolves background tokens", async () => {
+      const input = await seed();
+      const [unhealthyOld, healthyNew] = [await grant(input, "A"), await grant(input, "A")];
+      await Promise.all([
+        db.update(connectionGrants).set({ createdAt: new Date("2026-01-01T00:00:00Z") }).where(eq(connectionGrants.id, unhealthyOld.id)),
+        db.update(connectionGrants).set({ createdAt: new Date("2026-06-01T00:00:00Z") }).where(eq(connectionGrants.id, healthyNew.id)),
+        db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, unhealthyOld.connectionId)),
+        db.update(toolConnections).set({ healthStatus: "ok" }).where(eq(toolConnections.id, healthyNew.connectionId)),
+      ]);
+      for (const g of [unhealthyOld, healthyNew]) {
+        const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, g.id));
+        await db.update(connectionGrants).set({ providerTenant: { ...saved.providerTenant, github: { ...saved.providerTenant!.github!, lastAccessRefreshAt: "2026-06-01T00:00:00Z", repositories: [{ id: "1", fullName: "fixture/project", installationId: "1", private: true }] } } }).where(eq(connectionGrants.id, g.id));
+      }
+      const [project] = await db.insert(projects).values({ companyId: input.companyId, name: "Agent-scoped GitHub project" }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: input.companyId, projectId: project.id, name: "fixture/project", repoUrl: "https://github.com/fixture/project.git" }).returning();
+      const service = projectGitAuthorizationService(db);
+      expect((await service.options(input.companyId, "A")).map((o) => o.grantId)).toEqual([healthyNew.id, unhealthyOld.id]);
+      await service.set(input.companyId, project.id, "A", healthyNew.id);
+      expect(await service.resolve({ companyId: input.companyId, projectId: project.id, workspaceId: workspace.id }, { projectId: project.id })).toBe("test-token-A");
+    });
+    it("supports multiplayer access when another member has their own agent-scoped GitHub connection to the same private repo", async () => {
+      const input = await seed();
+      const [grantA, grantB] = [await grant(input, "A"), await grant(input, "B")];
+      for (const [g, repos] of [[grantA, [{ id: "1", fullName: "fixture/project", installationId: "1", private: true }]], [grantB, [{ id: "1", fullName: "fixture/project", installationId: "2", private: true }, { id: "2", fullName: "fixture/extra", installationId: "2", private: true }]]] as const) {
+        const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, g.id));
+        await db.update(connectionGrants).set({ providerTenant: { ...saved.providerTenant, github: { ...saved.providerTenant!.github!, lastAccessRefreshAt: "2026-06-01T00:00:00Z", repositories: [...repos] } } }).where(eq(connectionGrants.id, g.id));
+      }
+      const [project] = await db.insert(projects).values({ companyId: input.companyId, name: "Multiplayer project" }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({ companyId: input.companyId, projectId: project.id, name: "fixture/project", repoUrl: "https://github.com/fixture/project.git" }).returning();
+      const service = projectGitAuthorizationService(db);
+      await service.set(input.companyId, project.id, "A", grantA.id);
+      const readB = await service.read(input.companyId, project.id, "B");
+      expect(readB).toMatchObject({ grantId: grantA.id, authorizedRepositoryIds: expect.arrayContaining(["1"]) });
+      expect(readB.options.map((o) => o.grantId)).toEqual([grantB.id]);
+      await db.update(issues).set({ projectId: project.id, projectWorkspaceId: workspace.id }).where(eq(issues.id, input.issueId));
+      await switchTo(input, "B");
+      expect(await service.resolve({ companyId: input.companyId, projectId: project.id, workspaceId: workspace.id }, { projectId: project.id, runId: input.runId, agentId: input.agentId, operation: "prepare" })).toBe("test-token-B");
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, grantA.id));
+      expect(await service.requiresAuthorization(input.companyId, project.id)).toBe(true);
+      await service.set(input.companyId, project.id, "B", grantB.id);
+      expect(await service.requiresAuthorization(input.companyId, project.id)).toBe(false);
+      expect(await service.resolve({ companyId: input.companyId, projectId: project.id, workspaceId: workspace.id }, { projectId: project.id })).toBe("test-token-B");
+    });
+
+    it("falls back to the project grant for standard-trust foreground prepare when the same user authorized the project", async () => {
+      const input = await seed();
+      const grantA = await grant(input, "A");
+      const [saved] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, grantA.id));
+      await db.update(connectionGrants).set({
+        providerTenant: {
+          ...saved.providerTenant,
+          github: {
+            ...saved.providerTenant!.github!,
+            lastAccessRefreshAt: "2026-06-01T00:00:00Z",
+            repositories: [{ id: "1", fullName: "fixture/project", installationId: "1", private: true }],
+          },
+        },
+      }).where(eq(connectionGrants.id, grantA.id));
+      const [project] = await db.insert(projects).values({ companyId: input.companyId, name: "Fallback project" }).returning();
+      const [workspace] = await db.insert(projectWorkspaces).values({
+        companyId: input.companyId,
+        projectId: project.id,
+        name: "fixture/project",
+        repoUrl: "https://github.com/fixture/project.git",
+      }).returning();
+      const [freshAgent] = await db.insert(agents).values({
+        companyId: input.companyId,
+        name: "Unbound Agent",
+        role: "engineer",
+      }).returning();
+      const [freshRun] = await db.insert(heartbeatRuns).values({
+        companyId: input.companyId,
+        agentId: freshAgent.id,
+        invocationSource: "assignment",
+        status: "running",
+        responsibleUserId: "A",
+        contextSnapshot: { issueId: input.issueId },
+      }).returning();
+      await initializeRunIdentity(db, {
+        companyId: input.companyId,
+        runId: freshRun.id,
+        responsibleUserId: "A",
+        cause: "instruction",
+      });
+      const service = projectGitAuthorizationService(db);
+      await service.set(input.companyId, project.id, "A", grantA.id);
+      await db.update(issues).set({
+        projectId: project.id,
+        projectWorkspaceId: workspace.id,
+        assigneeAgentId: freshAgent.id,
+      }).where(eq(issues.id, input.issueId));
+      await expect(service.resolve(
+        { companyId: input.companyId, projectId: project.id, workspaceId: workspace.id },
+        { projectId: project.id, runId: freshRun.id, agentId: freshAgent.id, operation: "prepare" },
+      )).resolves.toBe("test-token-A");
+      await db.update(heartbeatRuns).set({ responsibleUserId: "B" }).where(eq(heartbeatRuns.id, freshRun.id));
+      await expect(service.resolve(
+        { companyId: input.companyId, projectId: project.id, workspaceId: workspace.id },
+        { projectId: project.id, runId: freshRun.id, agentId: freshAgent.id, operation: "prepare" },
+      )).rejects.toMatchObject({ status: 403 });
     });
 
 });

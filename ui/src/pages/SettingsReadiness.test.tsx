@@ -413,6 +413,16 @@ describe("Settings pages content readiness", () => {
     expect(container.querySelector<HTMLButtonElement>('[aria-label="Allow Grok Bot agents"]')?.disabled).toBe(true);
   });
 
+  it.each([false, true])("shows the inbox switch only with employee access (%s)", async allowed => {
+    state.getExperimental.mockResolvedValue({
+      ...instanceExperimentalSettingsSchema.parse({ enableThreeColumnDecisionInbox: true }),
+      ...(allowed ? { canUseThreeColumnDecisionInbox: true } : {}),
+    });
+    await renderElement(<InstanceExperimentalSettings />);
+    await vi.waitFor(() => expect(readPageContentGates().pendingContentCount).toBe(0));
+    expect(!!container.querySelector("#experimental-enableThreeColumnDecisionInbox")).toBe(allowed);
+  });
+
   it("InstanceExperimentalSettings signals ready on settle and preserves production 5-minute cache default beyond 30s", async () => {
     let now = 1_700_000_000_000;
     vi.spyOn(Date, "now").mockImplementation(() => now);

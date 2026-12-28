@@ -38,7 +38,8 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueBlockerAttention, type IssueCommentMetadata, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, createIssueTimerSchema, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, updateIssueTimerSchema, type IssueBlockerAttention, type IssueCommentMetadata, type IssueSummary } from "@paperclipai/shared";
+import { issueTimerService } from "../services/issue-timers.js";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -60,6 +61,7 @@ import { recordDeclinedInteractionRead } from "../services/chat-interaction-outc
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import {
   getConversationByAgentRefWithReadState,
+  listConversationsForPicker,
   listConversationsWithReadState,
   withConversationReadState,
 } from "../services/agent-chat-read-state.js";
@@ -584,11 +586,16 @@ const queuedCommentMutationTargetSchema = z.object({
 });
 const queuedCommentSteeringTargetSchema =
   queuedCommentMutationTargetSchema.extend({
-    targetRunId: z.string().min(1),
+    targetRunId: z.string().uuid(),
   });
 const queuedCommentInterruptTargetSchema = queuedCommentMutationTargetSchema.extend({
-  targetRunId: z.string().min(1).nullable(),
+  targetRunId: z.string().uuid().nullable(),
 });
+function requireQueuedCommentIdParam(req: Request): string {
+  const commentId = z.string().uuid().safeParse(req.params.commentId);
+  if (!commentId.success) throw badRequest("Invalid queued message reference");
+  return commentId.data;
+}
 const editQueuedCommentSchema = queuedCommentMutationTargetSchema.extend({
   body: z
     .string()
@@ -3258,6 +3265,9 @@ function toCompactIssue(
 ): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
+    ...(issue.externalChannelProvider !== undefined
+      ? { externalChannelProvider: issue.externalChannelProvider }
+      : {}),
     id: issue.id,
     companyId: issue.companyId,
     projectId: issue.projectId,
@@ -4281,6 +4291,7 @@ export function issueRoutes(
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
   });
+  const issueTimersSvc = issueTimerService(db);
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
     deleteCommentReferenceSource: (commentId, tx) => issueReferencesSvc.deleteCommentSource(commentId, tx),
@@ -11471,6 +11482,124 @@ export function issueRoutes(
     });
   });
 
+  async function assertIssueTimerAccess(
+    req: Request,
+    res: Response,
+    issue: NonNullable<Awaited<ReturnType<typeof getIssueReadAccessContext>>>,
+    mode: "read" | "write",
+  ): Promise<boolean> {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return false;
+    if (issue.conversationAgentId) {
+      if (req.actor.type === "board") {
+        if (!req.actor.userId || req.actor.userId !== issue.conversationUserId) {
+          throw forbidden("Only the conversation owner can access or manage timers in this chat");
+        }
+      } else if (
+        req.actor.type === "agent" &&
+        req.actor.agentId !== issue.conversationAgentId &&
+        req.actor.agentId !== issue.assigneeAgentId
+      ) {
+        throw forbidden("Only the conversation agent can access or manage timers in this chat");
+      }
+    }
+    if (mode === "write") {
+      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return false;
+      const decision = await decideIssueAccess(req, issue, "issue:mutate");
+      if (!decision.allowed) {
+        throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      }
+    }
+    return true;
+  }
+
+  router.get("/issues/:id/timers", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "read"))) return;
+    const includeCompleted = req.query.includeCompleted !== "false";
+    res.json(await issueTimersSvc.listForIssue(issue.companyId, issue.id, { includeCompleted }));
+  });
+
+  router.post(
+    "/issues/:id/timers",
+    validate(createIssueTimerSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+      const actor = getActorInfo(req);
+      const result = await issueTimersSvc.schedule(issue.companyId, issue.id, req.body, {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      });
+      res.status(result.replayed ? 200 : 201).json(result.timer);
+    },
+  );
+
+  router.patch(
+    "/issues/:id/timers/:timerId",
+    validate(updateIssueTimerSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+      const actor = getActorInfo(req);
+      const updated = await issueTimersSvc.reschedule(
+        issue.companyId,
+        issue.id,
+        req.params.timerId as string,
+        req.body,
+        {
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId,
+        },
+      );
+      res.json(updated);
+    },
+  );
+
+  router.post("/issues/:id/timers/:timerId/cancel", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+    const actor = getActorInfo(req);
+    const result = await issueTimersSvc.cancel(
+      issue.companyId,
+      issue.id,
+      req.params.timerId as string,
+      {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      },
+    );
+    res.json(result.timer);
+  });
+
+  router.post("/issues/:id/timers/:timerId/run-now", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+    const actor = getActorInfo(req);
+    const triggered = await issueTimersSvc.triggerNow(
+      issue.companyId,
+      issue.id,
+      req.params.timerId as string,
+      {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      },
+      (agentId, wakeupOpts) => heartbeat.wakeup(agentId, wakeupOpts),
+    );
+    res.json(triggered);
+  });
+
   router.get("/issues/:id/watchdog", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
@@ -17811,6 +17940,68 @@ export function issueRoutes(
         }
       }
 
+      const leavingExecutionStatus =
+        typeof updateFields.status === "string" &&
+        updateFields.status !== existing.status &&
+        !isClosedIssueStatus(updateFields.status) &&
+        updateFields.status !== "in_progress";
+      if (
+        req.actor.type === "board" &&
+        req.actor.source !== "mcp_oauth" &&
+        !assigneeWillChange &&
+        leavingExecutionStatus &&
+        existing.executionRunId
+      ) {
+        const runToStopForStatusChange = await resolveActiveIssueRun(existing);
+        if (
+          runToStopForStatusChange &&
+          runToStopForStatusChange.id !== interruptedRunId &&
+          runToStopForStatusChange.runtimeMode === "native"
+        ) {
+          if (existing.assigneeAgentId) {
+            await stopRunnerGoalForOwnershipChange({
+              companyId: existing.companyId,
+              issueId: existing.id,
+              agentId: existing.assigneeAgentId,
+            });
+          }
+          // Leaving in_progress clears executionRunId and revokes the active
+          // native run's tool/attachment binding; retire the run first.
+          const cancelled = await heartbeat.cancelRun(
+            runToStopForStatusChange.id,
+            "Cancelled before issue status change",
+            {
+              errorCode: "operator_cancelled",
+              resultJson: {
+                statusChangeStopConfirmed: true,
+                issueMutationStopId,
+                ...(actor.actorType === "user"
+                  ? {
+                      cancelledByActorType: "user",
+                      cancelledByUserId: actor.actorId,
+                    }
+                  : {}),
+              },
+              eventMessage: "run cancelled before issue status change",
+              eventPayload: {
+                issueId: existing.id,
+                status: updateFields.status,
+              },
+            },
+          );
+          if (!cancelled || cancelled.status !== "cancelled") {
+            throw conflict(
+              "The active agent run could not be stopped before changing the issue status",
+              {
+                code: "runner_status_change_stop_unconfirmed",
+                runId: runToStopForStatusChange.id,
+              },
+            );
+          }
+          interruptedRunId = cancelled.id;
+        }
+      }
+
       const nextParentId =
         plannedParentId === undefined
           ? existing.parentId
@@ -20095,7 +20286,7 @@ export function issueRoutes(
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
-      const commentId = req.params.commentId as string;
+      const commentId = requireQueuedCommentIdParam(req);
       const issue = await getAccessibleResource(
         req,
         res,
@@ -20244,7 +20435,7 @@ export function issueRoutes(
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
-      const commentId = req.params.commentId as string;
+      const commentId = requireQueuedCommentIdParam(req);
       const issue = await getAccessibleResource(
         req,
         res,
@@ -20252,7 +20443,9 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
-      if (issue.conversationAgentId) throw conflict("Conversation messages are processed in order at turn boundaries");
+      if (issue.conversationAgentId && issue.conversationUserId !== req.actor.userId) {
+        throw forbidden("Only the conversation owner can send messages");
+      }
       const decision = await decideIssueAccess(req, issue, "issue:comment");
       if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
       const actor = getActorInfo(req);
@@ -20310,7 +20503,7 @@ export function issueRoutes(
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User context required");
       const id = req.params.id as string;
-      const commentId = req.params.commentId as string;
+      const commentId = requireQueuedCommentIdParam(req);
       const issue = await getAccessibleResource(
         req,
         res,
@@ -22131,10 +22324,39 @@ export function issueRoutes(
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
+    const view = typeof req.query.view === "string" ? req.query.view : undefined;
+    if (view !== undefined && view !== "picker") {
+      res.status(400).json({ error: "view must be 'picker' when provided" });
+      return;
+    }
     const [canReadCompany, readCondition] = await Promise.all([
       actorCanReadCompanyScope(req, companyId),
       issueReadSqlCondition(db, effectiveChatActor(req)),
     ]);
+    if (view === "picker") {
+      if (!canReadCompany) {
+        res.json({ items: [], hasMore: false });
+        return;
+      }
+      const rawLimit = typeof req.query.limit === "string" && /^\d+$/.test(req.query.limit)
+        ? Number.parseInt(req.query.limit, 10)
+        : 50;
+      const rawOffset = typeof req.query.offset === "string" && /^\d+$/.test(req.query.offset)
+        ? Number.parseInt(req.query.offset, 10)
+        : 0;
+      const q = typeof req.query.q === "string" ? req.query.q : undefined;
+      res.json(
+        await listConversationsForPicker(db, {
+          companyId,
+          userId: req.actor.userId,
+          readCondition,
+          q,
+          limit: rawLimit,
+          offset: rawOffset,
+        }),
+      );
+      return;
+    }
     if (!canReadCompany) {
       res.json([]);
       return;

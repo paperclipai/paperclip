@@ -161,8 +161,11 @@ master.
 Runner selection calls `ci-routing.yml@master`. Allowlisted maintainers use the
 reserved `paperclip-ci-routing-x64` AWS fleet for this bounded metadata job;
 other callers use GitHub-hosted capacity. The gate never checks out or executes
-PR code. The author, event sender and rerun actor must each be both
-in `AWS_CI_TRUSTED_USER_IDS` and a current owner of `.github/**` in CODEOWNERS.
+PR code. The author, event sender and rerun actor must each be in
+`AWS_CI_TRUSTED_USER_IDS` and either a current owner of `.github/**` in
+CODEOWNERS or an explicitly allowlisted first-party automation bot (such as
+`paperclip-lockfile-bot[bot]`, which is not a CODEOWNER and is additionally
+restricted to same-repository pull requests).
 The resolver and CODEOWNERS are read from the same protected master revision;
 PR edits cannot change the trusted owner list. Documentation-only owners,
 unsupported owner rules and failed identity lookups do not authorize AWS.

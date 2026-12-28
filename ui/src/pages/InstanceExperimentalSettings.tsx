@@ -10,8 +10,9 @@ import type {
   ManagedSettingMetadata,
   PatchInstanceExperimentalSettings,
 } from "@paperclipai/shared";
-import { experimentalSettingKey } from "@paperclipai/shared";
+import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -144,10 +145,7 @@ export function InstanceExperimentalSettings() {
     ]);
   }, [setBreadcrumbs]);
 
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const experimentalQuery = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =
     experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);
@@ -429,6 +427,19 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Dotta's Right Task experimental setting"
         />
 
+        {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (
+          <ExperimentalToggleCard
+            title={INSTANCE_FEATURE_CATALOG.enableThreeColumnDecisionInbox.title}
+            description={INSTANCE_FEATURE_CATALOG.enableThreeColumnDecisionInbox.description}
+            checked={experimentalQuery.data.enableThreeColumnDecisionInbox === true}
+            onCheckedChange={(checked) => toggleMutation.mutate({ enableThreeColumnDecisionInbox: checked })}
+            disabled={toggleMutation.isPending}
+            settingKey="enableThreeColumnDecisionInbox"
+            managed={managedKeys.enableThreeColumnDecisionInbox}
+            ariaLabel="3-column decision inbox"
+          />
+        )}
+
         <ExperimentalToggleCard
           title="Durable app actions (MCP Tasks)"
           description="Let connected apps run long actions, such as CI runs or deploys, as tasks Paperclip keeps track of. If an action outlasts a call, a restart, or a deploy, the agent collects the result later and the work is never started twice."
@@ -685,7 +696,7 @@ export function InstanceExperimentalSettings() {
           <ExperimentalToggleCard
             heading="h3"
             title="Paperclip Developer Mode"
-            description="Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages."
+            description="Show internal Paperclip maintainer tools and observability links on run pages."
             checked={enablePaperclipDeveloperMode}
             onCheckedChange={(checked) =>
               toggleMutation.mutate({ enablePaperclipDeveloperMode: checked })

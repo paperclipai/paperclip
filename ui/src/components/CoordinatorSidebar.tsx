@@ -7,7 +7,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
-import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
+import { countVisibleUnreadChats, useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
@@ -79,10 +79,31 @@ export function buildPinnedNavigationItems(
   destinations: readonly { to: string; label: string; icon: LucideIcon }[],
   tasks: readonly IssueSummary[] = [],
   projects: readonly Project[] = [],
+  actions?: { openNewProject?: () => void },
 ): PinnedNavigationItem[] {
   if (!pins.length) return [];
   const keys = new Set(pins);
-  const items = new Map<string, PinnedNavigationItem>(destinations.map(item => [item.to, { key: item.to, to: item.to, label: item.label, icon: <item.icon className="size-4" /> }]));
+  const items = new Map<string, PinnedNavigationItem>(
+    destinations.map(item => [
+      item.to,
+      {
+        key: item.to,
+        to: item.to,
+        label: item.label,
+        icon: <item.icon className="size-4" />,
+        ...(item.to === "/projects" && actions?.openNewProject
+          ? {
+              quickAction: {
+                ariaLabel: "New project",
+                title: "New project",
+                icon: <Plus aria-hidden className="size-3.5" />,
+                onClick: actions.openNewProject,
+              },
+            }
+          : {}),
+      },
+    ]),
+  );
   for (const agent of agents) {
     const key = agentChatPinKey(agent.companyId, agent.id);
     if (keys.has(key)) items.set(key, { key, to: `/chats/${encodeURIComponent(agentRouteRef(agent))}`, label: agent.name, icon: <AgentAvatar agent={agent} size={uiRefresh ? 24 : 16} /> });
@@ -175,7 +196,10 @@ function SidebarNavigationScrollRegion({
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
-  const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
+  const unreadChatCount = useMemo(
+    () => countVisibleUnreadChats(chats.data, agents.data),
+    [chats.data, agents.data],
+  );
   const pinnedNavigation = usePinnedNavigation(companyId, userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
@@ -229,7 +253,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS,
     navigationKey: recentWarmupNavigationKey,
   });
-  const { openNewIssue } = useDialogActions();
+  const { openNewIssue, openNewProject } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
   const chatChromeReady = useChatInitialLoadSettled();
   const attentionCount = useCoordinatorAttentionCount(companyId);
@@ -238,7 +262,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess]);
+    pinnedTasks, session.isSuccess ? projectList : undefined, { openNewProject }), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, openNewProject]);
   const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
   const unpinnedDestinations = useMemo(
     () => destinations.filter((item) => !pinnedKeys.has(item.to)),

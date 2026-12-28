@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useParams } from "@/lib/router";
+import { useLocation, useParams } from "@/lib/router";
 import {
   ArrowLeft,
   FolderGit2,
   Gauge,
-  GitBranch,
+  Layers,
   SlidersHorizontal,
   Wrench,
 } from "lucide-react";
@@ -28,7 +28,7 @@ import { useProjectWorkspacesVisibility } from "@/pages/project-detail/useProjec
 
 const sectionIcons = {
   general: SlidersHorizontal,
-  repositories: GitBranch,
+  repositories: Layers,
   workspaces: FolderGit2,
   budget: Gauge,
   "plugin-operations": Wrench,
@@ -163,14 +163,13 @@ export function ProjectSettingsSidebar(props: ProjectSettingsNavigationProps) {
       showHeader={false}
       className="border-r border-border bg-background"
     >
-      <div className="shrink-0 border-b border-border px-3 py-2.5">
-        <Link
-          to={tasksHref}
-          className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground no-underline transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">Back to {resolvedName}</span>
-        </Link>
+      <div
+        data-slot="project-settings-sidebar-header"
+        className="flex h-(--sz-60px) shrink-0 items-center px-3"
+      >
+        <div className="flex w-full flex-col gap-0.5">
+          <SidebarNavItem to={tasksHref} label={`Back to ${resolvedName}`} icon={ArrowLeft} active={false} />
+        </div>
       </div>
       <nav
         aria-label={`${resolvedName} settings navigation`}

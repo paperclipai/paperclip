@@ -2524,7 +2524,7 @@
       "chat-scenarios/developer-labs.yaml",
       "../../ui/src/App.tsx",
       "../../ui/src/pages/DesignGuide.tsx",
-      "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx"
+      "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx"
     ],
     "oracleVersion": "paperclip.chat-catalog.privileged.v1",
     "coverageGaps": [],
@@ -2572,7 +2572,7 @@
       "chat-scenarios/developer-labs.yaml",
       "../../ui/src/App.tsx",
       "../../ui/src/pages/DesignGuide.tsx",
-      "../../ui/src/pages/ResponsibleUserDenialUxLab.tsx",
+      "../../ui/storybook/support/ResponsibleUserDenialUxLab.tsx",
       "chat-catalog-domains/privileged-dev-ui.ts",
       "../../ui/vite.config.ts"
     ],
@@ -6200,7 +6200,6 @@
       "registered-artifact.ts",
       "../../server/src/services/native-runtime/native-workspace-reconstruction.ts",
       "../../server/src/services/workspace-recovery.ts",
-      "../../ui/src/components/WorkspaceReconstructionRecovery.tsx",
       "chat-scenarios/workspaces.yaml"
     ],
     "oracleVersion": "paperclip.chat-catalog.runtime.v2",

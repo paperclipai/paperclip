@@ -7,12 +7,20 @@ import { cn } from "@/lib/utils";
 import { RecentTaskNavItem } from "./RecentTaskNavItem";
 import { SidebarNavItem } from "./SidebarNavItem";
 
+export type PinnedNavigationQuickAction = {
+  ariaLabel: string;
+  title: string;
+  icon: ReactNode;
+  onClick: () => void;
+};
+
 export type PinnedNavigationItem = {
   key: string;
   label: string;
   to: string;
   icon: ReactNode;
   task?: { id: string; identifier: string | null; isUnreadForMe?: boolean };
+  quickAction?: PinnedNavigationQuickAction;
 };
 
 export type SortablePinnedRowProps = Omit<ComponentPropsWithoutRef<"div">, "id" | "children"> & {
@@ -103,8 +111,11 @@ function PinnedItem({ item, onUnpin }: { item: PinnedNavigationItem; onUnpin: (k
   const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
   return <SortablePinnedDndRow id={item.key} label={item.label} className="relative"
     handleClassName="right-3 size-7" handleIconClassName="size-3.5">
-    {handle => <div className="design-sidebar-pinned-row relative">
+    {handle => <div className="design-sidebar-pinned-row relative" data-has-quick-action={item.quickAction ? "true" : undefined}>
       {item.task ? <RecentTaskNavItem {...link} task={item.task} /> : <SidebarNavItem {...link} />}
+      {item.quickAction && <button type="button" aria-label={item.quickAction.ariaLabel} title={item.quickAction.title}
+        onMouseDown={event => event.stopPropagation()} onClick={item.quickAction.onClick}
+        className="absolute right-17 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100">{item.quickAction.icon}</button>}
       <button type="button" aria-label={`Unpin ${item.label}`} title={`Unpin ${item.label}`}
         onMouseDown={event => event.stopPropagation()} onClick={() => onUnpin(item.key)}
         className="absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100"><PinOff className="size-3.5" /></button>

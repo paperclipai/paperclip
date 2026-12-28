@@ -1,4 +1,9 @@
 export {
+  ISSUE_TIMER_STATUSES,
+  type IssueTimerStatus,
+  type IssueTimer,
+} from "./issue-timer.js";
+export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
   type ComputerFileUploadContentEncoding,
@@ -402,6 +407,10 @@ export type {
   ProjectGitAuthorization,
   ProjectAccessMember,
   ProjectAccessSubjectType,
+  ProjectContextArtifactSource,
+  ProjectContextItem,
+  ProjectContextItemKind,
+  ProjectContextUploadResponse,
   ProjectDiscoverySummary,
   ProjectDiscoveryPage,
   ProjectBudgetSummary,
@@ -723,6 +732,8 @@ export type {
   CompanyArtifactMediaKind,
   CompanyArtifactProjectSummary,
   CompanyArtifactSource,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
 } from "./artifact.js";
 
@@ -1033,6 +1044,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -1246,7 +1259,7 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
-export { PROJECT_ACCESS_SUBJECT_TYPES } from "./project.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./issue.js";
 export {
   TOOL_CONNECTION_INSTALL_TARGET_TYPES,

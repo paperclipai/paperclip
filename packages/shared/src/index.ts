@@ -1,4 +1,20 @@
 export {
+  ISSUE_TIMER_STATUSES,
+  type IssueTimerStatus,
+  type IssueTimer,
+} from "./types/issue-timer.js";
+export {
+  ISSUE_TIMER_LABEL_MAX_LENGTH,
+  ISSUE_TIMER_PROMPT_MAX_LENGTH,
+  ISSUE_TIMER_TIMEZONE_MAX_LENGTH,
+  ISSUE_TIMER_IDEMPOTENCY_KEY_MAX_LENGTH,
+  issueTimerStatusSchema,
+  createIssueTimerSchema,
+  updateIssueTimerSchema,
+  type CreateIssueTimerInput,
+  type UpdateIssueTimerInput,
+} from "./validators/issue-timer.js";
+export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
   type ComputerFileUploadContentEncoding,
@@ -15,6 +31,7 @@ export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js"
 export * from "./slack-app-manifest.js";
 export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
+export * from "./model-upgrades.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./responsibility-bars.js";
@@ -1084,6 +1101,10 @@ export type {
   Project,
   ProjectAccessMember,
   ProjectAccessSubjectType,
+  ProjectContextArtifactSource,
+  ProjectContextItem,
+  ProjectContextItemKind,
+  ProjectContextUploadResponse,
   ProjectDiscoverySummary,
   ProjectDiscoveryPage,
   ProjectBudgetSummary,
@@ -1191,6 +1212,8 @@ export type {
   CompanyArtifactMediaKind,
   CompanyArtifactProjectSummary,
   CompanyArtifactSource,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
   CreateDocumentAnnotationCommentRequest,
   CreateDocumentAnnotationThreadRequest,
@@ -1813,6 +1836,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -2163,12 +2188,18 @@ export {
   type TestAdapterEnvironment,
   type UpdateAgentPermissions,
   projectDiscoverySchema,
+  projectContextFileUploadSchema,
+  projectContextArtifactLinkSchema,
+  projectContextInputSchema,
   createProjectSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
   isProjectWorkspaceSourceConfigured,
+  type ProjectContextFileUploadInput,
+  type ProjectContextArtifactLinkInput,
+  type ProjectContextInput,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -2314,8 +2345,10 @@ export {
   companyArtifactGroupBySchema,
   companyArtifactGroupSchema,
   companyArtifactMediaKindSchema,
+  companyArtifactPickerItemSchema,
   companyArtifactSchema,
   companyArtifactSourceSchema,
+  companyArtifactsPickerResponseSchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   reconcileExecutionWorkspaceBranchSchema,
@@ -2593,6 +2626,7 @@ export {
   routineVariableSchema,
   runRoutineSchema,
   rotateRoutineTriggerSecretSchema,
+  addRoutineAccessMemberSchema,
   routineRevisionSnapshotRoutineV1Schema,
   routineRevisionSnapshotTriggerV1Schema,
   routineRevisionSnapshotV1Schema,
@@ -2653,6 +2687,7 @@ export {
   type UpdateRoutineTrigger,
   type RunRoutine,
   type RotateRoutineTriggerSecret,
+  type AddRoutineAccessMember,
   createCostEventSchema,
   createServiceCostEventSchema,
   createFinanceEventSchema,
@@ -3299,7 +3334,7 @@ export {
   type EnvironmentAccessMember,
   type EnvironmentAccessSubjectType,
 } from "./types/environment.js";
-export { PROJECT_ACCESS_SUBJECT_TYPES } from "./types/project.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./types/project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
 export {
   TOOL_CONNECTION_INSTALL_TARGET_TYPES,

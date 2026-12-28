@@ -1,6 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
+import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -36,6 +38,45 @@ import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
 } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+import {
+  REVIEWED_CHAT_BINDING_DENIAL_REASONS,
+  REVIEWED_CHAT_BINDING_NOT_AUTHORIZED,
+  readReviewedChatBindingDenialReason,
+} from "./reviewed-chat-binding-diagnostics.js";
+
+export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
+  "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
+  "low_trust_isolation_unavailable",
+  "low_trust_requires_isolated_workspace",
+  "low_trust_boundary_mismatch",
+  "low_trust_requires_sandbox_environment",
+  "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  "binding_missing",
+  "secret_inactive",
+  "version_inactive",
+  "secret_deleted",
+  "version_missing",
+  "secret_team_access_denied",
+  "secret_system_only",
+  "secret_connection_oauth",
+  "secret_scope_invalid",
+  "responsible_user_missing",
+  "user_secret_missing",
+  ...TRUST_PRESET_DENY_REASONS,
+  "chat_failed_run_retry_not_authorized",
+  CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
+]);
 
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.
@@ -43,6 +84,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   // A credential, secret or access the person must share.
   "configuration_incomplete", "slack_configuration_incomplete", "signing_secret_unconfigured",
   "user_secret_missing", "user_secret_definition_missing", "user_secret_definition_inactive",
+  "secret_inactive", "version_inactive", "secret_deleted", "version_missing",
+  "secret_team_access_denied", "binding_missing", "responsible_user_missing",
   "github_access_denied", "github_app_installation_suspended", "github_repo_outside_app_installations", "github_repo_not_accessible", "github_auth_required", "project_access_denied",
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
@@ -70,6 +113,7 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
+  "secret_system_only", "secret_connection_oauth", "secret_scope_invalid",
   "ephemeral_execution_configuration_required",
   "task_workspace_binding_unavailable",
   "plugin_workspace_owner_mismatch",
@@ -182,6 +226,13 @@ function isNonRetryableWorkspaceProviderFailure(
   return true;
 }
 
+function isReviewedChatBindingDenial(
+  run: { error?: string | null; resultJson?: unknown },
+): boolean {
+  return run.error === REVIEWED_CHAT_BINDING_NOT_AUTHORIZED
+    || readReviewedChatBindingDenialReason(object(run.resultJson).reviewedChatBinding) !== null;
+}
+
 export function continuationCauseIsSystemOwned(
   run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
 ): boolean {
@@ -189,6 +240,7 @@ export function continuationCauseIsSystemOwned(
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson, { allowBindingMismatch: true })) return false;
+  if (isReviewedChatBindingDenial(run)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -217,10 +269,13 @@ export function canContinueRecoveryRunAutomatically(run: ClassifiedRun): boolean
  * and never reach it. Repetition is bounded by the per-task continuation
  * allowance and the company-wide automatic run brake, not by this test.
  */
-export function isSetupFailureBeforeProviderWork(run: Pick<ClassifiedRun, "errorCode" | "resultJson">): boolean {
+export function isSetupFailureBeforeProviderWork(
+  run: Pick<ClassifiedRun, "errorCode" | "resultJson"> & { error?: string | null },
+): boolean {
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson)) return false;
+  if (isReviewedChatBindingDenial(run)) return false;
   const recovery = object(object(run.resultJson).executionRecovery);
   return (SETUP_FAILURE_CODES as readonly unknown[]).includes(run.errorCode)
     && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
@@ -257,6 +312,12 @@ function nonRetryableWorkspaceProviderFailureSql(
     : sql`coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'`;
 }
 
+function reviewedChatBindingDenialSql(alias: string): SQL {
+  const column = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(coalesce(${column("error")}, '') = ${REVIEWED_CHAT_BINDING_NOT_AUTHORIZED}
+    or coalesce(${column("result_json")}#>>'{reviewedChatBinding,denialReason}', '') in (${list(REVIEWED_CHAT_BINDING_DENIAL_REASONS)}))`;
+}
+
 export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
@@ -265,6 +326,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias, { allowBindingMismatch: true })})
+    and not (${reviewedChatBindingDenialSql(alias)})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;
@@ -287,6 +349,7 @@ export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias)})
+    and not (${reviewedChatBindingDenialSql(alias)})
     and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }

@@ -902,10 +902,10 @@ function markNonVisibleIssueRunQueriesStale(
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
       invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
     }
   }
@@ -2689,6 +2689,9 @@ function invalidateActivityQueries(
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
+        if (action?.startsWith("issue.timer_")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.timers(ref) });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
@@ -2813,7 +2816,10 @@ function invalidateActivityQueries(
     const sourceIssueId = readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
-    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+    if (entityId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.context(entityId) });
+    }
     return;
   }
 

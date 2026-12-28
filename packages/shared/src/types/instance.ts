@@ -108,6 +108,7 @@ export interface InstanceExperimentalSettings {
   enableResponsibilities: boolean;
   /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
   enableRecords: boolean;
+  enableThreeColumnDecisionInbox: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */
   enableInstallableRoutines: boolean;
   /** @deprecated Compatibility key only. Fast responses are always enabled. */
@@ -126,10 +127,10 @@ export interface InstanceExperimentalSettings {
    */
   enableSimplifiedEnglishInteractions: boolean;
   /**
-   * Experimental Paperclip Cloud onboarding starter inference: provides a
-   * Cloud-funded $1 OpenRouter allowance (defaulting to OpenCode / Luna) via
-   * the tenant server proxy so the user's first agent works out of the box,
-   * then prompts to connect their own subscription when exhausted.
+   * Experimental starter inference: provides a hosted starter allowance
+   * supplied by an authorized `ai.trial.provide` plugin via the tenant server
+   * proxy so the user's first agent works out of the box, then prompts to
+   * connect their own model provider when exhausted.
    */
   enableCloudTrialInference: boolean;
   autoRestartDevServerWhenIdle: boolean;
@@ -230,6 +231,7 @@ export interface ManagedSettingMetadata {
  * whose value is overlaid by the harness; self-hosted responses omit it.
  */
 export interface InstanceExperimentalSettingsWithManaged extends InstanceExperimentalSettings {
+  canUseThreeColumnDecisionInbox?: true;
   managedKeys?: Partial<Record<ManagedExperimentalFeatureKey, ManagedSettingMetadata>>;
 }
 

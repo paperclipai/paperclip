@@ -1,6 +1,7 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { QueryErrorState } from "./QueryView";
+import { ToolbarSearch } from "./ToolbarSearch";
 import { ISSUE_SORT_FIELDS, sortIssues, type IssueSort, type IssueSortField } from "../lib/issue-sort";
 import { useIssueRowDetails } from "../hooks/useIssueRowDetails";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -566,36 +567,14 @@ function IssueSearchInput({
   }, [draftValue, onDebouncedChange]);
 
   return (
-    <div className="relative w-full sm:w-64 md:w-80">
-      <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-      <Input
-        value={draftValue}
-        onChange={(e) => {
-          setDraftValue(e.target.value);
-        }}
-        onKeyDown={(e) => {
-          if (shouldBlurPageSearchOnEnter({
-            key: e.key,
-            isComposing: e.nativeEvent.isComposing,
-          })) {
-            e.currentTarget.blur();
-            return;
-          }
-
-          if (shouldBlurPageSearchOnEscape({
-            key: e.key,
-            isComposing: e.nativeEvent.isComposing,
-            currentValue: e.currentTarget.value,
-          })) {
-            e.currentTarget.blur();
-          }
-        }}
-        placeholder="Search tasks..."
-        className="pl-7 text-xs sm:text-sm"
-        aria-label="Search tasks"
-        data-page-search-target="true"
-      />
-    </div>
+    <ToolbarSearch
+      expandable
+      query={draftValue}
+      onQueryChange={setDraftValue}
+      label="Search tasks"
+      placeholder="Search tasks…"
+      pageSearchTarget
+    />
   );
 }
 
@@ -1977,6 +1956,7 @@ function StreamlinedIssuesList({
               type="button"
               variant="outline"
               size="icon"
+              data-active={viewState.nestingEnabled || undefined}
               className={cn("hidden h-8 w-8 shrink-0 sm:inline-flex", viewState.nestingEnabled && "bg-accent")}
               onClick={() => updateView({ nestingEnabled: !viewState.nestingEnabled })}
               title={viewState.nestingEnabled ? "Disable parent-child nesting" : "Enable parent-child nesting"}
@@ -1991,6 +1971,7 @@ function StreamlinedIssuesList({
                 type="button"
                 variant="outline"
                 size="icon"
+                data-active={boardCompactCards || undefined}
                 className={cn("h-8 w-8 shrink-0", boardCompactCards && "bg-accent")}
                 onClick={() => updateView({ boardCardDensity: boardCompactCards ? "comfortable" : "compact" })}
                 title={boardCompactCards ? "Use comfortable cards" : "Use compact cards"}
@@ -2001,6 +1982,7 @@ function StreamlinedIssuesList({
                 type="button"
                 variant="outline"
                 size="icon"
+                data-active={boardCollapsedStatuses.length > 0 || undefined}
                 className={cn("h-8 w-8 shrink-0", boardCollapsedStatuses.length > 0 && "bg-accent")}
                 onClick={() => updateView({ boardColdLaneMode: boardCollapsedStatuses.length > 0 ? "expanded" : "collapsed" })}
                 title={boardCollapsedStatuses.length > 0 ? "Expand cold lanes" : "Collapse cold lanes"}

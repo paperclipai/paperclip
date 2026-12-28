@@ -36,6 +36,7 @@ describe("project settings navigation", () => {
     expect(resolveProjectDetailView("/ACME/projects/platform-core/configuration", "", "platform-core")).toBe("general");
     expect(resolveProjectDetailView("/ACME/projects/platform-core/overview", "", "platform-core")).toBe("general");
     expect(resolveProjectDetailView("/ACME/projects/platform-core/repositories", "", "platform-core")).toBe("repositories");
+    expect(resolveProjectDetailView("/ACME/projects/platform-core/context", "", "platform-core")).toBe("repositories");
     expect(resolveProjectDetailView("/ACME/projects/platform-core/workspaces", "", "platform-core")).toBe("workspaces");
     expect(resolveProjectDetailView("/ACME/projects/platform-core/budget", "", "platform-core")).toBe("budget");
     expect(resolveProjectDetailView("/ACME/projects/platform-core/plugin-operations", "", "platform-core")).toBe("plugin-operations");
@@ -56,7 +57,7 @@ describe("project settings navigation", () => {
       "/projects/platform-core?tab=plugin%3Aacme%3Apanel",
     );
     expect(projectSettingsViewLabel("general")).toBe("General");
-    expect(projectSettingsViewLabel("repositories")).toBe("Codebase & env");
+    expect(projectSettingsViewLabel("repositories")).toBe("Context");
     expect(projectSettingsViewLabel("workspaces")).toBe("Workspaces");
     expect(projectSettingsViewLabel("budget")).toBe("Budgets");
     expect(projectSettingsViewDescription("general")).toBeTruthy();

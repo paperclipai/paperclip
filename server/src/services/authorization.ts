@@ -1611,11 +1611,27 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return (await decideReadsForActors([actor], resources, options))[0];
   }
 
+  async function decideIssueActions(
+    actor: AuthorizationActor,
+    action: "issue:read" | "issue:mutate",
+    resources: ReadAuthorizationResource[],
+    options?: {
+      requireExistingIssues?: boolean;
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, { ...options, issueAction: action }))[0];
+  }
+
   async function decideReadsForActors(
     actors: AuthorizationActor[],
     resources: ReadAuthorizationResource[],
     options?: {
       requireExistingIssues?: boolean;
+      issueAction?: "issue:read" | "issue:mutate";
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1908,7 +1924,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }
           return batch.decide({
             actor: batchActors[index], resource,
-            action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+            action: resource.type === "issue"
+              ? (options?.issueAction ?? "issue:read")
+              : resource.type === "project"
+                ? "project:read"
+                : "company_scope:read",
           });
         };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
@@ -4358,6 +4378,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   return {
     decide,
     decideReads,
+    decideIssueActions,
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,

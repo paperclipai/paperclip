@@ -864,6 +864,13 @@ type PaperclipWakePayload = {
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
+  taskTimers: Array<{
+    timerId: string;
+    label: string;
+    prompt: string;
+    fireAt: string;
+    timezone: string | null;
+  }>;
   interactionId: string | null;
   sourceRunId: string | null;
   interactionKind: string | null;
@@ -1881,6 +1888,35 @@ export function normalizePaperclipWakePayload(
     payload.livenessContinuation,
   );
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
+  const normalizeTaskTimer = (raw: unknown) => {
+    const obj = parseObject(raw);
+    const timerId = asString(obj.timerId, "").trim();
+    const label = asString(obj.label, "").trim();
+    const prompt = asString(obj.prompt, "").trim();
+    const fireAt = asString(obj.fireAt, "").trim();
+    if (!timerId || !prompt) return null;
+    return {
+      timerId,
+      label: label || prompt.slice(0, 120),
+      prompt,
+      fireAt,
+      timezone: asString(obj.timezone, "").trim() || null,
+    };
+  };
+  const taskTimersById = new Map<string, NonNullable<ReturnType<typeof normalizeTaskTimer>>>();
+  if (Array.isArray(payload.taskTimers)) {
+    for (const entry of payload.taskTimers) {
+      const normalizedEntry = normalizeTaskTimer(entry);
+      if (normalizedEntry && !taskTimersById.has(normalizedEntry.timerId)) {
+        taskTimersById.set(normalizedEntry.timerId, normalizedEntry);
+      }
+    }
+  }
+  const singleTaskTimer = normalizeTaskTimer(payload.taskTimer);
+  if (singleTaskTimer && !taskTimersById.has(singleTaskTimer.timerId)) {
+    taskTimersById.set(singleTaskTimer.timerId, singleTaskTimer);
+  }
+  const taskTimers = Array.from(taskTimersById.values());
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
     ? payload.childIssueSummaries
@@ -1958,6 +1994,7 @@ export function normalizePaperclipWakePayload(
     !dispositionRepair &&
     !livenessContinuation &&
     !taskWatchdog &&
+    taskTimers.length === 0 &&
     !checkboxSelection &&
     !questionResponse &&
     !executionWorkspace &&
@@ -2011,6 +2048,7 @@ export function normalizePaperclipWakePayload(
     dispositionRepair,
     livenessContinuation,
     taskWatchdog,
+    taskTimers,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
     interactionKind: asString(payload.interactionKind, "").trim() || null,
@@ -2138,6 +2176,7 @@ function hasNormalizedPaperclipExternalChatContext(
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
     normalized.taskWatchdog ||
+    normalized.taskTimers.length > 0 ||
     normalized.skillTest ||
     normalized.interactionKind ||
     normalized.interactionStatus ||
@@ -2220,6 +2259,7 @@ function isNormalizedPaperclipExternalChatQuestionResponseTurn(
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
     normalized.taskWatchdog ||
+    normalized.taskTimers.length > 0 ||
     normalized.skillTest ||
     normalized.checkboxSelection ||
     normalized.agentMessage ||
@@ -2705,7 +2745,7 @@ function renderPaperclipWakePromptBody(
           : "Use this wake to continue the task, applying new user direction and preserving its approval gates.",
         "This heartbeat is scoped to the issue below. Do not switch to another issue until you have handled this wake.",
         ...(hasWakeCommentBatch
-          ? externalChatContract
+          ? externalChatContract || options.conversationMode === true
             ? [
                 externalChatReaderTurn
                   ? "Read the complete bound comment batch before answering it in order; do not omit any request or preface the answer with an acknowledgment or a description of your next action."
@@ -3202,6 +3242,28 @@ function renderPaperclipWakePromptBody(
       lines.push(
         "You are waking because changes were requested in the execution workflow.",
         "Address the requested changes on this issue and resubmit when the work is ready.",
+        "",
+      );
+    }
+  }
+
+  if (normalized.taskTimers.length > 0) {
+    lines.push(
+      "",
+      normalized.taskTimers.length === 1 ? "## Scheduled Timer Due" : "## Scheduled Timers Due",
+      "",
+      normalized.taskTimers.length === 1
+        ? "A one-shot timer scheduled on this task/chat is now due."
+        : `${normalized.taskTimers.length} one-shot timers scheduled on this task/chat are now due. Handle each timer instruction below.`,
+    );
+    for (const timer of normalized.taskTimers) {
+      lines.push(
+        `- timer id: ${timer.timerId}`,
+        `- label: ${timer.label}`,
+        ...(timer.fireAt ? [`- scheduled for: ${timer.fireAt}${timer.timezone ? ` (${timer.timezone})` : ""}`] : []),
+        "",
+        "Timer instruction:",
+        markdownFencedText(timer.prompt),
         "",
       );
     }
@@ -3842,6 +3904,12 @@ function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
   return (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean);
 }
 
+function readPathEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform) {
+  if (platform !== "win32") return env.PATH ?? env.Path;
+  const key = Object.keys(env).sort().find((name) => name.toUpperCase() === "PATH");
+  return key === undefined ? undefined : env[key];
+}
+
 /**
  * Files to probe for `command` in one PATH directory; on Windows, one per PATHEXT entry,
  * then the bare name when `includeBareName` is set.
@@ -3886,7 +3954,7 @@ async function resolveCommandPath(
     return (await pathExists(absolute)) ? absolute : null;
   }
 
-  const pathValue = env.PATH ?? env.Path ?? "";
+  const pathValue = readPathEnv(env) ?? "";
   const delimiter = process.platform === "win32" ? ";" : ":";
   const dirs = pathValue.split(delimiter).filter(Boolean);
 
@@ -4018,9 +4086,11 @@ async function resolveSpawnTarget(
   return { command: executable, args };
 }
 
-export function ensurePathInEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  if (typeof env.PATH === "string" && env.PATH.length > 0) return env;
-  if (typeof env.Path === "string" && env.Path.length > 0) return env;
+export function ensurePathInEnv(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform === "win32" ? readPathEnv(env, platform) : env.PATH || env.Path) return env;
   return { ...env, PATH: defaultPathForPlatform() };
 }
 
@@ -5322,7 +5392,7 @@ export async function runChildProcess(
           runningProcesses.delete(runId);
           void target.cleanup?.();
           const errno = (err as NodeJS.ErrnoException).code;
-          const pathValue = mergedEnv.PATH ?? mergedEnv.Path ?? "";
+          const pathValue = readPathEnv(mergedEnv) ?? "";
           const msg =
             errno === "ENOENT"
               ? `Failed to start command "${command}" in "${opts.cwd}". Verify adapter command, working directory, and PATH (${pathValue}).`

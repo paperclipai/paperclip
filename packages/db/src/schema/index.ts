@@ -33,6 +33,7 @@ export { agentWakeupRequests } from "./agent_wakeup_requests.js";
 export { projects } from "./projects.js";
 export { projectMemberships } from "./project_memberships.js";
 export { projectAccessMembers } from "./project_access_members.js";
+export { projectContextItems } from "./project_context_items.js";
 export { documentMemberships } from "./document_memberships.js";
 export { projectWorkspaces } from "./project_workspaces.js";
 export { executionWorkspaces } from "./execution_workspaces.js";
@@ -66,6 +67,7 @@ export {
 } from "./responsibility_reporting.js";
 export { folders } from "./folders.js";
 export { issues } from "./issues.js";
+export { issueTimers, type IssueTimerRow, type NewIssueTimerRow } from "./issue_timers.js";
 export { issueAccessGrants } from "./issue_access_grants.js";
 export { issueWatchdogs } from "./issue_watchdogs.js";
 export { issuePlanDecompositions } from "./issue_plan_decompositions.js";
@@ -89,6 +91,7 @@ export {
 } from "./chat_channels.js";
 export { issueRelations } from "./issue_relations.js";
 export { routines, routineRevisions, routineTriggers, routineWebhookTestReceipts, routineRuns } from "./routines.js";
+export { routineAccessMembers } from "./routine_access_members.js";
 export { companyRoutineTemplates } from "./company_routine_templates.js";
 export {
   cases,
@@ -305,6 +308,8 @@ export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./h
 export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
 export {
   recordDatabases,
+  recordDatabaseNamespaces,
+  recordDatabaseNamespacePermissions,
   recordColumns,
   records,
   recordRelations,
@@ -315,6 +320,10 @@ export {
   recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
+  type RecordDatabaseNamespaceRow,
+  type NewRecordDatabaseNamespaceRow,
+  type RecordDatabaseNamespacePermissionRow,
+  type NewRecordDatabaseNamespacePermissionRow,
   type RecordColumnRow,
   type NewRecordColumnRow,
   type CompanyRecordRow,

@@ -118,6 +118,7 @@ pub struct AcpxProviderState {
     plan_revision: u64,
     assistant_text: String,
     assistant_text_segment: u64,
+    user_message_read: bool,
     progress_text: String,
     progress_text_truncated: bool,
     progress_item_id: Option<String>,
@@ -148,6 +149,7 @@ impl AcpxProviderState {
             plan_revision: 0,
             assistant_text: String::new(),
             assistant_text_segment: 0,
+            user_message_read: false,
             progress_text: String::new(),
             progress_text_truncated: false,
             progress_item_id: None,
@@ -245,6 +247,7 @@ impl AcpxProviderState {
         self.plan_revision = 0;
         self.assistant_text.clear();
         self.assistant_text_segment = 0;
+        self.user_message_read = false;
         self.progress_text.clear();
         self.progress_text_truncated = false;
         self.progress_item_id = None;
@@ -677,7 +680,9 @@ impl AcpxProviderState {
             // provider message is eligible to become the terminal reply.
             // Folding earlier messages into it duplicates the transcript in
             // the task UI and can promote intermediate prose as final output.
-            if starts_new_message || native_boundary_clears {
+            let answers_user_message =
+                !raw_text.is_empty() && std::mem::take(&mut self.user_message_read);
+            if starts_new_message || native_boundary_clears || answers_user_message {
                 if let Some(turn_id) = event.turn_id.as_deref() {
                     if let Some(progress) = self.flush_progress_text(turn_id) {
                         flushed_progress.push(progress);
@@ -721,6 +726,8 @@ impl AcpxProviderState {
             if provider_message_id.is_some() {
                 self.assistant_message_id = provider_message_id;
             }
+        } else if payload.get("userInputRead").and_then(Value::as_bool) == Some(true) {
+            self.user_message_read = true;
         } else if kind == AcpxRuntimeEventKind::ToolCall {
             if let Some(turn_id) = event.turn_id.as_deref() {
                 if let Some(progress) = self.flush_progress_text(turn_id) {

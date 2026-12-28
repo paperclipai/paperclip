@@ -19,6 +19,7 @@ import type { TaskChatRoutineEditItem } from "./routine-edit-items";
 export type { TaskChatRoutineEditItem };
 import type {
   Issue,
+  IssueTimer,
   TaskBrowser,
   IssueAttachment,
   IssueCommentMetadata,
@@ -581,6 +582,7 @@ export interface TaskChatRunResultItem {
   artifacts: Array<{ kind: string; ref: string; title?: string }>;
   /** Proven by accepted native result and same-run successful terminal events. */
   acceptedResponseWake?: { runId: string; sourceEventId: string };
+  summaryIsReply?: true;
 }
 
 export interface TaskChatRunTerminalItem {
@@ -664,6 +666,7 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  runActive?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */
@@ -722,11 +725,19 @@ export interface TaskChatBrowserItem {
   timestamp: string;
 }
 
+export interface TaskChatTimerItem {
+  id: string;
+  kind: "timer";
+  timer: IssueTimer;
+  timestamp: string;
+}
+
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
   | TaskChatBrowserItem
+  | TaskChatTimerItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem

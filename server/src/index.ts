@@ -52,6 +52,7 @@ import { registerPluginAvailabilityDelivery } from "./services/plugin-availabili
 import { registerCustomImageCleanupWork } from "./services/custom-image-cleanup-work.js";
 import { registerWorkspaceRecoveryWork } from "./services/workspace-recovery-work.js";
 import { registerEnvironmentCleanupWork } from "./services/environment-cleanup-work.js";
+import { issueTimerService } from "./services/issue-timers.js";
 import { loginCleanupSchedule } from "./services/login-cleanup-state.js";
 import { registerLoginCleanupWork } from "./services/login-cleanup-work.js";
 import { timeStartupRecovery } from "./startup-recovery-timing.js";
@@ -71,6 +72,7 @@ import {
 } from "./services/native-runtime/native-workspace-sync-retention.js";
 import { markGitRestorePointExpired } from "./services/git-restore-point-storage.js";
 import { subscribeAllCompanyLiveEvents } from "./services/live-events.js";
+import { registerFastResponseWork } from "./services/fast-responses.js";
 import { DELIVERY_QUEUES } from "./services/delivery-work-notifications.js";
 import { registerBudgetEnforcementWork, registerCostAccountingWork } from "./services/budget-enforcement-worker.js";
 import { registerScheduledWork } from "./services/scheduled-work.js";
@@ -1630,9 +1632,7 @@ async function startServerWithDatabaseTeardown(
   let unsubscribeRetainedNativeSessionCleanup: (() => void) | undefined;
   let unsubscribeNativeWorkspaceSyncRetention: (() => void) | undefined;
   const fastResponses = app.locals.fastResponses as ReturnType<typeof import("./services/fast-responses.js").fastResponseService>;
-  const fastResponseWorker = deliveryWork.register(DELIVERY_QUEUES.fastResponse, {
-    retryMs: 100, run: (signal) => fastResponses.sweepPending(signal), hasPending: () => fastResponses.hasPending(),
-  });
+  const fastResponseWorker = registerFastResponseWork(deliveryWork, fastResponses);
   const deliveryWorkers = ([
     [DELIVERY_QUEUES.chatCompletion, chatCompletionDeliveries],
     [DELIVERY_QUEUES.connection, connectionDeliveries],
@@ -2194,6 +2194,7 @@ async function startServerWithDatabaseTeardown(
           }
         },
       });
+      const issueTimersSvc = issueTimerService(db);
       const scheduled = registerScheduledWork(deliveryWork, {
         retryMs: config.heartbeatSchedulerIntervalMs,
         tickAgentTimers: async signal => {
@@ -2206,6 +2207,14 @@ async function startServerWithDatabaseTeardown(
         nextIssueMonitorAt: () => heartbeat.nextIssueMonitorAt(),
         tickIssueMonitors: signal => heartbeat.tickIssueMonitors(new Date(),
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped),
+        nextIssueTimerAt: () => issueTimersSvc.nextDueTimerAt(),
+        tickIssueTimers: signal => issueTimersSvc.tickDueTimers(
+          (agentId, opts) => heartbeat.wakeup(agentId, opts),
+          new Date(),
+          () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
+        ).then(result => {
+          if (result.triggered > 0) logger.info({ ...result }, "issue timer tick enqueued runs");
+        }),
         nextRoutineRunAt: () => routines.nextScheduledTriggerAt(),
         tickRoutines: signal => routines.tickScheduledTriggers(new Date(),
           () => !signal.aborted && !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).then(result => {
@@ -2231,6 +2240,7 @@ async function startServerWithDatabaseTeardown(
       trackHeartbeatSchedulerWork(Promise.all([
         scheduled.timers.ready,
         scheduled.monitors.ready,
+        ...(scheduled.issueTimers ? [scheduled.issueTimers.ready] : []),
         scheduled.routines.ready,
         ...(scheduled.coordination ? [scheduled.coordination.ready] : []),
       ]));

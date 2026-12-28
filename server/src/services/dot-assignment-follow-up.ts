@@ -13,10 +13,10 @@ type GrokChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
-export async function hasUnreadGrokChatFeedback(db: Pick<Db, "select">, binding: GrokChatBinding,
-  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">): Promise<boolean> {
+export async function unreadGrokChatFeedbackIds(db: Pick<Db, "select">, binding: GrokChatBinding,
+  assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">) {
   const commentId = sql`(${dotMailboxItems.references}->>'commentId')`;
-  const candidates = await db.select({ body: issueComments.body }).from(dotMailboxItems)
+  const candidates = await db.select({ id: issueComments.id, body: issueComments.body }).from(dotMailboxItems)
     .innerJoin(issueComments, and(
       sql`${issueComments.id} = case when ${commentId} ~ '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$'
         then ${commentId}::uuid end`,
@@ -24,7 +24,31 @@ export async function hasUnreadGrokChatFeedback(db: Pick<Db, "select">, binding:
     .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
       eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
       eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`));
-  return candidates.some(comment => !isConversationReset(comment.body));
+  return candidates.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id);
+}
+
+export async function deferRecordedGrokChatReply(tx: Pick<Db, "select" | "update">, binding: GrokChatBinding,
+  assignmentId: string, run: typeof heartbeatRuns.$inferSelect, originalId: string, unreadIds: string[]) {
+  const linked = and(eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
+    eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, binding.operatorId),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${run.nativeIssueId}`,
+    sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${assignmentId}`);
+  const pending = and(eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId));
+  const consumed = and(eq(agentWakeupRequests.status, "coalesced"), eq(agentWakeupRequests.runId, run.id));
+  const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, runId: agentWakeupRequests.runId })
+    .from(agentWakeupRequests).where(and(linked, or(pending, consumed)))
+    .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
+  const wake = wakes.find(row => !row.runId && queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
+  if (!wake) return;
+  const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
+  const ids = [...new Set([originalId, ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
+  await tx.update(agentWakeupRequests).set({
+    payload: withQueuedCommentIdsInWakePayload(wake.payload, ids), updatedAt: new Date(),
+  }).where(and(eq(agentWakeupRequests.id, wake.id), linked, pending));
+  await tx.update(heartbeatRuns).set({
+    contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"skipIssueComment":true}'::jsonb`,
+  }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId),
+    eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
 }
 
 export function directChatCommentCondition(binding: Pick<GrokChatBinding, "companyId" | "operatorId">,
