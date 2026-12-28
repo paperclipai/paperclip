@@ -433,10 +433,12 @@ const ACTIVE_OWNER_CHECKPOINT_SAVE_SQL = `
     ))
   ), removed as (
     delete from "native_runner_checkpoints"
-    where (select count(*) from admitted) = 1 and company_id = $1::uuid and run_id = $3::uuid
-      and case when $9::boolean
-        then part not in (select value ->> 'part' from jsonb_array_elements($7::jsonb))
-        else part in (select jsonb_array_elements_text($8::jsonb)) end
+    where $8::jsonb <> '[]'::jsonb and (select count(*) from admitted) = 1 and company_id = $1::uuid and run_id = $3::uuid
+      and part = any(array(select jsonb_array_elements_text($8::jsonb)))
+  ), cleared as (
+    delete from "native_runner_checkpoints"
+    where $9::boolean and (select count(*) from admitted) = 1 and company_id = $1::uuid and run_id = $3::uuid
+      and part <> all(array(select value ->> 'part' from jsonb_array_elements($7::jsonb)))
   ), written as (
     insert into "native_runner_checkpoints" (company_id, issue_id, run_id, part, material)
     select $1::uuid, $2::uuid, $3::uuid, part.value ->> 'part', part.value -> 'material'
