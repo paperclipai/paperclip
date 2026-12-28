@@ -69,6 +69,24 @@ export function canManageProjectPrivacy(project: Pick<Project, "companyId" | "pr
     createdByUserId: project.personalOwnerUserId ?? null, assigneeUserId: null }, userId, access);
 }
 
+export function canManageRoutinePrivacy(
+  routine: { companyId: string; responsibleUserId?: string | null; createdByUserId?: string | null } | undefined,
+  userId: string | null,
+  access: CurrentBoardAccess | undefined,
+): boolean {
+  if (!routine) return false;
+  return canManageIssuePrivacy(
+    {
+      companyId: routine.companyId,
+      responsibleUserId: routine.responsibleUserId ?? null,
+      createdByUserId: routine.createdByUserId ?? null,
+      assigneeUserId: null,
+    },
+    userId,
+    access,
+  );
+}
+
 /** Shared query options so co-mounted readers (IssueDetail, IssuePrivacySection) share one cache policy. */
 export function currentBoardAccessQueryOptions(input: { enabled: boolean }) {
   return {

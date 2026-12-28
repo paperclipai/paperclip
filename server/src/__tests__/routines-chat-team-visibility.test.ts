@@ -520,4 +520,109 @@ describeEmbeddedPostgres("Phase 3 routines & chat endpoints team visibility", ()
     const [row] = await db.select({ ownerTeamId: chatEndpoints.ownerTeamId }).from(chatEndpoints).where(eq(chatEndpoints.id, teamEndpointId));
     expect(row?.ownerTeamId).toBeNull();
   }, 30_000);
+
+  it("supports making a routine private, managing user/agent/team access members, and making it public again", async () => {
+    const fx = await seedCompanyFixture();
+    await db
+      .update(companyMemberships)
+      .set({ membershipRole: "operator" })
+      .where(
+        and(
+          eq(companyMemberships.companyId, fx.company.id),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, fx.outsiderUserId),
+        ),
+      );
+    const ownerApp = createRoutinesApp(db, boardActor(fx.company.id, fx.memberUserId, "operator"));
+    const outsiderApp = createRoutinesApp(db, boardActor(fx.company.id, fx.outsiderUserId, "operator"));
+    const projUserApp = createRoutinesApp(db, boardActor(fx.company.id, fx.projectMemberUserId, "operator"));
+    const outsiderAgentApp = createRoutinesApp(db, agentActor(fx.company.id, fx.outsiderAgent.id));
+
+    // Create an open routine owned by memberUserId
+    const createRes = await request(ownerApp)
+      .post(`/api/companies/${fx.company.id}/routines`)
+      .send({
+        title: "Daily briefing",
+        assigneeAgentId: fx.memberAgent.id,
+      });
+    expect(createRes.status).toBe(201);
+    const routineId = createRes.body.id as string;
+    expect(createRes.body.visibility).toBe("open");
+
+    // Outsider can see it while open
+    expect((await request(outsiderApp).get(`/api/routines/${routineId}`)).status).toBe(200);
+
+    // Owner makes it private
+    const makePrivateRes = await request(ownerApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ visibility: "private" });
+    expect(makePrivateRes.status).toBe(200);
+    expect(makePrivateRes.body.visibility).toBe("private");
+
+    // Outsider user and outsider agent can no longer see it in detail or list
+    expect((await request(outsiderApp).get(`/api/routines/${routineId}`)).status).toBe(404);
+    expect((await request(outsiderAgentApp).get(`/api/routines/${routineId}`)).status).toBe(404);
+    const outsiderListPrivate = await request(outsiderApp).get(`/api/companies/${fx.company.id}/routines`);
+    expect(outsiderListPrivate.status).toBe(200);
+    expect(outsiderListPrivate.body.map((r: any) => r.id)).not.toContain(routineId);
+
+    // Owner adds outsiderUserId, outsiderAgent, and team to access-members
+    const addUserRes = await request(ownerApp)
+      .post(`/api/routines/${routineId}/access-members`)
+      .send({ subjectType: "user", subjectId: fx.outsiderUserId });
+    expect(addUserRes.status).toBe(201);
+    expect(addUserRes.body.subjectType).toBe("user");
+    expect(addUserRes.body.subjectId).toBe(fx.outsiderUserId);
+    const userMemberId = addUserRes.body.id as string;
+
+    const addAgentRes = await request(ownerApp)
+      .post(`/api/routines/${routineId}/access-members`)
+      .send({ subjectType: "agent", subjectId: fx.outsiderAgent.id });
+    expect(addAgentRes.status).toBe(201);
+    expect(addAgentRes.body.subjectType).toBe("agent");
+    expect(addAgentRes.body.displayName).toBe(fx.outsiderAgent.name);
+
+    const addTeamRes = await request(ownerApp)
+      .post(`/api/routines/${routineId}/access-members`)
+      .send({ subjectType: "team", subjectId: fx.team.id });
+    expect(addTeamRes.status).toBe(201);
+    expect(addTeamRes.body.subjectType).toBe("team");
+    expect(addTeamRes.body.displayName).toBe(fx.team.name);
+
+    // List access members returns all three
+    const listMembersRes = await request(ownerApp).get(`/api/routines/${routineId}/access-members`);
+    expect(listMembersRes.status).toBe(200);
+    expect(listMembersRes.body).toHaveLength(3);
+
+    // Outsider user & outsider agent can now see the private routine
+    expect((await request(outsiderApp).get(`/api/routines/${routineId}`)).status).toBe(200);
+    expect((await request(outsiderAgentApp).get(`/api/routines/${routineId}`)).status).toBe(200);
+    const outsiderListGranted = await request(outsiderApp).get(`/api/companies/${fx.company.id}/routines`);
+    expect(outsiderListGranted.body.map((r: any) => r.id)).toContain(routineId);
+
+    // Non-owner operator cannot modify access or flip visibility
+    const nonOwnerAdd = await request(outsiderApp)
+      .post(`/api/routines/${routineId}/access-members`)
+      .send({ subjectType: "user", subjectId: fx.projectMemberUserId });
+    expect(nonOwnerAdd.status).toBe(403);
+    const nonOwnerPublic = await request(outsiderApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ visibility: "open" });
+    expect(nonOwnerPublic.status).toBe(403);
+
+    // Removing outsiderUserId revokes their access immediately
+    const removeUserRes = await request(ownerApp).delete(`/api/routines/${routineId}/access-members/${userMemberId}`);
+    expect(removeUserRes.status).toBe(200);
+    expect((await request(outsiderApp).get(`/api/routines/${routineId}`)).status).toBe(404);
+    expect((await request(projUserApp).get(`/api/routines/${routineId}`)).status).toBe(404);
+
+    // Owner makes the routine public again
+    const makePublicRes = await request(ownerApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ visibility: "open" });
+    expect(makePublicRes.status).toBe(200);
+    expect(makePublicRes.body.visibility).toBe("open");
+    expect((await request(outsiderApp).get(`/api/routines/${routineId}`)).status).toBe(200);
+    expect((await request(projUserApp).get(`/api/routines/${routineId}`)).status).toBe(200);
+  }, 30_000);
 });
