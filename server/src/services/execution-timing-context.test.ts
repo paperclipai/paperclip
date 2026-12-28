@@ -1,8 +1,9 @@
+import { finishRunTrace, runIdGenerator } from "../task-run-trace.js";
 import { getActiveStepContext } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
 import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
+import { RandomIdGenerator, InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getStartupTraceContext, getStartupTracer } from "../instrumentation.js";
 import { prepareVerifiedRemoteProviderPack } from "./native-runtime/remote-provider-pack.js";
@@ -16,7 +17,7 @@ let manager: AsyncLocalStorageContextManager;
 beforeEach(() => {
   vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
   exporter = new InMemorySpanExporter();
-  provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+  provider = new TracerProvider({ idGenerator: runIdGenerator(new RandomIdGenerator()), spanProcessors: [new SimpleSpanProcessor({ exporter })] });
   manager = new AsyncLocalStorageContextManager().enable();
   expect(context.setGlobalContextManager(manager)).toBe(true);
   expect(trace.setGlobalTracerProvider(provider)).toBe(true);
@@ -77,7 +78,7 @@ it("parents overlapping preparation and response work to their own execution att
   expect(new Set(attempts.map(span => span.spanContext().traceId)).size).toBe(2);
   for (const runId of ["one", "two"]) {
     const attempt = attempts.find(span => span.attributes["paperclip.task.run.run_id"] === createHash("sha256").update(runId).digest("hex").slice(0, 12))!;
-    expect(attempt.parentSpanContext).toBeUndefined();
+    expect(attempt.parentSpanContext).toBeDefined();
     expect(attempt.links[0].context).toEqual(trigger);
     const owned = spans.filter(span => span.spanContext().traceId === attempt.spanContext().traceId);
     const phase = owned.find(span => span.name === "heartbeat.prepare.workspace")!;
@@ -96,7 +97,7 @@ it("parents overlapping preparation and response work to their own execution att
   expect(getRunExecutionTraceContext("one")).toBeUndefined();
 });
 
-it("uses a link for a native session whose queue history predates the current attempt", async () => {
+it("preserves the history start of a native session whose queue history predates the current attempt", async () => {
   await withRunExecutionTiming("native", async () => {
     const native = createNativeRunTrace({ runId: "native", startedAtMs: Date.now() - 10_000 });
     await native.measure("agent.turn", async () => {});
@@ -105,10 +106,13 @@ it("uses a link for a native session whose queue history predates the current at
   });
   const spans = exporter.getFinishedSpans();
   const attempt = spans.find(span => span.name === "task.execution_attempt")!;
-  const session = spans.find(span => span.name === "task.provider_session")!;
+  const session = spans.find(span => span.name === "Session history start")!;
   const response = spans.find(span => span.name === "response.add_comment")!;
-  expect(session.parentSpanContext).toBeUndefined();
-  expect(session.links.map(link => link.context.spanId)).toContain(attempt.spanContext().spanId);
+  expect(session.parentSpanContext?.spanId).toBe(attempt.spanContext().spanId);
+  expect(session.links).toEqual([]);
+  expect(session.duration).toEqual([0, 0]);
+  expect(session.attributes["paperclip.task.run.wall_ms"]).toBeGreaterThanOrEqual(10_000);
+  expect(spans.find(span => span.name === "agent.turn")?.parentSpanContext?.spanId).toBe(attempt.spanContext().spanId);
   expect(response.parentSpanContext?.spanId).toBe(attempt.spanContext().spanId);
   expect(session.startTime[0]).toBeLessThan(attempt.startTime[0]);
 });
@@ -258,7 +262,7 @@ it("does not attach native children to an ambient run when native context constr
   const spans = exporter.getFinishedSpans();
   const ambient = spans.find(span => span.name === "task.execution_attempt")!;
   const child = spans.find(span => span.name === "agent.turn")!;
-  expect(child.parentSpanContext).toBeUndefined();
+  expect(child.parentSpanContext).toBeDefined();
   expect(child.spanContext().traceId).not.toBe(ambient.spanContext().traceId);
 });
 
@@ -290,4 +294,67 @@ it("skips history reads without an endpoint", async () => {
   const read = vi.fn(async () => "first" as const);
   await withRunExecutionTiming("off", () => recordRunHistory("off", "original", read));
   expect(read).not.toHaveBeenCalled();
+});
+
+it("joins attempts from separate SDK providers to the persisted run interval", async () => {
+  const run = { id: "restart-test", createdAt: new Date(1000), finishedAt: new Date(4231), status: "succeeded" };
+  await expect(withRunExecutionTiming(run.id, () => { throw Error("early exit"); })).rejects.toThrow("early exit");
+  const [first] = exporter.getFinishedSpans();
+  trace.disable();
+  await provider.shutdown();
+  exporter = new InMemorySpanExporter();
+  provider = new TracerProvider({
+    idGenerator: runIdGenerator(new RandomIdGenerator()),
+    spanProcessors: [new SimpleSpanProcessor({ exporter })],
+  });
+  expect(trace.setGlobalTracerProvider(provider)).toBe(true);
+  await withRunExecutionTiming(run.id, async () => {
+    const session = createNativeRunTrace({ runId: run.id });
+    await session.measure("native.session.execute", async () => undefined);
+    await session.finish("ok");
+  });
+  finishRunTrace(run);
+  const spans = exporter.getFinishedSpans();
+  const root = spans.find(span => span.name === "Process task run")!;
+  expect(root.parentSpanContext).toBeUndefined();
+  expect(root.startTime).toEqual([1, 0]);
+  expect(root.endTime).toEqual([4, 231_000_000]);
+  expect(root.attributes).toEqual({
+    "paperclip.task.run.run_id": createHash("sha256").update(run.id).digest("hex").slice(0, 12),
+    "paperclip.task.run.outcome": "succeeded",
+    "paperclip.task.run.wall_ms": 3231,
+    "paperclip.task.run.trace_schema_version": 4,
+  });
+  const retry = spans.find(span => span.name === "task.execution_attempt")!;
+  expect(first.status.code).toBe(2);
+  expect(first.spanContext().spanId).not.toEqual(retry.spanContext().spanId);
+  for (const attempt of [first, retry]) {
+    expect(attempt.parentSpanContext?.spanId).toBe(root.spanContext().spanId);
+    expect(attempt.spanContext().traceId).toBe(root.spanContext().traceId);
+  }
+  expect(spans.find(span => span.name === "native.session.execute")?.parentSpanContext?.spanId).toBe(retry.spanContext().spanId);
+});
+
+it("closes a queued cancellation without inventing an attempt or session", () => {
+  const run = { id: "queued", createdAt: new Date(5000), status: "cancelled" };
+  finishRunTrace({ ...run, finishedAt: null });
+  finishRunTrace({ ...run, finishedAt: new Date(5050) });
+  expect(exporter.getFinishedSpans().map(span => span.name)).toEqual(["Process task run"]);
+});
+
+it("retains local preparation rows and distinguishes callback from wrapper", async () => {
+  const rows: unknown[] = [];
+  await withRunExecutionTiming("dispatch", async () => {
+    await createRunPreparationTiming("dispatch")("workspace", async () => undefined);
+    await measureRunPhase("execution.dispatch_admission", async () => undefined);
+    const session = createNativeRunTrace({ runId: "dispatch", onEvent: async event => { rows.push(event.payload?.span); } });
+    await session.record({ name: "heartbeat.prepare.workspace", startedAtMs: 100, endedAtMs: 220, preparationExport: "local" });
+    await session.record({ name: "execution.dispatch_admission", startedAtMs: 220, endedAtMs: 300, preparationExport: "callback" });
+    await session.finish("ok");
+  });
+  const spans = exporter.getFinishedSpans();
+  expect(rows).toContain("heartbeat.prepare.workspace");
+  expect(spans.filter(span => span.name === "heartbeat.prepare.workspace")).toHaveLength(1);
+  expect(spans.filter(span => span.name === "execution.dispatch_admission")
+    .map(span => span.attributes["paperclip.task.run.dispatch_boundary"])).toEqual(["wrapper", "callback"]);
 });

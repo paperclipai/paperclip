@@ -295,6 +295,7 @@ export async function dispatchWithAdmissionTiming<T>(
   const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
+      dispatchBoundary: "callback",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
@@ -784,6 +785,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
           (markDispatchStarted) => {
             const nativeDispatchAtMs = Date.now();
             nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+              preparationExport: phase.dispatchBoundary ?? "local",
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
             })));
