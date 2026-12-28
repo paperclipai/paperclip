@@ -1692,6 +1692,56 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  it.each([
+    {
+      label: "interaction continuation missing response",
+      denialReason: "question_response_missing",
+      contextSnapshot: {
+        source: "issue.interaction.respond",
+        externalChatContinuation: true,
+        interactionId: randomUUID(),
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    },
+    {
+      label: "direct external chat principal denial",
+      denialReason: "principal_denied",
+      contextSnapshot: {
+        source: "chat:slack",
+        paperclipWake: { externalChatProvider: "slack" },
+      },
+    },
+  ] as const)(
+    "does not mark ReviewedChatBindingDeniedError ($label) as a bootstrap automatic retry in TS or SQL",
+    async ({ denialReason, contextSnapshot }) => {
+      const f = await fixture({ contextSnapshot });
+      await f.completion.failRunSetup(f.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failed!)).toBe(false);
+      const [sqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.run.id));
+      expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
+    },
+  );
+
   it("keeps an answered chat interaction on its own bounded continuation retry", async () => {
     const f = await fixture({ contextSnapshot: { source: "issue.interaction.respond", externalChatContinuation: true,
       interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
