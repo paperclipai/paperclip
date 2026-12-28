@@ -95,7 +95,7 @@ test("Skills and Artifacts use their shared production controls with local previ
   await preview.getByRole("button", { name: "New folder", exact: true }).click();
   await expect(preview.getByRole("status")).toContainText("New folder requested");
   preview = await openToolbars(page, "artifacts");
-  await preview.getByRole("textbox", { name: "Search artifacts", exact: true }).fill("mockup");
+  await preview.getByRole("textbox", { name: "Search library", exact: true }).fill("mockup");
   await preview.getByRole("radio", { name: "Images", exact: true }).click();
   await expect(preview.getByRole("radio", { name: "Images", exact: true })).toHaveCSS("font-size", "14px");
   await expect(preview.getByRole("radio", { name: "Images", exact: true })).toHaveCSS("height", "32px");
@@ -103,7 +103,7 @@ test("Skills and Artifacts use their shared production controls with local previ
   await page.getByTestId("artifact-group-option-parent_task").click();
   await expect(preview.getByRole("status")).toHaveText("Search: mockup · Group: parent_task · Type: image");
   await preview.getByRole("button", { name: "Clear artifact search", exact: true }).click();
-  await expect(preview.getByRole("textbox", { name: "Search artifacts", exact: true })).toHaveValue("");
+  await expect(preview.getByRole("textbox", { name: "Search library", exact: true })).toHaveValue("");
 });
 
 test("canonical toolbars share control geometry and keep the requested keyboard order", async ({ page }) => {

@@ -32,10 +32,12 @@ export type {
  * frontend and server stay synchronized as the contract evolves.
  */
 
-export type ArtifactKindFilter = Exclude<CompanyArtifactMediaKind, "empty"> | "all";
+export type ArtifactKindFilter = Exclude<CompanyArtifactMediaKind, "empty"> | "upload" | "all";
 
 export interface ListArtifactsParams {
   kind?: ArtifactKindFilter;
+  /** `library` adds pull requests, previews and uploads. */
+  scope?: "artifacts" | "library";
   projectId?: string;
   /** Only artifacts attributed to this agent. */
   agentId?: string;
@@ -51,6 +53,7 @@ export interface ListArtifactsParams {
 function buildArtifactsQuery(params?: ListArtifactsParams): string {
   const search = new URLSearchParams();
   if (params?.kind && params.kind !== "all") search.set("kind", params.kind);
+  if (params?.scope === "library") search.set("scope", params.scope);
   if (params?.projectId) search.set("projectId", params.projectId);
   if (params?.agentId) search.set("agentId", params.agentId);
   if (params?.q) search.set("q", params.q);

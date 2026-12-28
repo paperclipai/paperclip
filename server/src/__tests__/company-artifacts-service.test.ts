@@ -456,6 +456,33 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     expect(response.body).toEqual({ artifacts: [], nextCursor: null });
   });
 
+  it("adds pull requests, previews and people's uploads only to the library", async () => {
+    const { companyId, issueId, secondIssueId } = await seedArtifacts();
+    await db.insert(issueWorkProducts).values([
+      { companyId, issueId, type: "pull_request", provider: "github", title: "Fix the reel", status: "merged",
+        url: "https://github.com/acme/reel/pull/7", updatedAt: new Date("2026-01-20T00:00:00.000Z") },
+      { companyId, issueId: secondIssueId, type: "preview_url", provider: "vercel", title: "Reel preview", status: "active",
+        url: "https://reel.example.com", updatedAt: new Date("2026-01-19T00:00:00.000Z") },
+      { companyId, issueId, type: "commit", provider: "github", title: "abc123", status: "active", updatedAt: new Date("2026-01-21T00:00:00.000Z") },
+    ]);
+    const list = async (query: Parameters<ReturnType<typeof companyArtifactsService>["list"]>[1]) =>
+      (await companyArtifactsService(db, createStorageService()).list(companyId, { limit: 20, ...query })).artifacts;
+    const titles = async (query: Parameters<typeof list>[0]) => (await list(query)).map((artifact) => artifact.title);
+
+    expect(await titles({})).toEqual(["Review Notes", "direct-video.mp4", "Primary Cut", "notes.txt"]);
+    expect(await titles({ scope: "library" })).toEqual([
+      "Fix the reel", "Reel preview", "operator-screenshot.png", "Review Notes", "direct-video.mp4", "Primary Cut", "notes.txt",
+    ]);
+    expect(await list({ kind: "pull_request" })).toMatchObject([
+      { title: "Fix the reel", mediaKind: "pull_request", url: "https://github.com/acme/reel/pull/7", status: "merged" },
+    ]);
+    expect(await titles({ kind: "preview" })).toEqual(["Reel preview"]);
+    expect(await list({ kind: "upload" })).toMatchObject([{ title: "operator-screenshot.png", uploadedByUserId: "user-1", createdByAgent: null }]);
+    expect(await titles({ scope: "library", kind: "image" })).toEqual(["operator-screenshot.png"]);
+    expect(await titles({ scope: "library", kind: "file" })).toEqual([]);
+    expect(await titles({ scope: "library", q: "reel preview" })).toEqual(["Reel preview"]);
+  });
+
   it("projects agent-created documents, direct attachments, and work products while excluding noisy sources", async () => {
     const { companyId } = await seedArtifacts();
     const storage = createStorageService({ "notes.txt": Buffer.from("Text file preview from an agent output.") });

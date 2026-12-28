@@ -129,7 +129,8 @@ export function ArtifactStackTile({ identifier, title, count, updatedAt, front, 
 export function ArtifactSingleTile({ subject, to, onClick, now }: { subject: ArtifactSubject; to?: To; onClick?: () => void; now?: Date }) {
   const compact = useContext(LayoutContext) === "compact";
   const name = displayNameOf(subject);
-  const facts = subject.updatedAt ? [compact ? updatedLabel(subject.updatedAt, now) : `Updated ${updatedLabel(subject.updatedAt, now)}`] : [];
+  const when = subject.updatedAt ? (compact ? updatedLabel(subject.updatedAt, now) : `Updated ${updatedLabel(subject.updatedAt, now)}`) : null;
+  const facts = [subject.stateLabel, when].filter((fact): fact is string => Boolean(fact));
   return (
     <ArtifactTile label={`Open ${name}`} to={to} onClick={onClick} testId="artifact-v1-single-tile" caption={<ArtifactCaption title={name} fileName identifier={subject.taskIdentifier} facts={facts} />}>
       <ArtifactFront subject={subject} />

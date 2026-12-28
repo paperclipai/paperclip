@@ -1,6 +1,6 @@
 export type CompanyArtifactSource = "document" | "attachment" | "work_product";
 
-export type CompanyArtifactMediaKind = "image" | "video" | "text" | "document" | "file" | "empty";
+export type CompanyArtifactMediaKind = "image" | "video" | "text" | "document" | "file" | "empty" | "pull_request" | "preview";
 
 export type CompanyArtifactGroupBy = "none" | "task" | "parent_task";
 
@@ -29,6 +29,11 @@ export interface CompanyArtifact {
   contentType: string | null;
   contentPath: string | null;
   openPath: string | null;
+  /** Address of a pull request or preview. */
+  url?: string | null;
+  /** State of a pull request or preview. */
+  status?: string | null;
+  uploadedByUserId?: string | null;
   downloadPath: string | null;
   issue: CompanyArtifactIssueSummary;
   project: CompanyArtifactProjectSummary | null;

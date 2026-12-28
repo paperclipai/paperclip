@@ -1,5 +1,5 @@
 import { buffer } from "node:stream/consumers";
-import { and, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -54,6 +54,17 @@ const TEXT_PREVIEW_CACHE_MAX_ENTRIES = 500;
 const TEXT_PREVIEW_COLD_CONCURRENCY = 6;
 const ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH = 180;
 const ADAPTIVE_TASK_FIRST_PAGE_MULTIPLIER = 6;
+
+const LIBRARY_LINK_TYPES = { pull_request: ["pull_request"], preview: ["preview_url", "runtime_service"] } as const;
+const LIBRARY_ONLY_KINDS: ReadonlySet<CompanyArtifactsQuery["kind"]> = new Set(["pull_request", "preview", "upload"]);
+
+/** The work product types a library listing shows; null when the kind holds none. */
+function libraryWorkProductTypes(kind: CompanyArtifactsQuery["kind"], library: boolean): string[] | null {
+  if (kind === "upload") return null;
+  if (kind === "pull_request" || kind === "preview") return [...LIBRARY_LINK_TYPES[kind]];
+  if (!library || kind !== "all") return ["artifact"];
+  return ["artifact", ...LIBRARY_LINK_TYPES.pull_request, ...LIBRARY_LINK_TYPES.preview];
+}
 
 type ArtifactGroupBy = Exclude<CompanyArtifactGroupBy, "none">;
 
@@ -164,6 +175,7 @@ function buildArtifactsGroupHref(
   params.set("groupBy", groupBy);
   params.set("groupIssueId", groupIssueId);
   if (query.kind !== "all") params.set("kind", query.kind);
+  if (query.scope !== "artifacts") params.set("scope", query.scope);
   if (query.projectId) params.set("projectId", query.projectId);
   if (query.agentId) params.set("agentId", query.agentId);
   if (query.q) params.set("q", query.q);
@@ -633,6 +645,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
 
       const includeDocuments = query.kind === "all" || query.kind === "document";
       const includeNonDocuments = !query.starred && query.kind !== "document";
+      const library = query.scope === "library" || LIBRARY_ONLY_KINDS.has(query.kind);
+      const workProductTypes = libraryWorkProductTypes(query.kind, library);
+      const includeAttachments = includeNonDocuments && query.kind !== "pull_request" && query.kind !== "preview";
       const resolveDocumentSearchCondition = q
         ? (options.resolveDocumentSearchCondition
           ?? createDocumentArtifactSearchResolver(db, companyId, q, { agentAuthoredOnly: !query.starred }))
@@ -755,14 +770,14 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       };
 
       const fetchWorkProductRows = (limit: number, onlyIssueIds?: string[], execDb: Db = db) => {
-        if (!includeNonDocuments) return Promise.resolve([]);
+        if (!includeNonDocuments || !workProductTypes) return Promise.resolve([]);
         const workProductAgent = alias(agents, "work_product_agent");
         const workProductArtifactId = sql<string>`concat('work_product:', ${issueWorkProducts.id})`;
         const workProductContentType = sql<string>`coalesce(${issueWorkProducts.metadata}->>'contentType', '')`;
         const workProductConditions: SQL[] = [
           eq(issueWorkProducts.companyId, companyId),
-          eq(issueWorkProducts.type, "artifact"),
-          eq(issueWorkProducts.provider, "paperclip"),
+          inArray(issueWorkProducts.type, workProductTypes),
+          or(ne(issueWorkProducts.type, "artifact"), eq(issueWorkProducts.provider, "paperclip"))!,
           ...issueConditions,
         ];
         const workProductCursor = groupBy
@@ -793,6 +808,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               title: sql<string>`${issueWorkProducts.title}`.as("work_product_title"),
               summary: issueWorkProducts.summary,
               metadata: issueWorkProducts.metadata,
+              type: issueWorkProducts.type,
+              url: issueWorkProducts.url,
+              status: issueWorkProducts.status,
               createdByRunId: issueWorkProducts.createdByRunId,
               updatedAt: issueWorkProducts.updatedAt,
               totalCount: (includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`).as("total_count"),
@@ -808,7 +826,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               artifactId: pageWps.artifactId, workProductId: pageWps.workProductId, issueId: pageWps.issueId,
               issueParentId: pageWps.issueParentId, issueIdentifier: pageWps.issueIdentifier, issueTitle: pageWps.issueTitle,
               projectId: projects.id, projectName: projects.name, title: pageWps.title, summary: pageWps.summary,
-              metadata: pageWps.metadata, createdByAgentId: workProductAgent.id, createdByAgentName: workProductAgent.name,
+              metadata: pageWps.metadata, type: pageWps.type, url: pageWps.url, status: pageWps.status, createdByAgentId: workProductAgent.id, createdByAgentName: workProductAgent.name,
               updatedAt: pageWps.updatedAt, totalCount: pageWps.totalCount,
             })
             .from(pageWps)
@@ -824,7 +842,8 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             artifactId: workProductArtifactId, workProductId: issueWorkProducts.id, issueId: issues.id,
             issueParentId: issues.parentId, issueIdentifier: issues.identifier, issueTitle: issues.title,
             projectId: projects.id, projectName: projects.name, title: issueWorkProducts.title, summary: issueWorkProducts.summary,
-            metadata: issueWorkProducts.metadata, createdByAgentId: workProductAgent.id, createdByAgentName: workProductAgent.name,
+            metadata: issueWorkProducts.metadata, type: issueWorkProducts.type, url: issueWorkProducts.url,
+            status: issueWorkProducts.status, createdByAgentId: workProductAgent.id, createdByAgentName: workProductAgent.name,
             updatedAt: issueWorkProducts.updatedAt,
             totalCount: includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`,
           })
@@ -839,17 +858,19 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       };
 
       const fetchAttachmentRows = (limit: number, onlyIssueIds?: string[], execDb: Db = db) => {
-        if (!includeNonDocuments) return Promise.resolve([]);
+        if (!includeAttachments) return Promise.resolve([]);
         const attachmentAgent = alias(agents, "attachment_agent");
         const attachmentArtifactId = sql<string>`concat('attachment:', ${issueAttachments.id})`;
         const dedupeWpKind = contentTypeKindCondition(
           sql<string>`coalesce("dedupe_work_product"."metadata"->>'contentType', '')`,
           query.kind,
         );
+        const agentFile = and(isNull(issueAttachments.issueCommentId), isNotNull(assets.createdByAgentId))!;
+        const uploadedFile = and(isNull(assets.createdByAgentId), isNotNull(assets.createdByUserId))!;
+        const attachmentAuthorCondition = query.kind === "upload" ? uploadedFile : library ? or(agentFile, uploadedFile)! : agentFile;
         const attachmentConditions: SQL[] = [
           eq(issueAttachments.companyId, companyId),
-          isNull(issueAttachments.issueCommentId),
-          isNotNull(assets.createdByAgentId),
+          attachmentAuthorCondition,
           ...issueConditions,
           dedupeWorkProductNotExistsCondition({ kindCondition: dedupeWpKind, pattern: q ?? undefined }),
         ];
@@ -884,6 +905,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               byteSize: assets.byteSize,
               originalFilename: assets.originalFilename,
               assetCreatedByAgentId: assets.createdByAgentId,
+              assetCreatedByUserId: assets.createdByUserId,
               updatedAt: issueAttachments.updatedAt,
               totalCount: (includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`).as("total_count"),
             })
@@ -900,7 +922,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               issueId: pageAtts.issueId, issueParentId: pageAtts.issueParentId, issueIdentifier: pageAtts.issueIdentifier,
               issueTitle: pageAtts.issueTitle, projectId: projects.id, projectName: projects.name,
               objectKey: pageAtts.objectKey, contentType: pageAtts.contentType, byteSize: pageAtts.byteSize,
-              originalFilename: pageAtts.originalFilename, createdByAgentId: attachmentAgent.id,
+              originalFilename: pageAtts.originalFilename, createdByUserId: pageAtts.assetCreatedByUserId, createdByAgentId: attachmentAgent.id,
               createdByAgentName: attachmentAgent.name, updatedAt: pageAtts.updatedAt, totalCount: pageAtts.totalCount,
             })
             .from(pageAtts)
@@ -916,7 +938,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             issueId: issues.id, issueParentId: issues.parentId, issueIdentifier: issues.identifier,
             issueTitle: issues.title, projectId: projects.id, projectName: projects.name,
             objectKey: assets.objectKey, contentType: assets.contentType, byteSize: assets.byteSize,
-            originalFilename: assets.originalFilename, createdByAgentId: attachmentAgent.id,
+            originalFilename: assets.originalFilename, createdByUserId: assets.createdByUserId, createdByAgentId: attachmentAgent.id,
             createdByAgentName: attachmentAgent.name, updatedAt: issueAttachments.updatedAt,
             totalCount: includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`,
           })
@@ -1038,17 +1060,19 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           workProductAttachmentIds.add(attachmentMetadata.attachmentId);
         }
         const contentType = attachmentMetadata?.contentType ?? null;
+        const linkKind = row.type === "artifact" ? null : row.type === "pull_request" ? "pull_request" : "preview";
         const identifier = row.issueIdentifier ?? row.issueId;
         artifacts.push({
           id: row.artifactId,
           source: "work_product",
-          mediaKind: classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
+          mediaKind: linkKind ?? classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
           title: row.title,
           previewText: normalizePreviewText(row.summary),
           contentType,
           contentPath: attachmentMetadata?.contentPath ?? null,
           openPath: attachmentMetadata?.openPath ?? (typeof row.metadata?.openPath === "string" ? row.metadata.openPath : null),
           downloadPath: attachmentMetadata?.downloadPath ?? null,
+          ...(linkKind ? { url: row.url, status: row.status } : {}),
           issue: { id: row.issueId, identifier, title: row.issueTitle },
           project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
           createdByAgent: row.createdByAgentId && row.createdByAgentName
@@ -1082,6 +1106,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           contentPath,
           openPath: contentPath,
           downloadPath: `${contentPath}?download=1`,
+          ...(!row.createdByAgentId && row.createdByUserId ? { uploadedByUserId: row.createdByUserId } : {}),
           issue: { id: row.issueId, identifier, title: row.issueTitle },
           project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
           createdByAgent: row.createdByAgentId && row.createdByAgentName
@@ -1207,6 +1232,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       } = {},
     ): Promise<CompanyArtifactsPickerResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
+      if (LIBRARY_ONLY_KINDS.has(query.kind)) return { items: [], nextCursor: null };
       const cursor = decodeCursor(query.cursor);
 
       const companyQuery = db

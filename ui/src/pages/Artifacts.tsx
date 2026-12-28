@@ -10,6 +10,7 @@ import {
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { EMPTY_GRAPHIC_KIND } from "@/components/artifacts/v1/kinds";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { EmptyState } from "../components/EmptyState";
 import { PageSkeleton } from "../components/PageSkeleton";
@@ -200,6 +201,7 @@ export function Artifacts() {
       artifactsApi.list(
         selectedCompanyId!,
         {
+          scope: "library",
           kind,
           q: query || undefined,
           groupBy,
@@ -257,16 +259,16 @@ export function Artifacts() {
   useEffect(() => {
     if (viewingSelectedStack && selectedGroup) {
       setBreadcrumbs([
-        { label: "Artifacts", href: "/artifacts" },
+        { label: "Library", href: "/artifacts" },
         { label: `${selectedGroup.issue.identifier} · ${selectedGroup.title}` },
       ]);
     } else {
-      setBreadcrumbs([{ label: "Artifacts" }]);
+      setBreadcrumbs([{ label: "Library" }]);
     }
   }, [setBreadcrumbs, viewingSelectedStack, selectedGroup]);
 
   if (!selectedCompanyId) {
-    return <EmptyState icon={Package} message="Select an organization to view artifacts." />;
+    return <EmptyState icon={Package} message="Select an organization to view its library." />;
   }
 
   const showGroupCards = viewingStackList;
@@ -275,15 +277,15 @@ export function Artifacts() {
 
   const emptyMessage = showGroupCards
     ? searching
-      ? "No artifact stacks match this search."
-      : "No artifact stacks yet."
+      ? "No tasks match this search."
+      : "Nothing here yet. Files, pull requests and previews from your tasks will appear here."
     : searching
-      ? "No artifacts match this search."
+      ? "Nothing matches this search."
       : viewingSelectedStack
-        ? "No artifacts in this stack match the current filters."
+        ? "Nothing in this task matches the current filters."
         : kind === "all"
-          ? "No artifacts yet. Outputs attached to tasks will appear here."
-          : "No artifacts of this type yet.";
+          ? "Nothing here yet. Files, pull requests and previews from your tasks will appear here."
+          : "Nothing of this type yet.";
 
   return (
     <div className="w-full max-w-6xl space-y-5">
@@ -306,7 +308,7 @@ export function Artifacts() {
             className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            All stacks
+            All tasks
           </Link>
           {selectedGroup ? (
             <span className="truncate text-muted-foreground">
@@ -324,13 +326,13 @@ export function Artifacts() {
       ) : artifactsView.kind === "error" ? (
         <QueryErrorState
           error={artifactsView.error}
-          action="load artifacts"
+          action="load the library"
           onRetry={artifactsView.retry}
           retrying={artifactsView.isFetching}
         />
       ) : items.length === 0 ? (
         <EmptyState icon={showGroupCards ? Layers : Package} message={emptyMessage}
-          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={kind === "all" ? "file" : kind === "text" ? "code" : kind} />} />
+          graphic={<ArtifactEmptyGraphic stack={showGroupCards} kind={EMPTY_GRAPHIC_KIND[kind]} />} />
       ) : v1 ? (
         <>
           {/* Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): a task with several artifacts is a stack
@@ -364,7 +366,7 @@ export function Artifacts() {
           )}
           {preview.modal}
           <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
-            {isFetchingNextPage ? "Loading more artifacts..." : hasNextPage ? null : isFetching ? "Updating artifacts..." : null}
+            {isFetchingNextPage ? "Loading more..." : hasNextPage ? null : isFetching ? "Updating..." : null}
           </div>
         </>
       ) : (
@@ -380,11 +382,11 @@ export function Artifacts() {
           </div>
           <div ref={loadMoreRef} className="flex min-h-10 items-center justify-center pb-2 text-xs text-muted-foreground">
             {isFetchingNextPage
-              ? "Loading more artifacts..."
+              ? "Loading more..."
               : hasNextPage
                 ? null
                 : isFetching
-                  ? "Updating artifacts..."
+                  ? "Updating..."
                   : null}
           </div>
         </>

@@ -35,7 +35,7 @@ export function ChatUpdateLevelMenu({ conversationIssueId }: { conversationIssue
       pushToast({ title: "Setting not saved", body: error instanceof Error ? error.message : "Try again.", tone: "error" });
     },
   });
-  if (!settings.data) return null;
+  if (!settings.data || !LEVELS[settings.data.updateLevel]) return null;
   const { updateLevel, updateNote } = settings.data;
   const Icon = LEVELS[updateLevel].icon;
   return (

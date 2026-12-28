@@ -219,7 +219,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
             </>
           ) : null}
           <SidebarNavItem to="/routines" label="Routines" icon={Repeat} />
-          <SidebarNavItem to="/artifacts" label="Artifacts" icon={Package} />
+          <SidebarNavItem to="/artifacts" label="Library" icon={Package} />
           {showRecords ? (
             <SidebarNavItem to="/records" label="Databases" icon={Database} />
           ) : null}
