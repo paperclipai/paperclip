@@ -48,7 +48,6 @@
     "server/src/__tests__/authz-existence-oracle-guard.test.ts": 635,
     "server/src/__tests__/authz-secret-context.test.ts": 1538,
     "server/src/__tests__/board-bootstrap-routes.test.ts": 6170,
-    "server/src/__tests__/board-chat-route-feature-flag.test.ts": 1470,
     "server/src/__tests__/board-route-statement-census.test.ts": 7682,
     "server/src/__tests__/bootstrap-claim-routes.test.ts": 5985,
     "server/src/__tests__/browser-use-route-scope.test.ts": 5042,

@@ -146,22 +146,12 @@ describe("heartbeat task markdown rendering", () => {
   });
   it("gives a standing chat real company page paths instead of a /<prefix>/ placeholder it could copy into a link", () => {
     const chat = { id: "chat", identifier: "COM-12", title: "Chat", conversationAgentId: "ceo" };
-    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, coordinatorWorkspace: true })!;
+    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, coordinatorWorkspace: true })!;
     expect(markdown).not.toContain("/<prefix>/");
     expect(markdown).toContain("profile settings at /COM/company/settings/instance/profile");
     expect(markdown).toContain("/COM/issues/<identifier>");
     // Without an identifier the prefix is unknown, so the documented placeholder stays.
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, identifier: null } })).toContain("/<prefix>/issues/<identifier>");
-  });
-  it("tells a standing chat about the Conference Room only while the experiment is enabled", () => {
-    const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
-    const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true });
-    expect(enabled).toContain("Conference Room:");
-    expect(enabled).toContain("[Open the Conference Room](/RUN/board-chat)");
-    expect(enabled).toContain("does not carry over this conversation's history");
-    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("board-chat");
-    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, conferenceRoomEnabled: true }))
-      .not.toContain("board-chat");
   });
   it("does not present another agent's issue as the addressee's assignment", () => {
     const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };

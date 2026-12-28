@@ -25,9 +25,8 @@ export interface TaskChatBubbleFeedback {
  * Compact copy · 👍 · 👎 cluster prepended to an agent bubble's footer line
  * (PAP-413), leading the "✓ Worked · …" turn summary (or the bare timestamp
  * when the reply had no run activity). It reuses the shared
- * {@link IssueChatFeedbackButtons} so the redesigned task thread speaks the
- * same feedback language as the conference room's {@link AgentBubbleActionRow};
- * the timestamp stays owned by the summary/bubble, so it is not duplicated here.
+ * {@link IssueChatFeedbackButtons}; the timestamp stays owned by the
+ * summary/bubble, so it is not duplicated here.
  */
 export function TaskChatBubbleActions({
   copyText,

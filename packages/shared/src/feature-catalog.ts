@@ -226,14 +226,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
-  enableConferenceRoomChat: {
-    title: "Conference Room Chat",
-    description:
-      "Add the Conference Room team chat, the live activity feed, and the redesigned onboarding; restyles task threads as chat bubbles.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
   enableClassicTaskInterface: {
     title: "Classic Task Interface",
     description:

@@ -17,7 +17,6 @@ import {
   Settings,
   FolderOpen,
   Unplug,
-  MessagesSquare,
   MessageCircle,
   GanttChartSquare,
   LayoutGrid,
@@ -113,10 +112,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const showRecords = experimentalSettings?.enableRecords === true;
   const goalsLinkPending = experimentalSettings === undefined;
   const showGoalsLink = experimentalSettings?.enableGoalsSidebarLink === true;
-  // Conference Room Chat flag (PAP-136/PAP-137): the Conference Room nav item
-  // is a new surface, hidden entirely while the flag is off (same no-flash
-  // pattern as showWorkspacesLink above).
-  const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
   // Responsibilities (experimental) is home: it leads the primary group with
   // Chat, Tasks and Inbox directly beneath it, and Dashboard moves down into
   // Work. Hidden until the flag is known (no-flash, same as above).
@@ -205,9 +200,6 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
               {agentChatEnabled && !chatRail ? chatItem : null}
             </>
           )}
-          {conferenceRoomChatEnabled ? (
-            <SidebarNavItem to="/board-chat" label="Conference Room" icon={MessagesSquare} />
-          ) : null}
         </div>
 
         <SidebarSection label="Work" collapsible={{ open: workOpen, onOpenChange: setWorkOpen }}>

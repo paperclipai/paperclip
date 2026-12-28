@@ -184,7 +184,7 @@ test("canary dry run, runner support, chat, docker and test-only edits select th
     assert.equal(selected(plan([file]), "verify_runner_e2e_support"), true, `runner-e2e-support: ${file}`);
   }
   for (const file of ["server/src/services/chat-channels/github/retry.ts", "server/src/services/connectors/slack-access.ts",
-    "packages/db/src/schema/chat_channels.ts", "server/src/routes/board-chat.ts", "server/src/services/heartbeat.ts"]) {
+    "packages/db/src/schema/chat_channels.ts", "server/src/services/heartbeat.ts"]) {
     assert.equal(selectedTasks(plan([file])).has("ci:chat"), true, `chat: ${file}`);
   }
   for (const file of ["Dockerfile", ".dockerignore", "packages/paperclip-runner/src/index.ts"]) {

@@ -145,9 +145,6 @@ export const RESPONSIBILITIES_CHAT_DIRECTIVE = `This instance has areas and resp
 /** Rendered while the Responsibilities experiment is off, so an agent can tell "turned off" from "none". */
 export const RESPONSIBILITIES_OFF_CHAT_DIRECTIVE = RESPONSIBILITIES_OFF_GUIDANCE;
 
-/** Rendered only while the instance enables the Conference Room experiment. */
-export const CONFERENCE_ROOM_CHAT_DIRECTIVE = `This instance has the Conference Room enabled: a shared discussion space in this company at /<prefix>/board-chat, listed as Conference Room in the sidebar. It is not this conversation and you do not answer there. A separate Conference Room assistant replies, running through the operator's local Claude CLI, so it works only on a local single-operator instance. Its messages are kept on the company's standing Conference Room Operations task. It does not carry over this conversation's history, and its actions are not runs or tasks of yours. When the person asks to talk in the conference room or with the Conference Room assistant, link it as a Markdown link, such as [Open the Conference Room](/<prefix>/board-chat), with this conversation's company prefix. Say in a sentence what it is and that this chat's history and tools do not carry over, and offer to keep discussing here instead.`;
-
 export const COORDINATOR_CHAT_HANDOFF_DIRECTIVE = `In this conversation you coordinate work for the person. They send short messages, often several in a row, and go on with their day. Keep this conversation free and carry the work in tasks. Where the guidance above differs on when to hand off, ask or confirm, follow this section; its rules on projects, links, permissions and approvals still apply.
 
 Decide for each request in the message:
