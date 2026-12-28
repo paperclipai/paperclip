@@ -1,6 +1,6 @@
-import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, chatShareRecipients, heartbeatRuns, inboxDismissals } from "@paperclipai/db";
+import { agents, approvals, chatShareRecipients, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -43,39 +43,47 @@ export type SidebarUnreadChatShare = { shareId: string; createdAt: Date | string
  * hides after the user loses access to its task. That keeps the badge to one
  * indexed statement.
  *
- * A share archived since it arrived, or snoozed until a time still ahead, is
- * left out in the statement, before the limit, so hidden shares never push a
- * live one out of the count. It is the rule the route applies to every kind.
+ * `hiddenShareIds` are the shares the user has archived or snoozed, read from
+ * the dismissals the route already holds. They are left out in the statement,
+ * before the limit, so hidden shares never push a live one out of the count.
+ * The ids are compared as UUIDs, so the recipient index serves the statement.
  */
 export function loadUnreadSidebarChatShares(
   db: Db,
   companyId: string,
   userId: string,
+  hiddenShareIds: readonly string[] = [],
 ): Promise<SidebarUnreadChatShare[]> {
   return db
     .select({ shareId: chatShareRecipients.shareId, createdAt: chatShareRecipients.createdAt })
     .from(chatShareRecipients)
-    .leftJoin(
-      inboxDismissals,
-      and(
-        eq(inboxDismissals.companyId, companyId),
-        eq(inboxDismissals.userId, userId),
-        sql`${inboxDismissals.itemKey} = 'share:' || ${chatShareRecipients.shareId}::text`,
-      ),
-    )
     .where(
       and(
         eq(chatShareRecipients.companyId, companyId),
         eq(chatShareRecipients.subjectType, "user"),
         eq(chatShareRecipients.subjectId, userId),
         isNull(chatShareRecipients.readAt),
-        sql`(${inboxDismissals.dismissedAt} is null or case when ${inboxDismissals.kind} = 'snooze'
-          then ${inboxDismissals.snoozedUntil} is null or ${inboxDismissals.snoozedUntil} <= now()
-          else ${chatShareRecipients.createdAt} > ${inboxDismissals.dismissedAt} end)`,
+        hiddenShareIds.length ? notInArray(chatShareRecipients.shareId, [...hiddenShareIds]) : undefined,
       ),
     )
     .orderBy(desc(chatShareRecipients.createdAt))
     .limit(UNREAD_CHAT_SHARE_LIMIT);
+}
+
+const SHARE_KEY_RE = /^share:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * The shares a set of dismissals hides. A share's time never changes after it
+ * arrives, so any dismissal the route holds for it (an archive, or a snooze
+ * that has not ended; ended snoozes are not in the set) hides it.
+ */
+export function hiddenSidebarChatShareIds(dismissedAtByKey: ReadonlyMap<string, number>): string[] {
+  const ids: string[] = [];
+  for (const key of dismissedAtByKey.keys()) {
+    const match = SHARE_KEY_RE.exec(key);
+    if (match) ids.push(match[1]!);
+  }
+  return ids;
 }
 
 export function countUndismissedSidebarChatShares(
