@@ -200,6 +200,7 @@ function OwnerDashboard({ selectedCompanyId, ownerUserId }: { selectedCompanyId:
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
               <div className="design-page-toolbar gap-2">
                 <ToolbarSearch
+                  expandable
                   query={search}
                   onQueryChange={setSearch}
                   label="Search your dashboard"

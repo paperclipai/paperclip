@@ -303,14 +303,13 @@ export function RoutineTemplateDirectory({
     <div className="space-y-5">
       {/* Search + filter dropdown */}
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <div className="w-full sm:w-64">
-          <ToolbarSearch
-            query={query}
-            onQueryChange={setQuery}
-            label="Search routine templates"
-            placeholder="Search templates…"
-          />
-        </div>
+        <ToolbarSearch
+          expandable
+          query={query}
+          onQueryChange={setQuery}
+          label="Search routine templates"
+          placeholder="Search templates…"
+        />
         <Popover>
           <PopoverTrigger asChild>
             <Button

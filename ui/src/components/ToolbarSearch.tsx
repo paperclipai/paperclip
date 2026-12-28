@@ -1,13 +1,14 @@
 import { useImperativeHandle, useRef, useState, type FocusEvent, type KeyboardEvent, type Ref } from "react";
 import { Command } from "cmdk";
 import { uiRefresh } from "@/lib/ui-refresh";
+import { cn } from "@/lib/utils";
 import { Search, X } from "lucide-react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
 /** Shared collection search field: one surface, focus ring and clear affordance.
- *  Pass `expandable` to render a borderless search icon that animates open on click. */
-export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command, expandable = false }: {
+ *  Pass `expandable` to render a backgrounded search icon that animates open on click. */
+export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command, expandable = false, size = "default", className }: {
   query: string;
   onQueryChange: (value: string) => void;
   label: string;
@@ -19,6 +20,8 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
   pageSearchTarget?: boolean;
   command?: boolean;
   expandable?: boolean;
+  size?: "default" | "compact";
+  className?: string;
 }) {
   const field = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -80,9 +83,10 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
 
   return (
     <div
-      className="design-task-search"
+      className={cn("design-task-search", className)}
       data-toolbar-search
       data-toolbar-search-expandable={expandable ? "true" : undefined}
+      data-toolbar-search-size={size === "compact" ? "compact" : undefined}
       data-expanded={expandable ? (isExpanded ? "true" : "false") : undefined}
       onFocus={handleContainerFocus}
       onBlur={handleContainerBlur}

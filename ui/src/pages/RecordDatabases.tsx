@@ -10,7 +10,6 @@ import {
   Lock,
   MoreHorizontal,
   Pencil,
-  Search,
   Trash2,
   Users,
 } from "lucide-react";
@@ -25,6 +24,7 @@ import {
 import { describeError } from "@/api/errors";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import { EmptyState } from "@/components/EmptyState";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
@@ -302,24 +302,18 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         />
 
         <div className="min-w-0 flex-1 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="relative min-w-0 flex-1 sm:max-w-sm">
-              <Search
-                className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={
-                  normalizedFolder
-                    ? `Search in ${normalizedFolder}…`
-                    : "Search databases…"
-                }
-                aria-label="Search databases"
-                className="pl-8"
-              />
-            </div>
+          <div data-canonical-toolbar="record-databases" role="toolbar" aria-label="Databases controls" className="flex flex-wrap items-center justify-end gap-2">
+            <ToolbarSearch
+              expandable
+              query={search}
+              onQueryChange={setSearch}
+              label="Search databases"
+              placeholder={
+                normalizedFolder
+                  ? `Search in ${normalizedFolder}…`
+                  : "Search databases…"
+              }
+            />
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
