@@ -33,7 +33,7 @@ function database(value: ReturnType<typeof row> | null = row(), projectRows = [{
   const sets: Record<string, unknown>[] = [];
   const update: any = { set: (value: Record<string, unknown>) => { sets.push(value); return update; }, where: () => update,
     returning: async () => [{ id: leaseId, metadata: value?.lease.metadata, heartbeatRunId: value?.lease.heartbeatRunId }], then: (resolve: (value: unknown) => unknown) => Promise.resolve([]).then(resolve) };
-  const db = { select: () => query, update: () => update,
+  const db = { select: () => query, update: () => update, execute: async () => ({ rows: ownerRows }),
     transaction: vi.fn(async (write: (tx: Db) => Promise<unknown>) => write(db as unknown as Db)) };
   return { db: db as unknown as Db, query, sets, transaction: db.transaction };
 }

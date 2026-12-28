@@ -297,42 +297,66 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     ) {
       return true;
     }
-    let prevId = typeof metadata.runnerTaskPreviousLeaseId === "string"
+    const prevId = typeof metadata.runnerTaskPreviousLeaseId === "string"
       ? metadata.runnerTaskPreviousLeaseId
       : null;
-    const visited = new Set<string>([lease.id]);
+    if (!prevId || prevId === lease.id) {
+      return false;
+    }
     const leaseAgentId = typeof metadata.agentId === "string" ? metadata.agentId : null;
-    for (let depth = 0; depth < 32 && prevId && !visited.has(prevId); depth += 1) {
-      visited.add(prevId);
-      const [prev] = await db
-        .select()
-        .from(environmentLeases)
-        .where(and(eq(environmentLeases.id, prevId), eq(environmentLeases.companyId, input.companyId)));
-      if (
-        !prev ||
-        prev.companyId !== lease.companyId ||
-        prev.provider !== lease.provider ||
-        prev.providerLeaseId !== lease.providerLeaseId ||
-        prev.environmentId !== lease.environmentId ||
-        prev.leasePolicy !== "reuse_by_environment" ||
-        (prev.issueId ?? null) !== (lease.issueId ?? null) ||
-        (prev.executionWorkspaceId ?? null) !== (lease.executionWorkspaceId ?? null)
-      ) {
-        break;
-      }
-      const prevMeta = (prev.metadata ?? {}) as Record<string, unknown>;
-      const prevAgentId = typeof prevMeta.agentId === "string" ? prevMeta.agentId : null;
-      if (prevAgentId !== leaseAgentId) {
-        break;
-      }
+    const rawRows = await db.execute(sql`
+      WITH RECURSIVE chain(id, previous_id, depth, visited, metadata) AS (
+        SELECT
+          el.id,
+          NULLIF(el.metadata->>'runnerTaskPreviousLeaseId', ''),
+          1,
+          ARRAY[${lease.id}::text, el.id::text],
+          el.metadata
+        FROM environment_leases el
+        WHERE el.id::text = ${prevId}::text
+          AND el.id::text <> ${lease.id}::text
+          AND el.company_id = ${input.companyId}::uuid
+          AND el.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
+          AND el.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
+          AND el.environment_id IS NOT DISTINCT FROM ${lease.environmentId ?? null}::uuid
+          AND el.lease_policy = 'reuse_by_environment'
+          AND el.issue_id IS NOT DISTINCT FROM ${lease.issueId ?? null}::uuid
+          AND el.execution_workspace_id IS NOT DISTINCT FROM ${lease.executionWorkspaceId ?? null}::uuid
+          AND (el.metadata->>'agentId') IS NOT DISTINCT FROM ${leaseAgentId}::text
+        UNION ALL
+        SELECT
+          parent.id,
+          NULLIF(parent.metadata->>'runnerTaskPreviousLeaseId', ''),
+          chain.depth + 1,
+          chain.visited || parent.id::text,
+          parent.metadata
+        FROM chain
+        JOIN environment_leases parent
+          ON parent.id::text = chain.previous_id
+         AND parent.company_id = ${input.companyId}::uuid
+         AND parent.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
+         AND parent.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
+         AND parent.environment_id IS NOT DISTINCT FROM ${lease.environmentId ?? null}::uuid
+         AND parent.lease_policy = 'reuse_by_environment'
+         AND parent.issue_id IS NOT DISTINCT FROM ${lease.issueId ?? null}::uuid
+         AND parent.execution_workspace_id IS NOT DISTINCT FROM ${lease.executionWorkspaceId ?? null}::uuid
+         AND (parent.metadata->>'agentId') IS NOT DISTINCT FROM ${leaseAgentId}::text
+        WHERE chain.depth < 32
+          AND chain.previous_id IS NOT NULL
+          AND NOT (chain.previous_id = ANY(chain.visited))
+      )
+      SELECT id, metadata FROM chain
+    `);
+    const chainRows = (Array.isArray(rawRows)
+      ? rawRows
+      : (rawRows as { rows?: unknown[] } | null)?.rows ?? []) as Array<{ metadata?: unknown }>;
+    for (const prev of chainRows) {
+      const prevMeta = (prev.metadata && typeof prev.metadata === "object" ? prev.metadata : {}) as Record<string, unknown>;
       const prevSavedIdentity = prevMeta.runnerTaskIdentity as Record<string, unknown> | undefined;
       const prevPriorSaved = prevMeta.runnerTaskPriorIdentity as Record<string, unknown> | undefined;
       if (matches(checkpointIdentity, prevSavedIdentity) || matches(checkpointIdentity, prevPriorSaved)) {
         return true;
       }
-      prevId = typeof prevMeta.runnerTaskPreviousLeaseId === "string"
-        ? prevMeta.runnerTaskPreviousLeaseId
-        : null;
     }
     return false;
   };
