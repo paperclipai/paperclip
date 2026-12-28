@@ -490,17 +490,25 @@ export async function buildExecutionContinuation(input: {
   const priorEnvelope = object(previousRun?.context?.executionContinuation);
   const priorInputRejected = previousRun?.status === "failed" &&
     isProviderInputLimitError(previousRun.errorCode, previousRun.error);
-  const priorDelta = object(priorEnvelope.resumeDelta).messages;
-  const priorRejectedIds = priorInputRejected
-    ? new Set(
-        (Array.isArray(priorDelta)
-          ? priorDelta
-          : Array.isArray(priorEnvelope.messages)
-            ? priorEnvelope.messages
-            : [])
-          .map((message) => object(message).id)
-          .filter((id): id is string => typeof id === "string" && id.length > 0),
-      )
+  const priorResumeDelta = object(priorEnvelope.resumeDelta);
+  const priorDelta = priorResumeDelta.messages;
+  const priorCarriedRejectedIds =
+    previousRun && previousRun.status !== "succeeded" && Array.isArray(priorResumeDelta.rejectedMessageIds)
+      ? priorResumeDelta.rejectedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  const priorRejectedIds = priorInputRejected || priorCarriedRejectedIds.length > 0
+    ? new Set([
+        ...priorCarriedRejectedIds,
+        ...(priorInputRejected
+          ? (Array.isArray(priorDelta)
+              ? priorDelta
+              : Array.isArray(priorEnvelope.messages)
+                ? priorEnvelope.messages
+                : [])
+              .map((message) => object(message).id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0)
+          : []),
+      ])
     : null;
   const deliveredMessages = Array.isArray(priorEnvelope.messages)
     ? priorEnvelope.messages.map(object).filter((message) =>
