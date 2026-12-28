@@ -203,6 +203,9 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
 
   it("waits longer than 5s when another controller's in-flight pending_cleanup finishes before acquiring a recovery lease", async () => {
     const fixture = await seedRecoveryFixture("Long in-flight cleanup", "L");
+    const realNow = Date.now;
+    let clockOffsetMs = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffsetMs);
     await db.insert(environmentLeases).values({
       id: fixture.oldLeaseId,
       companyId: fixture.companyId,
@@ -223,13 +226,17 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
         runnerTaskDispatched: false,
         pendingCleanupInFlight: true,
         pendingCleanupAttemptId: randomUUID(),
-        pendingCleanupLeaseExpiresAtMs: Date.now() + 60_000,
+        pendingCleanupLeaseExpiresAtMs: realNow() + 60_000,
       },
     });
     const receipt = remoteTerminationReceipt(
       { id: fixture.oldLeaseId, companyId: fixture.companyId, heartbeatRunId: fixture.runId, provider: fixture.provider, providerLeaseId: "old-task" },
       { providerLeaseId: "old-task", state: "stopped" },
     );
+    // Advance past the former 5s wait budget before the other controller completes cleanup inside 30s.
+    const advanceTimer = setTimeout(() => {
+      clockOffsetMs = 6_000;
+    }, 80);
     const finishTimer = setTimeout(() => {
       void db.update(environmentLeases).set({
         status: "released",
@@ -245,7 +252,7 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
           remoteExecutionTermination: receipt,
         },
       }).where(eq(environmentLeases.id, fixture.oldLeaseId)).then(() => {});
-    }, 5_200);
+    }, 180);
     try {
       const workers = {
         isRunning: () => true,
@@ -271,9 +278,11 @@ databaseSuite("Core plugin Runner pending_cleanup recovery", () => {
       });
       expect(next.lease.providerLeaseId).toBe("new-task");
     } finally {
+      clearTimeout(advanceTimer);
       clearTimeout(finishTimer);
+      nowSpy.mockRestore();
     }
-  }, 20_000);
+  });
 
   it("reads prior reusable-lease identities via a single WITH RECURSIVE Postgres chain query and rejects unrelated leases", async () => {
     const fixture = await seedRecoveryFixture("Reusable lease recursive chain", "C");
