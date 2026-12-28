@@ -3,6 +3,7 @@ import { listWorkspacesAction } from "./list-workspaces.js";
 import { selectWorkspaceAction } from "./select-workspace.js";
 import { prepareRepositoryAction } from "./prepare-repository.js";
 import { setTaskMonitorAction } from "./set-task-monitor.js";
+import { cancelTaskTimerAction, listTaskTimersAction, scheduleTimerAction } from "./task-timers.js";
 import { setTaskTitleAction } from "./set-task-title.js";
 import { sendChatMessageAction } from "./send-chat-message.js";
 import { submitComplaintAction, submitSuggestionAction } from "./submit-agent-commentary.js";
@@ -85,6 +86,9 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   setTaskTitleAction,
   sendChatMessageAction,
   setTaskMonitorAction,
+  scheduleTimerAction,
+  listTaskTimersAction,
+  cancelTaskTimerAction,
   submitComplaintAction,
   submitSuggestionAction,
   readAgentInstructionsAction,

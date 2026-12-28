@@ -73,6 +73,7 @@ import {
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../issue-timers.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
 import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
 import {
@@ -7349,13 +7350,22 @@ export function recoveryService(
       readNonEmptyString(runContext.goalControlRequestId) !== null;
     const issueId = issueIdFromRunContext(run.contextSnapshot);
     const preservesTerminalIssueReport = isTerminalSessionGoalControl ||
-      (issueId !== null && await isCompletedOnboardingHandoffWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        reason: readNonEmptyString(runContext.wakeReason),
-        contextSnapshot: runContext,
-      }));
+      (issueId !== null && (
+        await isCompletedOnboardingHandoffWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        }) ||
+        await isAuthorizedIssueTimerWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        })
+      ));
     let issueTerminalStatus: "succeeded" | "cancelled" | null =
       preservesTerminalIssueReport
         ? null

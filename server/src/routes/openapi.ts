@@ -117,6 +117,8 @@ import {
   linkIssueApprovalSchema,
   createIssueWorkProductSchema,
   updateIssueWorkProductSchema,
+  createIssueTimerSchema,
+  updateIssueTimerSchema,
   issueDocumentKeySchema,
   upsertIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
@@ -12677,6 +12679,51 @@ registerCurrentRoute({
   tags: ["issues"],
   summary: "Run an issue monitor check now; humans may check blocked tasks",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registerCurrentRoute({
+  method: "get",
+  path: "/api/issues/{id}/timers",
+  tags: ["issues"],
+  summary: "List scheduled and completed timers on an issue or agent chat",
+  query: z.object({
+    includeCompleted: z.enum(["true", "false"]).optional(),
+  }),
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers",
+  tags: ["issues"],
+  summary: "Schedule a non-blocking one-shot timer on an issue or agent chat",
+  body: createIssueTimerSchema,
+  responses: { 200: r.ok(), 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "patch",
+  path: "/api/issues/{id}/timers/{timerId}",
+  tags: ["issues"],
+  summary: "Reschedule or update a scheduled timer on an issue or agent chat",
+  body: updateIssueTimerSchema,
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers/{timerId}/cancel",
+  tags: ["issues"],
+  summary: "Cancel a scheduled timer on an issue or agent chat",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers/{timerId}/run-now",
+  tags: ["issues"],
+  summary: "Trigger a scheduled timer immediately on an issue or agent chat",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 registerCurrentRoute({
