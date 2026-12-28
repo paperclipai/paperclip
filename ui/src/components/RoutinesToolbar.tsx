@@ -57,7 +57,7 @@ export function RoutinesToolbar({ query, onQueryChange, sortField, sortDir, grou
     {!uiRefresh && createButton}
     <div className={uiRefresh ? "design-toolbar-controls min-w-0" : "ml-auto flex min-w-0 flex-wrap items-center gap-2"}>
       {showListControls ? <>
-      <ToolbarSearch query={query} onQueryChange={onQueryChange} label="Search routines" placeholder="Search routines…" />
+      <ToolbarSearch expandable query={query} onQueryChange={onQueryChange} label="Search routines" placeholder="Search routines…" />
       <Popover>
         <PopoverTrigger asChild><Button variant="outline" className="design-toolbar-button design-toolbar-icon" title="Sort" aria-label="Sort routines"><ArrowUpDown aria-hidden /></Button></PopoverTrigger>
         <PopoverContent align="end" className="w-44 p-0">

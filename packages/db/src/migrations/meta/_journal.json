@@ -4121,8 +4121,15 @@
     {
       "idx": 590,
       "version": "7",
-      "when": 1798480944923,
-      "tag": "0590_outgoing_shocker",
+      "when": 1798480918523,
+      "tag": "0590_neat_speed_demon",
+      "breakpoints": true
+    },
+    {
+      "idx": 591,
+      "version": "7",
+      "when": 1798488282056,
+      "tag": "0591_greedy_tattoo",
       "breakpoints": true
     }
   ]
