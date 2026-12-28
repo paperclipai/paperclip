@@ -11,6 +11,7 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { inTextArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -34,6 +35,7 @@ import {
   projects,
   responsibilities,
   responsibilityLinks,
+  routineAccessMembers,
   routineRevisions,
   routineRuns,
   routineDocuments,
@@ -1350,6 +1352,66 @@ export function routineService(
     return false;
   }
 
+  async function canPrincipalAccessPrivateRoutine(
+    routine: Pick<
+      RoutineRow,
+      | "companyId"
+      | "ownerTeamId"
+      | "responsibleUserId"
+      | "createdByUserId"
+      | "assigneeAgentId"
+      | "createdByAgentId"
+    > & { id?: string },
+    subjectType: "user" | "agent",
+    subjectId: string,
+  ): Promise<boolean> {
+    const isDirectOwner = subjectType === "user"
+      ? routine.responsibleUserId === subjectId || routine.createdByUserId === subjectId
+      : routine.assigneeAgentId === subjectId || routine.createdByAgentId === subjectId;
+    if (isDirectOwner) return true;
+
+    const actorTeamIds = await getActorTeamIds(db, routine.companyId, subjectType, subjectId);
+    if (routine.ownerTeamId && actorTeamIds.includes(routine.ownerTeamId)) {
+      return true;
+    }
+
+    if (routine.id) {
+      const directMember = await db
+        .select({ id: routineAccessMembers.id })
+        .from(routineAccessMembers)
+        .where(
+          and(
+            eq(routineAccessMembers.companyId, routine.companyId),
+            eq(routineAccessMembers.routineId, routine.id),
+            eq(routineAccessMembers.subjectType, subjectType),
+            eq(routineAccessMembers.subjectId, subjectId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (directMember) return true;
+
+      if (actorTeamIds.length > 0) {
+        const sharedTeamMember = await db
+          .select({ id: routineAccessMembers.id })
+          .from(routineAccessMembers)
+          .where(
+            and(
+              eq(routineAccessMembers.companyId, routine.companyId),
+              eq(routineAccessMembers.routineId, routine.id),
+              eq(routineAccessMembers.subjectType, "team"),
+              inTextArray(routineAccessMembers.subjectId, actorTeamIds),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (sharedTeamMember) return true;
+      }
+    }
+
+    return false;
+  }
+
   async function canActorAccessRoutine(
     routine: Pick<
       RoutineRow,
@@ -1361,24 +1423,21 @@ export function routineService(
       | "createdByUserId"
       | "assigneeAgentId"
       | "createdByAgentId"
-    >,
+    > & { id?: string },
     actor: RoutineVisibilityActor,
   ): Promise<boolean> {
     if (routine.visibility === "private") {
       if (!actor) return false;
-      if (routine.ownerTeamId) {
-        const isMember = await isActorInTeam(routine.companyId, routine.ownerTeamId, actor);
-        if (!isMember) return false;
-      } else {
-        const isDirectOwner = actor.subjectType === "user"
-          ? routine.responsibleUserId === actor.subjectId || routine.createdByUserId === actor.subjectId
-          : routine.assigneeAgentId === actor.subjectId || routine.createdByAgentId === actor.subjectId;
-        if (!isDirectOwner) return false;
-        if (actor.subjectType === "agent" && actor.responsibleUserIds && actor.responsibleUserIds.length > 0) {
-          const allResponsibleUsersOwn = actor.responsibleUserIds.every(
-            (userId) => routine.responsibleUserId === userId || routine.createdByUserId === userId,
-          );
-          if (!allResponsibleUsersOwn) return false;
+      const principalCanRead = await canPrincipalAccessPrivateRoutine(
+        routine,
+        actor.subjectType,
+        actor.subjectId,
+      );
+      if (!principalCanRead) return false;
+      if (actor.subjectType === "agent" && actor.responsibleUserIds && actor.responsibleUserIds.length > 0) {
+        for (const userId of actor.responsibleUserIds) {
+          const userCanRead = await canPrincipalAccessPrivateRoutine(routine, "user", userId);
+          if (!userCanRead) return false;
         }
       }
     }
@@ -2200,17 +2259,56 @@ export function routineService(
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
             ...(input.routine.visibility === "private" ? { visibility: "private" as const } : {}),
           });
-          if (input.routine.visibility === "private" && input.routine.ownerTeamId && createdIssue) {
-            await txDb
-              .insert(issueAccessGrants)
-              .values({
+          if (input.routine.visibility === "private" && createdIssue) {
+            const grantValues: Array<{
+              issueId: string;
+              subjectType: "user" | "agent" | "team";
+              subjectId: string;
+              source: "explicit" | "team";
+              grantedByUserId: string | null;
+            }> = [];
+            const seenKeys = new Set<string>();
+            if (input.routine.ownerTeamId) {
+              seenKeys.add(`team:${input.routine.ownerTeamId}`);
+              grantValues.push({
                 issueId: createdIssue.id,
                 subjectType: "team",
                 subjectId: input.routine.ownerTeamId,
                 source: "team",
                 grantedByUserId: responsibleUserId,
+              });
+            }
+            const accessMembers = await txDb
+              .select({
+                subjectType: routineAccessMembers.subjectType,
+                subjectId: routineAccessMembers.subjectId,
               })
-              .onConflictDoNothing();
+              .from(routineAccessMembers)
+              .where(
+                and(
+                  eq(routineAccessMembers.companyId, input.routine.companyId),
+                  eq(routineAccessMembers.routineId, input.routine.id),
+                ),
+              );
+            for (const member of accessMembers) {
+              const key = `${member.subjectType}:${member.subjectId}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              const subjectType = member.subjectType as "user" | "agent" | "team";
+              grantValues.push({
+                issueId: createdIssue.id,
+                subjectType,
+                subjectId: member.subjectId,
+                source: subjectType === "team" ? "team" : "explicit",
+                grantedByUserId: responsibleUserId,
+              });
+            }
+            if (grantValues.length > 0) {
+              await txDb
+                .insert(issueAccessGrants)
+                .values(grantValues)
+                .onConflictDoNothing();
+            }
           }
         } catch (error) {
           const isOpenExecutionConflict =
@@ -2405,10 +2503,34 @@ export function routineService(
           const routineDirectOwner = principal.subjectType === "user"
             ? sql<boolean>`(${routines.responsibleUserId} = ${principal.subjectId} or ${routines.createdByUserId} = ${principal.subjectId})`
             : sql<boolean>`(${routines.assigneeAgentId} = ${principal.subjectId}::uuid or ${routines.createdByAgentId} = ${principal.subjectId}::uuid)`;
+          const routineAccessMember = sql<boolean>`exists (
+            select 1 from ${routineAccessMembers} ram
+            where ram.company_id = ${routines.companyId}
+              and ram.routine_id = ${routines.id}
+              and ram.subject_type = ${principal.subjectType}
+              and ram.subject_id = ${principal.subjectId}
+          )`;
+          const routineSharedTeamMember = sql<boolean>`exists (
+            select 1 from ${routineAccessMembers} ram
+            inner join ${teamMembers} tm
+              on tm.company_id = ram.company_id
+              and tm.team_id = ${safeUuidTextSql(sql`ram.subject_id`)}
+            inner join ${teams} t
+              on t.id = tm.team_id
+              and t.company_id = tm.company_id
+            where ram.company_id = ${routines.companyId}
+              and ram.routine_id = ${routines.id}
+              and ram.subject_type = 'team'
+              and tm.subject_type = ${principal.subjectType}
+              and tm.subject_id = ${principal.subjectId}
+              and t.archived_at is null
+          )`;
           conditions.push(sql`(
             ${routines.visibility} <> 'private'
+            or coalesce(${routineDirectOwner}, false)
             or (${routines.ownerTeamId} is not null and ${routineTeamMember})
-            or (${routines.ownerTeamId} is null and coalesce(${routineDirectOwner}, false))
+            or ${routineAccessMember}
+            or ${routineSharedTeamMember}
           )`);
 
           const projectTeamMember = actorHasTeamMembershipSql({

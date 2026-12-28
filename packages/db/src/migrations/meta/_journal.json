@@ -4107,8 +4107,15 @@
     {
       "idx": 588,
       "version": "7",
-      "when": 1798474942154,
-      "tag": "0588_dark_captain_stacy",
+      "when": 1798472742143,
+      "tag": "0588_big_christian_walker",
+      "breakpoints": true
+    },
+    {
+      "idx": 589,
+      "version": "7",
+      "when": 1798477266051,
+      "tag": "0589_curvy_radioactive_man",
       "breakpoints": true
     }
   ]

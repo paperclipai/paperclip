@@ -1,10 +1,22 @@
 import { Router, type Request, type Response } from "express";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
-import type { Db } from "@paperclipai/db";
+import {
+  agents,
+  authUsers,
+  companyMemberships,
+  instanceUserRoles,
+  routineAccessMembers,
+  teamMembers,
+  teams,
+  type Db,
+} from "@paperclipai/db";
 import { logRoutineRevisionCreated, resolveRoutineSourceIssueId } from "./routine-revision-activity.js";
 import {
+  addRoutineAccessMemberSchema,
   createRoutineSchema,
   createDocumentAnnotationCommentSchema,
   createDocumentAnnotationThreadSchema,
@@ -16,12 +28,14 @@ import {
   updateDocumentAnnotationThreadSchema,
   updateRoutineSchema,
   updateRoutineTriggerSchema,
+  type RoutineAccessMember,
+  type RoutineAccessMemberSubjectType,
   type RoutineRevisionDiffResponse,
   type RoutineStatus,
 } from "@paperclipai/shared";
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
-import { accessService, documentAnnotationService, instanceSettingsService, logActivity, routineService } from "../services/index.js";
+import { accessService, documentAnnotationService, instanceSettingsService, logActivity, routineService, teamService } from "../services/index.js";
 import {
   canRequestAccessRoutine,
   isRequestRoutineOwnerTeamMember,
@@ -36,7 +50,7 @@ import {
   isRoutineReadableByRequest,
   resolveAgentRequestTrust,
 } from "./agent-person-authz.js";
-import { assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -226,6 +240,104 @@ export function routineRoutes(
     return false;
   }
 
+  async function assertCanManageRoutinePrivacy(
+    req: Request,
+    res: Response,
+    routine: {
+      companyId: string;
+      responsibleUserId?: string | null;
+      createdByUserId?: string | null;
+      ownerTeamId?: string | null;
+    },
+  ): Promise<boolean> {
+    const actor = req.actor;
+    if (actor.type === "board" && actor.userId) {
+      if (actor.source === "local_implicit" || actor.isInstanceAdmin) return true;
+      if (actor.userId === routine.responsibleUserId || actor.userId === routine.createdByUserId) return true;
+      const instanceAdmin = actor.source !== "cloud_tenant"
+        && !actor.ignoreInstanceAdmin
+        && actor.isInstanceAdmin !== false
+        && await db.select({ id: instanceUserRoles.id }).from(instanceUserRoles)
+          .where(and(eq(instanceUserRoles.userId, actor.userId), eq(instanceUserRoles.role, "instance_admin")))
+          .limit(1)
+          .then((rows) => rows.length > 0);
+      if (instanceAdmin) return true;
+      const membership = await db.select({ role: companyMemberships.membershipRole }).from(companyMemberships)
+        .where(and(
+          eq(companyMemberships.companyId, routine.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, actor.userId),
+          eq(companyMemberships.status, "active"),
+        ))
+        .limit(1);
+      if (["owner", "admin"].includes(membership[0]?.role ?? "")) return true;
+      if (routine.ownerTeamId) {
+        const teamLead = await db.select({ id: teamMembers.id }).from(teamMembers)
+          .where(and(
+            eq(teamMembers.companyId, routine.companyId),
+            eq(teamMembers.teamId, routine.ownerTeamId),
+            eq(teamMembers.subjectType, "user"),
+            eq(teamMembers.subjectId, actor.userId),
+            eq(teamMembers.role, "lead"),
+          ))
+          .limit(1)
+          .then((rows) => rows.length > 0);
+        if (teamLead) return true;
+      }
+    }
+    res.status(403).json({ error: "Only the routine owner or a company admin can manage routine privacy" });
+    return false;
+  }
+
+  async function enrichRoutineAccessMembers(
+    rows: Array<typeof routineAccessMembers.$inferSelect>,
+  ): Promise<RoutineAccessMember[]> {
+    if (rows.length === 0) return [];
+    const agentIds = rows.filter((row) => row.subjectType === "agent").map((row) => row.subjectId);
+    const userIds = rows.filter((row) => row.subjectType === "user").map((row) => row.subjectId);
+    const teamIds = rows.filter((row) => row.subjectType === "team").map((row) => row.subjectId);
+    const [agentRows, userRows, teamRows, teamCountRows] = await Promise.all([
+      agentIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ id: agents.id, name: agents.name }).from(agents).where(inUuidArray(agents.id, agentIds)),
+      userIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ id: authUsers.id, name: authUsers.name, email: authUsers.email, image: authUsers.image })
+            .from(authUsers)
+            .where(inTextArray(authUsers.id, userIds)),
+      teamIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ id: teams.id, name: teams.name }).from(teams).where(inUuidArray(teams.id, teamIds)),
+      teamIds.length === 0
+        ? Promise.resolve([])
+        : db.select({ teamId: teamMembers.teamId, count: sql<number>`count(*)::int` })
+            .from(teamMembers)
+            .where(inUuidArray(teamMembers.teamId, teamIds))
+            .groupBy(teamMembers.teamId),
+    ]);
+    const agentsById = new Map(agentRows.map((row) => [row.id, row]));
+    const usersById = new Map(userRows.map((row) => [row.id, row]));
+    const teamsById = new Map(teamRows.map((row) => [row.id, row]));
+    const teamCountsById = new Map(teamCountRows.map((row) => [row.teamId, Number(row.count)]));
+    return rows.map((row) => {
+      const subjectType = row.subjectType as RoutineAccessMemberSubjectType;
+      const agent = subjectType === "agent" ? agentsById.get(row.subjectId) : null;
+      const user = subjectType === "user" ? usersById.get(row.subjectId) : null;
+      const team = subjectType === "team" ? teamsById.get(row.subjectId) : null;
+      return {
+        id: row.id,
+        companyId: row.companyId,
+        routineId: row.routineId,
+        subjectType,
+        subjectId: row.subjectId,
+        displayName: agent?.name ?? user?.name ?? user?.email ?? team?.name ?? "Unknown",
+        avatarUrl: user?.image ?? null,
+        ...(subjectType === "team" ? { memberCount: teamCountsById.get(row.subjectId) ?? 0 } : {}),
+        createdAt: row.createdAt,
+      };
+    });
+  }
+
   const recordRoutineRevisionCreated = (
     req: Request,
     input: Parameters<typeof logRoutineRevisionCreated>[2],
@@ -371,6 +483,7 @@ export function routineRoutes(
     if (
       !(await isRoutineReadableByRequest(db, req, detail)) ||
       !(await canRequestAccessRoutine(db, svc, req, {
+        id: detail.id,
         companyId: detail.companyId,
         visibility: detail.visibility ?? "open",
         ownerTeamId: detail.ownerTeamId ?? null,
@@ -644,9 +757,35 @@ export function routineRoutes(
       res.status(404).json({ error: "Routine not found" });
       return;
     }
+    const visibilityWillChange =
+      req.body.visibility !== undefined &&
+      req.body.visibility !== routine.visibility;
+    const ownerTeamWillChange =
+      req.body.ownerTeamId !== undefined &&
+      req.body.ownerTeamId !== routine.ownerTeamId;
+    const responsibleUserWillChange =
+      req.body.responsibleUserId !== undefined &&
+      req.body.responsibleUserId !== routine.responsibleUserId;
     const assigneeWillChange =
       req.body.assigneeAgentId !== undefined &&
       req.body.assigneeAgentId !== routine.assigneeAgentId;
+    const isOrWillBePrivate =
+      routine.visibility === "private" || req.body.visibility === "private";
+    if (
+      visibilityWillChange ||
+      (isOrWillBePrivate && (ownerTeamWillChange || responsibleUserWillChange || assigneeWillChange))
+    ) {
+      assertBoard(req);
+      if (!(await assertCanManageRoutinePrivacy(req, res, routine))) return;
+    }
+    if (ownerTeamWillChange && req.body.ownerTeamId) {
+      await teamService(db).assertTeamGrantAllowed({
+        companyId: routine.companyId,
+        teamId: req.body.ownerTeamId,
+        actor: req.actor,
+        target: { resourceType: "routine", resourceId: routine.id },
+      });
+    }
     if (req.body.responsibleUserId !== undefined) {
       if (req.actor.type !== "board") {
         throw forbidden("Only people can change routine responsibility");
@@ -690,6 +829,24 @@ export function routineRoutes(
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
       runId: req.actor.runId ?? null,
     });
+    if (
+      visibilityWillChange &&
+      req.body.visibility === "private" &&
+      req.actor.type === "board" &&
+      req.actor.userId &&
+      req.actor.userId !== routine.responsibleUserId &&
+      req.actor.userId !== routine.createdByUserId
+    ) {
+      await db
+        .insert(routineAccessMembers)
+        .values({
+          companyId: routine.companyId,
+          routineId: routine.id,
+          subjectType: "user",
+          subjectId: req.actor.userId,
+        })
+        .onConflictDoNothing();
+    }
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: routine.companyId,
@@ -704,6 +861,10 @@ export function routineRoutes(
       details: {
         title: updated?.title ?? routine.title,
         ...(actsFor ? { onBehalfOfUserId: actsFor } : {}),
+        ...(visibilityWillChange ? {
+          previousVisibility: routine.visibility,
+          visibility: req.body.visibility,
+        } : {}),
         ...(req.body.responsibleUserId !== undefined ? {
           previousResponsibleUserId: updated?.previousResponsibleUserId,
           responsibleUserId: updated?.responsibleUserId,
@@ -1069,6 +1230,155 @@ export function routineRoutes(
       details: { routineId: routine.id, source: run.source, status: run.status },
     });
     res.status(202).json(run);
+  });
+
+  router.get("/routines/:id/access-members", async (req, res) => {
+    const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
+    if (!routine) return;
+    if (
+      !(await isRoutineReadableByRequest(db, req, routine)) ||
+      !(await canRequestAccessRoutine(db, svc, req, routine))
+    ) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
+    const rows = await db
+      .select()
+      .from(routineAccessMembers)
+      .where(
+        and(
+          eq(routineAccessMembers.companyId, routine.companyId),
+          eq(routineAccessMembers.routineId, routine.id),
+        ),
+      );
+    res.json(await enrichRoutineAccessMembers(rows));
+  });
+
+  router.post(
+    "/routines/:id/access-members",
+    validate(addRoutineAccessMemberSchema),
+    async (req, res) => {
+      assertBoard(req);
+      const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
+      if (!routine) return;
+      if (
+        !(await isRoutineReadableByRequest(db, req, routine)) ||
+        !(await canRequestAccessRoutine(db, svc, req, routine))
+      ) {
+        res.status(404).json({ error: "Routine not found" });
+        return;
+      }
+      if (!(await assertCanManageRoutinePrivacy(req, res, routine))) return;
+      const subjectType = req.body.subjectType as RoutineAccessMemberSubjectType;
+      const subjectId = req.body.subjectId as string;
+      const subjectExists = subjectType === "agent"
+        ? await db.select({ id: agents.id }).from(agents)
+            .where(and(eq(agents.id, subjectId), eq(agents.companyId, routine.companyId)))
+            .then((rows) => rows.length > 0)
+        : subjectType === "team"
+          ? await db.select({ id: teams.id }).from(teams)
+              .where(and(eq(teams.id, subjectId), eq(teams.companyId, routine.companyId), isNull(teams.archivedAt)))
+              .then((rows) => rows.length > 0)
+          : await db.select({ id: companyMemberships.id }).from(companyMemberships)
+              .where(and(
+                eq(companyMemberships.principalType, "user"),
+                eq(companyMemberships.principalId, subjectId),
+                eq(companyMemberships.companyId, routine.companyId),
+                eq(companyMemberships.status, "active"),
+              ))
+              .then((rows) => rows.length > 0);
+      if (!subjectExists) {
+        res.status(422).json({ error: "Routine access member must belong to this company" });
+        return;
+      }
+      if (subjectType === "team") {
+        await teamService(db).assertTeamGrantAllowed({
+          companyId: routine.companyId,
+          teamId: subjectId,
+          actor: req.actor,
+          target: { resourceType: "routine", resourceId: routine.id },
+        });
+      }
+      await db
+        .insert(routineAccessMembers)
+        .values({
+          companyId: routine.companyId,
+          routineId: routine.id,
+          subjectType,
+          subjectId,
+        })
+        .onConflictDoNothing();
+      const rows = await db
+        .select()
+        .from(routineAccessMembers)
+        .where(
+          and(
+            eq(routineAccessMembers.companyId, routine.companyId),
+            eq(routineAccessMembers.routineId, routine.id),
+            eq(routineAccessMembers.subjectType, subjectType),
+            eq(routineAccessMembers.subjectId, subjectId),
+          ),
+        );
+      const [member] = await enrichRoutineAccessMembers(rows);
+      const actor = getActorInfo(req);
+      await logActivity(db, {
+        companyId: routine.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "routine.access_member_added",
+        entityType: "routine",
+        entityId: routine.id,
+        details: { subjectType, subjectId },
+      });
+      res.status(201).json(member);
+    },
+  );
+
+  router.delete("/routines/:id/access-members/:memberId", async (req, res) => {
+    assertBoard(req);
+    const routine = await getAccessibleResource(req, res, svc.get(req.params.id as string), "Routine not found");
+    if (!routine) return;
+    if (
+      !(await isRoutineReadableByRequest(db, req, routine)) ||
+      !(await canRequestAccessRoutine(db, svc, req, routine))
+    ) {
+      res.status(404).json({ error: "Routine not found" });
+      return;
+    }
+    if (!(await assertCanManageRoutinePrivacy(req, res, routine))) return;
+    const member = await db
+      .select()
+      .from(routineAccessMembers)
+      .where(
+        and(
+          eq(routineAccessMembers.id, req.params.memberId as string),
+          eq(routineAccessMembers.companyId, routine.companyId),
+          eq(routineAccessMembers.routineId, routine.id),
+        ),
+      )
+      .then((rows) => rows[0] ?? null);
+    if (!member) {
+      res.status(404).json({ error: "Routine access member not found" });
+      return;
+    }
+    await db.delete(routineAccessMembers).where(eq(routineAccessMembers.id, member.id));
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: routine.companyId,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "routine.access_member_removed",
+      entityType: "routine",
+      entityId: routine.id,
+      details: { subjectType: member.subjectType, subjectId: member.subjectId },
+    });
+    res.json(member);
   });
 
   router.post("/routine-triggers/public/:publicId/fire", async (req, res) => {

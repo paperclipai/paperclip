@@ -245,6 +245,21 @@ export interface RoutineTriggerSecretMaterial {
   webhookSecret: string;
 }
 
+export type RoutineAccessMemberSubjectType = "user" | "agent" | "team";
+
+export interface RoutineAccessMember {
+  id: string;
+  companyId: string;
+  routineId: string;
+  subjectType: RoutineAccessMemberSubjectType;
+  subjectId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  memberCount?: number | null;
+  isLowTrustPod?: boolean;
+  createdAt: Date;
+}
+
 export interface RoutineDetail extends Routine {
   /** Actor-specific affordance. The update route remains authoritative. */
   canChangeResponsibleUser?: boolean;

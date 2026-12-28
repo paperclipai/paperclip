@@ -1,5 +1,5 @@
 {
-  "id": "451d5ebb-940a-4321-8957-3d6ee3ec0107",
+  "id": "8394efec-76e1-42d8-a448-938b9f38c796",
   "prevId": "c94b5f2d-0e02-4ca8-8cea-3300694d64f3",
   "version": "7",
   "dialect": "postgresql",
@@ -63567,6 +63567,150 @@
       },
       "isRLSEnabled": false
     },
+    "public.routine_access_members": {
+      "name": "routine_access_members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "routine_id": {
+          "name": "routine_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "routine_access_members_routine_subject_uq": {
+          "name": "routine_access_members_routine_subject_uq",
+          "columns": [
+            {
+              "expression": "routine_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "routine_access_members_subject_lookup_idx": {
+          "name": "routine_access_members_subject_lookup_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "routine_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "routine_access_members_company_id_companies_id_fk": {
+          "name": "routine_access_members_company_id_companies_id_fk",
+          "tableFrom": "routine_access_members",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "routine_access_members_routine_id_routines_id_fk": {
+          "name": "routine_access_members_routine_id_routines_id_fk",
+          "tableFrom": "routine_access_members",
+          "tableTo": "routines",
+          "columnsFrom": [
+            "routine_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "routine_access_members_subject_type_check": {
+          "name": "routine_access_members_subject_type_check",
+          "value": "\"routine_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.routine_documents": {
       "name": "routine_documents",
       "schema": "",
@@ -64808,12 +64952,6 @@
         "assignee_agent_id": {
           "name": "assignee_agent_id",
           "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "assignee_adapter_overrides": {
-          "name": "assignee_adapter_overrides",
-          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
