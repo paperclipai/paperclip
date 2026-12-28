@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { isolateSdkHome } from "./sdk/test-home.js";
 import {
   createInMemoryPaperclipBackend,
   paperclip,
@@ -688,6 +689,8 @@ describe("deriveRecordDatabaseJsonSchema", () => {
 });
 
 describe("@paperclipai/shared/sdk board.records", () => {
+  beforeEach(isolateSdkHome);
+
   it("encodes slash-path dbRef segments and derives lazy folder trees + bulk folder rename", async () => {
     const mem = createInMemoryPaperclipBackend({ companyPrefix: "PAP" });
     const seenUrls: string[] = [];

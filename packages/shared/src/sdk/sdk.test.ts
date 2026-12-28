@@ -1,7 +1,8 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
+import { isolateSdkHome } from "./test-home.js";
 import {
   createInMemoryPaperclipBackend,
   paperclip,
@@ -9,6 +10,8 @@ import {
 } from "./index.js";
 
 describe("@paperclipai/sdk", () => {
+  beforeEach(isolateSdkHome);
+
   it("resolves default company lazily and supports prefix or UUID", async () => {
     const mem = createInMemoryPaperclipBackend({ companyPrefix: "PAP" });
 
