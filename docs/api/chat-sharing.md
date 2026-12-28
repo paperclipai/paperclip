@@ -1,6 +1,6 @@
 ---
 title: Chat sharing
-summary: Share messages from a chat with people, and read what was shared
+summary: Share messages from a chat with people, read what was shared, and talk with people
 ---
 
 A person selects messages in a task chat or an agent chat and shares them with other people in the company. A share stores a snapshot of the selected items, so the recipient reads them as they were when they were shared.
@@ -97,6 +97,57 @@ DELETE /api/companies/{companyId}/chat-shares/{shareId}/read
 
 Marks the caller's copy as unread again. Returns `{ "readAt": null }`. Returns `404` when the caller is not a recipient.
 
+## Conversations Between People
+
+A share to a person is also posted into the conversation between the sender and that person. A conversation has two people, and only those two can read or write it. These routes follow the same setting and the same board-user rule as the share routes.
+
+### List Conversations
+
+```
+GET /api/companies/{companyId}/direct-chats
+```
+
+The caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage` and `unreadCount`. Message text in this list is cut to a short preview.
+
+### Read a Conversation
+
+```
+GET /api/companies/{companyId}/direct-chats/{userId}
+```
+
+One page of the conversation with a person, oldest first. A conversation that has not started returns an empty page with `chatId` set to `null`.
+
+| Param | Description |
+|-------|-------------|
+| `limit` | 1 to 200. Default 100. |
+| `before` | The `nextBefore` value of the previous page, for older messages. |
+
+A message has either a `body` or a `shareId` with its `share`. `share` is `null` when the caller can no longer open the source task.
+
+### Send a Message
+
+```
+POST /api/companies/{companyId}/direct-chats/{userId}/messages
+```
+
+```json
+{ "body": "Lunch at noon?", "clientRequestId": "<id chosen by the client>" }
+```
+
+`body` is 1 to 10000 characters. Returns `201` with the message. A repeat of a request with the same `clientRequestId` returns `200` with the message it already made and changes nothing. Returns `404` when the other person is not an active member of the company, or is the caller.
+
+### Mark a Conversation Read
+
+```
+POST /api/companies/{companyId}/direct-chats/{userId}/read
+```
+
+```json
+{ "through": "<time of the newest message on screen>" }
+```
+
+Reads the conversation, and the shares sent to the caller in it, up to `through`. A message that arrived later stays unread. Without a body, the conversation is read up to now. Returns `{ "changed": true }` when something was unread.
+
 ## Activity
 
-Each create, read and unread writes an activity entry with the entity type `chat_share`. The activity and audit routes return these entries only to the person who acted and the people the entry names.
+Each create, read and unread of a share writes an activity entry with the entity type `chat_share`, and each message or read in a conversation writes one with the entity type `direct_chat`. An entry carries identifiers only, never message text. The activity and audit routes return these entries only to the person who acted and the people the entry names.
