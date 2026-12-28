@@ -5,13 +5,21 @@ use serde_json::Value;
 const PROGRESS_LINE_MAX_CHARS: usize = 120;
 const MAX_RETAINED_BYTES: usize = 128 * 1024;
 
+#[derive(Clone, Debug, PartialEq)]
+struct Answer {
+    text: String,
+    /// The model had read exactly one message that this can answer.
+    to_one_message: bool,
+}
+
 /// The complete answers a model wrote before it read a further message of the
 /// same turn. The chat keeps only the final text of a turn, so that text has to
 /// hold them. Text beside a running tool is progress, and so is a short line
 /// once the turn has done work, such as "Got it" while a command runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EarlierTurnAnswers {
-    answers: Vec<String>,
+    answers: Vec<Answer>,
+    unanswered_messages: usize,
     since_last_tool: String,
     running_tools: BTreeSet<String>,
     worked: bool,
@@ -50,17 +58,28 @@ impl EarlierTurnAnswers {
     }
 
     pub(crate) fn before_next_message(&mut self) {
+        if self.keep_answer() {
+            self.unanswered_messages = 0;
+        }
+        self.unanswered_messages += 1;
+    }
+
+    fn keep_answer(&mut self) -> bool {
         let text = std::mem::take(&mut self.since_last_tool);
         let answer = text.trim();
-        let retained: usize = self.answers.iter().map(String::len).sum();
+        let retained: usize = self.answers.iter().map(|kept| kept.text.len()).sum();
         if answer.is_empty()
             || !self.running_tools.is_empty()
             || (self.worked && answer.chars().count() < PROGRESS_LINE_MAX_CHARS)
             || retained + answer.len() > MAX_RETAINED_BYTES
         {
-            return;
+            return false;
         }
-        self.answers.push(answer.to_owned());
+        self.answers.push(Answer {
+            text: answer.to_owned(),
+            to_one_message: self.unanswered_messages == 1,
+        });
+        true
     }
 
     /// Puts the earlier answers before the final text, without what a later one repeats.
@@ -72,8 +91,8 @@ impl EarlierTurnAnswers {
             .map(|(index, answer)| {
                 let later: Vec<&str> = answers[index + 1..]
                     .iter()
-                    .chain(std::iter::once(&text))
-                    .map(String::as_str)
+                    .map(|later| later.text.as_str())
+                    .chain(std::iter::once(text.as_str()))
                     .collect();
                 not_repeated(answer, &later)
             })
@@ -109,9 +128,10 @@ fn paragraphs(text: &str) -> Vec<String> {
 }
 
 /// What of `answer` no later text repeats, without a lead-in or a closing
-/// question of a repeated part.
-fn not_repeated(answer: &str, later_texts: &[&str]) -> String {
-    let paragraphs = paragraphs(answer);
+/// question of a repeated part. In an answer to one message, any last
+/// paragraph after a repeated part closes it, such as an offer.
+fn not_repeated(answer: &Answer, later_texts: &[&str]) -> String {
+    let paragraphs = paragraphs(&answer.text);
     let repeated: Vec<bool> = paragraphs
         .iter()
         .map(|text| later_texts.iter().any(|later| restates(later, text)))
@@ -122,8 +142,9 @@ fn not_repeated(answer: &str, later_texts: &[&str]) -> String {
         .enumerate()
         .filter(|(index, text)| {
             let leads_in = text.ends_with(':') && repeated.get(index + 1) == Some(&true);
-            let closes = text.find(['.', '!', '?']) == Some(text.len() - 1)
-                && text.ends_with('?')
+            let only_a_question =
+                text.ends_with('?') && text.find(['.', '!', '?']) == Some(text.len() - 1);
+            let closes = (answer.to_one_message || only_a_question)
                 && *index == last
                 && *index > 0
                 && repeated[index - 1];

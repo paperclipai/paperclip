@@ -1061,3 +1061,31 @@ fn keeps_only_the_parts_of_an_earlier_answer_that_the_final_text_leaves_out() {
         last
     );
 }
+
+#[test]
+fn drops_the_closing_offer_of_a_repeated_answer_to_one_message() {
+    let list =
+        "1. Work that runs itself\n2. Your team, awake at night\n3. Less chasing, more shipping";
+    let earlier = format!("Here are three for you:\n\n{list}\n\nI can write more in a warm tone.");
+    let last = format!("Taglines\n\n{list}\n\nThe task is under way.");
+    let answered_one = [
+        message_read(),
+        said("one", &earlier),
+        message_read(),
+        said("two", &last),
+    ];
+    assert_eq!(final_text_after(&answered_one), last);
+
+    let two_answers = format!("{list}\n\nYes, Friday works for the call.");
+    let answered_two = [
+        message_read(),
+        message_read(),
+        said("one", &two_answers),
+        message_read(),
+        said("two", &last),
+    ];
+    assert_eq!(
+        final_text_after(&answered_two),
+        format!("Yes, Friday works for the call.\n\n{last}")
+    );
+}
