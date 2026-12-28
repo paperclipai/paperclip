@@ -40,6 +40,12 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
+import { useExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
+import {
+  SidebarPinnedAgentGrid,
+  buildPinnedAgentGridItems,
+  mergeReorderedAgentPinKeys,
+} from "./SidebarPinnedAgentGrid";
 
 const NO_AGENTS: readonly Agent[] = [];
 const NO_CHATS: readonly Issue[] = [];
@@ -254,9 +260,54 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
-  const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined, { openNewProject }), [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, openNewProject]);
-  const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
+  const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
+  const pinnedAgentGridItems = useMemo(
+    () => (pinnedAgentGridEnabled ? buildPinnedAgentGridItems(pinnedNavigation.pins, agentList, chatList) : []),
+    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList],
+  );
+  const pinnedAgentGridKeys = useMemo(
+    () => new Set(pinnedAgentGridItems.map((item) => item.key)),
+    [pinnedAgentGridItems],
+  );
+  const unpinnedGridAgents = useMemo(
+    () =>
+      pinnedAgentGridEnabled
+        ? agentList
+            .filter(
+              (agent) =>
+                agent.status !== "terminated" &&
+                !pinnedAgentGridKeys.has(agentChatPinKey(agent.companyId, agent.id)),
+            )
+            .sort((a, b) => a.name.localeCompare(b.name))
+        : [],
+    [pinnedAgentGridEnabled, agentList, pinnedAgentGridKeys],
+  );
+  const orderedPins = useMemo(() => {
+    const items = buildPinnedNavigationItems(
+      pinnedNavigation.pins,
+      agentList,
+      destinations,
+      pinnedTasks,
+      session.isSuccess ? projectList : undefined,
+      { openNewProject },
+    );
+    return pinnedAgentGridEnabled ? items.filter((item) => !pinnedAgentGridKeys.has(item.key)) : items;
+  }, [
+    pinnedNavigation.pins,
+    agentList,
+    destinations,
+    pinnedTasks,
+    projectList,
+    session.isSuccess,
+    openNewProject,
+    pinnedAgentGridEnabled,
+    pinnedAgentGridKeys,
+  ]);
+  const pinnedKeys = useMemo(() => {
+    const keys = new Set(orderedPins.map(item => item.key));
+    for (const key of pinnedAgentGridKeys) keys.add(key);
+    return keys;
+  }, [orderedPins, pinnedAgentGridKeys]);
   const unpinnedDestinations = useMemo(
     () => destinations.filter((item) => !pinnedKeys.has(item.to)),
     [destinations, pinnedKeys],
@@ -327,6 +378,18 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     </div>
     <nav ref={primaryNavRef} className="design-sidebar-navigation" aria-label="Workspace navigation">
       <div className="design-sidebar-primary design-sidebar-fixed-primary">
+        {pinnedAgentGridEnabled && (
+          <SidebarPinnedAgentGrid
+            items={pinnedAgentGridItems}
+            availableAgents={unpinnedGridAgents}
+            canPin={pinnedNavigation.canPin}
+            onPin={pinnedNavigation.toggle}
+            onUnpin={pinnedNavigation.toggle}
+            onReorder={(orderedAgentKeys) => {
+              pinnedNavigation.reorder(mergeReorderedAgentPinKeys(pinnedNavigation.pins, orderedAgentKeys));
+            }}
+          />
+        )}
         {newTaskButton}
         <div className="design-sidebar-primary mt-2">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}

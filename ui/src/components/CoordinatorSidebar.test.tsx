@@ -10,6 +10,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
+import { saveExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -685,6 +686,38 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     } finally {
       mockActiveAgentsOverride = undefined;
       mockChatsOverride = undefined;
+    }
+  });
+
+  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list when experimentalPinnedAgentGrid is enabled", () => {
+    saveExperimentalPinnedAgentGrid(true);
+    try {
+      seedPins([
+        `agent-chat:${COMPANY_ID}:agent-codie`,
+        "/routines",
+        `agent-chat:${COMPANY_ID}:agent-mayer`,
+      ]);
+
+      renderSidebar("/PAP/chats/codie");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      const newTaskButton = container.querySelector<HTMLButtonElement>('button[aria-label="New task"]');
+      expect(grid).not.toBeNull();
+      expect(newTaskButton).not.toBeNull();
+      expect(Boolean(grid!.compareDocumentPosition(newTaskButton!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+        "/PAP/chats/codie",
+        "/PAP/chats/mayer",
+      ]);
+
+      // Non-agent pins remain in the lower pinned list, while agent pins are not duplicated there.
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"]')).not.toBeNull();
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
+    } finally {
+      saveExperimentalPinnedAgentGrid(false);
     }
   });
 });
