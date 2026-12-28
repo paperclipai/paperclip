@@ -51,6 +51,7 @@ import {
   AGENT_HOST_COMMAND_GRANT_KEY,
   AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG,
   agentHostCommandGrantApplies,
+  hostCommandGrantInstanceAdminCheck,
 } from "../services/agent-host-command-grant.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
@@ -1544,8 +1545,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
     const hostCommandGrant = grants.find((grant) => grant.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY
       && (!grant.scope || Object.keys(grant.scope).length === 0));
-    const canConfigureAgentHostCommands = hostCommandGrant
-      ? await access.isInstanceAdmin(hostCommandGrant.grantedByUserId)
+    const canConfigureAgentHostCommands = hostCommandGrant?.grantedByUserId
+      ? await hostCommandGrantInstanceAdminCheck(db, (userId) => access.isInstanceAdmin(userId))(hostCommandGrant.grantedByUserId)
       : false;
     const retryGrant = grants.find((grant) => grant.permissionKey === "tasks:retry"
       && (!grant.scope || Object.keys(grant.scope).length === 0));
@@ -3274,7 +3275,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return agentHostCommandGrantApplies({
       actor: req.actor,
       grant: grants.find((item) => item.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY),
-      isInstanceAdmin: (userId) => access.isInstanceAdmin(userId),
+      isInstanceAdmin: hostCommandGrantInstanceAdminCheck(db, (userId) => access.isInstanceAdmin(userId)),
     });
   }
 
@@ -6816,8 +6817,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
-    const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType"))
+    const changesEnvironment = hasOwn(patchData, "defaultEnvironmentId")
+      && (patchData.defaultEnvironmentId ?? null) !== (existing.defaultEnvironmentId ?? null);
+    const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType") || changesEnvironment)
       && await agentMayConfigureHostCommands(req, existing.companyId);
+    // Moving an agent to another environment, or off its sandbox, decides where
+    // its commands run, so an agent needs the host-command grant for it.
+    if (req.actor.type === "agent" && changesEnvironment && !hostCommandsAllowed) {
+      throw forbidden(`Only an operator, or an agent with ${AGENT_HOST_COMMAND_GRANT_KEY}, can change an agent's environment.`);
+    }
     if (hasOwn(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);
       if (!adapterConfig) {

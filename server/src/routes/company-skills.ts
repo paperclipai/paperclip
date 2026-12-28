@@ -8,7 +8,7 @@ import { skillSourceService, type SkillSourceContext } from "../services/skill-s
 import { skillSourceGitHubReader } from "../services/skill-source-github-access.js";
 import { diffGitHubSkillUpdate } from "../services/skill-update-diff.js";
 import { toolAccessService } from "../services/tool-access.js";
-import { AGENT_HOST_COMMAND_GRANT_KEY, agentHostCommandGrantApplies } from "../services/agent-host-command-grant.js";
+import { AGENT_HOST_COMMAND_GRANT_KEY, agentHostCommandGrantApplies, hostCommandGrantInstanceAdminCheck } from "../services/agent-host-command-grant.js";
 import { skillSourceCreateSchema, skillSourceDiscoverySchema, skillSourcePreviewSchema, skillSourceSelectionSchema, skillSourceSettingsSchema, skillSourceBranchesQuerySchema, projectSkillSourceAdoptSchema, skillSourceDisconnectSchema } from "@paperclipai/shared";
 import type { ActivityPublication } from "../services/activity-log.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -333,7 +333,7 @@ export function companySkillRoutes(db: Db, options: { pluginWorkerManager?: Plug
     return agentHostCommandGrantApplies({
       actor: req.actor,
       grant: grants.find((item) => item.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY),
-      isInstanceAdmin: (userId) => access.isInstanceAdmin(userId),
+      isInstanceAdmin: hostCommandGrantInstanceAdminCheck(database, (userId) => access.isInstanceAdmin(userId)),
     });
   }
 

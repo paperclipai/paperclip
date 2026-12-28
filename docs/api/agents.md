@@ -342,9 +342,11 @@ PATCH /api/agents/{agentId}/permissions
 By default an agent gets `403` from `PATCH /api/agents/{agentId}` when it sets host-command settings: the local adapter keys `command`, `hermesCommand`, `args`, `extraArgs`, `cwd`, `env` and `filesystemSandboxCommand`, and the `workspaceStrategy` commands in `adapterConfig`. An agent may set them on any agent in its own company only when all of these are true:
 
 - The agent has an `agents:configure_host_commands` grant in its own company, saved without a scope. No role or default grant set includes it.
-- The user who saved the grant is still an instance admin.
+- The user who saved the grant is still an instance admin. On Paperclip Cloud this is the workspace owner's current instance-admin access, read from Cloud.
 - The agent uses a standard key. `skill_test` and `task_bridge` keys get `403`.
 - If the run or key has a responsible user, that user is an instance admin.
+
+An agent also needs the grant to change `defaultEnvironmentId` on `PATCH /api/agents/{agentId}`, for itself or any other agent, because the environment decides where the agent's commands run. Without it the agent gets `403`.
 
 On `PATCH /api/agents/{agentId}` the grant also counts in place of `agents:configure`, so the agent can update any agent in its company. Other routes that need `agents:configure` still need it.
 

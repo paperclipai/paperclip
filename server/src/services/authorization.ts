@@ -92,6 +92,7 @@ import {
   AGENT_HOST_COMMAND_GRANT_KEY,
   AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG,
   agentHostCommandGrantApplies,
+  hostCommandGrantInstanceAdminCheck,
 } from "./agent-host-command-grant.js";
 
 export type AuthorizationActor =
@@ -4113,7 +4114,10 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       const hostCommandGrant = await findGrant(companyId, "agent", actorAgentId, AGENT_HOST_COMMAND_GRANT_KEY);
       if (
         input.resource.type === "agent" &&
-        await agentHostCommandGrantApplies({ actor: input.actor, grant: hostCommandGrant, isInstanceAdmin })
+        await agentHostCommandGrantApplies({
+          actor: input.actor, grant: hostCommandGrant,
+          isInstanceAdmin: hostCommandGrantInstanceAdminCheck(db as Db, isInstanceAdmin),
+        })
       ) {
         return allow({
           action: input.action,

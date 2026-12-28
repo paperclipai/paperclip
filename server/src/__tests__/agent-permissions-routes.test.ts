@@ -3112,6 +3112,32 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
+    it("refuses a peer's environment change from an agent without the host-command grant", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: null }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("agents:configure_host_commands");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("lets the grant holder move a peer off its environment", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: null }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalledWith(agentId, expect.objectContaining({ defaultEnvironmentId: null }), expect.anything());
+    });
+
     it("lets the grant holder set a peer's workspace strategy commands", async () => {
       mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
       const app = createApp(granteeActor());
