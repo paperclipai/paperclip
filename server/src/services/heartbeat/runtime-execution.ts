@@ -16,7 +16,7 @@ import { INTERACTION_DELIVERY_DENIED, preparedRunInteractionDeliveryDenied } fro
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
 import { environmentService } from "../environments.js";
-import { writeExecutionControl } from "../execution-control-notifications.js";
+import { writeExecutionControl, writeExecutionControlBestEffort } from "../execution-control-notifications.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "../native-runtime/native-plugin-workspace-finalization.js";
 import path from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -1226,7 +1226,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             })); });
         }
         await ownership?.assertHeld();
-        await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
+        await writeExecutionControlBestEffort(() => writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
           .update(heartbeatRuns)
           .set({ executionControlDeadlineAt: new Date(Date.now() + 60_000) })
           .where(
@@ -1234,7 +1234,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               eq(heartbeatRuns.id, run.id),
               eq(heartbeatRuns.status, "running"),
             ),
-          ), { companyId: run.companyId, runId: run.id });
+          ), { companyId: run.companyId, runId: run.id }),
+        err => logger.error({ err, runId: run.id, path: "result" },
+          "failed to write execution control deadline; run outcome preserved"));
         const workspaceFinalizeStatus = hasWorkspaceRestoreFailure(adapterResult.resultJson) ? "failed" : "succeeded";
         await recordWorkspaceFinalize(workspaceFinalizeStatus);
         if (adapterResult.nativeFinalization) {
@@ -1306,20 +1308,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       && !(nativeExecution && "access" in nativeExecution.workspace && nativeExecution.workspace.access === "none")) {
       input.effects.onProviderResourceDisposition("stop_and_retain");
     }
-    try {
-      await writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
-        .update(heartbeatRuns)
-        .set({ executionControlDeadlineAt: new Date(Date.now() + 60_000) })
-        .where(
-          and(
-            eq(heartbeatRuns.id, run.id),
-            eq(heartbeatRuns.status, "running"),
-          ),
-        ), { companyId: run.companyId, runId: run.id });
-    } catch (writeError) {
-      if (adapterErr instanceof NativeStartupCleanupPendingError) throw adapterErr;
-      throw writeError;
-    }
+    await writeExecutionControlBestEffort(() => writeExecutionControl(db, DELIVERY_QUEUES.executionFinalization, tx => tx
+      .update(heartbeatRuns)
+      .set({ executionControlDeadlineAt: new Date(Date.now() + 60_000) })
+      .where(
+        and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.status, "running"),
+        ),
+      ), { companyId: run.companyId, runId: run.id }),
+    err => logger.error({ err, runId: run.id, path: "error" },
+      "failed to write execution control deadline; adapter error preserved"));
     if (adapterErr instanceof NativeStartupCleanupPendingError) throw adapterErr;
     if (
       issueRef &&
