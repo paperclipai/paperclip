@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { measure, outcomes, universalChecks } from "./metrics.js";
+import { transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
 const base = (): Trace => ({
@@ -41,5 +42,9 @@ describe("coordinator metrics", () => {
     trace.cards.push({ id: "c", issueId: "chat", kind: "suggest_tasks", status: "pending", at: 5_000, prompt: "", inChat: true });
     expect(measure(trace, true).needlessCards).toBe(1);
     expect(measure(trace, false).needlessCards).toBe(0);
+  });
+  it("shows the judge work that was saved on the chat itself", () => {
+    expect(transcript({ ...base(), tasks: [], chatDocuments: [{ key: "faq", title: "Refund FAQ", body: "Within 30 days." }] })).toContain("document Refund FAQ: Within 30 days.");
+    expect(transcript({ ...base(), tasks: [] })).toContain("RESULTS\nnone");
   });
 });

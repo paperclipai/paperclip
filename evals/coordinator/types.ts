@@ -52,6 +52,8 @@ export interface Trace {
   endedAt: number;
   timedOut: boolean;
   chatId: string;
+  /** Documents saved on the chat itself. Absent in older result files. */
+  chatDocuments?: TraceTask["documents"];
   messages: TraceMessage[];
   tasks: TraceTask[];
   cards: TraceCard[];

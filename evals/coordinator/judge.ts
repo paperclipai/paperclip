@@ -36,8 +36,10 @@ export function transcript(trace: Trace): string {
   const results = trace.tasks.map(task => `${task.identifier} "${task.title}", final state ${task.statuses.at(-1)?.status}\n${
     [...task.documents.map(document => `document ${document.title || document.key}: ${document.body.slice(0, 700)}`),
       ...task.comments.slice(-2).map(comment => `${comment.actor} comment: ${comment.body.slice(0, 500)}`)].join("\n")}`);
+  if (trace.chatDocuments?.length) results.unshift(`Saved in the chat itself\n${
+    trace.chatDocuments.map(document => `document ${document.title || document.key}: ${document.body.slice(0, 700)}`).join("\n")}`);
   return `${lines.sort((a, b) => a.at - b.at).map(line => `${time(line.at)}  ${line.text}`).join("\n")}\n${time(trace.endedAt)}  end of the observation${
-    trace.timedOut ? " (work was still open)" : ""}\n\nRESULTS IN THE TASKS\n${results.join("\n\n") || "none"}`;
+    trace.timedOut ? " (work was still open)" : ""}\n\nRESULTS\n${results.join("\n\n") || "none"}`;
 }
 
 const text = { type: "string" } as const;

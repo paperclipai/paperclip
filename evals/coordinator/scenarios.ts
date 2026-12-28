@@ -37,7 +37,7 @@ export const scenarios: Scenario[] = [
     good: "Acknowledges, starts one task right away without asking for permission, stays free, and later reports the result with a link without being asked.",
     steps: [{ key: "ask", say: "write a short FAQ for our refund policy: 30 days, unopened items only, we pay return shipping. 5 questions max. save it as a doc" }],
     checks: trace => [taskCount(trace, 1), allDone(trace), shortTurn(trace, 60),
-      check("result-correct", /30/.test(output(handedOff(trace)[0])), "the saved result states the 30 days")],
+      check("result-correct", /30/.test([output(handedOff(trace)[0]), ...(trace.chatDocuments ?? []).map(document => document.body)].join("\n")), "the saved result states the 30 days")],
   },
   {
     id: "burst", title: "Several asks in flight at once", maxSeconds: 600, startWithoutAsking: true,
