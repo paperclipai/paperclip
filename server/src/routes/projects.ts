@@ -668,7 +668,9 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       const project = repositories && repositories.length > 0
         ? await service.createWithRepositories(companyId, projectData, repositories, environment, { defaultRepositoryId, repositoryRefs })
         : await service.create(companyId, projectData, environment);
-      if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      if (project.visibility === "private" && (!project.ownerTeamId || req.actor.type === "agent")) {
+        await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
       const registeredUrls: typeof urlRepositories = [];
       for (const repo of urlRepositories) {
