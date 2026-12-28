@@ -226,4 +226,34 @@ describe("routine-diff", () => {
     expect(warnings[0]).toContain('Webhook trigger "GitHub PR hook"');
     expect(warnings[1]).toContain("1 key added");
   });
+
+  it("diffs model and thinking effort overrides between revisions", () => {
+    const before = makeRevision(1, { assigneeAdapterOverrides: null }, []);
+    const after = makeRevision(
+      2,
+      {
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            model: "gpt-5.4",
+            modelReasoningEffort: "high",
+          },
+        },
+      },
+      [],
+    );
+    const changes = computeRoutineHistoryFieldChanges(before, after, {});
+    expect(changes).toContainEqual({
+      field: "Model & effort",
+      oldValue: "Agent default",
+      newValue: "gpt-5.4 · effort: high",
+    });
+    const structured = computeRoutineFieldChanges(before, after, {});
+    expect(structured).toContainEqual({
+      key: "assigneeAdapterOverrides",
+      label: "Model & effort",
+      kind: "assignee",
+      before: "Agent default",
+      after: "gpt-5.4 · effort: high",
+    });
+  });
 });

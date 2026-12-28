@@ -33,10 +33,19 @@ interface Props {
   overrides?: IssueAssigneeAdapterOverrides | null;
   settings: ComposerRunSettings | null;
   rememberTaskSettings?: boolean;
+  /** When false, never auto-restore or overwrite the company-wide last composer effort. */
+  rememberEffort?: boolean;
   onSettingsChange: (settings: ComposerRunSettings | null) => void;
   onAssigneeChange: (value: string) => void;
   /** Conversations keep their agent identity; only model/effort is editable here. */
   allowAssigneeChange?: boolean;
+  /** Label shown when no assignee is selected (defaults to "No assignee"). */
+  unassignedLabel?: string;
+  /** Omit the unassigned option from the assignee picker (e.g. when an agent is required). */
+  hideUnassignedOption?: boolean;
+  /** Desktop popover placement; defaults to top/end for the bottom-right composer. */
+  popoverSide?: "top" | "bottom" | "left" | "right";
+  popoverAlign?: "start" | "center" | "end";
   disabled?: boolean;
   mobile?: boolean;
   triggerRef?: Ref<HTMLButtonElement>;
@@ -64,6 +73,7 @@ const RECENT_ASSIGNEE_LIMIT = 5;
 
 function harnessLabel(agent: Agent | undefined): string {
   if (!agent) return "Choose an agent";
+  if (!agent.adapterType) return "";
   const displayType = agentDisplayAdapterType(agent);
   const providerKey = displayType === "paperclip_runner" && typeof agent.adapterConfig?.provider === "string"
     ? agent.adapterConfig.provider
@@ -89,6 +99,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
     if (!element) return;
     const measure = () => setHeight(element.getBoundingClientRect().height);
     measure();
+    if (typeof ResizeObserver !== "function") return;
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
@@ -98,7 +109,10 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 
 export function ComposerRunSettingsPicker({
   companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
-  settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
+  settings, rememberTaskSettings = false, rememberEffort = true, onSettingsChange, onAssigneeChange, allowAssigneeChange = true,
+  unassignedLabel = NO_ASSIGNEE_OPTION.label, hideUnassignedOption = false,
+  popoverSide = "top", popoverAlign = "end",
+  disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "",
   compactAvatarOnly = false, onOpenChange: onOpenChangeProp,
 }: Props) {
@@ -200,13 +214,19 @@ export function ComposerRunSettingsPicker({
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const effortLabel = effort ? EFFORT_LABELS[effort] ?? effort : "Default";
   const fastAvailable = composerFastAvailable(agent, model);
-  const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
+  const preferredEffort = hasTaskOverrides
+    ? undefined
+    : remembered
+      ? remembered.effort
+      : rememberEffort
+        ? getLastComposerEffort(companyId)
+        : undefined;
   const restoredEffort = preferredEffort && choices.includes(preferredEffort) ? preferredEffort : null;
   // A delayed result may fill in effort for the draft settings we supplied.
   // Replacing those settings with a user edit or recovered draft cancels it.
   const pendingEffort = useRef<{ scope: string; settings: ComposerRunSettings } | null>(null);
   useEffect(() => {
-    if (!modelSupported || hasTaskOverrides) return;
+    if (!modelSupported || hasTaskOverrides || (!rememberEffort && !rememberTaskSettings)) return;
     if (settings) {
       const pending = pendingEffort.current;
       if (!restoredEffort || pending?.settings !== settings || pending.scope !== preferenceScope) return;
@@ -238,9 +258,16 @@ export function ComposerRunSettingsPicker({
     const recentIds = [...new Set(getCompanyRecentAssigneeSelectionIds(companyId))]
       .filter((id) => available.has(id));
     return orderItemsBySelectedAndRecent(
-      [...agentOptions, ...peopleOptions, NO_ASSIGNEE_OPTION], null, recentIds, RECENT_ASSIGNEE_LIMIT,
+      [
+        ...agentOptions,
+        ...peopleOptions,
+        ...(hideUnassignedOption ? [] : [{ ...NO_ASSIGNEE_OPTION, label: unassignedLabel }]),
+      ],
+      null,
+      recentIds,
+      RECENT_ASSIGNEE_LIMIT,
     );
-  }, [open, view, options, companyId]);
+  }, [open, view, options, companyId, hideUnassignedOption, unassignedLabel]);
   const assigneeQuery = assigneeSearch.trim().toLowerCase();
   const filteredAssignees = !assigneeQuery ? assigneeOptions : assigneeOptions.filter((item) => {
     const optionAgent = agents.get(item.id.startsWith("agent:") ? item.id.slice(6) : "");
@@ -298,7 +325,7 @@ export function ComposerRunSettingsPicker({
     setModelSearch("");
   };
   const reset = () => {
-    rememberComposerEffort(companyId, null);
+    if (rememberEffort) rememberComposerEffort(companyId, null);
     saveSelection(DEFAULT_COMPOSER_RUN_SETTINGS, configuredModel);
   };
   const closeButton = mobile ? <DialogClose asChild><button type="button" aria-label="Close picker" className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent"><X className="size-4" /></button></DialogClose> : null;
@@ -312,7 +339,7 @@ export function ComposerRunSettingsPicker({
   const AssigneeHeader = allowAssigneeChange ? "button" : "div";
   const assigneeDisplayLabel = assigneeValue
     ? options.find((item) => item.id === assigneeValue)?.label ?? agent?.name ?? "Unassigned"
-    : NO_ASSIGNEE_OPTION.label;
+    : unassignedLabel;
   const compactAvatarContent = renderAssigneeIdentity?.(assigneeValue, agent?.name ?? "Unassigned", "trigger") ?? (
     <UserRound className="size-4 text-muted-foreground" aria-hidden />
   );
@@ -388,7 +415,7 @@ export function ComposerRunSettingsPicker({
         <input id="composer-run-effort" type="range" min={0} max={choices.length} step={1} value={effortIndex} aria-label={agent?.adapterType === "pi_local" ? "Thinking" : "Effort"} aria-valuetext={effortLabel}
           onChange={(event) => {
             const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
-            rememberComposerEffort(companyId, nextEffort);
+            if (rememberEffort) rememberComposerEffort(companyId, nextEffort);
             saveSelection({ ...selected, effort: nextEffort }, model);
           }}
           className="composer-run-effort-range mt-3 w-full" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties} />
@@ -419,5 +446,5 @@ export function ComposerRunSettingsPicker({
 
   // The desktop portal needs its own scroll lock inside the new-task dialog.
   return mobile ? <Dialog open={open} onOpenChange={onOpenChange}>{triggers}<DialogContent aria-describedby={undefined} showCloseButton={false} style={mobileViewportStyle} className="composer-mobile-dialog gap-0 overflow-hidden p-0" data-testid="composer-mobile-dialog"><DialogTitle className="sr-only">{view === "agents" ? "Select assignee" : modelSupported ? "Select model and effort" : "Agent run settings"}</DialogTitle><AnimatedBody>{body}</AnimatedBody></DialogContent></Dialog>
-    : <Popover modal open={open} onOpenChange={onOpenChange}><PopoverAnchor asChild>{triggers}</PopoverAnchor><PopoverContent side="top" align="end" sideOffset={8} className="w-80 max-w-full p-0 shadow-sm" data-testid="composer-model-popover"><AnimatedBody>{body}</AnimatedBody></PopoverContent></Popover>;
+    : <Popover modal open={open} onOpenChange={onOpenChange}><PopoverAnchor asChild>{triggers}</PopoverAnchor><PopoverContent side={popoverSide} align={popoverAlign} sideOffset={8} className="w-80 max-w-full p-0 shadow-sm" data-testid="composer-model-popover"><AnimatedBody>{body}</AnimatedBody></PopoverContent></Popover>;
 }

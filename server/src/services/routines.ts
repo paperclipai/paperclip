@@ -48,6 +48,7 @@ import {
 import type {
   CreateRoutine,
   CreateRoutineTrigger,
+  IssueAssigneeAdapterOverrides,
   Routine,
   RoutineAutocompleteItem,
   RoutineDetail,
@@ -571,6 +572,7 @@ function createRoutineDispatchFingerprint(input: {
   projectId: string | null;
   projectWorkspaceId: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: Record<string, unknown> | null;
   routineRevisionId: string | null;
   routineEnvFingerprint: string | null;
   executionWorkspaceId?: string | null;
@@ -627,6 +629,7 @@ function routineRevisionSnapshotRoutine(routine: RoutineRow): RoutineRevisionSna
     title: routine.title,
     description: routine.description,
     assigneeAgentId: routine.assigneeAgentId,
+    assigneeAdapterOverrides: routine.assigneeAdapterOverrides ?? null,
     priority: routine.priority as RoutineRevisionSnapshotV1["routine"]["priority"],
     status: routine.status as RoutineRevisionSnapshotV1["routine"]["status"],
     concurrencyPolicy: routine.concurrencyPolicy as RoutineRevisionSnapshotV1["routine"]["concurrencyPolicy"],
@@ -1913,6 +1916,7 @@ export function routineService(
     projectId?: string | null;
     projectWorkspaceId?: string | null;
     assigneeAgentId?: string | null;
+    assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
     idempotencyKey?: string | null;
     rejectIdempotencyReplay?: boolean;
     replayAgentApiReceiptsFor?: string | null;
@@ -1931,6 +1935,12 @@ export function routineService(
     if (!assigneeAgentId) {
       throw unprocessable("Default agent required");
     }
+    const assigneeAdapterOverrides: IssueAssigneeAdapterOverrides | null =
+      input.assigneeAdapterOverrides !== undefined
+        ? input.assigneeAdapterOverrides
+        : input.assigneeAgentId && input.assigneeAgentId !== input.routine.assigneeAgentId
+          ? null
+          : (input.routine.assigneeAdapterOverrides ?? null);
     await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
     const automaticVariables: Record<string, string | number | boolean> = {};
     if (input.executionWorkspaceId && routineUsesWorkspaceBranch(input.routine)) {
@@ -1978,6 +1988,7 @@ export function routineService(
       projectId,
       projectWorkspaceId,
       assigneeAgentId,
+      ...(assigneeAdapterOverrides ? { assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> } : {}),
       routineRevisionId: input.routine.latestRevisionId,
       routineEnvFingerprint: createRoutineEnvFingerprint(input.routine.env),
       executionWorkspaceId: input.executionWorkspaceId ?? null,
@@ -2161,6 +2172,7 @@ export function routineService(
             status: "todo",
             priority: input.routine.priority,
             assigneeAgentId,
+            assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> | null,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
@@ -2488,6 +2500,7 @@ export function routineService(
         title: string;
         description?: string | null;
         assignee_agent_id: string | null;
+        assignee_adapter_overrides: IssueAssigneeAdapterOverrides | null;
         priority: string;
         status: string;
         concurrency_policy: string;
@@ -2710,6 +2723,7 @@ export function routineService(
           r.title,
           ${isListView ? sql.empty() : sql`r.description,`}
           r.assignee_agent_id,
+          r.assignee_adapter_overrides,
           r.priority,
           r.status,
           r.concurrency_policy,
@@ -2887,6 +2901,7 @@ export function routineService(
           title: row.title,
           description: isListView ? null : (row.description ?? null),
           assigneeAgentId: row.assignee_agent_id,
+          assigneeAdapterOverrides: row.assignee_adapter_overrides ?? null,
           priority: row.priority,
           status: row.status,
           concurrencyPolicy: row.concurrency_policy,
@@ -3190,6 +3205,7 @@ export function routineService(
             title: input.title,
             description: input.description ?? null,
             assigneeAgentId: input.assigneeAgentId ?? null,
+            assigneeAdapterOverrides: input.assigneeAgentId ? (input.assigneeAdapterOverrides ?? null) : null,
             priority: input.priority,
             status,
             concurrencyPolicy: input.concurrencyPolicy,
@@ -3317,6 +3333,13 @@ export function routineService(
         if (!locked) return null;
         const lockedNextAssigneeAgentId =
           patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId;
+        const lockedNextAssigneeAdapterOverrides = !lockedNextAssigneeAgentId
+          ? null
+          : patch.assigneeAdapterOverrides !== undefined
+            ? patch.assigneeAdapterOverrides
+            : patch.assigneeAgentId !== undefined && lockedNextAssigneeAgentId !== locked.assigneeAgentId
+              ? null
+              : locked.assigneeAdapterOverrides;
         if (
           actor.agentId &&
           lockedNextAssigneeAgentId !== locked.assigneeAgentId &&
@@ -3364,6 +3387,7 @@ export function routineService(
           title: nextTitle,
           description: nextDescription,
           assigneeAgentId: lockedNextAssigneeAgentId,
+          assigneeAdapterOverrides: lockedNextAssigneeAdapterOverrides,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,
@@ -3455,6 +3479,7 @@ export function routineService(
             title: candidate.title,
             description: candidate.description,
             assigneeAgentId: candidate.assigneeAgentId,
+            assigneeAdapterOverrides: candidate.assigneeAdapterOverrides,
             priority: candidate.priority,
             status: candidate.status,
             concurrencyPolicy: candidate.concurrencyPolicy,
@@ -4100,6 +4125,7 @@ export function routineService(
             title: routineSnapshot.title,
             description: routineSnapshot.description,
             assigneeAgentId: routineSnapshot.assigneeAgentId,
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides ?? null,
             priority: routineSnapshot.priority,
             status: routineSnapshot.status,
             concurrencyPolicy: routineSnapshot.concurrencyPolicy,
@@ -4233,6 +4259,7 @@ export function routineService(
         projectId: input.projectId ?? null,
         projectWorkspaceId: input.projectWorkspaceId ?? null,
         assigneeAgentId: input.assigneeAgentId ?? null,
+        ...(input.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: input.assigneeAdapterOverrides } : {}),
         idempotencyKey: input.idempotencyKey,
         replayAgentApiReceiptsFor: input.source === "manual" ? actor?.agentId ?? null : null,
         executionWorkspaceId: input.executionWorkspaceId ?? null,

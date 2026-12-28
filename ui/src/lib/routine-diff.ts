@@ -1,6 +1,7 @@
 import type {
   EnvBinding,
   EnvSecretRefBinding,
+  IssueAssigneeAdapterOverrides,
   RoutineEnvConfig,
   RoutineRevision,
   RoutineRevisionSnapshotTriggerV1,
@@ -61,6 +62,17 @@ function readLookup(id: string | null | undefined, lookup: NameLookup | undefine
   }
   const value = (lookup as Readonly<Record<string, string>>)[id];
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+export function formatAdapterOverridesSummary(overrides: IssueAssigneeAdapterOverrides | null | undefined): string {
+  const cfg = overrides?.adapterConfig;
+  if (!cfg || typeof cfg !== "object") return "Agent default";
+  const parts: string[] = [];
+  if (typeof cfg.model === "string" && cfg.model.trim()) parts.push(cfg.model.trim());
+  const effort = cfg.modelReasoningEffort ?? cfg.reasoningEffort ?? cfg.effort ?? cfg.thinking ?? cfg.variant;
+  if (typeof effort === "string" && effort.trim()) parts.push(`effort: ${effort.trim()}`);
+  if (cfg.fastMode === true) parts.push("fast");
+  return parts.length > 0 ? parts.join(" · ") : "Agent default";
 }
 
 export function resolveAgentName(agentId: string | null, lookup?: NameLookup): string {
@@ -305,6 +317,17 @@ export function computeRoutineFieldChanges(
       after: resolveAgentName(newRoutine.assigneeAgentId, lookups.agents),
     });
   }
+  const oldOverridesSummary = formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides);
+  const newOverridesSummary = formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides);
+  if (oldOverridesSummary !== newOverridesSummary) {
+    changes.push({
+      key: "assigneeAdapterOverrides",
+      label: "Model & effort",
+      kind: "assignee",
+      before: oldOverridesSummary,
+      after: newOverridesSummary,
+    });
+  }
   if (oldRoutine.projectId !== newRoutine.projectId) {
     changes.push({
       key: "projectId",
@@ -531,6 +554,11 @@ export function computeRoutineHistoryFieldChanges(
     "Default agent",
     resolveAgentName(oldRoutine.assigneeAgentId, lookups.agents),
     resolveAgentName(newRoutine.assigneeAgentId, lookups.agents),
+  );
+  compareScalar(
+    "Model & effort",
+    formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides),
+    formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides),
   );
   compareScalar(
     "Project",

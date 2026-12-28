@@ -24,6 +24,52 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Scheduled: Story = {};
+export const ModelAndEffortConfigured: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+  },
+};
+export const ModelAndEffortPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "settings",
+  },
+};
+export const AgentPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "agents",
+  },
+};
+export const ModelListPickerOpen: Story = {
+  args: {
+    initialOverrides: {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    },
+    initialAgentPickerOpen: true,
+    initialAgentPickerView: "models",
+  },
+};
 export const VariablesAndSecrets: Story = { args: { scenario: "variablesAndSecrets" } };
 export const WebhookOnly: Story = { args: { scenario: "webhookOnly" } };
 export const ScheduleAndWebhooks: Story = { args: { scenario: "scheduleAndWebhooks" } };

@@ -1,10 +1,12 @@
 import { useId, useState, type ReactNode } from "react";
 import {
   ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+  type Agent,
   type Issue,
   type RoutineDetail,
   type RoutineTrigger,
 } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
 import {
   ArrowLeft,
   CalendarClock,
@@ -45,6 +47,11 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
+  RoutineAgentRunSettingsPicker,
+  formatRoutineAdapterOverridesSummary,
+  type RoutineAgentRunSettingsChange,
+} from "./RoutineAgentRunSettingsPicker";
+import {
   ROUTINE_STATE_LABELS,
   WEBHOOK_HEALTH_LABELS,
   customRunRules,
@@ -76,6 +83,17 @@ export type RoutineScheduleChange = { cronExpression: string; timezone: string }
 export type RoutinePageProps = {
   routine: RoutineDetail;
   agent: RoutinePageAgent | null;
+  /** Full agent list for picking default agent, model, and effort inline like the composer. */
+  agents?: readonly Agent[];
+  /** True while an inline default agent / model / effort change is saving. */
+  agentSettingsPending?: boolean;
+  /** Saves a default agent, model, or effort change directly from the routine page. */
+  onChangeAgentSettings?: (change: RoutineAgentRunSettingsChange) => void;
+  /** Optional model catalog override for Storybook previews. */
+  modelOptionsOverride?: readonly (AdapterModel & { detail?: string })[];
+  /** Initial open state for the inline agent/model picker (Storybook previews). */
+  initialAgentPickerOpen?: boolean;
+  initialAgentPickerView?: "settings" | "agents" | "models";
   project: RoutinePageProject | null;
   responsibleUser: RoutinePerson | null;
   /** Leave undefined while areas of responsibility are switched off; the field is then hidden. */
@@ -425,6 +443,12 @@ function Instructions({
 export function RoutinePage({
   routine,
   agent,
+  agents,
+  agentSettingsPending = false,
+  onChangeAgentSettings,
+  modelOptionsOverride,
+  initialAgentPickerOpen = false,
+  initialAgentPickerView = "settings",
   project,
   responsibleUser,
   responsibilities,
@@ -562,14 +586,37 @@ export function RoutinePage({
         </Field>
 
         <Field label="Default agent">
-          {agent ? (
-            <Link
-              to={`/agents/${agent.urlKey ?? agent.id}`}
-              className="flex w-fit max-w-full items-center gap-2 py-1.5 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <AgentAvatar agent={agent} size={20} className="shrink-0" />
-              <span className="truncate">{agent.name}</span>
-            </Link>
+          {onChangeAgentSettings && agents && !archived ? (
+            <div className="py-0.5">
+              <RoutineAgentRunSettingsPicker
+                companyId={routine.companyId}
+                agents={agents}
+                assigneeAgentId={routine.assigneeAgentId}
+                overrides={routine.assigneeAdapterOverrides}
+                onChange={onChangeAgentSettings}
+                disabled={agentSettingsPending}
+                modelOptionsOverride={modelOptionsOverride}
+                initialOpen={initialAgentPickerOpen}
+                initialView={initialAgentPickerView}
+              />
+            </div>
+          ) : agent ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1.5">
+              <Link
+                to={`/agents/${agent.urlKey ?? agent.id}`}
+                className="flex w-fit max-w-full items-center gap-2 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <AgentAvatar agent={agent} size={20} className="shrink-0" />
+                <span className="truncate">{agent.name}</span>
+              </Link>
+              {(() => {
+                const fullAgent = agents?.find((candidate) => candidate.id === routine.assigneeAgentId);
+                const summary = formatRoutineAdapterOverridesSummary(routine.assigneeAdapterOverrides, fullAgent?.adapterType);
+                return summary ? (
+                  <span className="text-xs text-muted-foreground">{summary}</span>
+                ) : null;
+              })()}
+            </div>
           ) : (
             <Button variant="outline" size="sm" className="w-fit" onClick={onEdit}>Choose an agent</Button>
           )}

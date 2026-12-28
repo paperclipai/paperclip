@@ -78,6 +78,7 @@ export function RoutineCreateDialog({
         onOpenChange(next);
       }}
       mode="create"
+      companyId={companyId}
       initial={initial}
       agents={options.agents}
       projects={options.projects}
