@@ -18,7 +18,10 @@ import {
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
 import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
-import { applyLiveManagedInstanceConfig } from "../services/managed-config.js";
+import {
+  commitLiveManagedInstanceConfig,
+  prepareLiveManagedInstanceConfig,
+} from "../services/managed-config.js";
 import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
@@ -136,6 +139,17 @@ function withTaskDrainTransition<T>(run: () => Promise<T>): Promise<T> {
   // rejected transition (a failed audit write, for example) cannot wedge
   // every later transition behind it.
   taskDrainTransitionQueue = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  return turn;
+}
+
+let managedConfigTransitionQueue: Promise<void> = Promise.resolve();
+
+function withManagedConfigTransition<T>(run: () => Promise<T>): Promise<T> {
+  const turn = trackIdleWork(managedConfigTransitionQueue.then(run));
+  managedConfigTransitionQueue = turn.then(
     () => undefined,
     () => undefined,
   );
@@ -575,6 +589,11 @@ export function instanceSettingsRoutes(
   // visibility allowlists) in memory without restarting the container or
   // taking a task drain. Boot-time sections (`plugins`, `environments`,
   // `pluginEnvironments`) return 409 so Cloud falls back to a rolling restart.
+  // Lives in Core alongside `/instance/task-drain` (rule exception for
+  // `prefer-plugins-over-core.mdc`) because `PAPERCLIP_MANAGED_CONFIG` and
+  // body-bound `cloud_control` assertions are Core's process-wide security
+  // boundary; an external plugin cannot mutate Core's in-process managed
+  // overlay without weakening that boundary.
   router.put("/instance/managed-config", async (req, res) => {
     if (
       req.actor.source !== "cloud_control"
@@ -587,53 +606,70 @@ export function instanceSettingsRoutes(
       res.status(400).json({ error: "serialized managed-config JSON string is required" });
       return;
     }
-    let result: ReturnType<typeof applyLiveManagedInstanceConfig>;
-    try {
-      result = applyLiveManagedInstanceConfig(serialized);
-    } catch (error) {
-      res.status(400).json({
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return;
-    }
-    if (!result.applied) {
-      res.status(409).json(result);
-      return;
-    }
-    await announceInstanceSettingsChange(db);
-    const actor = getActorInfo(req);
-    const companyIds = await svc.listCompanyIds();
-    const postCommitActivityPublications: ActivityPublication[] = [];
-    await db.transaction((tx) =>
-      Promise.all(
-        companyIds.map((companyId) =>
-          logActivity(
-            tx as unknown as Db,
-            {
-              companyId,
-              actorType: actor.actorType,
-              actorId: actor.actorId,
-              agentId: actor.agentId,
-              runId: actor.runId,
-              agentApiKeyId: actor.agentApiKeyId,
-              action: "instance.managed_config.live_reloaded",
-              entityType: "instance_settings",
-              entityId: "default",
-              details: {
-                contentHash: result.contentHash,
+    const outcome = await withManagedConfigTransition(async () => {
+      let prepared: ReturnType<typeof prepareLiveManagedInstanceConfig>;
+      try {
+        prepared = prepareLiveManagedInstanceConfig(serialized);
+      } catch (error) {
+        return {
+          status: 400 as const,
+          body: { error: error instanceof Error ? error.message : String(error) },
+        };
+      }
+      if (!prepared.ok) {
+        return {
+          status: 409 as const,
+          body: {
+            applied: false,
+            liveReloaded: false,
+            restartRequired: true,
+            reason: prepared.reason,
+            ...(prepared.reason === "boot_sections_changed"
+              ? { changedSections: prepared.changedSections }
+              : {}),
+          },
+        };
+      }
+      const actor = getActorInfo(req);
+      const companyIds = await svc.listCompanyIds();
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      await db.transaction(async (tx) => {
+        await announceInstanceSettingsChange(tx);
+        await Promise.all(
+          companyIds.map((companyId) =>
+            logActivity(
+              tx as unknown as Db,
+              {
+                companyId,
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                action: "instance.managed_config.live_reloaded",
+                entityType: "instance_settings",
+                entityId: "default",
+                details: {
+                  contentHash: prepared.contentHash,
+                },
               },
-            },
-            postCommitActivityPublications,
+              postCommitActivityPublications,
+            ),
           ),
-        ),
-      ),
-    );
-    publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
-    res.json({
-      applied: true,
-      liveReloaded: true,
-      contentHash: result.contentHash,
+        );
+      });
+      const committed = commitLiveManagedInstanceConfig(prepared);
+      publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
+      return {
+        status: 200 as const,
+        body: {
+          applied: true,
+          liveReloaded: true,
+          contentHash: committed.contentHash,
+        },
+      };
     });
+    res.status(outcome.status).json(outcome.body);
   });
 
   return router;

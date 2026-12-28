@@ -729,6 +729,88 @@ export function isLiveReloadableManagedConfigChange(
   return changedSections.length === 0 ? { ok: true } : { ok: false, changedSections };
 }
 
+export type PreparedLiveManagedConfig =
+  | {
+      ok: true;
+      rawJson: string;
+      config: ManagedInstanceConfig;
+      contentHash: string;
+    }
+  | {
+      ok: false;
+      restartRequired: true;
+      reason: "not_managed_instance";
+    }
+  | {
+      ok: false;
+      restartRequired: true;
+      reason: "boot_sections_changed";
+      changedSections: readonly string[];
+    };
+
+/**
+ * Validates a candidate live `PAPERCLIP_MANAGED_CONFIG` update without mutating
+ * process-local state, so callers can commit audit rows before activating the
+ * new overlay. Throws on malformed JSON or schema violations.
+ */
+export function prepareLiveManagedInstanceConfig(
+  rawJson: string,
+  env: ManagedConfigEnv = process.env,
+): PreparedLiveManagedConfig {
+  const next = parseManagedConfigEnv({ [MANAGED_CONFIG_ENV_KEY]: rawJson });
+  if (!next) {
+    fail("must not be empty");
+  }
+  const current = getManagedInstanceConfig(env);
+  if (!current) {
+    return {
+      ok: false,
+      restartRequired: true,
+      reason: "not_managed_instance",
+    };
+  }
+  const check = isLiveReloadableManagedConfigChange(current, next);
+  if (!check.ok) {
+    return {
+      ok: false,
+      restartRequired: true,
+      reason: "boot_sections_changed",
+      changedSections: check.changedSections,
+    };
+  }
+  const contentHash = createHash("sha256").update(rawJson, "utf8").digest("hex");
+  return {
+    ok: true,
+    rawJson,
+    config: next,
+    contentHash,
+  };
+}
+
+/**
+ * Activates a previously prepared live managed-config overlay in memory and
+ * bumps the live-overlay generation so cached views refresh immediately.
+ */
+export function commitLiveManagedInstanceConfig(
+  prepared: Extract<PreparedLiveManagedConfig, { ok: true }>,
+  env: ManagedConfigEnv = process.env,
+): Extract<LiveManagedConfigApplyResult, { applied: true }> {
+  if (env === process.env) {
+    liveOverlay = {
+      raw: prepared.rawJson,
+      config: prepared.config,
+      contentHash: prepared.contentHash,
+    };
+    liveOverlayGeneration += 1;
+  }
+  return {
+    applied: true,
+    liveReloaded: true,
+    contentHash: prepared.contentHash,
+    config: prepared.config,
+  };
+}
+
 /**
  * Validates and applies a live `PAPERCLIP_MANAGED_CONFIG` update in memory
  * without persisting to the database (preserving the invariant that a DB
@@ -740,40 +822,25 @@ export function applyLiveManagedInstanceConfig(
   rawJson: string,
   env: ManagedConfigEnv = process.env,
 ): LiveManagedConfigApplyResult {
-  const next = parseManagedConfigEnv({ [MANAGED_CONFIG_ENV_KEY]: rawJson });
-  if (!next) {
-    fail("must not be empty");
-  }
-  const current = getManagedInstanceConfig(env);
-  if (!current) {
+  const prepared = prepareLiveManagedInstanceConfig(rawJson, env);
+  if (!prepared.ok) {
+    if (prepared.reason === "boot_sections_changed") {
+      return {
+        applied: false,
+        liveReloaded: false,
+        restartRequired: true,
+        reason: prepared.reason,
+        changedSections: prepared.changedSections,
+      };
+    }
     return {
       applied: false,
       liveReloaded: false,
       restartRequired: true,
-      reason: "not_managed_instance",
+      reason: prepared.reason,
     };
   }
-  const check = isLiveReloadableManagedConfigChange(current, next);
-  if (!check.ok) {
-    return {
-      applied: false,
-      liveReloaded: false,
-      restartRequired: true,
-      reason: "boot_sections_changed",
-      changedSections: check.changedSections,
-    };
-  }
-  const contentHash = createHash("sha256").update(rawJson, "utf8").digest("hex");
-  if (env === process.env) {
-    liveOverlay = { raw: rawJson, config: next, contentHash };
-    liveOverlayGeneration += 1;
-  }
-  return {
-    applied: true,
-    liveReloaded: true,
-    contentHash,
-    config: next,
-  };
+  return commitLiveManagedInstanceConfig(prepared, env);
 }
 
 /**

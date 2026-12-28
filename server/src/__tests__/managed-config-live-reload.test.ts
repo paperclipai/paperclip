@@ -9,6 +9,7 @@ import {
   resetLiveManagedInstanceConfigForTests,
 } from "../services/managed-config.js";
 import { getHiddenSettings, HIDDEN_SETTINGS_ENV_KEY } from "../services/settings-visibility.js";
+import { instanceSettingsService as createRealInstanceSettingsService } from "../services/instance-settings.js";
 import {
   CLOUD_CONTROL_AUDIENCE,
   CLOUD_CONTROL_JWS_TYPE,
@@ -166,10 +167,13 @@ describe("live managed-config reload", () => {
       return `${header}.${payload}.${signature}`;
     }
 
-    function createApp(actor: Record<string, unknown> = { type: "none" }) {
+    function createApp(
+      actor: Record<string, unknown> = { type: "none" },
+      dbOverrides: { transaction?: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> } = {},
+    ) {
       const mockDb = {
         select: vi.fn(() => ({ from: vi.fn(async () => []) })),
-        transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
+        transaction: dbOverrides.transaction ?? vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
       };
       const app = express();
       app.use(
@@ -276,6 +280,73 @@ describe("live managed-config reload", () => {
         reason: "boot_sections_changed",
         changedSections: ["plugins"],
       });
+    });
+
+    it("does not apply live config when the audit transaction fails", async () => {
+      const nextDoc = makeDoc({ features: { enableRecords: true } });
+      const body = JSON.stringify({ serialized: nextDoc });
+      const token = signAssertion(body);
+      const app = createApp(
+        { type: "none" },
+        {
+          transaction: vi.fn(async () => {
+            throw new Error("audit_write_failed");
+          }),
+        },
+      );
+
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", token)
+        .send(body)
+        .expect(500);
+
+      expect(getManagedInstanceConfig()?.features.enableRecords).toBe(false);
+    });
+
+    it("refreshes managed values and write enforcement on an existing instanceSettingsService after live reload", async () => {
+      const row = {
+        id: "00000000-0000-0000-0000-000000000001",
+        singletonKey: "default",
+        defaultEnvironmentId: null,
+        general: {},
+        experimental: {},
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      };
+      const fakeDb = {
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(() => Promise.resolve([row])),
+          })),
+        })),
+        insert: vi.fn(),
+        update: vi.fn(),
+        transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
+      };
+      const existingSvc = createRealInstanceSettingsService(fakeDb as never);
+
+      const before = await existingSvc.getExperimentalReadOnly(fakeDb as never);
+      expect(before.enableRecords).toBe(false);
+
+      const nextDoc = makeDoc({ features: { enableRecords: true } });
+      const body = JSON.stringify({ serialized: nextDoc });
+      const token = signAssertion(body);
+      await request(createApp())
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", token)
+        .send(body)
+        .expect(200);
+
+      const after = await existingSvc.getExperimentalReadOnly(fakeDb as never);
+      expect(after.enableRecords).toBe(true);
+      expect(after.managedKeys?.enableRecords).toBeDefined();
+
+      await expect(existingSvc.updateExperimental({ enableRecords: false })).rejects.toThrow(
+        /cannot be disabled on this instance/,
+      );
     });
   });
 });
