@@ -139,6 +139,8 @@ export interface TaskChatComposerTakeover {
   hideLabel?: boolean;
   /** Some decision surfaces already provide a non-accept path of their own. */
   hideSkip?: boolean;
+  /** Content manages its own internal scroll region so the outer takeover pins chrome without double-scrolling. */
+  selfScrolling?: boolean;
 }
 
 interface TaskChatComposerProps {
@@ -1710,7 +1712,7 @@ export function TaskChatComposer({
             mobileSummary ? "px-3 py-2" : "p-(--sz-18px)",
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
-            mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
+            mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
@@ -1863,8 +1865,10 @@ export function TaskChatComposer({
             </div>
           ) : null}
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
-            !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
+            takeover.selfScrolling
+              ? "flex min-h-0 flex-initial flex-col"
+              : !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
+            mobile && !takeover.selfScrolling && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
             takeoverCollapsed && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">

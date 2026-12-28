@@ -273,8 +273,105 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const portableCheckpoint = operation.kind === "read_state" && !resumeFrom && !savedIdentity &&
     metadata.portableTaskPredecessor !== undefined
     ? (await readyPortableTaskSource(db, input.companyId, lease.id, operation.identity))?.taskId : undefined;
+  const matchesReusedLeaseCheckpoint = async (): Promise<boolean> => {
+    if (
+      operation.kind !== "read_state" ||
+      resumeFrom ||
+      !checkpointIdentity ||
+      lease.leasePolicy !== "reuse_by_environment" ||
+      metadata.runnerTaskReused !== true
+    ) {
+      return false;
+    }
+    if (
+      lease.status === "active" &&
+      !lease.releasedAt &&
+      run?.status === "running" &&
+      savedIdentity &&
+      typeof savedIdentity.runId === "string" &&
+      savedIdentity.runId !== run.id &&
+      checkpointIdentity.runId === run.id &&
+      checkpointIdentity.normalizedSessionId === savedIdentity.sessionId &&
+      (checkpointIdentity.environmentLeaseId === lease.id ||
+        checkpointIdentity.environmentLeaseId === savedIdentity.leaseId)
+    ) {
+      return true;
+    }
+    const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+    const uuidRegex = new RegExp(uuidPattern, "i");
+    const prevId = typeof metadata.runnerTaskPreviousLeaseId === "string"
+      ? metadata.runnerTaskPreviousLeaseId
+      : null;
+    if (!prevId || prevId === lease.id || !uuidRegex.test(prevId) || !uuidRegex.test(lease.id)) {
+      return false;
+    }
+    const leaseAgentId = typeof metadata.agentId === "string" ? metadata.agentId : null;
+    const rawRows = await db.execute(sql`
+      WITH RECURSIVE chain(id, previous_id, depth, visited, metadata) AS (
+        SELECT
+          el.id,
+          CASE
+            WHEN (el.metadata->>'runnerTaskPreviousLeaseId') ~* ${uuidPattern}
+              THEN (el.metadata->>'runnerTaskPreviousLeaseId')::uuid
+            ELSE NULL
+          END,
+          1,
+          ARRAY[${lease.id}::uuid, el.id],
+          el.metadata
+        FROM environment_leases el
+        WHERE el.id = ${prevId}::uuid
+          AND el.id <> ${lease.id}::uuid
+          AND el.company_id = ${input.companyId}::uuid
+          AND el.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
+          AND el.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
+          AND el.environment_id IS NOT DISTINCT FROM ${lease.environmentId ?? null}::uuid
+          AND el.lease_policy = 'reuse_by_environment'
+          AND el.issue_id IS NOT DISTINCT FROM ${lease.issueId ?? null}::uuid
+          AND el.execution_workspace_id IS NOT DISTINCT FROM ${lease.executionWorkspaceId ?? null}::uuid
+          AND (el.metadata->>'agentId') IS NOT DISTINCT FROM ${leaseAgentId}::text
+        UNION ALL
+        SELECT
+          parent.id,
+          CASE
+            WHEN (parent.metadata->>'runnerTaskPreviousLeaseId') ~* ${uuidPattern}
+              THEN (parent.metadata->>'runnerTaskPreviousLeaseId')::uuid
+            ELSE NULL
+          END,
+          chain.depth + 1,
+          chain.visited || parent.id,
+          parent.metadata
+        FROM chain
+        JOIN environment_leases parent
+          ON parent.id = chain.previous_id
+         AND parent.company_id = ${input.companyId}::uuid
+         AND parent.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
+         AND parent.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
+         AND parent.environment_id IS NOT DISTINCT FROM ${lease.environmentId ?? null}::uuid
+         AND parent.lease_policy = 'reuse_by_environment'
+         AND parent.issue_id IS NOT DISTINCT FROM ${lease.issueId ?? null}::uuid
+         AND parent.execution_workspace_id IS NOT DISTINCT FROM ${lease.executionWorkspaceId ?? null}::uuid
+         AND (parent.metadata->>'agentId') IS NOT DISTINCT FROM ${leaseAgentId}::text
+        WHERE chain.depth < 32
+          AND chain.previous_id IS NOT NULL
+          AND NOT (chain.previous_id = ANY(chain.visited))
+      )
+      SELECT id, metadata FROM chain
+    `);
+    const chainRows = (Array.isArray(rawRows)
+      ? rawRows
+      : (rawRows as { rows?: unknown[] } | null)?.rows ?? []) as Array<{ metadata?: unknown }>;
+    for (const prev of chainRows) {
+      const prevMeta = (prev.metadata && typeof prev.metadata === "object" ? prev.metadata : {}) as Record<string, unknown>;
+      const prevSavedIdentity = prevMeta.runnerTaskIdentity as Record<string, unknown> | undefined;
+      const prevPriorSaved = prevMeta.runnerTaskPriorIdentity as Record<string, unknown> | undefined;
+      if (matches(checkpointIdentity, prevSavedIdentity) || matches(checkpointIdentity, prevPriorSaved)) {
+        return true;
+      }
+    }
+    return false;
+  };
   const ownCheckpoint = checkpointIdentity && !resumeFrom &&
-    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved));
+    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved) || await matchesReusedLeaseCheckpoint());
   if (checkpointIdentity && !resumeFrom && !ownCheckpoint) throw new Error("Plugin Runner state identity mismatch");
   if (externalState && (!matches(checkpointIdentity ?? undefined, savedIdentity) || activeProbe ||
     checkpointIdentity?.runId !== run?.id || checkpointIdentity?.environmentLeaseId !== lease.id ||
@@ -410,7 +507,16 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   }
   const worker = workers.getWorker(plugin.id);
   if (ownership && !worker && driver.sessionHandoffVersion === 1) throw new PluginTaskOwnershipPendingError();
-  if (!worker?.supportedMethods.includes("environmentTask")) {
+  if (!worker) {
+    throw Object.assign(
+      buildPluginTaskOperationError(
+        operation.kind,
+        new PluginTaskHostError("worker_unavailable", "Plugin-provided Runner execution provider unavailable"),
+      ),
+      { message: "Plugin-provided Runner execution provider unavailable" },
+    );
+  }
+  if (!worker.supportedMethods.includes("environmentTask")) {
     throw new Error("Plugin-provided Runner execution provider unavailable");
   }
   if (operation.kind === "resume" && operation.handoffCredential && driver.sessionHandoffVersion !== 1) {
@@ -773,7 +879,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
-      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000 : 15_000;
+      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000
+      : operation.kind === "stop" ? 30_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
           && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {

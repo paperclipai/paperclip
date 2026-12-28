@@ -49,7 +49,7 @@ describe("live steering", () => {
 
   it.each([
     ["Also check the tests", true], ["/new", false], ["/swarm fix it", false], ["/swarmed", true],
-    ["Look ![shot](/api/attachments/abc/content)", false], ["Look ![shot](/api/assets/abc/content)", false],
+    ["Look ![shot](/api/attachments/abc/content)", true], ["Look ![shot](/api/assets/abc/content)", true],
   ])("decides whether %j can join the running turn", (body, expected) => {
     expect(messageCanJoinLiveTurn(body)).toBe(expected);
   });
