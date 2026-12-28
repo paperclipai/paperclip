@@ -12,6 +12,8 @@ const TIMER_STALE_CLAIM_MS = 2 * 60_000;
 
 /** Queue admission accepts one non-skipped wake per timer firing under this key. */
 export const ISSUE_TIMER_WAKE_INDEX = "agent_wakeup_requests_issue_timer_due_uq";
+export const ISSUE_TIMER_WAKE_KEY_PREFIX = "issue-timer:";
+export const ISSUE_TIMER_WAKE_REASON = "issue_timer_due";
 
 export interface IssueTimerActor {
   actorType: "agent" | "user" | "system";
@@ -88,22 +90,26 @@ function isUniqueViolation(err: unknown): boolean {
 }
 
 function buildTimerWakeIdempotencyKey(timerId: string, fireAt: Date): string {
-  return `issue-timer:${timerId}:${fireAt.toISOString()}`;
+  return `${ISSUE_TIMER_WAKE_KEY_PREFIX}${timerId}:${fireAt.toISOString()}`;
 }
 
 async function hasDurableTimerWakeReceipt(
   conn: Pick<Db, "select">,
   companyId: string,
-  wakeIdempotencyKey: string,
+  timer: Pick<IssueTimerRow, "id" | "issueId" | "fireAt">,
 ): Promise<boolean> {
+  const wakeIdempotencyKey = buildTimerWakeIdempotencyKey(timer.id, timer.fireAt);
   const [existing] = await conn
     .select({ id: agentWakeupRequests.id })
     .from(agentWakeupRequests)
     .where(
       and(
         eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.reason, ISSUE_TIMER_WAKE_REASON),
         eq(agentWakeupRequests.idempotencyKey, wakeIdempotencyKey),
         ne(agentWakeupRequests.status, "skipped"),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${timer.issueId}`,
+        sql`${agentWakeupRequests.payload} ->> 'timerId' = ${timer.id}`,
       ),
     )
     .limit(1);
@@ -285,7 +291,7 @@ export function issueTimerService(db: Db) {
         const alreadyDelivered = await hasDurableTimerWakeReceipt(
           tx,
           companyId,
-          buildTimerWakeIdempotencyKey(existing.id, existing.fireAt),
+          existing,
         );
         if (alreadyDelivered) {
           throw conflict("Timer was already dispatched and cannot be rescheduled");
@@ -386,7 +392,7 @@ export function issueTimerService(db: Db) {
         const alreadyDelivered = await hasDurableTimerWakeReceipt(
           tx,
           companyId,
-          buildTimerWakeIdempotencyKey(existing.id, existing.fireAt),
+          existing,
         );
         if (alreadyDelivered) {
           throw conflict("Timer was already dispatched and cannot be cancelled");
@@ -492,7 +498,7 @@ export function issueTimerService(db: Db) {
     const existingWake = await hasDurableTimerWakeReceipt(
       db,
       claimed.timer.companyId,
-      wakeIdempotencyKey,
+      claimed.timer,
     );
 
     if (!existingWake) {
@@ -537,7 +543,7 @@ export function issueTimerService(db: Db) {
             const savedReceipt = await hasDurableTimerWakeReceipt(
               db,
               claimed.timer.companyId,
-              wakeIdempotencyKey,
+              claimed.timer,
             ).catch(() => true);
             if (!savedReceipt) {
               await releaseUnadmittedFutureClaim(claimed.timer, opts.claimedAt, opts.now).catch(() => {});
@@ -785,19 +791,25 @@ export function issueTimerService(db: Db) {
       .select({
         companyId: agentWakeupRequests.companyId,
         idempotencyKey: agentWakeupRequests.idempotencyKey,
+        payload: agentWakeupRequests.payload,
       })
       .from(agentWakeupRequests)
       .where(
         and(
           inUuidArray(agentWakeupRequests.companyId, companyIds),
+          eq(agentWakeupRequests.reason, ISSUE_TIMER_WAKE_REASON),
           inTextArray(agentWakeupRequests.idempotencyKey, wakeKeys),
           ne(agentWakeupRequests.status, "skipped"),
         ),
       );
     const existingWakeSet = new Set(
-      existingWakeRows
-        .filter((row): row is { companyId: string; idempotencyKey: string } => Boolean(row.idempotencyKey))
-        .map((row) => `${row.companyId}:${row.idempotencyKey}`),
+      existingWakeRows.flatMap((row) => {
+        const payload = row.payload;
+        const issueId = typeof payload?.issueId === "string" ? payload.issueId : null;
+        const timerId = typeof payload?.timerId === "string" ? payload.timerId : null;
+        if (!row.idempotencyKey || !issueId || !timerId) return [];
+        return [`${row.companyId}:${row.idempotencyKey}:${issueId}:${timerId}`];
+      }),
     );
 
     // 3. Dispatch wakeups outside DB transactions (no per-item DB queries).
@@ -812,7 +824,7 @@ export function issueTimerService(db: Db) {
 
       const fireAtIso = claimed.fireAt.toISOString();
       const wakeIdempotencyKey = buildTimerWakeIdempotencyKey(claimed.id, claimed.fireAt);
-      if (existingWakeSet.has(`${claimed.companyId}:${wakeIdempotencyKey}`)) {
+      if (existingWakeSet.has(`${claimed.companyId}:${wakeIdempotencyKey}:${claimed.issueId}:${claimed.id}`)) {
         toFinalize.push(claimed);
         continue;
       }

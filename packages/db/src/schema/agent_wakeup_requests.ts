@@ -116,7 +116,7 @@ export const agentWakeupRequests = pgTable(
     issueTimerDueIdempotencyUq: uniqueIndex("agent_wakeup_requests_issue_timer_due_uq")
       .on(table.companyId, table.idempotencyKey)
       .concurrently()
-      .where(sql`${table.idempotencyKey} LIKE 'issue-timer:%' AND ${table.status} <> 'skipped'`),
+      .where(sql`${table.idempotencyKey} LIKE 'issue-timer:%' AND ${table.reason} = 'issue_timer_due' AND ${table.status} <> 'skipped'`),
     companyPayloadIssueIdx: index("agent_wakeup_requests_company_payload_issue_idx").on(
       table.companyId,
       sql`(${table.payload} ->> 'issueId')`,

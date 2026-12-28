@@ -4681,7 +4681,7 @@
             }
           ],
           "isUnique": true,
-          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'issue-timer:%' AND \"agent_wakeup_requests\".\"status\" <> 'skipped'",
+          "where": "\"agent_wakeup_requests\".\"idempotency_key\" LIKE 'issue-timer:%' AND \"agent_wakeup_requests\".\"reason\" = 'issue_timer_due' AND \"agent_wakeup_requests\".\"status\" <> 'skipped'",
           "concurrently": true,
           "method": "btree",
           "with": {}

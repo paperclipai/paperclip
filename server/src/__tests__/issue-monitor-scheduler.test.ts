@@ -1388,6 +1388,52 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(dedupeTick.triggered).toBe(1);
     expect(dupWakeups).toHaveLength(0);
 
+    // 4b. Unrelated wake with a colliding issue-timer:<id>:<fireAt> key (different reason/payload)
+    //     cannot spoof a durable timer receipt or suppress timer delivery.
+    const spoofFireAt = "2026-04-11T11:30:00.000Z";
+    const spoofTimer = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: spoofFireAt,
+        label: "Protected one-shot timer",
+        prompt: "Must still fire despite unrelated wake key.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    await db.insert(agentWakeupRequests).values({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual_ping",
+      status: "queued",
+      idempotencyKey: `issue-timer:${spoofTimer.timer.id}:${spoofFireAt}`,
+      payload: {},
+    });
+    const spoofWakeups: Array<{ idempotencyKey: string; reason: string; payload: Record<string, unknown> }> = [];
+    const spoofTick = await timersSvc.tickDueTimers(
+      async (agentId, opts) => {
+        spoofWakeups.push(opts);
+        await db.insert(agentWakeupRequests).values({
+          companyId: fixture.companyId,
+          agentId,
+          source: opts.source,
+          triggerDetail: opts.triggerDetail,
+          reason: opts.reason,
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+          payload: opts.payload,
+        });
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T11:35:00.000Z"),
+    );
+    expect(spoofTick.triggered).toBe(1);
+    expect(spoofWakeups).toHaveLength(1);
+    expect(spoofWakeups[0]?.payload.timerId).toBe(spoofTimer.timer.id);
+
     // 5. Batch dispatch fires multiple due timers in deterministic deadline order
     //    with constant O(1) PostgreSQL statements and waits regardless of batch size.
     const url = external ?? tempDb!.connectionString;
