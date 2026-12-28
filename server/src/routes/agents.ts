@@ -98,6 +98,7 @@ import { listCompanyLiveRuns } from "../services/company-live-runs.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
 import { createIssueLiveRunsReadTiming, createLiveRunsReadTiming } from "../services/live-runs-timing.js";
 import { returnStoppedWaitingTaskToTodo } from "../services/heartbeat/stopped-waiting-task.js";
+import { heartbeatExternalProvider } from "../services/heartbeat/external-provider.js";
 import { handleListCompanyHeartbeatRuns } from "./heartbeat-runs-list-helpers.js";
 import {
   hydrateAndRedactHeartbeatRun,
@@ -6931,10 +6932,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // An agent runs in its own environment, or else in the instance default
     // environment. With neither, or with a local one, it runs its commands on
     // the Paperclip host. Moving an agent there from an isolated place (a
-    // sandbox, plugin or SSH environment, a provider API, or an adapter that
-    // starts no host process, such as cursor_cloud or http) needs the
-    // host-command grant, so a sandboxed run cannot take an agent out of its
-    // sandbox. Judge the adapter config the server will save, and run this
+    // sandbox, plugin or SSH environment, a provider API, an external bridge such
+    // as Dot, or an adapter that starts no host process, such as cursor_cloud or
+    // http) needs the host-command grant, so a sandboxed run cannot take an
+    // agent out of its sandbox. Judge the adapter config the server will save, and run this
     // before anything is saved or installed, so a refused PATCH leaves no
     // secret or provider behind. An unknown environment is left to the
     // selection checks.
@@ -6942,6 +6943,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (req.actor.type !== "agent") return;
       const runsOnHost = async (adapterType: string, adapterConfig: Record<string, unknown>, environmentId: string | null) => {
         if (isProviderApiPlacementAgent({ adapterType, adapterConfig }) || adapterStartsNoHostProcess(adapterType)) return false;
+        // External bridges (Dot, Grok Bot, Muse) are controller-only runs, except
+        // Dot with workspace access, which uses the environment's workspace.
+        const externalProvider = heartbeatExternalProvider({ run: { runtimeMode: null, runnerProfileJson: null }, agent: { adapterType, adapterConfig } });
+        if (externalProvider && !(externalProvider === "openai_dot" && adapterConfig.dotWorkspaceAccess === true)) return false;
         const effectiveId = environmentId ?? (await instanceSettings.get()).defaultEnvironmentId ?? null;
         return effectiveId === null || (await environmentsSvc.getById(effectiveId))?.driver === "local";
       };

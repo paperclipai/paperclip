@@ -969,6 +969,32 @@ describeEmbeddedPostgres("access service", () => {
     await expect(access.canUser(company.id, viewer.principalId, "environments:manage")).resolves.toBe(false);
   });
 
+  it("keeps an admin-saved host-command grant when ordinary grants are replaced, and refuses writing it there", async () => {
+    const { company, owner } = await createCompanyWithOwner(db);
+    const access = accessService(db);
+    const agent = await db.insert(agents).values({
+      companyId: company.id,
+      name: "Host-command grant holder",
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+    }).returning().then((rows) => rows[0]!);
+    const membership = await access.ensureMembership(company.id, "agent", agent.id, "member");
+    await access.setPrincipalPermission(company.id, "agent", agent.id, "agents:configure_host_commands", true, owner.principalId, null);
+    const hostGrant = async () => (await access.listPrincipalGrants(company.id, "agent", agent.id))
+      .find((grant) => grant.permissionKey === "agents:configure_host_commands");
+
+    await access.setPrincipalGrants(company.id, "agent", agent.id, [{ permissionKey: "tasks:assign" }], null);
+    await access.setMemberPermissions(company.id, membership.id, [{ permissionKey: "tasks:assign" }], null);
+    await expect(hostGrant()).resolves.toMatchObject({ grantedByUserId: owner.principalId });
+
+    await expect(access.setPrincipalGrants(company.id, "agent", agent.id,
+      [{ permissionKey: "agents:configure_host_commands" }], "spoofed-user")).rejects.toThrow("instance admin");
+    await expect(access.setMemberPermissions(company.id, membership.id,
+      [{ permissionKey: "agents:configure_host_commands" }], "spoofed-user")).rejects.toThrow("instance admin");
+    await expect(hostGrant()).resolves.toMatchObject({ grantedByUserId: owner.principalId });
+  });
+
   it("allows default operators to edit agents and company work without administering membership", async () => {
     const { company, owner } = await createCompanyWithOwner(db);
     const access = accessService(db);
