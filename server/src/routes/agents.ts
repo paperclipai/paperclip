@@ -15,7 +15,10 @@ import { agentConfigurationSpec } from "@paperclipai/shared";
 import { agentConfigurationRevision, restoreAgentConfigurationRedactions } from "../lib/agent-configuration-revision.js";
 import { assertAgentAuthorizedSecretRefs } from "../services/agent-secret-bindings.js";
 import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } from "../lib/agent-permissions.js";
-import { prepareRuntimeSettingsPatch } from "../services/agent-runtime-settings.js";
+import {
+  clearUnsupportedThinkingEffortsOnModelChange,
+  prepareRuntimeSettingsPatch,
+} from "../services/agent-runtime-settings.js";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionManagementService, continuingConnectionManagement } from "../services/connection-management.js";
 import { connectionManagementGuard, connectionRequestContext, connectionRequestUserId, aiLoginUserAction } from "./connection-management-authz.js";
@@ -6486,6 +6489,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
       if (req.actor.source === "mcp_oauth" && requestedAdapterConfig) {
         rawEffectiveAdapterConfig = applyMcpReasoningEffort(requestedAdapterType, rawEffectiveAdapterConfig, requestedAdapterConfig);
       }
+      rawEffectiveAdapterConfig = clearUnsupportedThinkingEffortsOnModelChange(
+        agentHarnessType(requestedAdapterType, rawEffectiveAdapterConfig),
+        existingAdapterConfig,
+        rawEffectiveAdapterConfig,
+      );
       if (changingAdapterOrHarness) {
         if (inheritExistingAcpxProvider && !hasOwn(rawEffectiveAdapterConfig, "provider")) {
           rawEffectiveAdapterConfig = { provider: "acpx", ...rawEffectiveAdapterConfig };

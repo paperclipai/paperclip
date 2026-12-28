@@ -1,6 +1,8 @@
 import type {
   ActivityEvent,
   Routine,
+  RoutineAccessMember,
+  RoutineAccessMemberSubjectType,
   RoutineAutocompleteItem,
   RoutineDetail,
   RoutineListItem,
@@ -54,6 +56,16 @@ export const routinesApi = {
       ? api.get<RoutineDetail>(`/routines/${id}`, options)
       : api.get<RoutineDetail>(`/routines/${id}`),
   update: (id: string, data: Record<string, unknown>) => api.patch<Routine>(`/routines/${id}`, data),
+  listAccessMembers: (id: string, options?: RequestOptions) =>
+    options
+      ? api.get<RoutineAccessMember[]>(`/routines/${id}/access-members`, options)
+      : api.get<RoutineAccessMember[]>(`/routines/${id}/access-members`),
+  addAccessMember: (
+    id: string,
+    data: { subjectType: RoutineAccessMemberSubjectType; subjectId: string },
+  ) => api.post<RoutineAccessMember>(`/routines/${id}/access-members`, data),
+  removeAccessMember: (id: string, memberId: string) =>
+    api.delete<RoutineAccessMember>(`/routines/${id}/access-members/${encodeURIComponent(memberId)}`),
   listRevisions: (id: string) => api.get<RoutineRevision[]>(`/routines/${id}/revisions`),
   getRevisionDiff: (
     id: string,

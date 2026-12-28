@@ -206,6 +206,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:

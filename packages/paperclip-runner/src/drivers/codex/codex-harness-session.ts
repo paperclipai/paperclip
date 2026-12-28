@@ -5,6 +5,7 @@ import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { NativeProviderTerminalFailure, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
+import { forwardSessionConsumptionFailureCause } from "../../native-session-consumption-cause.js";
 
 import type {
   HarnessGoalOperation,
@@ -1022,6 +1023,7 @@ export class CodexHarnessSession
     this.#reconcileRetryAbort.abort();
     this.cancelPendingRequests("session_closed");
     this.eventQueue.close();
+    forwardSessionConsumptionFailureCause(this, this.transport);
     // Untyped callers (for example generated scripts) may still omit the input.
     await this.transport.close(input?.reason, { retainUnsettledRemoteRunner: input?.retainUnsettledRemoteRunner === true });
   }
