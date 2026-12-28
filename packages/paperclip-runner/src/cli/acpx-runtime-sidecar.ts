@@ -51,7 +51,7 @@ import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../cla
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
 import { createCursorTaskSubagentTracker } from "../drivers/acpx/cursor-extensions.js";
-import { claudeHookCanonicalEvent } from "../governance-events.js";
+import { claudeHookCanonicalEvent, claudeUserInputRead } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
@@ -136,7 +136,7 @@ import {
   verifyOpenedAcpxSidecarHost,
 } from "./acpx-sidecar-lifecycle.js";
 
-import { AcpxTurnControlLedger, parseAcpxTurnControl } from "../drivers/acpx/turn-controls.js";
+import { AcpxTurnControlLedger, AcpxTurnSettledError, parseAcpxTurnControl } from "../drivers/acpx/turn-controls.js";
 import { createAcpxTurnDispatchJournal } from "../drivers/acpx/turn-dispatch-journal.js";
 
 const turnControls = new AcpxTurnControlLedger();
@@ -571,7 +571,7 @@ async function dispatch(
   if (request.command === "turn.steer") {
     const control = parseAcpxTurnControl(request.params);
     const activeHost = requireHost();
-    if (!runId || control.turnId !== turnId) throw new Error("cannot control a stale ACPX turn");
+    if (!runId || control.turnId !== turnId) throw new AcpxTurnSettledError();
     const capability = activeHost.steeringCapability();
     if (!(control.mode === "steer" ? capability?.steering : capability?.queuedFollowUp)) {
       throw new Error("ACP provider did not negotiate this turn control");
@@ -1693,6 +1693,7 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
       size: safeNonNegativeNumber(event.size),
       ...safeUsage(event.cost, event.breakdown),
       ...safeRateLimit(event),
+      ...(claudeUserInputRead(event) ? { userInputRead: true } : {}),
     });
   }
   if (event.type === "tool_call") {

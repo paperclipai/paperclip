@@ -877,19 +877,32 @@ function OnboardingWizardInner({
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
     enabled: cloudTrialStatusQueryEnabled,
   });
-  const cloudTrialStatusLoading = cloudTrialStatusQueryEnabled && cloudTrialStatusPending;
-  const onboardingVariantPending =
-    (effectiveOnboardingOpen && onboardingSessionPending) ||
-    cloudTrialStatusLoading;
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
       ? getCloudTrialOnboardingVariant(cloudTrialStatus)
       : sessionOnboardingVariant ?? "baseline";
+  const trialConnectionsQueryEnabled =
+    cloudTrialStatusQueryEnabled &&
+    (cloudTrialInferenceEnabled ||
+      resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: trialConnections, isPending: trialConnectionsPending } = useQuery(
+    aiConnectionsQueryOptions(createdCompanyId, { enabled: trialConnectionsQueryEnabled }),
+  );
+  const hasModelProvider = (trialConnections?.connections ?? []).some(
+    (connection) => connection.status !== "revoked",
+  );
+  const cloudTrialStatusLoading =
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending) ||
+    (trialConnectionsQueryEnabled && trialConnectionsPending);
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    cloudTrialStatusLoading;
   const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
     !cloudTrialStatusError &&
+    !hasModelProvider &&
     (!cloudTrialStatusQueryEnabled ||
       cloudTrialStatusLoading ||
       (cloudTrialStatus != null &&
@@ -898,6 +911,8 @@ function OnboardingWizardInner({
         Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
+    !trialConnectionsPending &&
+    !hasModelProvider &&
     Boolean(cloudTrialStatus) &&
     Boolean(resolvedCloudTrialModel) &&
     (cloudTrialStatus?.status === "not_issued" || cloudTrialStatus?.status === "active");
@@ -1259,7 +1274,6 @@ function OnboardingWizardInner({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(runnerDiscovery.data ?? allAdapters, {
-    cloud: cloudInstance,
     harnessPolicy,
   });
 
@@ -1267,11 +1281,10 @@ function OnboardingWizardInner({
     () =>
       resolveCoreModelSources({
         adapters: runnerDiscovery.data ?? allAdapters,
-        cloud: cloudInstance,
         harnessPolicy,
         disabledTypes,
       }),
-    [runnerDiscovery.data, allAdapters, cloudInstance, harnessPolicy, disabledTypes],
+    [runnerDiscovery.data, allAdapters, harnessPolicy, disabledTypes],
   );
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
   const availableManagedBaseHarnesses = useMemo(() => {
@@ -1284,7 +1297,7 @@ function OnboardingWizardInner({
             !adapter.disabled &&
             adapter.supportedRunners?.length !== 0 &&
             !disabledTypes.has(adapter.type) &&
-            (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+            harnessPolicy.isCloudHarnessAllowed(adapter.type),
         )
         .map((adapter) => adapter.type);
     }
@@ -1292,10 +1305,10 @@ function OnboardingWizardInner({
       .filter(
         (adapter) =>
           !disabledTypes.has(adapter.type) &&
-          (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+          harnessPolicy.isCloudHarnessAllowed(adapter.type),
       )
       .map((adapter) => adapter.type);
-  }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
+  }, [allAdapters, disabledTypes, harnessPolicy, runnerDiscovery.data]);
   const managedHarnesses = useManagedAiHarnessChoices({
     companyId: createdCompanyId,
     open: effectiveOnboardingOpen && step >= 3,

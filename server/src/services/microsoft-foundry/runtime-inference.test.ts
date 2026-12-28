@@ -819,7 +819,14 @@ describe("Microsoft Foundry AI inference runtime integration", () => {
           expect(preparedCreds.credential).toEqual({
             type: "auth-file",
             provider: "codex",
-            content: JSON.stringify({ OPENAI_API_KEY: env.PAPERCLIP_AI_PROVIDER_KEY }),
+            content: JSON.stringify({
+              OPENAI_API_KEY: env.PAPERCLIP_AI_PROVIDER_KEY,
+              paperclip_routing: {
+                base_url: env.PAPERCLIP_AI_PROVIDER_URL,
+                auth: "bearer",
+                openrouter: false,
+              },
+            }),
           });
 
           // Simulate heartbeat-shaped `runnerEnvironment`, where `configuredTaskEnvironment` was

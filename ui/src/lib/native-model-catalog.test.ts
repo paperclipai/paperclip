@@ -19,6 +19,6 @@ describe("Antigravity model catalog scope", () => {
     expect(nativeTaskModelCatalogOptions({ ...agent, adapterConfig: { provider: "acpx", acpxAgent: "claude" } })).toBeUndefined();
   });
   it("allows qualified Antigravity without an experimental Runner toggle or candidate grant", () => {
-    expect(isNewAgentAdapterAllowed("paperclip_runner", { cloud: false, nativeRunnerEnabled: false, runnerProvider: "antigravity" })).toBe(true);
+    expect(isNewAgentAdapterAllowed("paperclip_runner", { nativeRunnerEnabled: false, runnerProvider: "antigravity" })).toBe(true);
   });
 });

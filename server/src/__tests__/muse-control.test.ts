@@ -848,7 +848,7 @@ describe("personal Muse control plane",()=>{
             and held.transactionid=waiting.transactionid
           where waiter.datname=current_database() and waiter.wait_event_type='Lock' and ${holderPid}=any(pg_blocking_pids(waiter.pid))
             and exists(select 1 from pg_locks tuple_lock where tuple_lock.pid=waiter.pid and tuple_lock.locktype='tuple'
-              and tuple_lock.relation='agents'::regclass and tuple_lock.mode='AccessExclusiveLock' and tuple_lock.granted)
+              and tuple_lock.relation='agents'::regclass and tuple_lock.mode='ExclusiveLock' and tuple_lock.granted)
             and (select count(distinct relation) from pg_locks context_lock where context_lock.pid=waiter.pid
               and context_lock.locktype='relation' and context_lock.mode='RowShareLock' and context_lock.granted
               and context_lock.relation in ('issues'::regclass,'heartbeat_runs'::regclass,'agents'::regclass))=3`);

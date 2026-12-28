@@ -136,7 +136,7 @@ export function RecordRelationPicker({
                 e.stopPropagation();
                 onUnlink(column.key, item.id);
               }}
-              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/rel:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground"
+              className="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity group-hover/rel:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100 hover:bg-accent hover:text-foreground"
             >
               <X className="size-3" />
             </button>
@@ -159,7 +159,7 @@ export function RecordRelationPicker({
                   type="button"
                   aria-label={triggerAriaLabel}
                   className={cn(
-                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity group-hover:opacity-100 focus-visible:opacity-100",
+                    "flex min-h-5 w-full items-center gap-1 text-left text-xs text-muted-foreground transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
                     open ? "opacity-100" : "opacity-0",
                   )}
                 >
@@ -183,7 +183,7 @@ export function RecordRelationPicker({
                   "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground",
                   isTable &&
                     cn(
-                      "transition-opacity group-hover:opacity-100 focus-visible:opacity-100",
+                      "transition-opacity group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100",
                       open ? "opacity-100" : "opacity-0",
                     ),
                 )}
@@ -192,7 +192,13 @@ export function RecordRelationPicker({
               </button>
             )}
           </PopoverTrigger>
-          <PopoverContent align="start" className={cn("w-64 space-y-2 p-2", ANALYTICS_WORK_CONTENT_CLASS)}>
+          <PopoverContent
+            align="start"
+            className={cn(
+              "w-64 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-2 overflow-y-auto p-2",
+              ANALYTICS_WORK_CONTENT_CLASS,
+            )}
+          >
             <div className="relative">
               <Search
                 className="pointer-events-none absolute top-2 left-2 size-3.5 text-muted-foreground"
@@ -382,7 +388,13 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             {selectedOpt ? <RecordOptionBadge option={selectedOpt} /> : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className={cn("w-48 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
+        <PopoverContent
+          align="start"
+          className={cn(
+            "w-48 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-0.5 overflow-y-auto p-1",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           {!column.required && selectedOpt ? (
             <button
               type="button"
@@ -456,7 +468,13 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               : emptyNode}
           </button>
         </PopoverTrigger>
-        <PopoverContent align="start" className={cn("w-52 space-y-0.5 p-1", ANALYTICS_WORK_CONTENT_CLASS)}>
+        <PopoverContent
+          align="start"
+          className={cn(
+            "w-52 max-h-(--sz-record-popover-max-h) max-w-(--sz-record-popover-max-w) space-y-0.5 overflow-y-auto p-1",
+            ANALYTICS_WORK_CONTENT_CLASS,
+          )}
+        >
           {options.map((opt) => {
             const isSelected = selectedIds.has(opt.id);
             return (
@@ -682,7 +700,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
               size="icon-xs"
               aria-label={`Edit ${column.name} for ${record.title}`}
               onClick={() => setEditing(true)}
-              className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+              className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
             >
               <Pencil className="size-3" />
             </Button>
@@ -709,7 +727,7 @@ export const RecordPropertyCell = memo(function RecordPropertyCell({
             size="icon-xs"
             aria-label={`Edit ${column.name} for ${record.title}`}
             onClick={() => setEditing(true)}
-            className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100"
+            className="size-5 shrink-0 opacity-0 group-hover/cell:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100"
           >
             <Pencil className="size-3" />
           </Button>

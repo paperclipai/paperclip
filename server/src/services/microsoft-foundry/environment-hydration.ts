@@ -58,22 +58,28 @@ function trimmedNonEmptyString(value: unknown): string | null {
     : null;
 }
 
+const FOUNDRY_HOST_RESOLVED_CONNECTION_KEY = "resolvedConnection";
+
 export function stripClientFoundryBindingAuthority<
   T extends Record<string, unknown> | null | undefined,
 >(config: T): T {
   if (!config || typeof config !== "object" || Array.isArray(config)) {
     return config;
   }
-  if (
-    !Object.prototype.hasOwnProperty.call(
-      config,
-      FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
-    )
-  ) {
+  const hasBoundBy = Object.prototype.hasOwnProperty.call(
+    config,
+    FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY,
+  );
+  const hasResolvedConnection = Object.prototype.hasOwnProperty.call(
+    config,
+    FOUNDRY_HOST_RESOLVED_CONNECTION_KEY,
+  );
+  if (!hasBoundBy && !hasResolvedConnection) {
     return config;
   }
   const copy = { ...config };
   delete copy[FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY];
+  delete copy[FOUNDRY_HOST_RESOLVED_CONNECTION_KEY];
   return copy as T;
 }
 
@@ -386,6 +392,27 @@ export async function hydrateAzureFoundryEnvironmentConfigForPersistence(input: 
   delete next.apiKey;
   delete next.clientSecret;
   return next;
+}
+
+/**
+ * Attaches an ephemeral host-only validation hint (`resolvedConnection.credentialBound`)
+ * strictly after `hydrateAzureFoundryEnvironmentConfigForPersistence` has authorized
+ * the linked Microsoft Foundry connection and verified its active credential grant
+ * in the database. Never persisted on `environments.config`.
+ */
+export function withPersistedFoundryConnectionValidationHint(
+  provider: string,
+  hydratedForPersistence: Record<string, unknown>,
+): Record<string, unknown> {
+  const connectionId = readLinkedFoundryConnectionId(
+    provider,
+    hydratedForPersistence,
+  );
+  if (!connectionId) return hydratedForPersistence;
+  return {
+    ...hydratedForPersistence,
+    [FOUNDRY_HOST_RESOLVED_CONNECTION_KEY]: { credentialBound: true },
+  };
 }
 
 /**

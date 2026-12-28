@@ -191,7 +191,13 @@ before the server entry point loads:
 - `captureException(error, reference?)` — receives uncaught Express 5xx errors
   (with `SecretSensitiveRequestError` sanitization for secret-bearing routes),
   startup failures (except supervised-transient refusals), and unsettled
-  adapter stop timeouts.
+  adapter stop timeouts. The optional `reference` can carry a run reference
+  (`runId`, `companyId`, `agentId`) and bounded, redacted `tags` and
+  `contexts` that the error's owning module selects. For example, an OAuth
+  dynamic client registration failure carries `oauth_operation`,
+  `oauth_provider_status`, `oauth_provider_error`, `oauth_provider_response`,
+  `oauth_provider_content_type`, and `oauth_connector` tags plus an
+  `oauth_provider_failure` context.
 - `captureRunFailure?(event)` — receives redacted terminal heartbeat run
   failures when `PAPERCLIP_RUN_FAILURE_REPORTING` (or legacy
   `PAPERCLIP_SENTRY_RUN_FAILURES`) is set to `unexpected` or `all` (default

@@ -1212,19 +1212,28 @@ impl CodexProvider {
     ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
         let mut codex_extra_environment: Vec<(&'static str, String)> = Vec::new();
-        if config.provider == "codex"
-            && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() != Ok("preconfigured")
-        {
+        if config.provider == "codex" {
+            let preconfigured_home =
+                std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() == Ok("preconfigured");
             if let Some(home) = std::env::var_os("CODEX_HOME") {
                 let home_path = Path::new(&home);
-                crate::codex_startup_trust::prepare_codex_startup_home(
-                    home_path,
-                    Path::new(&config.cwd),
-                    |key| std::env::var(key).ok(),
-                )?;
+                if preconfigured_home {
+                    crate::codex_startup_trust::reconcile_codex_routed_provider_home(
+                        home_path,
+                        true,
+                        |key| std::env::var(key).ok(),
+                    )?;
+                } else {
+                    crate::codex_startup_trust::prepare_codex_startup_home(
+                        home_path,
+                        Path::new(&config.cwd),
+                        |key| std::env::var(key).ok(),
+                    )?;
+                }
                 if let Some(provider_key) =
                     crate::codex_startup_trust::resolve_codex_routed_provider_key_override(
                         home_path,
+                        preconfigured_home,
                         |key| std::env::var(key).ok(),
                     )?
                 {
