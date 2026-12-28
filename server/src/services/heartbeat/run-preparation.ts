@@ -2033,6 +2033,29 @@ export function mergeCoalescedContextSnapshot(
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
   }
+  const collectTaskTimers = (sourceObj: Record<string, unknown>) => {
+    const collected: Record<string, unknown>[] = [];
+    if (Array.isArray(sourceObj.taskTimers)) {
+      for (const item of sourceObj.taskTimers) {
+        const parsed = parseObject(item);
+        if (readNonEmptyString(parsed.timerId)) collected.push(parsed);
+      }
+    }
+    const single = parseObject(sourceObj.taskTimer);
+    if (readNonEmptyString(single.timerId)) collected.push(single);
+    return collected;
+  };
+  const mergedTimersById = new Map<string, Record<string, unknown>>();
+  for (const timer of [...collectTaskTimers(existing), ...collectTaskTimers(incoming)]) {
+    const id = readNonEmptyString(timer.timerId);
+    if (id && !mergedTimersById.has(id)) mergedTimersById.set(id, timer);
+  }
+  if (mergedTimersById.size > 0) {
+    const mergedTimers = Array.from(mergedTimersById.values());
+    merged.taskTimers = mergedTimers;
+    merged.taskTimer = mergedTimers[mergedTimers.length - 1];
+    delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
+  }
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
   if (mergedCommentIds.length > 0) {
     const latestCommentId = mergedCommentIds[mergedCommentIds.length - 1];
@@ -3120,6 +3143,7 @@ export async function buildPaperclipWakePayload(input: {
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
     taskTimer: (input.contextSnapshot.taskTimer ?? null) as unknown,
+    taskTimers: (input.contextSnapshot.taskTimers ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
     continuationSummary: safeContinuationSummary
       ? {

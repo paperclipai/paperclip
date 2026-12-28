@@ -445,7 +445,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { IssuePrivacyActions } from "@/components/IssuePrivacyActions";
-import { IssueTimersHeaderPill } from "@/components/IssueTimersSurface";
+import { IssueTimersHeaderPill, IssueTimersInlineReceiptsList } from "@/components/IssueTimersSurface";
 import type { ShareSheetImplicitPrincipal } from "@/components/IssueShareSheet";
 import {
   deriveOriginatingActor,
@@ -9389,6 +9389,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           />
         </Suspense>
       ) : null}
+
+      <IssueTimersInlineReceiptsList issueId={issue.id} className="my-2" />
 
       {taskChatShellEnabled ? null : (
         <>

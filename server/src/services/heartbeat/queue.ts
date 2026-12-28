@@ -3994,13 +3994,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readNonEmptyString(enrichedContextSnapshot.annotationReactionUserId) === opts.requestedByActorId
       && readNonEmptyString(enrichedContextSnapshot.source) === "issue.document_annotation_reaction",
     );
+    const isVerifiedIssueTimerWake = () => Boolean(
+      reason === "issue_timer_due" &&
+      enrichedContextSnapshot.source === "issue.timer" &&
+      readNonEmptyString(parseObject(enrichedContextSnapshot.taskTimer).timerId) &&
+      typeof opts.idempotencyKey === "string" &&
+      opts.idempotencyKey.startsWith("issue-timer:"),
+    );
     const hasIndependentConversationWakeCause = () => Boolean(
       wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
-      isHumanAnnotationQuestionWake(),
+      isHumanAnnotationQuestionWake() ||
+      isVerifiedIssueTimerWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.
     // A run's merged context cannot establish which caller authored one receipt.

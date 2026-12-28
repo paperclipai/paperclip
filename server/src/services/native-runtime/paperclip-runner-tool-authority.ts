@@ -1726,7 +1726,7 @@ export class PaperclipRunnerToolAuthority {
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
       case "schedule_timer": return this.#scheduleTimer(input);
-      case "list_task_timers": return this.#listTaskTimers(input);
+      case "list_task_timers": return this.#listTaskTimers(input, context);
       case "cancel_task_timer": return this.#cancelTaskTimer(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
@@ -4178,22 +4178,72 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #resolveTimerTarget(
-    conn: Pick<Db, "select">,
+    conn: Db,
     targetTaskId: string | undefined,
-  ): Promise<{ id: string; companyId: string; status: string; assigneeAgentId: string | null }> {
+    opts: {
+      mode: "read" | "write";
+      run: typeof heartbeatRuns.$inferSelect;
+      agent: typeof agents.$inferSelect;
+    },
+  ): Promise<typeof issues.$inferSelect> {
     const taskId = targetTaskId?.trim() || this.binding.issueId;
-    const [target] = await conn
-      .select({
-        id: issues.id,
-        companyId: issues.companyId,
-        status: issues.status,
-        assigneeAgentId: issues.assigneeAgentId,
-      })
+    const selectQuery = conn
+      .select()
       .from(issues)
-      .where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId)))
-      .limit(1);
+      .where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId)));
+    const [target] = opts.mode === "write"
+      ? await selectQuery.for("update", { noWait: true })
+      : await selectQuery.limit(1);
     if (!target) throw notFound("Task not found");
-    if (target.assigneeAgentId !== this.binding.agentId) {
+
+    if (opts.mode === "write") {
+      await assertLowTrustTaskWriteAllowed(
+        conn,
+        this.binding.companyId,
+        target,
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
+    }
+
+    const actor = this.#privacyActor(opts.run);
+    const access = authorizationService(conn);
+    const actions = opts.mode === "write" ? (["issue:read", "issue:mutate"] as const) : (["issue:read"] as const);
+    for (const action of actions) {
+      const decision = await access.decide({
+        actor,
+        action,
+        resource: {
+          type: "issue",
+          companyId: this.binding.companyId,
+          issueId: target.id,
+          status: target.status,
+          assigneeAgentId: target.assigneeAgentId,
+          assigneeUserId: target.assigneeUserId,
+        },
+      });
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+
+    const project = target.projectId
+      ? (await conn.select().from(projects).where(and(eq(projects.id, target.projectId), eq(projects.companyId, this.binding.companyId))))[0] ?? null
+      : null;
+    const taskSources = { companyId: this.binding.companyId, agent: opts.agent, project, issue: target };
+    const taskTrust = resolveCoreTrustPreset(taskSources);
+    const runTrust = resolveCoreTrustPreset({
+      ...taskSources,
+      run: { companyId: this.binding.companyId, executionPolicy: opts.run.contextSnapshot?.executionPolicy },
+    });
+    if (runTrust.kind === "low_trust_review") {
+      const withinBoundary =
+        taskTrust.kind === "low_trust_review" &&
+        canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary) &&
+        (await issueWithinResolvedLowTrustBoundary({ db: conn, boundary: taskTrust.boundary, issue: target }));
+      if (!withinBoundary) {
+        throw forbidden("Target task is outside the low-trust review boundary");
+      }
+    }
+
+    if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId) {
       throw forbidden("Timers can only be managed on tasks assigned to this agent");
     }
     return target;
@@ -4213,8 +4263,13 @@ export class PaperclipRunnerToolAuthority {
       throw unprocessable(parsed.error.issues[0]?.message ?? "Invalid timer input");
     }
     let replayed = false;
-    const result = await this.#withMutationReceipt("schedule_timer", idempotencyKey, rawInput, async (tx) => {
-      const target = await this.#resolveTimerTarget(tx, taskId);
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("schedule_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
       const scheduled = await issueTimerService(tx as unknown as Db).schedule(
         this.binding.companyId,
         target.id,
@@ -4225,23 +4280,39 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId,
           runId: this.binding.runId,
         },
+        new Date(),
+        { deferActivityPublication: true },
       );
       replayed = scheduled.replayed;
+      publication = scheduled.activityPublication ?? null;
       return { taskId: target.id, timer: scheduled.timer };
     }, {
       receiptOnly,
-      beforeReceiptReplay: async () => {
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
         replayed = true;
       },
     });
     if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
     return { ...record(result), replayed };
   }
 
-  async #listTaskTimers(rawInput: Record<string, unknown>): Promise<unknown> {
+  async #listTaskTimers(
+    rawInput: Record<string, unknown>,
+    context: { run: typeof heartbeatRuns.$inferSelect; actor: typeof agents.$inferSelect },
+  ): Promise<unknown> {
     const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
     const includeCompleted = rawInput.includeCompleted === true;
-    const target = await this.#resolveTimerTarget(this.db, taskId);
+    const target = await this.#resolveTimerTarget(this.db, taskId, {
+      mode: "read",
+      run: context.run,
+      agent: context.actor,
+    });
     const timers = await issueTimerService(this.db).listForIssue(
       this.binding.companyId,
       target.id,
@@ -4255,8 +4326,13 @@ export class PaperclipRunnerToolAuthority {
     const timerId = requiredString(rawInput.timerId);
     const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
     let replayed = false;
-    const result = await this.#withMutationReceipt("cancel_task_timer", idempotencyKey, rawInput, async (tx) => {
-      const target = await this.#resolveTimerTarget(tx, taskId);
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("cancel_task_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
       const cancelled = await issueTimerService(tx as unknown as Db).cancel(
         this.binding.companyId,
         target.id,
@@ -4267,16 +4343,25 @@ export class PaperclipRunnerToolAuthority {
           agentId: this.binding.agentId,
           runId: this.binding.runId,
         },
+        new Date(),
+        { deferActivityPublication: true },
       );
       replayed = cancelled.alreadyCancelled;
+      publication = cancelled.activityPublication ?? null;
       return { taskId: target.id, timer: cancelled.timer };
     }, {
       receiptOnly,
-      beforeReceiptReplay: async () => {
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
         replayed = true;
       },
     });
     if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
     return { ...record(result), replayed };
   }
 

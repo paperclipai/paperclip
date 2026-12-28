@@ -7,7 +7,7 @@
     "src/scenarios/scenario-plan.ts"
   ],
   "counts": {
-    "actions": 90,
+    "actions": 93,
     "legacyRequirements": 103
   },
   "actions": [
