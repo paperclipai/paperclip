@@ -5,6 +5,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 export type CompanySkillsSurface =
   | { kind: "studio-new" }
+  | { kind: "review" }
   | { kind: "discovery" }
   | { kind: "skill-detail"; skillId: string }
   | { kind: "catalog-detail"; catalogRef: string }
@@ -13,11 +14,13 @@ export type CompanySkillsSurface =
 export function resolveCompanySkillsSurface(input: {
   isStudioNew: boolean;
   isDiscovery: boolean;
+  isReview?: boolean;
   activeView: "installed" | "catalog";
   selectedSkillId: string | null;
   selectedCatalogRef: string | null;
 }): CompanySkillsSurface {
   if (input.isStudioNew) return { kind: "studio-new" };
+  if (input.isDiscovery && input.isReview) return { kind: "review" };
   if (input.isDiscovery) return { kind: "discovery" };
   if (input.activeView === "installed" && input.selectedSkillId) {
     return { kind: "skill-detail", skillId: input.selectedSkillId };
@@ -100,10 +103,13 @@ export function isCompanySkillsPageContentReady(input: {
   discoveryNeedsCatalog: boolean;
   skillsViewKind: QueryViewKind;
   catalogListViewKind: QueryViewKind;
+  mcpSkillsViewKind?: QueryViewKind;
 }): boolean {
   switch (input.surface.kind) {
     case "studio-new":
       return !input.studioForkFromId || isQueryViewSettled(input.studioForkDetailViewKind);
+    case "review":
+      return input.mcpSkillsViewKind !== undefined && isQueryViewSettled(input.mcpSkillsViewKind);
     case "discovery":
       return isQueryViewSettled(input.skillsViewKind)
         && (!input.discoveryNeedsCatalog || isQueryViewSettled(input.catalogListViewKind));

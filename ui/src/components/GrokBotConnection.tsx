@@ -3,7 +3,7 @@ import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { DotPairing } from "@paperclipai/shared";
 import { grokBotApi } from "@/api/grokBot";
-import { buildGrokAccessPrompt, buildGrokRoutinePrompt } from "@/lib/grok-bot-setup-prompt";
+import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "@/lib/grok-bot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
 import { Button, buttonVariants } from "./ui/button";
@@ -56,7 +56,7 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
     <p className="text-muted-foreground">Runs in Grok Bot. The Bot retains its apps and persistent context. Paperclip supplies task coordination and first-party tools. Usage and spending are not reported.</p>
     {state.isPending && <p role="status">Loading connection…</p>}
     {error && <p role="alert" className="text-destructive">{describeError(error).body}</p>}
-    {state.data && !state.data.enabled && <p className="text-muted-foreground">Enable Grok Bot and Paperclip Runner on an authenticated public HTTPS instance.</p>}
+    {state.data && !state.data.enabled && <p className="text-muted-foreground">Enable Grok Bot on an authenticated public HTTPS instance.</p>}
     {binding?.connected ? <>
       <p>Agent access connected. {verify.awaitingVerification ? "Waiting for an authenticated reply to the new check." : routine?.verified && !recovering ? "Routine round trip verified." : "Assignments require a verified routine round trip."}</p>
       <dl className="space-y-2 text-muted-foreground"><div><dt>Bot</dt><dd>{routine?.botName ?? "Not configured"}</dd></div><div><dt>Last verified exchange</dt><dd>{routine?.verifiedAt ? new Date(routine.verifiedAt).toLocaleString() : "Not yet verified"}</dd></div><div><dt>Last authenticated contact</dt><dd>{routine?.lastContactAt ? new Date(routine.lastContactAt).toLocaleString() : "Not yet observed"}</dd></div></dl>
@@ -72,6 +72,10 @@ export function GrokBotConnection({ companyId, agentId }: { companyId?: string; 
         <Button disabled={busy || !!pending || recovering || !!binding.assignment} onClick={verify.verify}>Verify connection</Button>
         <Button variant="outline" disabled={busy || !!pending || recovering || !!binding.assignment} onClick={() => setReplace(true)}>Replace routine credentials</Button>
       </div>}
+      <div className="space-y-2">
+        <p className="text-muted-foreground">If Grok still shows older Paperclip tools after an upgrade, paste this prompt into the Bot. Refreshing briefly reconnects all installed MCP servers.</p>
+        <CopyText text={GROK_BOT_REFRESH_TOOLS_PROMPT} className={buttonVariants({ variant: "outline", size: "sm" })}>Copy tool refresh prompt</CopyText>
+      </div>
     </> : accessEnded ? <p role="status">Agent access ended. Disconnect the old connection here, then reconnect agent access and verify the routine.</p> : <>
       <Button disabled={busy || !state.data?.enabled || !state.data.canConfigureConnection} onClick={() => pair.mutate()}>Reconnect agent access</Button>
       {pairing && state.data?.resourceUrl && <>

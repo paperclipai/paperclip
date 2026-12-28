@@ -71,13 +71,15 @@ export function hasNativePreDispatchFailureRecord(resultJson: unknown): boolean 
 
 /**
  * Database faults that clear on their own: serialization and deadlock aborts,
- * a lock timeout, an administrator or crash shutdown, too many connections and
- * a dropped connection (SQLSTATEs and postgres.js codes). Storage outages keep
- * their own wait lane (`storage_unavailable`).
+ * a lock timeout, an administrator or crash shutdown, too many connections,
+ * a dropped or refused connection/socket, and PgBouncer `08P01` protocol
+ * fast-fails (SQLSTATEs, postgres.js codes, and Node socket codes). Storage
+ * outages keep their own wait lane (`storage_unavailable`).
  */
 const TRANSIENT_PRE_DISPATCH_FAILURE_CAUSES: ReadonlySet<string> = new Set([
-  "40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006",
+  "40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300", "08000", "08001", "08003", "08006", "08P01",
   "CONNECTION_CLOSED", "CONNECTION_ENDED", "CONNECTION_DESTROYED", "CONNECT_TIMEOUT",
+  "EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN",
   REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE,
 ]);
 

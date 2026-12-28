@@ -4,6 +4,7 @@ import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
 import { companies, type Db } from "@paperclipai/db";
 import {
+  type InstanceExperimentalSettingsWithManaged,
   patchInstanceSettingsSchema,
   patchInstanceExperimentalSettingsSchema,
   patchInstanceGeneralSettingsSchema,
@@ -16,7 +17,12 @@ import {
   getCloudStackContext,
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
-import { getHiddenSettings } from "../services/settings-visibility.js";
+import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
+import {
+  commitLiveManagedInstanceConfig,
+  prepareLiveManagedInstanceConfig,
+} from "../services/managed-config.js";
+import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -97,6 +103,12 @@ function assertCanManageInstanceSettings(req: Request) {
   throw forbidden("Instance admin access required");
 }
 
+function experimentalForViewer(req: Request, settings: InstanceExperimentalSettingsWithManaged) {
+  if (hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) return { ...settings, canUseThreeColumnDecisionInbox: true };
+  if (!settings.enableThreeColumnDecisionInbox) return settings;
+  return { ...settings, enableThreeColumnDecisionInbox: false };
+}
+
 function assertCanManageExperimentalSettings(req: Request) {
   if (
     req.actor.type === "board"
@@ -133,6 +145,17 @@ function withTaskDrainTransition<T>(run: () => Promise<T>): Promise<T> {
   return turn;
 }
 
+let managedConfigTransitionQueue: Promise<void> = Promise.resolve();
+
+function withManagedConfigTransition<T>(run: () => Promise<T>): Promise<T> {
+  const turn = trackIdleWork(managedConfigTransitionQueue.then(run));
+  managedConfigTransitionQueue = turn.then(
+    () => undefined,
+    () => undefined,
+  );
+  return turn;
+}
+
 export function instanceSettingsRoutes(
   db: Db,
   pluginWorkers?: PluginWorkerManager,
@@ -147,7 +170,9 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.get());
+    const settings = await svc.get();
+    res.set("Cache-Control", "private, no-store");
+    res.json({ ...settings, experimental: experimentalForViewer(req, settings.experimental) });
   });
 
   router.patch(
@@ -191,7 +216,7 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated);
+      res.json({ ...updated, experimental: experimentalForViewer(req, updated.experimental) });
     },
   );
 
@@ -259,7 +284,8 @@ export function instanceSettingsRoutes(
 
   router.get("/instance/settings/experimental", async (req, res) => {
     assertBoardOrgAccess(req);
-    res.json(await svc.getExperimental());
+    res.set("Cache-Control", "private, no-store");
+    res.json(experimentalForViewer(req, await svc.getExperimental()));
   });
 
   router.patch(
@@ -267,6 +293,9 @@ export function instanceSettingsRoutes(
     validate(patchInstanceExperimentalSettingsSchema),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
+      if ("enableThreeColumnDecisionInbox" in req.body && !hasExperimentalFeatureGrant(req.actor, "enableThreeColumnDecisionInbox")) {
+        throw forbidden("This account does not have access to the 3-column decision inbox.");
+      }
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();
@@ -274,7 +303,10 @@ export function instanceSettingsRoutes(
         req.body,
         () => svc.getExperimental(),
         (field) =>
-          hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`),
+          field !== "enableEnvironments"
+          && field !== "enableNativeRunner"
+          && field !== "enableRecords"
+          && (hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`)),
       );
       const updated = await svc.updateExperimental(req.body);
       const actor = getActorInfo(req);
@@ -298,7 +330,7 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
-      res.json(updated.experimental);
+      res.json(experimentalForViewer(req, updated.experimental));
     },
   );
 
@@ -552,6 +584,93 @@ export function instanceSettingsRoutes(
         })();
     const updated = await companySvc.update(primaryCompanyId, { status: "active" }, actor);
     res.json({ status: updated?.status ?? "active", changed: true });
+  });
+
+  // Live-reload Cloud managed-config changes (features and experimental
+  // visibility allowlists) in memory without restarting the container or
+  // taking a task drain. Boot-time sections (`plugins`, `environments`,
+  // `pluginEnvironments`) return 409 so Cloud falls back to a rolling restart.
+  // Lives in Core alongside `/instance/task-drain` (rule exception for
+  // `prefer-plugins-over-core.mdc`) because `PAPERCLIP_MANAGED_CONFIG` and
+  // body-bound `cloud_control` assertions are Core's process-wide security
+  // boundary; an external plugin cannot mutate Core's in-process managed
+  // overlay without weakening that boundary.
+  router.put("/instance/managed-config", async (req, res) => {
+    if (
+      req.actor.source !== "cloud_control"
+      || verifiedCloudControlClaims(req)?.action !== "managed-config:apply"
+    ) {
+      throw forbidden("Cloud body-bound managed-config authority is required");
+    }
+    const serialized = (req.body as { serialized?: unknown } | undefined)?.serialized;
+    if (typeof serialized !== "string" || serialized.trim().length === 0) {
+      res.status(400).json({ error: "serialized managed-config JSON string is required" });
+      return;
+    }
+    const outcome = await withManagedConfigTransition(async () => {
+      let prepared: ReturnType<typeof prepareLiveManagedInstanceConfig>;
+      try {
+        prepared = prepareLiveManagedInstanceConfig(serialized);
+      } catch (error) {
+        return {
+          status: 400 as const,
+          body: { error: error instanceof Error ? error.message : String(error) },
+        };
+      }
+      if (!prepared.ok) {
+        return {
+          status: 409 as const,
+          body: {
+            applied: false,
+            liveReloaded: false,
+            restartRequired: true,
+            reason: prepared.reason,
+            ...(prepared.reason === "boot_sections_changed"
+              ? { changedSections: prepared.changedSections }
+              : {}),
+          },
+        };
+      }
+      const actor = getActorInfo(req);
+      const companyIds = await svc.listCompanyIds();
+      const postCommitActivityPublications: ActivityPublication[] = [];
+      await db.transaction(async (tx) => {
+        await announceInstanceSettingsChange(tx);
+        await Promise.all(
+          companyIds.map((companyId) =>
+            logActivity(
+              tx as unknown as Db,
+              {
+                companyId,
+                actorType: actor.actorType,
+                actorId: actor.actorId,
+                agentId: actor.agentId,
+                runId: actor.runId,
+                agentApiKeyId: actor.agentApiKeyId,
+                action: "instance.managed_config.live_reloaded",
+                entityType: "instance_settings",
+                entityId: "default",
+                details: {
+                  contentHash: prepared.contentHash,
+                },
+              },
+              postCommitActivityPublications,
+            ),
+          ),
+        );
+      });
+      const committed = commitLiveManagedInstanceConfig(prepared);
+      publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
+      return {
+        status: 200 as const,
+        body: {
+          applied: true,
+          liveReloaded: true,
+          contentHash: committed.contentHash,
+        },
+      };
+    });
+    res.status(outcome.status).json(outcome.body);
   });
 
   return router;

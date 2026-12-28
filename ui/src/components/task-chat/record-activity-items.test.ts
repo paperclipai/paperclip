@@ -1171,4 +1171,331 @@ describe("record-activity-items", () => {
       expect(campaignGroup?.tableHref).toBe("/records/marketing/campaigns");
     }
   });
+
+  it("extracts image, video, and thumbnail previews into single, updated, table, and bulk items", () => {
+    const assetsDb = makeDatabase({
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+      columns: [
+        ...makeDatabase({ id: "db-assets", path: "marketing/assets", name: "Assets" }).columns,
+        {
+          id: "col-thumb",
+          databaseId: "db-assets",
+          companyId: COMPANY_ID,
+          key: "thumbnail",
+          name: "Thumbnail",
+          description: null,
+          kind: "files",
+          required: false,
+          position: 2,
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          config: {},
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          id: "col-media",
+          databaseId: "db-assets",
+          companyId: COMPANY_ID,
+          key: "media",
+          name: "Media",
+          description: null,
+          kind: "files",
+          required: false,
+          position: 3,
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          config: {},
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+        {
+          id: "col-thumb-url",
+          databaseId: "db-assets",
+          companyId: COMPANY_ID,
+          key: "thumbnail_url",
+          name: "Thumbnail URL",
+          description: null,
+          kind: "url",
+          required: false,
+          position: 4,
+          relationTargetDatabaseId: null,
+          pairedColumnId: null,
+          isCanonicalEdgeOwner: false,
+          config: {},
+          archivedAt: null,
+          createdAt: "2026-12-16T00:00:00.000Z",
+          updatedAt: "2026-12-16T00:00:00.000Z",
+        },
+      ],
+    });
+    const dbs = new Map<string, RecordDatabaseDetail>([["db-assets", assetsDb]]);
+
+    const imgRecord = makeRecord({
+      id: "rec-img",
+      title: "Docs Graphic",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      attachmentsByColumnId: {
+        "col-media": [
+          {
+            id: "att-1",
+            assetId: "asset-img-1",
+            columnId: "col-media",
+            filename: "docs-hero.png",
+            contentType: "image/png",
+            byteSize: 42_000,
+            mediaKind: "image",
+            contentPath: "/api/assets/asset-img-1/content",
+            createdAt: "2026-12-16T01:00:00.000Z",
+          },
+        ],
+      },
+    });
+
+    const videoWithThumbRecord = makeRecord({
+      id: "rec-video",
+      title: "Launch Reel",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      attachmentsByColumnId: {
+        "col-thumb": [
+          {
+            id: "att-thumb",
+            assetId: "asset-thumb-1",
+            columnId: "col-thumb",
+            filename: "reel-poster.png",
+            contentType: "image/png",
+            byteSize: 18_000,
+            mediaKind: "image",
+            contentPath: "/api/assets/asset-thumb-1/content",
+            createdAt: "2026-12-16T01:00:00.000Z",
+          },
+        ],
+        "col-media": [
+          {
+            id: "att-vid",
+            assetId: "asset-vid-1",
+            columnId: "col-media",
+            filename: "launch-reel.mp4",
+            contentType: "video/mp4",
+            byteSize: 2_400_000,
+            mediaKind: "video",
+            contentPath: "/api/assets/asset-vid-1/content",
+            createdAt: "2026-12-16T01:00:00.000Z",
+          },
+        ],
+      },
+    });
+
+    const pageVideoRecord = makeRecord({
+      id: "rec-page-video",
+      title: "Page Attachment Clip",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      attachments: [
+        {
+          id: "att-page-vid",
+          assetId: "asset-page-vid-1",
+          columnId: null,
+          filename: "clip.webm",
+          contentType: "video/webm",
+          byteSize: 900_000,
+          mediaKind: "video",
+          contentPath: "/api/assets/asset-page-vid-1/content",
+          createdAt: "2026-12-16T01:00:00.000Z",
+        },
+      ],
+    });
+
+    const urlThumbRecord = makeRecord({
+      id: "rec-url-thumb",
+      title: "External Thumbnail",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      properties: { status: "ready", thumbnail_url: "https://cdn.example.com/thumb.webp" },
+      rawValues: { "col-status": "ready", "col-thumb-url": "https://cdn.example.com/thumb.webp" },
+    });
+
+    const unsafeUrlRecord = makeRecord({
+      id: "rec-unsafe",
+      title: "Unsafe URL Record",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      properties: { status: "ready", thumbnail_url: "javascript:alert(1)" },
+      rawValues: { "col-status": "ready", "col-thumb-url": "javascript:alert(1)" },
+      attachmentsByColumnId: {
+        "col-media": [
+          {
+            id: "att-pdf",
+            assetId: "asset-pdf-1",
+            columnId: "col-media",
+            filename: "brief.pdf",
+            contentType: "application/pdf",
+            byteSize: 12_000,
+            mediaKind: "document",
+            contentPath: "/api/assets/asset-pdf-1/content",
+            createdAt: "2026-12-16T01:00:00.000Z",
+          },
+        ],
+      },
+    });
+
+    const bodyImageRecord = makeRecord({
+      id: "rec-body-img",
+      title: "Body Local Image",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: "Here is the graphic:\n![Hero graphic](/api/assets/asset-body-1/content)",
+    });
+
+    // Single record spotlight gets image media
+    const singleItems = buildRecordActivityItems(
+      [
+        makeEvent({
+          id: "evt-single-img",
+          action: "record.created",
+          entityId: "rec-img",
+          details: { databaseId: "db-assets", databasePath: "marketing/assets" },
+        }),
+      ],
+      new Map([["rec-img", imgRecord]]),
+      dbs,
+    );
+    expect(singleItems[0]?.presentation.variant).toBe("single");
+    if (singleItems[0]?.presentation.variant === "single") {
+      expect(singleItems[0].presentation.record.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-img-1/content",
+        label: "docs-hero.png",
+      });
+    }
+
+    // Table presentation carries all row media variants and omits non-media / unsafe URLs
+    const tableItems = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-t1", action: "record.updated", entityId: "rec-img", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-t2", action: "record.updated", entityId: "rec-video", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-t3", action: "record.updated", entityId: "rec-page-video", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-t4", action: "record.updated", entityId: "rec-url-thumb", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-t5", action: "record.updated", entityId: "rec-unsafe", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-t6", action: "record.updated", entityId: "rec-body-img", details: { databaseId: "db-assets" } }),
+      ],
+      new Map([
+        ["rec-img", imgRecord],
+        ["rec-video", videoWithThumbRecord],
+        ["rec-page-video", pageVideoRecord],
+        ["rec-url-thumb", urlThumbRecord],
+        ["rec-unsafe", unsafeUrlRecord],
+        ["rec-body-img", bodyImageRecord],
+      ]),
+      dbs,
+    );
+
+    expect(tableItems[0]?.presentation.variant).toBe("table");
+    if (tableItems[0]?.presentation.variant === "table") {
+      const byId = new Map(tableItems[0].presentation.rows.map((r) => [r.id, r]));
+      expect(byId.get("rec-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-img-1/content",
+      });
+      expect(byId.get("rec-video")?.media).toMatchObject({
+        kind: "video",
+        url: "/api/assets/asset-vid-1/content",
+        posterUrl: "/api/assets/asset-thumb-1/content",
+        label: "launch-reel.mp4",
+      });
+      expect(byId.get("rec-video")?.media?.attachments?.[0]?.assetId).toBe("asset-vid-1");
+      expect(byId.get("rec-page-video")?.media).toMatchObject({
+        kind: "video",
+        url: "/api/assets/asset-page-vid-1/content",
+        label: "clip.webm",
+      });
+      expect(byId.get("rec-page-video")?.media?.posterUrl).toBeUndefined();
+      expect(byId.get("rec-url-thumb")?.media).toMatchObject({
+        kind: "image",
+        url: "https://cdn.example.com/thumb.webp",
+      });
+      expect(byId.get("rec-unsafe")?.media).toBeUndefined();
+      expect(byId.get("rec-body-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-body-1/content",
+        label: "Hero graphic",
+      });
+    }
+  });
+
+  it("parses Markdown image nodes accurately while ignoring code blocks and supporting titles and references", () => {
+    const assetsDb = makeDatabase({
+      id: "db-assets",
+      path: "marketing/assets",
+      name: "Assets",
+    });
+    const dbs = new Map<string, RecordDatabaseDetail>([["db-assets", assetsDb]]);
+
+    const codeOnlyRecord = makeRecord({
+      id: "rec-code-only",
+      title: "Code Example Only",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: [
+        "Use `![inline](/api/assets/asset-inline-code/content)` or:",
+        "```md",
+        "![fenced](/api/assets/asset-fenced-code/content)",
+        "```",
+      ].join("\n"),
+    });
+
+    const titledImageRecord = makeRecord({
+      id: "rec-titled-img",
+      title: "Titled Image",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: 'See ![Launch Hero](/api/assets/asset-titled-1/content "Launch Hero Title").',
+    });
+
+    const refImageRecord = makeRecord({
+      id: "rec-ref-img",
+      title: "Reference Image",
+      databaseId: "db-assets",
+      databasePath: "marketing/assets",
+      body: "See ![Ref Banner][banner-ref]\n\n[banner-ref]: /api/assets/asset-ref-1/content",
+    });
+
+    const items = buildRecordActivityItems(
+      [
+        makeEvent({ id: "evt-m1", action: "record.updated", entityId: "rec-code-only", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-m2", action: "record.updated", entityId: "rec-titled-img", details: { databaseId: "db-assets" } }),
+        makeEvent({ id: "evt-m3", action: "record.updated", entityId: "rec-ref-img", details: { databaseId: "db-assets" } }),
+      ],
+      new Map([
+        ["rec-code-only", codeOnlyRecord],
+        ["rec-titled-img", titledImageRecord],
+        ["rec-ref-img", refImageRecord],
+      ]),
+      dbs,
+    );
+
+    expect(items[0]?.presentation.variant).toBe("table");
+    if (items[0]?.presentation.variant === "table") {
+      const byId = new Map(items[0].presentation.rows.map((r) => [r.id, r]));
+      expect(byId.get("rec-code-only")?.media).toBeUndefined();
+      expect(byId.get("rec-titled-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-titled-1/content",
+        label: "Launch Hero",
+      });
+      expect(byId.get("rec-ref-img")?.media).toMatchObject({
+        kind: "image",
+        url: "/api/assets/asset-ref-1/content",
+        label: "Ref Banner",
+      });
+    }
+  });
 });

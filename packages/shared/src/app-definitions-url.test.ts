@@ -30,6 +30,7 @@ describe("tool app gallery URL matching", () => {
     expect(getAppDefinitionForUrl("not a url")).toBeNull();
     expect(getAppDefinitionForUrl("https://example.com/mcp")).toBeNull();
     expect(getAppDefinitionForUrl("https://docs.googleapis.com/drive/v3/files")).toBeNull();
+    expect(getAppDefinitionForUrl("https://teams.microsoft.com/l/channel/19%3Aabc")).toBeNull();
   });
 
   it("lists each reviewed Google Workspace MCP endpoint independently", () => {

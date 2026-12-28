@@ -32,10 +32,9 @@ import {
   ANALYTICS_NO_CAPTURE_CLASS,
   ANALYTICS_WORK_CONTENT_CLASS,
   REPLAY_WORK_CONTENT_ATTRIBUTE,
-  maskReplayText,
   workContentClassForCompany,
 } from "./privacy";
-import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, stars } from "./replay-recording.test-utils";
+import { isBlockedFromReplay, recordedTextOf as recordedTextOfWith, replayLeaks, simulateReplayTextMask, stars } from "./replay-recording.test-utils";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
@@ -44,7 +43,7 @@ const UI_SRC = join(import.meta.dirname, "../..");
 function recordedText(node: Text): string {
   const parent = node.parentElement;
   const masked = parent?.closest(ANALYTICS_MASK_TEXT_SELECTOR) != null;
-  return masked ? maskReplayText(node.data, parent) : node.data;
+  return masked ? simulateReplayTextMask(node.data, parent) : node.data;
 }
 
 const recordedTextOf = (html: string, text: string) => recordedTextOfWith(html, text, recordedText);
@@ -76,7 +75,6 @@ const WORK_CONTENT_SURFACES: Array<{ file: string; content: string }> = [
   { file: "components/artifacts/RichArtifactCards.tsx", content: "{columns.map(" },
   { file: "components/FileViewerSheet.tsx", content: "{lines.map(" },
   { file: "components/CommandPalette.tsx", content: "{issue.title}</span>" },
-  { file: "components/CloudTrialExhaustedModal.tsx", content: "{issue.title}</span>" },
   { file: "components/ExecutionWorkspaceCloseDialog.tsx", content: "{issue.title}</span>" },
   { file: "components/coordinator/CoordinatorAttentionTasks.tsx", content: "{task.title}</span>" },
   { file: "components/coordination/ResponsibilityCoordinationView.tsx", content: "{task.title}</span>" },
@@ -119,8 +117,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "pages/apps/app-detail/IdentitiesSection.tsx", content: "<AlertDialogTitle className={ANALYTICS_MASK_CLASS}>{title}" },
   { file: "pages/apps/AggregatorAppManager.tsx", content: "{account.alias ||" },
   { file: "pages/apps/AggregatorAppManager.tsx", content: "“{connection.name}”" },
-  { file: "pages/apps/ComposioAppManager.tsx", content: "{account.alias ||" },
-  { file: "pages/apps/ComposioAppManager.tsx", content: "“{connection.name}”" },
   { file: "pages/apps/TailscaleConnector.tsx", content: "{connected.map(connection => connection.name)" },
   { file: "pages/apps/TailscaleConnector.tsx", content: "{connection.name}</p>" },
   { file: "pages/apps/TailscaleConnector.tsx", content: "<span className={ANALYTICS_MASK_CLASS}>{connection.name}</span></Button>\n" },
@@ -140,7 +136,6 @@ const MASKED_SURFACES: Array<{ file: string; content: string }> = [
   { file: "pages/AgentDetail.tsx", content: "{responsibleUserName ?? responsibleUserLabel(null)}" },
   { file: "pages/AgentToolsTab.tsx", content: "{connection.name}</span>" },
   { file: "pages/AgentToolsTab.tsx", content: "{connectionNameById.get(tool.connectionId) ?? \"—\"}" },
-  { file: "pages/tools/connection-dialogs.tsx", content: "<span className={ANALYTICS_MASK_CLASS}>{connection.name}</span></DialogTitle>" },
   { file: "pages/tools/AuditTab.tsx", content: "{connectionName}\n" },
   { file: "pages/tools/profiles/ProfileDetail.tsx", content: "{tool.applicationName ?? tool.connectionName" },
   { file: "features/connections/ConnectionInstructions.tsx", content: "{connection.name}</Link>" },

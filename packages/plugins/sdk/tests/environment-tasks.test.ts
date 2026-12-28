@@ -171,3 +171,14 @@ describe("provider environment credential allowlist", () => {
     }
   });
 });
+
+it("limits optional submission workspace evidence to bounded states", () => {
+  const operation = environmentTaskOperationSchema.parse(submit);
+  const legacy = {kind:"accepted", taskId:"task"};
+  expect(parseEnvironmentTaskResult(operation,"task",legacy)).toEqual(legacy);
+  for (const worktreeState of ["created","reused","recovery","none"]) {
+    const value = {...legacy,worktreeState};
+    expect(parseEnvironmentTaskResult(operation,"task",value)).toEqual(value);
+  }
+  expect(environmentTaskResultSchema.safeParse({...legacy,worktreeState:"private/path"}).success).toBe(false);
+});

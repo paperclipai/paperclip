@@ -218,6 +218,7 @@
       "name": "Detail project",
       "description": null,
       "visibility": "open",
+      "ownerTeamId": null,
       "privacyOwnerUserId": null,
       "personalOwnerUserId": null,
       "status": "backlog",
