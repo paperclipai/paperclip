@@ -6559,9 +6559,6 @@ function inlineAgentFileMimeType(filename: string): string | null {
         });
         return;
       }
-      if (patchData.visibility === "private" && !existing.privacyOwnerUserId) {
-        patchData.privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId);
-      }
       if (Array.isArray(patchAccessMembers)) {
         await validateAndAuthorizeAgentAccessMembers(db, {
           companyId: existing.companyId,
@@ -6980,12 +6977,36 @@ function inlineAgentFileMimeType(filename: string): string | null {
       },
       ...(touchesPrivacyFields
         ? {
+            beforeUpdate: async (
+              tx: Db,
+              lockedExisting: Pick<
+                typeof existing,
+                "id" | "companyId" | "visibility" | "privacyOwnerUserId" | "ownerTeamId" | "reportsTo" | "createdByUserId"
+              >,
+              patch: { visibility?: string | null; privacyOwnerUserId?: string | null },
+            ) => {
+              if (!(await canActorManageAgentPrivacy(tx, req, lockedExisting))) {
+                throw forbidden(
+                  "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
+                );
+              }
+              const nextVisibility =
+                patch.visibility !== undefined
+                  ? patch.visibility
+                  : lockedExisting.visibility;
+              if (nextVisibility === "private" && !lockedExisting.privacyOwnerUserId) {
+                patch.privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(
+                  req.actor,
+                  lockedExisting.privacyOwnerUserId,
+                );
+              }
+            },
             afterUpdate: async (tx: Db, updated: { id: string; companyId: string; visibility?: string | null; privacyOwnerUserId?: string | null }) => {
               await syncPrivateAgentAccessMembers(tx, {
                 companyId: updated.companyId,
                 agentId: updated.id,
                 visibility: updated.visibility === "private" ? "private" : "open",
-                privacyOwnerUserId: updated.privacyOwnerUserId ?? resolveInitialAgentPrivacyOwnerUserId(req.actor, existing.privacyOwnerUserId),
+                privacyOwnerUserId: updated.privacyOwnerUserId ?? null,
                 actor: req.actor,
                 accessMembers: patchAccessMembers,
                 replace: touchesAccessMembers,

@@ -91,6 +91,11 @@ export interface UpdateAgentOptions {
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
   claudeLogin?: ClaudeLoginContext;
+  beforeUpdate?: (
+    tx: Db,
+    lockedExisting: AgentConfigurationRecord,
+    patch: AgentConfigurationPatch,
+  ) => Promise<void>;
   afterUpdate?: (
     tx: Db,
     updated: Pick<AgentConfigurationRecord, "id" | "companyId" | "visibility" | "privacyOwnerUserId">,

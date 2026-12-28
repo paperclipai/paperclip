@@ -249,56 +249,12 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
   router.delete("/agents/:id/access-members/:memberId", async (req, res) => {
     const agent = await loadReadableAgent(req, res);
     if (!agent) return;
-    if (!(await canActorManageAgentPrivacy(db, req, agent))) {
-      res.status(403).json({
-        error: "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
-      });
-      return;
-    }
 
-    const member = await db
-      .select()
-      .from(agentAccessMembers)
-      .where(
-        and(
-          eq(agentAccessMembers.id, req.params.memberId as string),
-          eq(agentAccessMembers.companyId, agent.companyId),
-          eq(agentAccessMembers.agentId, agent.id),
-        ),
-      )
-      .then((rows) => rows[0] ?? null);
-    if (!member) {
-      res.status(404).json({ error: "Agent access member not found" });
-      return;
-    }
-    if (member.subjectType === "user" && agent.privacyOwnerUserId && member.subjectId === agent.privacyOwnerUserId) {
-      res.status(422).json({ error: "The agent privacy owner cannot be removed" });
-      return;
-    }
-    if (agent.visibility === "private") {
-      if (member.subjectType === "agent" && member.subjectId === agent.id) {
-        res.status(422).json({ error: "Cannot remove the agent itself from a private agent's access members" });
-        return;
-      }
-      if (req.actor.type === "agent" && req.actor.agentId && member.subjectType === "agent" && member.subjectId === req.actor.agentId) {
-        res.status(422).json({ error: "Cannot remove yourself from a private agent's access members" });
-        return;
-      }
-      if (req.actor.type === "board" && req.actor.userId && member.subjectType === "user" && member.subjectId === req.actor.userId) {
-        res.status(422).json({ error: "Cannot remove yourself from a private agent's access members" });
-        return;
-      }
-      if (
-        req.actor.type === "agent" &&
-        member.subjectType === "user" &&
-        resolveActorResponsibleUserIds(req.actor).includes(member.subjectId)
-      ) {
-        res.status(422).json({ error: "Cannot remove a responsible user from a private agent's access members" });
-        return;
-      }
-    }
+    type DeleteOutcome =
+      | { status: 403 | 404 | 422; error: string }
+      | { status: 200; member: typeof agentAccessMembers.$inferSelect };
 
-    await db.transaction(async (tx) => {
+    const outcome: DeleteOutcome = await db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
       await assertAgentInteraction(txDb, {
         companyId: agent.companyId,
@@ -308,8 +264,88 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
         targetAgentId: agent.id,
         lock: "update",
       });
+      const [lockedAgent] = await tx
+        .select()
+        .from(agents)
+        .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)))
+        .for("update")
+        .limit(1);
+      if (!lockedAgent || !(await canActorManageAgentPrivacy(txDb, req, lockedAgent))) {
+        return {
+          status: 403,
+          error: "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
+        };
+      }
+      const member = await tx
+        .select()
+        .from(agentAccessMembers)
+        .where(
+          and(
+            eq(agentAccessMembers.id, req.params.memberId as string),
+            eq(agentAccessMembers.companyId, lockedAgent.companyId),
+            eq(agentAccessMembers.agentId, lockedAgent.id),
+          ),
+        )
+        .then((rows) => rows[0] ?? null);
+      if (!member) {
+        return { status: 404, error: "Agent access member not found" };
+      }
+      if (
+        member.subjectType === "user" &&
+        lockedAgent.privacyOwnerUserId &&
+        member.subjectId === lockedAgent.privacyOwnerUserId
+      ) {
+        return { status: 422, error: "The agent privacy owner cannot be removed" };
+      }
+      if (lockedAgent.visibility === "private") {
+        if (member.subjectType === "agent" && member.subjectId === lockedAgent.id) {
+          return {
+            status: 422,
+            error: "Cannot remove the agent itself from a private agent's access members",
+          };
+        }
+        if (
+          req.actor.type === "agent" &&
+          req.actor.agentId &&
+          member.subjectType === "agent" &&
+          member.subjectId === req.actor.agentId
+        ) {
+          return {
+            status: 422,
+            error: "Cannot remove yourself from a private agent's access members",
+          };
+        }
+        if (
+          req.actor.type === "board" &&
+          req.actor.userId &&
+          member.subjectType === "user" &&
+          member.subjectId === req.actor.userId
+        ) {
+          return {
+            status: 422,
+            error: "Cannot remove yourself from a private agent's access members",
+          };
+        }
+        if (
+          req.actor.type === "agent" &&
+          member.subjectType === "user" &&
+          resolveActorResponsibleUserIds(req.actor).includes(member.subjectId)
+        ) {
+          return {
+            status: 422,
+            error: "Cannot remove a responsible user from a private agent's access members",
+          };
+        }
+      }
       await tx.delete(agentAccessMembers).where(eq(agentAccessMembers.id, member.id));
+      return { status: 200, member };
     });
+
+    if (outcome.status !== 200) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+    const { member } = outcome;
     const actor = getActorInfo(req);
     await logActivity(db, {
       companyId: agent.companyId,

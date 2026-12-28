@@ -154,6 +154,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       });
     }
   }
+  if (options?.beforeUpdate) {
+    await options.beforeUpdate(db, existing, normalizedPatch);
+  }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;
 }
