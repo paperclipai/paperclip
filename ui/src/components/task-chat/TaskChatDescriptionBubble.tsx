@@ -1,12 +1,19 @@
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
-import { useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 import { Pencil } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { FoldCurtain } from "@/components/FoldCurtain";
 import { InlineEditor } from "@/components/InlineEditor";
 import { MarkdownBody, type MarkdownExternalReferenceMap } from "@/components/MarkdownBody";
 import { StandaloneSchemaBlockList } from "@/components/SchemaBlockCard";
-import type { SchemaBlock } from "@paperclipai/shared";
+import type { IssueAttachment, SchemaBlock } from "@paperclipai/shared";
+import { IssueGalleryContext } from "@/context/IssueGalleryContext";
+import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
+import { ImageGalleryModal } from "@/components/ImageGalleryModal";
+import { stripArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import { isVideoLikeOutput } from "@/lib/issue-output";
+import { isImageAttachment, type AttachmentRef } from "./task-chat-attachments";
+import { TaskChatMessageFiles, galleryItemForMedia } from "./TaskChatMessageFiles";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { formatTaskChatTimestamp } from "./task-chat-adapter";
@@ -37,6 +44,11 @@ export interface TaskChatIssueBrief {
   schemaBlocks?: readonly SchemaBlock[] | null;
   imageUploadHandler?: (file: File) => Promise<string>;
   onDropFile?: (file: File) => Promise<void>;
+  /**
+   * Files sent with the first message (see `descriptionAttachments`). Shown
+   * under the bubble so the sender can see they arrived.
+   */
+  attachments?: readonly IssueAttachment[];
 }
 
 interface TaskChatDescriptionBubbleProps {
@@ -54,13 +66,48 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+function attachmentRefFor(attachment: IssueAttachment): AttachmentRef {
+  return {
+    id: attachment.id,
+    name: attachment.originalFilename?.trim() || "attachment",
+    url: attachment.contentPath,
+    contentType: attachment.contentType,
+    byteSize: attachment.byteSize,
+    openPath: attachment.openPath,
+    downloadPath: attachment.downloadPath,
+  };
+}
+
 export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubbleProps) {
   const coordinator = useCoordinatorPresentation();
+  const { enabled: artifactsV1 } = useArtifactsV1Enabled();
+  const openIssueGallery = useContext(IssueGalleryContext);
   const [editing, setEditing] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const isHuman = brief.author === "human";
   const hasCopyableText = brief.description.trim().length > 0;
+  const { imageRefs, fileRefs } = useMemo(() => {
+    const refs = (brief.attachments ?? []).map(attachmentRefFor);
+    return {
+      imageRefs: refs.filter(isImageAttachment),
+      fileRefs: refs.filter((ref) => !isImageAttachment(ref)),
+    };
+  }, [brief.attachments]);
+  const hasFiles = imageRefs.length + fileRefs.length > 0;
   const hasDescription =
     hasCopyableText || Boolean(brief.schemaBlocks?.length);
+  const openImage = useCallback((src: string) => {
+    const cleanSrc = stripArtifactThumbnailSize(src);
+    if (!openIssueGallery?.(cleanSrc)) setLightboxSrc(cleanSrc);
+  }, [openIssueGallery]);
+  const mediaRefs = [
+    ...imageRefs,
+    ...fileRefs.filter((ref) => isVideoLikeOutput(ref.contentType, ref.name)),
+  ];
+  const lightboxIndex = lightboxSrc === null ? -1 : mediaRefs.findIndex((ref) => ref.url === lightboxSrc);
+  const files = (layout: "legacy" | "artifacts-v1") => (
+    <TaskChatMessageFiles layout={layout} imageRefs={imageRefs} attachmentRefs={fileRefs} openImage={openImage} />
+  );
 
   if (editing) {
     return (
@@ -88,7 +135,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
     );
   }
 
-  if (!hasDescription) {
+  if (!hasDescription && !hasFiles) {
     // Accepted default: no fabricated empty bubble — a muted ghost affordance.
     return (
       <button
@@ -127,7 +174,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
           isHuman ? "flex-row-reverse" : "flex-row",
         )}
       >
-        <div
+        {hasDescription ? <div
           className={cn(
             "max-w-(--pct-85) break-words px-3.5 py-2 text-sm",
             isHuman
@@ -157,7 +204,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
               schemaBlocks={brief.schemaBlocks}
             />
           </FoldCurtain>
-        </div>
+        </div> : null}
         {!isHuman ? (
           <button
             type="button"
@@ -170,6 +217,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
           </button>
         ) : null}
       </div>
+      {hasFiles && !artifactsV1 ? files("legacy") : null}
       {isHuman ? (
         hasCopyableText || timestamp ? (
           <div className="flex items-center gap-1">
@@ -187,6 +235,19 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
         ) : null
       ) : timestamp ? (
         <span className="px-1 text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
+      ) : null}
+      {hasFiles && artifactsV1 ? files("artifacts-v1") : null}
+      {lightboxSrc !== null ? (
+        <ImageGalleryModal
+          items={lightboxIndex >= 0
+            ? mediaRefs.map((ref) => galleryItemForMedia(ref.url, ref.name, ref))
+            : [galleryItemForMedia(lightboxSrc)]}
+          initialIndex={Math.max(0, lightboxIndex)}
+          open
+          onOpenChange={(open) => {
+            if (!open) setLightboxSrc(null);
+          }}
+        />
       ) : null}
     </div>
   );
