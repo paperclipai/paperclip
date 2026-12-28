@@ -867,6 +867,108 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
+  it.each(["active lease", "retry after failed finalize and released lease", "workspace config fallback"] as const)(
+    "forwards the plugin environment during finalization when workspaceEnvironmentVersion is 1 (%s)",
+    async scenario => {
+      const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+      const pluginKey = `plugin-env-${pluginId}`;
+      const binding = { pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+        sourceRevision: "fixture-revision", workspaceRef: `provider:env-${scenario}` };
+      await db.insert(plugins).values({
+        id: pluginId, pluginKey, packageName: "test-storage-env", version: "1.0.0", status: "ready",
+        manifestJson: { capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+          workspaceProvider: { finalizationVersion: 1, workspaceEnvironmentVersion: 1 },
+          environmentDrivers: [{ driverKey: "sandbox-tasks" }] } as never,
+      });
+      await db.insert(environments).values({
+        id: environmentId, name: `Sandbox tasks ${environmentId}`, driver: "plugin",
+        config: { pluginKey, driverKey: "sandbox-tasks", driverConfig: { region: "us-east-1" } },
+      });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, name: "Plugin env worktree", providerType: "plugin",
+        providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
+        branchName: "task-branch",
+        metadata: {
+          workspaceProvider: binding,
+          ...(scenario === "workspace config fallback" ? { config: { environmentId } } : {}),
+        },
+      });
+      const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: `Finalize with env: ${scenario}` });
+      if (scenario !== "workspace config fallback") {
+        await db.insert(environmentLeases).values({
+          companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+          status: scenario === "active lease" ? "active" : "released",
+          releasedAt: scenario === "active lease" ? null : new Date(),
+          provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-123",
+          metadata: { pluginId, agentId, driverKey: "sandbox-tasks", runnerTaskLease: true },
+        });
+      }
+      if (scenario === "retry after failed finalize and released lease") {
+        await db.insert(workspaceOperations).values({
+          companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+          phase: "workspace_finalize", status: "failed", stderrExcerpt: "previous failure\n", metadata: {},
+        });
+      }
+      const worker = vi.fn().mockResolvedValue({ kind: "finalized", branchName: "task-branch", headSha: "c".repeat(40) });
+      const workers = { getWorker: () => ({ supportedMethods: ["workspaceOperation"] }), call: worker } as unknown as pluginWorkspaces.WorkspaceWorkers;
+      await expect(resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers })).resolves.toMatchObject({
+        status: "succeeded",
+      });
+      expect(worker).toHaveBeenCalledExactlyOnceWith(pluginId, "workspaceOperation",
+        expect.objectContaining({
+          runId,
+          agentId,
+          operation: { kind: "finalize", binding },
+          environment: { id: environmentId, driverKey: "sandbox-tasks", config: { region: "us-east-1" } },
+        }), 40_000);
+    },
+  );
+
+  it.each(["opt-out provider", "foreign environment pluginKey"] as const)(
+    "omits environment during finalization for %s",
+    async scenario => {
+      const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
+      const pluginKey = `plugin-guard-${pluginId}`;
+      const binding = { pluginId, projectId, executionWorkspaceId: workspaceId, projectWorkspaceId: randomUUID(),
+        sourceRevision: "fixture-revision", workspaceRef: `provider:guard-${scenario}` };
+      await db.insert(plugins).values({
+        id: pluginId, pluginKey, packageName: "test-storage-guard", version: "1.0.0", status: "ready",
+        manifestJson: { capabilities: ["workspaces.manage"], resourceLifecycle: ["project"],
+          workspaceProvider: scenario === "opt-out provider"
+            ? { finalizationVersion: 1 }
+            : { finalizationVersion: 1, workspaceEnvironmentVersion: 1 },
+          environmentDrivers: [{ driverKey: "sandbox-tasks" }] } as never,
+      });
+      await db.insert(environments).values({
+        id: environmentId, name: `Guarded tasks ${environmentId}`, driver: "plugin",
+        config: {
+          pluginKey: scenario === "foreign environment pluginKey" ? "other-plugin" : pluginKey,
+          driverKey: "sandbox-tasks",
+          driverConfig: { secretScope: "foreign" },
+        },
+      });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, name: "Guarded plugin worktree", providerType: "plugin",
+        providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
+        branchName: "task-branch", metadata: { workspaceProvider: binding },
+      });
+      const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: `Finalize guard: ${scenario}` });
+      await db.insert(environmentLeases).values({
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: "active", provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-guard",
+        metadata: { pluginId, agentId, driverKey: "sandbox-tasks" },
+      });
+      const worker = vi.fn().mockResolvedValue({ kind: "finalized", branchName: "task-branch", headSha: "d".repeat(40) });
+      const workers = { getWorker: () => ({ supportedMethods: ["workspaceOperation"] }), call: worker } as unknown as pluginWorkspaces.WorkspaceWorkers;
+      await expect(resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers })).resolves.toMatchObject({
+        status: "succeeded",
+      });
+      expect(worker).toHaveBeenCalledTimes(1);
+      const [, , request] = worker.mock.calls[0]!;
+      expect(request).not.toHaveProperty("environment");
+    },
+  );
+
   it.each(["synthetic plugin unavailable", "plugin_workspace_branch_mismatch", "plugin_workspace_owner_mismatch"])("defers plugin failure without aborting other result recovery: %s", async message => {
     const [unavailable, healthy] = await db.insert(executionWorkspaces).values([
       { companyId, projectId, name: "Unavailable plugin", providerType: "plugin", providerRef: "provider:unavailable",

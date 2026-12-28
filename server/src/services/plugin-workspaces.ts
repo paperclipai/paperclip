@@ -4,9 +4,10 @@ import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requi
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
 import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
 import { randomUUID, createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
   environmentLeases,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   issues,
@@ -16,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import {
   readWorkspaceProviderBinding,
+  type Environment,
   type WorkspaceProviderBinding,
   type ExecutionWorkspace,
 } from "@paperclipai/shared";
@@ -45,7 +47,9 @@ export { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHAN
 export { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 export type { WorkspaceWorkers } from "./project-workspace-provider.js";
 type Workspace = typeof executionWorkspaces.$inferSelect;
+type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 type TaskPlacement = NonNullable<PluginWorkspaceParams["taskLease"]>;
+const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const preparationPlacementSchema = pluginWorkspaceParamsSchema.pick({
   generation: true, runId: true, agentId: true, taskLease: true,
 });
@@ -782,12 +786,62 @@ export async function inspectPluginWorkspace(db: Db, workers: WorkspaceWorkers |
       ? Promise.resolve(removedInspection()) : inspectBinding(db, workers, current, recoveryPullRequest));
 }
 
-type PluginWorkspaceFinalizationPlan = { kind: "inspect" } | { kind: "finalize"; taskLease?: TaskPlacement };
+type PluginWorkspaceFinalizationPlan =
+  | { kind: "inspect" }
+  | { kind: "finalize"; taskLease?: TaskPlacement; environment?: SelectedEnvironment };
+
+async function resolvePluginWorkspaceFinalizationEnvironment(
+  db: Db,
+  workspace: Workspace,
+  runId: string,
+  provided?: SelectedEnvironment | null,
+): Promise<SelectedEnvironment | undefined> {
+  if (provided) return { id: provided.id, driver: provided.driver, config: provided.config };
+  const leases = await db
+    .select({
+      environmentId: environmentLeases.environmentId,
+      executionWorkspaceId: environmentLeases.executionWorkspaceId,
+    })
+    .from(environmentLeases)
+    .where(
+      and(
+        eq(environmentLeases.companyId, workspace.companyId),
+        eq(environmentLeases.heartbeatRunId, runId),
+        isNotNull(environmentLeases.environmentId),
+      ),
+    )
+    .orderBy(desc(environmentLeases.createdAt));
+  const workspaceConfig = workspace.metadata?.config;
+  const fallbackEnvironmentId =
+    workspaceConfig && typeof workspaceConfig === "object" && !Array.isArray(workspaceConfig)
+      ? (workspaceConfig as Record<string, unknown>).environmentId
+      : undefined;
+  const environmentId =
+    leases.find((lease) => lease.executionWorkspaceId === workspace.id)?.environmentId
+    ?? leases[0]?.environmentId
+    ?? (typeof fallbackEnvironmentId === "string" && UUID_RE.test(fallbackEnvironmentId) ? fallbackEnvironmentId : null);
+  if (!environmentId) return undefined;
+  const [environment] = await db
+    .select({ id: environments.id, driver: environments.driver, config: environments.config })
+    .from(environments)
+    .where(eq(environments.id, environmentId))
+    .limit(1);
+  return environment?.driver === "plugin"
+    ? { id: environment.id, driver: "plugin", config: environment.config }
+    : undefined;
+}
 
 export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Workspace,
-  context: { runId: string; agentId: string; taskLease?: TaskPlacement | null }): Promise<PluginWorkspaceFinalizationPlan | undefined> {
+  context: { runId: string; agentId: string; taskLease?: TaskPlacement | null; environment?: SelectedEnvironment | null }): Promise<PluginWorkspaceFinalizationPlan | undefined> {
   if (workspace.providerType !== "plugin") return undefined;
-  if (context.taskLease) return { kind: "finalize", taskLease: context.taskLease };
+  if (context.taskLease) {
+    const binding = readWorkspaceProviderBinding(workspace.metadata);
+    const selected = binding ? await pluginRegistryService(db).getById(binding.pluginId) : null;
+    const environment = selected?.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
+      ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)
+      : undefined;
+    return { kind: "finalize", taskLease: context.taskLease, ...(environment ? { environment } : {}) };
+  }
   const binding = readWorkspaceProviderBinding(workspace.metadata);
   if (!binding) throw conflict("Workspace storage ownership is missing");
   const selected = await pluginRegistryService(db).getById(binding.pluginId);
@@ -814,13 +868,16 @@ export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Work
     if (placements.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
     taskLease = placements[0];
   }
-  return { kind: "finalize", taskLease };
+  const environment = selected.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
+    ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)
+    : undefined;
+  return { kind: "finalize", taskLease, ...(environment ? { environment } : {}) };
 }
 
 /** Completion does not need the deletion-safety proof supplied by inspect. */
 export async function finalizePluginWorkspace(db: Db, workers: WorkspaceWorkers | undefined,
   workspace: Workspace, context: { runId: string; agentId: string; taskLease?: TaskPlacement | null;
-    plan?: PluginWorkspaceFinalizationPlan }) {
+    environment?: SelectedEnvironment | null; plan?: PluginWorkspaceFinalizationPlan }) {
   return withRetainedWorkspace(db, workers, workspace, async (current) => {
     if (current.metadata?.workspaceProviderRemoved === true)
       throw conflict("Workspace was removed before finalization");
@@ -832,8 +889,9 @@ export async function finalizePluginWorkspace(db: Db, workers: WorkspaceWorkers 
     if (!plan) throw conflict("The workspace storage plugin is unavailable");
     if (plan.kind === "inspect") return inspectBinding(db, workers, current);
     const taskLease = plan.taskLease;
+    const environment = context.environment ?? plan.environment;
     const result = await callWorkspaceProvider(db, workers, {
-      workspace: current, runId: context.runId, agentId: context.agentId, taskLease, operation: { kind: "finalize", binding },
+      workspace: current, runId: context.runId, agentId: context.agentId, taskLease, environment, operation: { kind: "finalize", binding },
     });
     if (result.kind !== "finalized") throw conflict("Workspace finalization is incomplete");
     return result;
