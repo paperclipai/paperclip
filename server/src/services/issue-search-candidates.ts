@@ -8,6 +8,9 @@ import {
 import { canonicalIssueActivityLogFilter } from "./issue-participation-candidates.js";
 import { parseSqlTimestamp, toArray } from "./issue-comment-stats.js";
 import {
+  computeFuzzyTrgmThreshold,
+  probeBroadTaskSearchContext,
+  probeRareTokenCandidateSuperset,
   taskSearchAny,
   taskSearchBitmaskOf,
   taskSearchContextMaskQueries,
@@ -34,7 +37,7 @@ export type SearchCandidateSelection = {
   lastActivityByIssueId: Map<string, SearchCandidateLastActivity> | null;
 };
 
-const RARE_TOKEN_PROBE_CAP = 500;
+const RARE_TOKEN_PROBE_CAP = 150;
 const ORDER_CUTOFF_REMAINING_CAP = 1000;
 const ORDER_PREFIX_BATCH_MAX = 500;
 const ORDER_PREFIX_BATCH_MIN = 200;
@@ -46,106 +49,25 @@ export type SearchCandidateCaps = {
   prefixBatchMin?: number;
 };
 
-/**
- * Probes each search token with a bounded `LIMIT` across `issues`,
- * `issue_comments`, and `issue_documents`. If ANY token is uncapped
- * (`<= probeCap` rows in each source) and `identStarts` is
- * uncapped, its exact matching issue-ID union (plus `identStarts`) is a proven
- * superset of every literal match (and for `n === 1`, the exact literal match
- * set before `baseConditions`).
- *
- * Returns `undefined` when every token exceeds the cap (fall back to full search).
- */
-async function probeRareTokenCandidateSuperset(
+async function runInSearchReadTransaction<T>(
   db: Db,
-  companyId: string,
   taskSearch: TaskSearch,
-  options?: {
-    allowSingleToken?: boolean;
-    issueScopeFilter?: SQL;
-    probeCap?: number;
-  },
-): Promise<string[] | undefined> {
-  const n = taskSearch.tokens.length;
-  if (n === 0) return [];
-  if (n < 2 && !options?.allowSingleToken) return undefined;
-  const probeCap = options?.probeCap ?? RARE_TOKEN_PROBE_CAP;
-  const issueTerms = taskSearchIssueTerms(taskSearch);
-  const identStarts = taskSearchIdentStarts(taskSearch);
-  const capPlusOne = probeCap + 1;
-  const issueFilter = options?.issueScopeFilter
-    ? sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()} AND (${options.issueScopeFilter})`
-    : sql`${issues.companyId} = ${companyId} AND ${visibleIssueCondition()}`;
-
-  // Probe all tokens plus `identStarts` in one UNION ALL query using GIN trigram
-  // indexes. Each branch stops after `RARE_TOKEN_PROBE_CAP + 1` rows.
-  const allBranches = [
-    ...Array.from({ length: n }, (_, index) => sql`
-      (SELECT ${index}::int AS ord, 'i'::text AS src, issues.id::text AS id
-       FROM ${issues}
-       WHERE ${issueFilter}
-         AND ${issueTerms[index]!}
-       LIMIT ${capPlusOne})
-      UNION ALL
-      (SELECT ${index}::int AS ord, 'c'::text AS src, c.issue_id::text AS id
-       FROM issue_comments c
-       WHERE c.company_id = ${companyId}
-         AND c.deleted_at IS NULL
-         AND ${taskSearchTermMatch(sql`c.body`, taskSearch, index)}
-       LIMIT ${capPlusOne})
-      UNION ALL
-      (SELECT ${index}::int AS ord, 'd'::text AS src, d.issue_id::text AS id
-       FROM issue_documents d
-       JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-       WHERE d.company_id = ${companyId}
-         AND (${taskSearchTermMatch(sql`body.title`, taskSearch, index)}
-              OR ${taskSearchTermMatch(sql`body.latest_body`, taskSearch, index)})
-       LIMIT ${capPlusOne})
-    `),
-    sql`
-      (SELECT -1::int AS ord, 'x'::text AS src, ${issues.id}::text AS id
-       FROM ${issues}
-       WHERE ${issueFilter}
-         AND ${identStarts}
-       LIMIT ${capPlusOne})
-    `,
-  ];
-
-  const probeRows = await db.execute(sql.join(allBranches, sql` UNION ALL `));
-
-  const identList: string[] = [];
-  const perToken = Array.from({ length: n }, () => ({
-    counts: { i: 0, c: 0, d: 0 },
-    ids: new Set<string>(),
-  }));
-  for (const row of toArray<{ ord: number; src: "i" | "c" | "d" | "x"; id: string }>(probeRows)) {
-    if (row.src === "x") {
-      identList.push(row.id);
-      continue;
-    }
-    const bucket = perToken[Number(row.ord)];
-    if (!bucket) continue;
-    bucket.counts[row.src] += 1;
-    bucket.ids.add(row.id);
+  run: (execDb: Db, useFuzzyTrgmPrefilter: boolean) => Promise<T>,
+): Promise<T> {
+  if (typeof db.transaction !== "function") {
+    return run(db, false);
   }
-  if (identList.length > probeCap) return undefined;
-
-  let bestIds: Set<string> | null = null;
-  for (const bucket of perToken) {
-    if (
-      bucket.counts.i <= probeCap &&
-      bucket.counts.c <= probeCap &&
-      bucket.counts.d <= probeCap
-    ) {
-      if (bestIds === null || bucket.ids.size < bestIds.size) {
-        bestIds = bucket.ids;
+  const fuzzyThreshold = computeFuzzyTrgmThreshold(taskSearch);
+  return db.transaction(
+    async (tx) => {
+      await tx.execute(sql`SET LOCAL random_page_cost = 2.0`);
+      if (fuzzyThreshold !== null) {
+        await tx.execute(sql.raw(`SET LOCAL pg_trgm.word_similarity_threshold = ${fuzzyThreshold.toFixed(2)}`));
       }
-    }
-  }
-  if (bestIds === null) return undefined;
-
-  for (const id of identList) bestIds.add(id);
-  return [...bestIds];
+      return run(tx as unknown as Db, fuzzyThreshold !== null);
+    },
+    { isolationLevel: "repeatable read", accessMode: "read only" },
+  );
 }
 
 type SearchPageRow = {
@@ -538,240 +460,284 @@ async function selectSearchOrderCandidatePage(
   const issueBitmask = taskSearchIssueBitmask(taskSearch);
   const orderSpec = buildSearchOrderSpec(sortField, sortDir);
   const offsetClause = offset > 0 ? sql`OFFSET ${offset}` : sql``;
-  const fuzzy = taskSearchFuzzyCondition(taskSearch);
 
-  // Atomically probes non-seed rows strictly ahead of `cutoff` and, when
-  // `<= cutoffRemainingCap`, evaluates literal match + merges with
-  // `seedRows` in one snapshot/round-trip. Returns `null` on overflow.
-  const resolveWithinCutoff = async (seedRows: readonly OrderSeedRow[]): Promise<string[] | null> => {
-    const cutoff = seedRows[seedRows.length - 1]!;
-    const seedIds = seedRows.map((row) => row.id);
-    const matchCtes = buildCandidateContextMatchCtes(
-      companyId,
-      taskSearch,
-      sql`
-        SELECT ${issues.id} AS id, ${issueBitmask} AS issue_mask
-        FROM remaining_probe rp JOIN ${issues} ON ${issues.id} = rp.id
-        WHERE ${issues.companyId} = ${companyId}
-          AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
-      `,
-    );
-    const rows = toArray<{ overflowed: boolean; id: string | null }>(
-      await db.execute(sql`
-        WITH
-          remaining_probe AS MATERIALIZED (
-            SELECT ${issues.id} AS id FROM ${issues}
-            WHERE ${whereClause}
-              AND ${orderSpec.cutoffCondition(cutoff, false)}
-              AND NOT (${issues.id} = ANY(${sql.param(seedIds)}::uuid[]))
-            LIMIT ${cutoffRemainingCap + 1}
-          ),
-          probe_stats AS MATERIALIZED (SELECT count(*)::int AS cnt FROM remaining_probe),
-          ${matchCtes},
-          combined AS (
-            SELECT id FROM matched_remaining
-            UNION
-            SELECT unnest(${sql.param(seedIds)}::uuid[]) AS id
-          )
-        SELECT overflowed, id::text AS id FROM (
-          SELECT false AS overflowed, page.id, page.created_at FROM (
-            SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
-            FROM combined JOIN ${issues} ON ${issues.id} = combined.id
-            WHERE ${issues.companyId} = ${companyId}
-              AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
-            ORDER BY ${orderSpec.orderByIssues} LIMIT ${limit} ${offsetClause}
-          ) page
-          UNION ALL
-          SELECT true AS overflowed, NULL::uuid AS id, NULL::timestamptz AS created_at
-          WHERE (SELECT cnt FROM probe_stats) > ${cutoffRemainingCap}
-        ) result
-        ORDER BY overflowed DESC, ${orderSpec.orderByRow}
-      `),
-    );
-    if (rows.some((row) => row.overflowed)) return null;
-    return rows.filter((row): row is { overflowed: boolean; id: string } => row.id !== null).map((row) => row.id);
-  };
+  return runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter) => {
+    const fuzzy = taskSearchFuzzyCondition(taskSearch, { useTrgmPrefilter: useFuzzyTrgmPrefilter });
 
-  // Stage 1: Title + identifier seed (zero description detoast, zero comment/doc scans).
-  const titleSeed = toArray<OrderSeedRow>(
-    await db.execute(sql`
-      SELECT ${issues.id}::text AS id, ${issues.createdAt}::text AS created_at_text
-      FROM ${issues}
-      WHERE ${whereClause} AND (${identStarts} OR (${sql.join(titleTerms, sql` AND `)}))
-      ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
-    `),
-  );
-
-  let titleCutoff: OrderSeedRow | undefined;
-  if (titleSeed.length === pageWindow) {
-    titleCutoff = titleSeed[pageWindow - 1]!;
-    const resolved = await resolveWithinCutoff(titleSeed);
-    if (resolved !== null) return { ids: resolved, lastActivityByIssueId: null };
-  }
-
-  // Stage 2: Title + identifier + description seed, bounded by `titleCutoff` when available.
-  const issueSeed = toArray<OrderSeedRow>(
-    await db.execute(sql`
-      SELECT ${issues.id}::text AS id, ${issues.createdAt}::text AS created_at_text
-      FROM ${issues}
-      WHERE ${whereClause}
-        ${titleCutoff ? sql`AND ${orderSpec.cutoffCondition(titleCutoff, true)}` : sql``}
-        AND (${identStarts} OR (${sql.join(issueTerms, sql` AND `)}))
-      ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
-    `),
-  );
-
-  if (issueSeed.length === pageWindow && (!titleCutoff || issueSeed[pageWindow - 1]!.id !== titleCutoff.id)) {
-    const resolved = await resolveWithinCutoff(issueSeed);
-    if (resolved !== null) return { ids: resolved, lastActivityByIssueId: null };
-  }
-
-  const bestSeed = issueSeed.length >= titleSeed.length ? issueSeed : titleSeed;
-  const hasKnownLiteralMatch = bestSeed.length > 0;
-  const cutoff = bestSeed.length === pageWindow ? bestSeed[pageWindow - 1]! : undefined;
-  const cutoffInclusive = cutoff ? orderSpec.cutoffCondition(cutoff, true) : undefined;
-  const scopedFilter = cutoffInclusive ? sql`(${whereClause}) AND ${cutoffInclusive}` : whereClause;
-
-  const runFuzzyOnly = async (): Promise<SearchCandidateSelection> => {
-    const fuzzyRows = toArray<{ id: string }>(
-      await db.execute(sql`
-        SELECT ${issues.id}::text AS id FROM ${issues}
-        WHERE ${whereClause} AND ${fuzzy.predicate}
-        ORDER BY ${orderSpec.orderByIssues} LIMIT ${limit} ${offsetClause}
-      `),
-    );
-    return { ids: fuzzyRows.map((row) => row.id), lastActivityByIssueId: null };
-  };
-
-  // Stage 3: Bounded per-token cardinality probe across issues/comments/documents.
-  const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
-    allowSingleToken: true,
-    issueScopeFilter: scopedFilter,
-    probeCap: rareTokenProbeCap,
-  });
-
-  if (literalCandidateIds !== undefined) {
-    if (literalCandidateIds.length === 0) {
-      return !hasKnownLiteralMatch && fuzzy.allowed ? runFuzzyOnly() : { ids: [], lastActivityByIssueId: null };
-    }
-    // Single-token probe already proves exact literal membership before `whereClause`.
-    if (n === 1) {
-      return selectLiteralOrFuzzyOrderPage(db, {
-        whereClause,
-        literalMatchesCtes: sql`
-          WITH literal_matches AS MATERIALIZED (
-            SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at FROM ${issues}
-            WHERE ${scopedFilter} AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])
-          )
+    // Atomically probes non-seed rows strictly ahead of `cutoff` and, when
+    // `<= cutoffRemainingCap`, evaluates literal match + merges with
+    // `seedRows` in one snapshot/round-trip. Returns `null` on overflow.
+    const resolveWithinCutoff = async (seedRows: readonly OrderSeedRow[]): Promise<string[] | null> => {
+      const cutoff = seedRows[seedRows.length - 1]!;
+      const seedIds = seedRows.map((row) => row.id);
+      const matchCtes = buildCandidateContextMatchCtes(
+        companyId,
+        taskSearch,
+        sql`
+          SELECT ${issues.id} AS id, ${issueBitmask} AS issue_mask
+          FROM remaining_probe rp JOIN ${issues} ON ${issues.id} = rp.id
+          WHERE ${issues.companyId} = ${companyId}
+            AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
         `,
-        fuzzy,
-        hasKnownLiteralMatch,
-        orderByRow: orderSpec.orderByRow,
-        limit,
-        offsetClause,
+      );
+      const rows = toArray<{ overflowed: boolean; id: string | null }>(
+        await execDb.execute(sql`
+          WITH
+            remaining_probe AS MATERIALIZED (
+              SELECT ${issues.id} AS id FROM ${issues}
+              WHERE ${whereClause}
+                AND ${orderSpec.cutoffCondition(cutoff, false)}
+                AND NOT (${issues.id} = ANY(${sql.param(seedIds)}::uuid[]))
+              LIMIT ${cutoffRemainingCap + 1}
+            ),
+            probe_stats AS MATERIALIZED (SELECT count(*)::int AS cnt FROM remaining_probe),
+            ${matchCtes},
+            combined AS (
+              SELECT id FROM matched_remaining
+              UNION
+              SELECT unnest(${sql.param(seedIds)}::uuid[]) AS id
+            )
+          SELECT overflowed, id::text AS id FROM (
+            SELECT false AS overflowed, page.id, page.created_at FROM (
+              SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
+              FROM combined JOIN ${issues} ON ${issues.id} = combined.id
+              WHERE ${issues.companyId} = ${companyId}
+                AND (SELECT cnt FROM probe_stats) <= ${cutoffRemainingCap}
+              ORDER BY ${orderSpec.orderByIssues} LIMIT ${limit} ${offsetClause}
+            ) page
+            UNION ALL
+            SELECT true AS overflowed, NULL::uuid AS id, NULL::timestamptz AS created_at
+            WHERE (SELECT cnt FROM probe_stats) > ${cutoffRemainingCap}
+          ) result
+          ORDER BY overflowed DESC, ${orderSpec.orderByRow}
+        `),
+      );
+      if (rows.some((row) => row.overflowed)) return null;
+      return rows.filter((row): row is { overflowed: boolean; id: string } => row.id !== null).map((row) => row.id);
+    };
+
+    const runFuzzyOnly = async (): Promise<SearchCandidateSelection> => {
+      const fuzzyRows = toArray<{ id: string }>(
+        await execDb.execute(sql`
+          SELECT ${issues.id}::text AS id FROM ${issues}
+          WHERE ${whereClause} AND ${fuzzy.predicate}
+          ORDER BY ${orderSpec.orderByIssues} LIMIT ${limit} ${offsetClause}
+        `),
+      );
+      return { ids: fuzzyRows.map((row) => row.id), lastActivityByIssueId: null };
+    };
+
+    // Stage 1: Title + identifier seed (zero description detoast, zero comment/doc scans).
+    const titleSeed = toArray<OrderSeedRow>(
+      await execDb.execute(sql`
+        SELECT ${issues.id}::text AS id, ${issues.createdAt}::text AS created_at_text
+        FROM ${issues}
+        WHERE ${whereClause} AND (${identStarts} OR (${sql.join(titleTerms, sql` AND `)}))
+        ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
+      `),
+    );
+
+    let titleCutoff: OrderSeedRow | undefined;
+    if (titleSeed.length === pageWindow) {
+      titleCutoff = titleSeed[pageWindow - 1]!;
+      const resolved = await resolveWithinCutoff(titleSeed);
+      if (resolved !== null) return { ids: resolved, lastActivityByIssueId: null };
+    }
+
+    // If titleSeed didn't fill the page window, run the cheap single-column GIN
+    // rare-token probe BEFORE scanning descriptions: selective terms resolve in
+    // a single GIN probe without detoasting descriptions.
+    let literalCandidateIds: string[] | undefined;
+    let probedBeforeStage2 = false;
+    if (!titleCutoff) {
+      probedBeforeStage2 = true;
+      literalCandidateIds = await probeRareTokenCandidateSuperset(execDb, companyId, taskSearch, {
+        allowSingleToken: true,
+        issueScopeFilter: whereClause,
+        probeCap: rareTokenProbeCap,
+      });
+      if (literalCandidateIds !== undefined) {
+        if (literalCandidateIds.length === 0) {
+          return titleSeed.length === 0 && fuzzy.allowed ? runFuzzyOnly() : { ids: [], lastActivityByIssueId: null };
+        }
+        if (n === 1) {
+          return selectLiteralOrFuzzyOrderPage(execDb, {
+            whereClause,
+            literalMatchesCtes: sql`
+              WITH literal_matches AS MATERIALIZED (
+                SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at FROM ${issues}
+                WHERE ${whereClause} AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])
+              )
+            `,
+            fuzzy,
+            hasKnownLiteralMatch: titleSeed.length > 0,
+            orderByRow: orderSpec.orderByRow,
+            limit,
+            offsetClause,
+          });
+        }
+      }
+    }
+
+    // Stage 2: Title + identifier + description seed, bounded by `titleCutoff` when available.
+    // Skip when Stage 3 already pruned to a small candidate set.
+    let issueSeed: OrderSeedRow[] = [];
+    if (literalCandidateIds === undefined) {
+      issueSeed = toArray<OrderSeedRow>(
+        await execDb.execute(sql`
+          SELECT ${issues.id}::text AS id, ${issues.createdAt}::text AS created_at_text
+          FROM ${issues}
+          WHERE ${whereClause}
+            ${titleCutoff ? sql`AND ${orderSpec.cutoffCondition(titleCutoff, true)}` : sql``}
+            AND (${identStarts} OR (${sql.join(issueTerms, sql` AND `)}))
+          ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
+        `),
+      );
+
+      if (issueSeed.length === pageWindow && (!titleCutoff || issueSeed[pageWindow - 1]!.id !== titleCutoff.id)) {
+        const resolved = await resolveWithinCutoff(issueSeed);
+        if (resolved !== null) return { ids: resolved, lastActivityByIssueId: null };
+      }
+    }
+
+    const bestSeed = issueSeed.length >= titleSeed.length ? issueSeed : titleSeed;
+    const hasKnownLiteralMatch = bestSeed.length > 0;
+    const cutoff = bestSeed.length === pageWindow ? bestSeed[pageWindow - 1]! : undefined;
+    const cutoffInclusive = cutoff ? orderSpec.cutoffCondition(cutoff, true) : undefined;
+    const scopedFilter = cutoffInclusive ? sql`(${whereClause}) AND ${cutoffInclusive}` : whereClause;
+
+    // Stage 3: Bounded per-token cardinality probe across issues/comments/documents.
+    if (!probedBeforeStage2) {
+      literalCandidateIds = await probeRareTokenCandidateSuperset(execDb, companyId, taskSearch, {
+        allowSingleToken: true,
+        issueScopeFilter: scopedFilter,
+        probeCap: rareTokenProbeCap,
       });
     }
-  } else if (!cutoff && pageWindow <= prefixBatchMax / 2) {
-    // Stage 3b: Every token is common and no direct-issue cutoff exists (e.g.
-    // common comment-only term). Check a leading sort-order prefix batch atomically.
-    const prefixCap = Math.min(prefixBatchMax, Math.max(pageWindow * 8, prefixBatchMin));
-    const prefixMatchCtes = buildCandidateContextMatchCtes(
-      companyId,
-      taskSearch,
-      sql`
-        SELECT ${issues.id} AS id, ${issueBitmask} AS issue_mask
-        FROM prefix_ids pi JOIN ${issues} ON ${issues.id} = pi.id
-        WHERE ${issues.companyId} = ${companyId}
-      `,
-    );
-    const prefixResult = toArray<{ prefix_cnt: number; id: string | null }>(
-      await db.execute(sql`
-        WITH
-          prefix_ids AS MATERIALIZED (
-            SELECT ${issues.id} AS id FROM ${issues}
-            WHERE ${whereClause} ORDER BY ${orderSpec.orderByIssues} LIMIT ${prefixCap}
-          ),
-          prefix_stats AS MATERIALIZED (SELECT count(*)::int AS cnt FROM prefix_ids),
-          ${prefixMatchCtes}
-        SELECT prefix_cnt, id::text AS id FROM (
-          SELECT (SELECT cnt FROM prefix_stats) AS prefix_cnt, page.id, page.created_at FROM (
-            SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
-            FROM matched_remaining JOIN ${issues} ON ${issues.id} = matched_remaining.id
-            WHERE ${issues.companyId} = ${companyId}
-            ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
-          ) page
-          UNION ALL
-          SELECT (SELECT cnt FROM prefix_stats) AS prefix_cnt, NULL::uuid AS id, NULL::timestamptz AS created_at
-          WHERE NOT EXISTS (SELECT 1 FROM matched_remaining)
-        ) result
-        ORDER BY (id IS NULL) ASC, ${orderSpec.orderByRow}
-      `),
-    );
-    const prefixCnt = Number(prefixResult[0]?.prefix_cnt ?? 0);
-    if (prefixCnt === 0) return { ids: [], lastActivityByIssueId: null };
-    const matchedPrefixIds = prefixResult
-      .filter((row): row is { prefix_cnt: number; id: string } => row.id !== null)
-      .map((row) => row.id);
-    const exhaustedAllEligible = prefixCnt < prefixCap;
-    if (matchedPrefixIds.length >= pageWindow || (exhaustedAllEligible && matchedPrefixIds.length > 0)) {
-      return { ids: matchedPrefixIds.slice(offset, offset + limit), lastActivityByIssueId: null };
-    }
-    if (exhaustedAllEligible && matchedPrefixIds.length === 0) {
-      return fuzzy.allowed ? runFuzzyOnly() : { ids: [], lastActivityByIssueId: null };
-    }
-  }
 
-  // Stage 4: Lightweight literal/fuzzy ID CTE (no `projectFlags`, no
-  // `taskSearchScore`, no canonical last-activity subqueries).
-  const fullTokenMask = (1 << n) - 1;
-  const identBit = 1 << n;
-  const { comments, documents } = taskSearchContextMaskQueries(companyId, taskSearch, {
-    includeContext: true,
-    literalCandidateIds,
-  });
-  const issueCandidateGuard = literalCandidateIds !== undefined
-    ? sql`AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])`
-    : sql``;
-
-  return selectLiteralOrFuzzyOrderPage(db, {
-    whereClause,
-    literalMatchesCtes: sql`
-      WITH
-        comment_masks AS MATERIALIZED (${comments}),
-        document_masks AS MATERIALIZED (${documents}),
-        issue_masks AS MATERIALIZED (
-          SELECT ${issues.id} AS id, ${issueBitmask} AS mask FROM ${issues}
-          WHERE ${scopedFilter} ${issueCandidateGuard}
-            AND (
-              ${taskSearchAny(sql`issues.title`, taskSearch)}
-              OR ${taskSearchAny(sql`issues.identifier`, taskSearch)}
-              OR ${taskSearchAny(sql`issues.description`, taskSearch)}
-              OR ${identStarts}
+    if (literalCandidateIds !== undefined) {
+      if (literalCandidateIds.length === 0) {
+        return !hasKnownLiteralMatch && fuzzy.allowed ? runFuzzyOnly() : { ids: [], lastActivityByIssueId: null };
+      }
+      // Single-token probe already proves exact literal membership before `whereClause`.
+      if (n === 1) {
+        return selectLiteralOrFuzzyOrderPage(execDb, {
+          whereClause,
+          literalMatchesCtes: sql`
+            WITH literal_matches AS MATERIALIZED (
+              SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at FROM ${issues}
+              WHERE ${scopedFilter} AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])
             )
-        ),
-        literal_candidates AS MATERIALIZED (
-          SELECT id FROM (
-            SELECT id, mask AS i_mask, 0::int AS c_mask, 0::int AS d_mask FROM issue_masks
+          `,
+          fuzzy,
+          hasKnownLiteralMatch,
+          orderByRow: orderSpec.orderByRow,
+          limit,
+          offsetClause,
+        });
+      }
+    } else if (!cutoff && pageWindow <= prefixBatchMax / 2) {
+      // Stage 3b: Every token is common and no direct-issue cutoff exists (e.g.
+      // common comment-only term). Check a leading sort-order prefix batch atomically.
+      const prefixCap = Math.min(prefixBatchMax, Math.max(pageWindow * 8, prefixBatchMin));
+      const prefixMatchCtes = buildCandidateContextMatchCtes(
+        companyId,
+        taskSearch,
+        sql`
+          SELECT ${issues.id} AS id, ${issueBitmask} AS issue_mask
+          FROM prefix_ids pi JOIN ${issues} ON ${issues.id} = pi.id
+          WHERE ${issues.companyId} = ${companyId}
+        `,
+      );
+      const prefixResult = toArray<{ prefix_cnt: number; id: string | null }>(
+        await execDb.execute(sql`
+          WITH
+            prefix_ids AS MATERIALIZED (
+              SELECT ${issues.id} AS id FROM ${issues}
+              WHERE ${whereClause} ORDER BY ${orderSpec.orderByIssues} LIMIT ${prefixCap}
+            ),
+            prefix_stats AS MATERIALIZED (SELECT count(*)::int AS cnt FROM prefix_ids),
+            ${prefixMatchCtes}
+          SELECT prefix_cnt, id::text AS id FROM (
+            SELECT (SELECT cnt FROM prefix_stats) AS prefix_cnt, page.id, page.created_at FROM (
+              SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
+              FROM matched_remaining JOIN ${issues} ON ${issues.id} = matched_remaining.id
+              WHERE ${issues.companyId} = ${companyId}
+              ORDER BY ${orderSpec.orderByIssues} LIMIT ${pageWindow}
+            ) page
             UNION ALL
-            SELECT issue_id AS id, 0::int AS i_mask, mask AS c_mask, 0::int AS d_mask FROM comment_masks
-            UNION ALL
-            SELECT issue_id AS id, 0::int AS i_mask, 0::int AS c_mask, mask AS d_mask FROM document_masks
-          ) hits
-          GROUP BY id
-          HAVING ((bit_or(i_mask) | bit_or(c_mask) | bit_or(d_mask)) & ${fullTokenMask}) = ${fullTokenMask}
-              OR (bit_or(i_mask) & ${identBit}) <> 0
-        ),
-        literal_matches AS MATERIALIZED (
-          SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
-          FROM literal_candidates lc JOIN ${issues} ON ${issues.id} = lc.id
-          WHERE ${scopedFilter}
-        )
-    `,
-    fuzzy,
-    hasKnownLiteralMatch,
-    orderByRow: orderSpec.orderByRow,
-    limit,
-    offsetClause,
+            SELECT (SELECT cnt FROM prefix_stats) AS prefix_cnt, NULL::uuid AS id, NULL::timestamptz AS created_at
+            WHERE NOT EXISTS (SELECT 1 FROM matched_remaining)
+          ) result
+          ORDER BY (id IS NULL) ASC, ${orderSpec.orderByRow}
+        `),
+      );
+      const prefixCnt = Number(prefixResult[0]?.prefix_cnt ?? 0);
+      if (prefixCnt === 0) return { ids: [], lastActivityByIssueId: null };
+      const matchedPrefixIds = prefixResult
+        .filter((row): row is { prefix_cnt: number; id: string } => row.id !== null)
+        .map((row) => row.id);
+      const exhaustedAllEligible = prefixCnt < prefixCap;
+      if (matchedPrefixIds.length >= pageWindow || (exhaustedAllEligible && matchedPrefixIds.length > 0)) {
+        return { ids: matchedPrefixIds.slice(offset, offset + limit), lastActivityByIssueId: null };
+      }
+      if (exhaustedAllEligible && matchedPrefixIds.length === 0) {
+        return fuzzy.allowed ? runFuzzyOnly() : { ids: [], lastActivityByIssueId: null };
+      }
+    }
+
+    // Stage 4: Lightweight literal/fuzzy ID CTE (no `projectFlags`, no
+    // `taskSearchScore`, no canonical last-activity subqueries).
+    const fullTokenMask = (1 << n) - 1;
+    const identBit = 1 << n;
+    const { comments, documents } = taskSearchContextMaskQueries(companyId, taskSearch, {
+      includeContext: true,
+      literalCandidateIds,
+    });
+    const issueCandidateGuard = literalCandidateIds !== undefined
+      ? sql`AND ${issues.id} = ANY(${sql.param(literalCandidateIds)}::uuid[])`
+      : sql``;
+
+    return selectLiteralOrFuzzyOrderPage(execDb, {
+      whereClause,
+      literalMatchesCtes: sql`
+        WITH
+          comment_masks AS MATERIALIZED (${comments}),
+          document_masks AS MATERIALIZED (${documents}),
+          issue_masks AS MATERIALIZED (
+            SELECT ${issues.id} AS id, ${issueBitmask} AS mask FROM ${issues}
+            WHERE ${scopedFilter} ${issueCandidateGuard}
+              AND (
+                ${taskSearchAny(sql`issues.title`, taskSearch)}
+                OR ${taskSearchAny(sql`issues.identifier`, taskSearch)}
+                OR ${taskSearchAny(sql`issues.description`, taskSearch)}
+                OR ${identStarts}
+              )
+          ),
+          literal_candidates AS MATERIALIZED (
+            SELECT id FROM (
+              SELECT id, mask AS i_mask, 0::int AS c_mask, 0::int AS d_mask FROM issue_masks
+              UNION ALL
+              SELECT issue_id AS id, 0::int AS i_mask, mask AS c_mask, 0::int AS d_mask FROM comment_masks
+              UNION ALL
+              SELECT issue_id AS id, 0::int AS i_mask, 0::int AS c_mask, mask AS d_mask FROM document_masks
+            ) hits
+            GROUP BY id
+            HAVING ((bit_or(i_mask) | bit_or(c_mask) | bit_or(d_mask)) & ${fullTokenMask}) = ${fullTokenMask}
+                OR (bit_or(i_mask) & ${identBit}) <> 0
+          ),
+          literal_matches AS MATERIALIZED (
+            SELECT ${issues.id} AS id, ${issues.createdAt} AS created_at
+            FROM literal_candidates lc JOIN ${issues} ON ${issues.id} = lc.id
+            WHERE ${scopedFilter}
+          )
+      `,
+      fuzzy,
+      hasKnownLiteralMatch,
+      orderByRow: orderSpec.orderByRow,
+      limit,
+      offsetClause,
+    });
   });
 }
 
@@ -850,91 +816,116 @@ export async function selectSearchCandidatePage(
   const issueTerms = taskSearchIssueTerms(taskSearch);
   const includePriority = sortField !== "updated";
   const ascendingActivity = sortField === "updated" && sortDir === "asc";
+  const n = taskSearch.tokens.length;
 
-  // Tier 1: title + identifier only (keeps WHERE strictly on GIN-indexable
-  // ILIKE predicates — `identStarts` already covers `identExact`; zero
-  // description detoasting, zero issue_comments/documents scans).
-  let pageRows = await executeSearchTierPage(db, {
-    companyId,
-    leadingWithClause: sql`WITH`,
-    scoredBody: sql`
-      SELECT
-        ${issues.id} AS id,
-        ${issues.updatedAt} AS updated_at,
-        (${priorityOrder})::int AS priority_rank,
-        ${taskSearchDirectScoreExpr(taskSearch, "title")} AS score
-      FROM ${issues}
-      WHERE ${whereClause}
-        AND (
-          ${identStarts}
-          OR (${sql.join(titleTerms, sql` AND `)})
-        )
-    `,
-    includePriority,
-    ascendingActivity,
-    limit,
-    offset,
-    requireFullWindow: true,
-  });
+  const pageRows = await runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter) => {
+    const runTier1 = () =>
+      executeSearchTierPage(execDb, {
+        companyId,
+        leadingWithClause: sql`WITH`,
+        scoredBody: sql`
+          SELECT
+            ${issues.id} AS id,
+            ${issues.updatedAt} AS updated_at,
+            (${priorityOrder})::int AS priority_rank,
+            ${taskSearchDirectScoreExpr(taskSearch, "title")} AS score
+          FROM ${issues}
+          WHERE ${whereClause}
+            AND (
+              ${identStarts}
+              OR (${sql.join(titleTerms, sql` AND `)})
+            )
+        `,
+        includePriority,
+        ascendingActivity,
+        limit,
+        offset,
+        requireFullWindow: true,
+      });
 
-  // Tier 2: include description (still zero issue_comments/documents scans).
-  if (pageRows.length < limit) {
-    pageRows = await executeSearchTierPage(db, {
-      companyId,
-      leadingWithClause: sql`WITH`,
-      scoredBody: sql`
-        SELECT
-          ${issues.id} AS id,
-          ${issues.updatedAt} AS updated_at,
-          (${priorityOrder})::int AS priority_rank,
-          ${taskSearchDirectScoreExpr(taskSearch, "issue")} AS score
-        FROM ${issues}
-        WHERE ${whereClause}
-          AND (
-            ${identStarts}
-            OR (${sql.join(issueTerms, sql` AND `)})
-          )
-      `,
-      includePriority,
-      ascendingActivity,
-      limit,
-      offset,
-      requireFullWindow: true,
-    });
-  }
+    const runTier2 = () =>
+      executeSearchTierPage(execDb, {
+        companyId,
+        leadingWithClause: sql`WITH`,
+        scoredBody: sql`
+          SELECT
+            ${issues.id} AS id,
+            ${issues.updatedAt} AS updated_at,
+            (${priorityOrder})::int AS priority_rank,
+            ${taskSearchDirectScoreExpr(taskSearch, "issue")} AS score
+          FROM ${issues}
+          WHERE ${whereClause}
+            AND (
+              ${identStarts}
+              OR (${sql.join(issueTerms, sql` AND `)})
+            )
+        `,
+        includePriority,
+        ascendingActivity,
+        limit,
+        offset,
+        requireFullWindow: true,
+      });
 
-  // Tier 3: full search (comments, documents, and fuzzy fallback).
-  // For multi-token queries, first check if any single token is rare (<= 500
-  // matches per source) so we avoid scanning tens of thousands of comments for
-  // common sibling tokens.
-  if (pageRows.length < limit) {
-    const literalCandidateIds = await probeRareTokenCandidateSuperset(db, companyId, taskSearch, {
+    const runTier3 = async (literalCandidateIds: readonly string[] | undefined) => {
+      if (literalCandidateIds?.length === 0 && !taskSearchFuzzyCondition(taskSearch).allowed) {
+        return [] as SearchPageRow[];
+      }
+      const contextProbe = literalCandidateIds === undefined && n === 1
+        ? await probeBroadTaskSearchContext(execDb, companyId, taskSearch, true)
+        : undefined;
+      const priorityFromMatched = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
+      const searchCtes = taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
+        includeDisplayStatus: false,
+        scopeFilter: whereClause,
+        literalCandidateIds,
+        contextProbe,
+        useFuzzyTrgmPrefilter,
+      });
+      return executeSearchTierPage(execDb, {
+        companyId,
+        leadingWithClause: sql`${searchCtes},`,
+        scoredBody: sql`
+          SELECT
+            m.id AS id,
+            m.updated_at AS updated_at,
+            (${priorityFromMatched})::int AS priority_rank,
+            ${taskSearchScore(taskSearch)} AS score
+          FROM matched m
+        `,
+        includePriority,
+        ascendingActivity,
+        limit,
+        offset,
+        requireFullWindow: false,
+      });
+    };
+
+    // Tier 1 (title + identifier) always runs first: it stays strictly on
+    // GIN-indexed non-TOAST columns and resolves broad queries ("agent",
+    // "agent workflow") in a single fast query without touching descriptions,
+    // comments, or documents.
+    let rows = await runTier1();
+    if (rows.length >= limit) return rows;
+
+    // Fewer than `limit` title hits: probe with bounded single-column GIN arms.
+    // Whenever any token is selective (identifiers, rare words, multi-token
+    // with a rare sibling, typos, 0-hit queries), jump straight to Tier 3 on
+    // the small candidate set, skipping Tier 2 description detoasting.
+    const literalCandidateIds = await probeRareTokenCandidateSuperset(execDb, companyId, taskSearch, {
+      allowSingleToken: true,
       probeCap: caps?.rareTokenProbeCap,
     });
-    const priorityFromMatched = sql`CASE m.priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END`;
-    const searchCtes = taskSearchCtes(companyId, taskSearch, true, whereClause, undefined, {
-      includeDisplayStatus: false,
-      scopeFilter: whereClause,
-      literalCandidateIds,
-    });
-    pageRows = await executeSearchTierPage(db, {
-      companyId,
-      leadingWithClause: sql`${searchCtes},`,
-      scoredBody: sql`
-        SELECT
-          m.id AS id,
-          m.updated_at AS updated_at,
-          (${priorityFromMatched})::int AS priority_rank,
-          ${taskSearchScore(taskSearch)} AS score
-        FROM matched m
-      `,
-      includePriority,
-      ascendingActivity,
-      limit,
-      offset,
-      requireFullWindow: false,
-    });
-  }
+    if (literalCandidateIds !== undefined) {
+      return runTier3(literalCandidateIds);
+    }
+
+    // All tokens are broad with < `limit` title hits: try Tier 2, then Tier 3
+    // with `probeBroadTaskSearchContext`.
+    rows = await runTier2();
+    if (rows.length < limit) rows = await runTier3(undefined);
+    return rows;
+  });
 
   const lastActivityByIssueId = new Map<string, SearchCandidateLastActivity>();
   for (const row of pageRows) {
