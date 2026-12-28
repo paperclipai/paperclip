@@ -6905,6 +6905,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   --coordinator-task-radius: var(--radius-xl);
 }
 .coordinator-task-commitment-content { position: relative; min-width: 0; }
+/* A created task in the chat feed is a quiet line: the shell keeps its entry
+   light and draws no card. */
+.coordinator-task-commitment.coordinator-task-commitment-line { border: 0; border-radius: var(--radius-sm); background: transparent; }
 .coordinator-decision-motion { border-radius: var(--radius-lg); box-shadow: var(--coordinator-card-shadow); }
 :where([data-ui-refresh]) :is(.coordinator-decision-motion, .coordinator-decision-card, [data-attention-row]) {
   background-color: var(--decision-surface);

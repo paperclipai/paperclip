@@ -112,3 +112,14 @@ export function universalChecks(trace: Trace, startWithoutAsking: boolean, repor
     { id: "settled", passed: !trace.timedOut, detail: trace.timedOut ? "Work was still open at the time limit" : "All work settled" },
   ];
 }
+
+export function answerTo(trace: Trace, step: string): string {
+  const asked = trace.messages.find(message => message.step === step);
+  if (!asked) throw new Error(`The message "${step}" was not sent, so nothing answers it.`);
+  const task = trace.tasks.find(entry => entry.sourceMessageId === asked.id);
+  const result = task && agentMessages(trace).find(message => mentions(message, task) &&
+    !trace.tasks.some(other => other !== task && mentions(message, other)));
+  const answer = result ?? repliesTo(trace, asked).sort((a, b) => a.replyTo.length - b.replyTo.length || a.at - b.at)[0];
+  if (!answer) throw new Error(`No answer to the message "${step}" was found, so the reply has nothing to point at.`);
+  return answer.id;
+}
