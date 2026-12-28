@@ -13,6 +13,7 @@ export type PluginSlotContext = {
   /** Parent entity ID for nested slots (e.g. comment annotations within an issue). */
   parentEntityId?: string | null;
   projectRef?: string | null;
+  userId?: string | null;
   /** Optional host container metadata (e.g. `environment: "hostInline"` for chat embeds). */
   renderEnvironment?: PluginRenderEnvironmentContext | null;
 };
