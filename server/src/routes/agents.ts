@@ -6817,14 +6817,23 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // from the patch so it never reaches the update values.
     const applyStoredClaudeLogin = patchData.applyStoredClaudeLogin === true;
     delete patchData.applyStoredClaudeLogin;
-    const changesEnvironment = hasOwn(patchData, "defaultEnvironmentId")
-      && (patchData.defaultEnvironmentId ?? null) !== (existing.defaultEnvironmentId ?? null);
-    const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType") || changesEnvironment)
+    // Clearing the environment, or choosing a local one, makes the agent run its
+    // commands on the Paperclip host, so an agent needs the host-command grant
+    // for that. A move to a sandbox, plugin or SSH environment needs only
+    // agents:configure.
+    const nextEnvironmentId = hasOwn(patchData, "defaultEnvironmentId")
+      ? (typeof patchData.defaultEnvironmentId === "string" ? patchData.defaultEnvironmentId : null)
+      : undefined;
+    let movesToHost = false;
+    if (req.actor.type === "agent" && nextEnvironmentId !== undefined
+      && nextEnvironmentId !== (existing.defaultEnvironmentId ?? null)) {
+      const nextEnvironment = nextEnvironmentId ? await environmentsSvc.getById(nextEnvironmentId) : null;
+      movesToHost = !nextEnvironment || nextEnvironment.driver === "local";
+    }
+    const hostCommandsAllowed = (hasOwn(patchData, "adapterConfig") || hasOwn(patchData, "adapterType") || movesToHost)
       && await agentMayConfigureHostCommands(req, existing.companyId);
-    // Moving an agent to another environment, or off its sandbox, decides where
-    // its commands run, so an agent needs the host-command grant for it.
-    if (req.actor.type === "agent" && changesEnvironment && !hostCommandsAllowed) {
-      throw forbidden(`Only an operator, or an agent with ${AGENT_HOST_COMMAND_GRANT_KEY}, can change an agent's environment.`);
+    if (movesToHost && !hostCommandsAllowed) {
+      throw forbidden(`Only an operator, or an agent with ${AGENT_HOST_COMMAND_GRANT_KEY}, can move an agent to the Paperclip host.`);
     }
     if (hasOwn(patchData, "adapterConfig")) {
       const adapterConfig = asRecord(patchData.adapterConfig);

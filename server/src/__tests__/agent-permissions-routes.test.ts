@@ -3125,6 +3125,34 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
+    it("refuses moving a peer to a local environment without the host-command grant", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
+      mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666661", companyId, driver: "local", config: {} });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666661" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("agents:configure_host_commands");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("does not ask for the host-command grant to move a peer to another sandbox", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
+      mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666662", companyId, driver: "sandbox", config: {} });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666662" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalledWith(agentId,
+        expect.objectContaining({ defaultEnvironmentId: "66666666-6666-4666-8666-666666666662" }), expect.anything());
+    });
+
     it("lets the grant holder move a peer off its environment", async () => {
       mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
       mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
