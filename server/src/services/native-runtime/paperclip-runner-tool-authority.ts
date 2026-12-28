@@ -1,5 +1,6 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { canActorReadPrivateAgent, filterReadableAgentsForPrivacy } from "../agent-privacy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -1691,12 +1692,21 @@ export class PaperclipRunnerToolAuthority {
         return boundedDocumentRead(call.tool, { revisions });
       }
       case "write_document": return this.#writeDocument(input);
-      case "list_agents":
-        return { actors: (await agentService(this.db).list(this.binding.companyId)).map(redactedActor) };
+      case "list_agents": {
+        const listed = await agentService(this.db).list(this.binding.companyId);
+        const readable = await filterReadableAgentsForPrivacy(this.db, this.#privacyActor(context.run), listed);
+        return { actors: readable.map(redactedActor) };
+      }
       case "get_agent": {
         const actorId = requiredString(input.actorId);
         const actor = await agentService(this.db).getById(actorId);
-        if (!actor || actor.companyId !== this.binding.companyId) throw await this.#agentNotFound(actorId);
+        if (
+          !actor ||
+          actor.companyId !== this.binding.companyId ||
+          !(await canActorReadPrivateAgent(this.db, this.#privacyActor(context.run), actor))
+        ) {
+          throw await this.#agentNotFound(actorId);
+        }
         return { actor: redactedActor(actor) };
       }
       case "list_approvals":
