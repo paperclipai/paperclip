@@ -50,7 +50,7 @@ index 07f6716702ac888215c86ad6e0071aaf55ae519c..c49ad1e3b676e40f9acfd583114d6fd8
        build(q)
        return write(toBuffer(q))
          && !q.describeFirst
-+        && !q.knownTypes
++        && (!q.knownTypes || connection.reserved)
          && !q.cursorFn
 -        && sent.length < max_pipeline
          && (!q.options.onexecute || q.options.onexecute(connection))
@@ -391,7 +391,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..2b521f711799d1b34e1e1ba6fd65eff2
        build(q)
        return write(toBuffer(q))
          && !q.describeFirst
-+        && !q.knownTypes
++        && (!q.knownTypes || connection.reserved)
          && !q.cursorFn
 -        && sent.length < max_pipeline
          && (!q.options.onexecute || q.options.onexecute(connection))

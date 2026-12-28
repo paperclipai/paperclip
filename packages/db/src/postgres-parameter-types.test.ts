@@ -16,6 +16,7 @@ const cjsPostgres = createRequire(import.meta.url)("postgres") as typeof esmPost
 async function startRecordingProxy(databasePort: number) {
   const flights: string[] = [];
   const sockets = new Set<net.Socket>();
+  let held: Array<() => void> | undefined;
   const server = net.createServer(client => {
     const upstream = net.connect(databasePort, "127.0.0.1");
     let started = false;
@@ -28,7 +29,10 @@ async function startRecordingProxy(databasePort: number) {
     }
     client.on("close", () => upstream.destroy());
     upstream.on("close", () => client.destroy());
-    upstream.pipe(client);
+    upstream.on("data", chunk => {
+      if (held) held.push(() => client.write(chunk));
+      else client.write(chunk);
+    });
     client.on("data", chunk => {
       pending = Buffer.concat([pending, chunk]);
       for (;;) {
@@ -52,6 +56,12 @@ async function startRecordingProxy(databasePort: number) {
   return {
     port: (server.address() as net.AddressInfo).port,
     take: () => flights.splice(0),
+    holdReplies: () => { held = []; },
+    releaseReplies: () => {
+      const replies = held ?? [];
+      held = undefined;
+      for (const reply of replies) reply();
+    },
     close: async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise(resolve => server.close(resolve));
@@ -73,6 +83,7 @@ describe.skipIf(!support.supported)("postgres parameter types", () => {
     await admin.unsafe("drop table if exists parameter_types; create table parameter_types(id int primary key, note text, body jsonb, at timestamptz, tags text[])");
   });
   afterEach(async () => {
+    proxy.releaseReplies();
     for (const client of clients.splice(0)) await client.end({ timeout: 1 });
     proxy.take();
   });
@@ -137,6 +148,22 @@ describe.skipIf(!support.supported)("postgres parameter types", () => {
       await admin.unsafe("alter table parameter_types alter column note type int using note::int");
       expect([...await read()]).toEqual([{ id: 1 }]);
       expect([...await read()]).toEqual([{ id: 1 }]);
+    });
+
+    it.each([[true, 3], [false, 1]] as const)("sends parallel known statements together only in a transaction (%s)", async (transaction, expected) => {
+      const client = connect(postgres, { max: 1 });
+      const readAll = async (sql: Pick<typeof client, "unsafe">) => {
+        await sql.unsafe("select $1::int as value", [0]);
+        proxy.take();
+        proxy.holdReplies();
+        const reads = Promise.all([1, 2, 3].map(value => sql.unsafe("select $1::int as value", [value])));
+        await new Promise(resolve => setTimeout(resolve, 200));
+        const flights = proxy.take();
+        proxy.releaseReplies();
+        return { flights, values: (await reads).map(rows => rows[0]!.value) };
+      };
+      const result = transaction ? await client.begin(readAll) : await readAll(client);
+      expect(result).toEqual({ flights: Array(expected).fill("PDBES"), values: [1, 2, 3] });
     });
 
     it("keeps statement order in a transaction, and rolls back when a known statement fails", async () => {

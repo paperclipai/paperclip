@@ -170,9 +170,12 @@ statement, the values, and the execution together, on any connection and with
 any `DATABASE_PREPARED_STATEMENTS` setting. It declares no additional types to
 PostgreSQL. A client keeps at most 2,000 texts and no text longer than 16 KB.
 Each answer from PostgreSQL refreshes the types, and a failed query removes
-them, so the next execution asks again. The connection accepts no other query
-until the first execution on it ends, as before. Queries that only describe a
-statement, and cursors, still ask first.
+them, so the next execution asks again. A pool connection accepts no other query
+until the current one ends, as before, so a slow query does not delay another
+request. A reserved connection and a transaction send queries that the caller
+starts in parallel together, in order: a `Promise.all` of known reads in a
+transaction costs one round trip. Queries that only describe a statement, and
+cursors, still ask first.
 `packages/db/src/postgres-parameter-types.test.ts` checks the messages that the
 driver sends and the values that PostgreSQL stores.
 
