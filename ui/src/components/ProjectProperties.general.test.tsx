@@ -383,18 +383,15 @@ describe("ProjectProperties general configuration", () => {
       });
     }
 
-    // Typing fast must not trigger live saves or slug changes.
     expect(onFieldUpdate).not.toHaveBeenCalled();
     expect(input!.value).toBe("Platform Core");
     expect(saveButton!.disabled).toBe(false);
 
-    // Blurring without clicking Save does not auto-save.
     await act(async () => {
       input!.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
     });
     expect(onFieldUpdate).not.toHaveBeenCalled();
 
-    // Clicking Save commits the renamed project once.
     await act(async () => {
       saveButton!.click();
     });
@@ -412,7 +409,6 @@ describe("ProjectProperties general configuration", () => {
     ) as HTMLButtonElement;
     const setInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
 
-    // Whitespace-only name cannot be saved.
     await act(async () => {
       setInputValue.call(input, "   ");
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -420,14 +416,12 @@ describe("ProjectProperties general configuration", () => {
     expect(saveButton.disabled).toBe(true);
     expect(onFieldUpdate).not.toHaveBeenCalled();
 
-    // Escape reverts the draft back to the saved project name.
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     expect(input.value).toBe("Paperclip");
     expect(saveButton.disabled).toBe(true);
 
-    // Trims surrounding whitespace when saving.
     await act(async () => {
       setInputValue.call(input, "  Renamed Project  ");
       input.dispatchEvent(new Event("input", { bubbles: true }));

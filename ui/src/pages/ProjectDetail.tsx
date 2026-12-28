@@ -180,8 +180,12 @@ export function ProjectDetail() {
       ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
       : false;
     if (!redirected && isLatestSave) {
-      if (updated) {
-        queryClient.setQueryData([...queryKeys.projects.detail(route.routeProjectRef), route.lookupCompanyId ?? null], updated);
+      if (
+        updated &&
+        route.lookupCompanyId === updated.companyId &&
+        (route.routeProjectRef === updated.id || route.routeProjectRef === projectRouteRef(updated))
+      ) {
+        queryClient.setQueryData([...queryKeys.projects.detail(route.routeProjectRef), updated.companyId], updated);
       }
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
     }
@@ -359,6 +363,11 @@ export function ProjectDetail() {
   const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
     fieldSaveRequestIds.current[field] = requestId;
+    const existingTimer = fieldSaveTimers.current[field];
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      delete fieldSaveTimers.current[field];
+    }
     setFieldState(field, "saving");
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
