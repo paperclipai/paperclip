@@ -2897,9 +2897,12 @@ function invalidateActivityQueries(
 
   if (entityType === "chat_share") {
     // Sent only to the share's sender and recipients: refresh the recipient's
-    // Inbox rows. The sidebar badges, which count unread shares, were
-    // invalidated above with every activity event.
+    // Inbox rows, the sender's read states, and the share page. The sidebar
+    // badges, which count unread shares, were invalidated above with every
+    // activity event.
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.sent(companyId) });
+    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.detail(companyId, entityId) });
     return;
   }
 

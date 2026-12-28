@@ -206,13 +206,17 @@ describe("LiveUpdatesProvider issue invalidation", () => {
 
     it("refreshes received shares and the sidebar badges when a chat share arrives", () => {
       const client = new QueryClient();
-      const own = [queryKeys.chatShares.received("company-1"), queryKeys.sidebarBadges("company-1")];
-      seed(client, [...own, queryKeys.chatShares.received("company-2"), queryKeys.access.joinRequests("company-1")]);
+      const own = [
+        queryKeys.chatShares.received("company-1"), queryKeys.sidebarBadges("company-1"),
+        queryKeys.chatShares.sent("company-1"), queryKeys.chatShares.detail("company-1", "share-1"),
+      ];
+      seed(client, [...own, queryKeys.chatShares.received("company-2"), queryKeys.chatShares.detail("company-1", "share-2"), queryKeys.access.joinRequests("company-1")]);
       __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
         entityType: "chat_share", entityId: "share-1", action: "chat_share.created",
       }, { userId: "user-2", agentId: null });
       for (const key of own) expect(invalidated(client, key)).toBe(true);
       expect(invalidated(client, queryKeys.chatShares.received("company-2"))).toBe(false);
+      expect(invalidated(client, queryKeys.chatShares.detail("company-1", "share-2"))).toBe(false);
       expect(invalidated(client, queryKeys.access.joinRequests("company-1"))).toBe(false);
       client.clear();
     });

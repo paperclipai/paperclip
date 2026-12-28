@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -40,6 +40,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 type SourceIssue = IssuePrivacyRow & { identifier: string | null; title: string };
 type ShareRow = typeof chatShares.$inferSelect;
 
+/** The millisecond a stored time falls in, as a half-open range. */
+const millisecondOf = (value: Date): [Date, Date] => [new Date(value.getTime()), new Date(value.getTime() + 1)];
+
 const refKey = (ref: ChatShareRecipientRef) => `${ref.type}:${ref.id}`;
 
 function uniqueRecipients(recipients: ChatShareRecipientRef[]): ChatShareRecipientRef[] {
@@ -75,6 +78,15 @@ const emptySnapshot = (): ChatShareItemSnapshot => ({
 export function chatShareService(db: Db) {
   const settings = instanceSettingsService(db);
   const access = authorizationService(db);
+
+  /** The person who sent a share, so a read or unread change can reach their open pages. */
+  async function senderOf(companyId: string, shareId: string): Promise<string | null> {
+    const [row] = await db
+      .select({ createdByUserId: chatShares.createdByUserId })
+      .from(chatShares)
+      .where(and(eq(chatShares.id, shareId), eq(chatShares.companyId, companyId)));
+    return row?.createdByUserId ?? null;
+  }
 
   async function assertEnabled() {
     const experimental = await settings.getExperimental();
@@ -424,13 +436,34 @@ export function chatShareService(db: Db) {
             eq(chatShareRecipients.subjectType, "user"),
             eq(chatShareRecipients.subjectId, userId),
             // The column is compared as stored so the recipient index can serve it.
-            // One millisecond past the cursor keeps rows that share its millisecond.
-            query.before ? lt(chatShareRecipients.createdAt, new Date(new Date(query.before).getTime() + 1)) : undefined,
+            query.before ? lt(chatShareRecipients.createdAt, new Date(query.before)) : undefined,
           ),
         )
-        .orderBy(desc(chatShareRecipients.createdAt))
+        .orderBy(desc(chatShareRecipients.createdAt), desc(chatShareRecipients.id))
         .limit(limit);
       if (!rows.length) return { shares: [], nextBefore: null };
+      const full = rows.length === limit;
+      if (full) {
+        // The cursor is a millisecond and the column is finer. Rows that share
+        // the last row's millisecond join this page, so the next page can
+        // start strictly before it and never repeats or skips a row.
+        const [from, to] = millisecondOf(rows.at(-1)!.receivedAt);
+        rows.push(...await db
+          .select({ share: chatShares, readAt: chatShareRecipients.readAt, receivedAt: chatShareRecipients.createdAt })
+          .from(chatShareRecipients)
+          .innerJoin(chatShares, eq(chatShares.id, chatShareRecipients.shareId))
+          .where(
+            and(
+              eq(chatShareRecipients.companyId, companyId),
+              eq(chatShareRecipients.subjectType, "user"),
+              eq(chatShareRecipients.subjectId, userId),
+              gte(chatShareRecipients.createdAt, from),
+              lt(chatShareRecipients.createdAt, to),
+              notInArray(chatShares.id, rows.map((row) => row.share.id)),
+            ),
+          )
+          .orderBy(desc(chatShareRecipients.createdAt), desc(chatShareRecipients.id)));
+      }
       const shareIds = rows.map((row) => row.share.id);
       const issueIds = [...new Set(rows.map((row) => row.share.issueId))];
       const [readable, countRows, issueRows] = await Promise.all([
@@ -449,9 +482,7 @@ export function chatShareService(db: Db) {
       const counts = new Map(countRows.map((row) => [row.shareId, row]));
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       return {
-        // The cursor repeats the last row's millisecond, so rows that share it
-        // are never skipped; the client drops the ids it already has.
-        nextBefore: rows.length === limit ? rows.at(-1)!.receivedAt.toISOString() : null,
+        nextBefore: full ? rows.at(-1)!.receivedAt.toISOString() : null,
         shares: rows
           .filter(({ share }) => readable.has(share.issueId))
           .map(({ share, readAt }) => ({
@@ -489,12 +520,30 @@ export function chatShareService(db: Db) {
           and(
             eq(chatShares.companyId, companyId),
             eq(chatShares.createdByUserId, userId),
-            query.before ? lt(chatShares.createdAt, new Date(new Date(query.before).getTime() + 1)) : undefined,
+            query.before ? lt(chatShares.createdAt, new Date(query.before)) : undefined,
           ),
         )
-        .orderBy(desc(chatShares.createdAt))
+        .orderBy(desc(chatShares.createdAt), desc(chatShares.id))
         .limit(limit);
       if (!rows.length) return { shares: [], nextBefore: null };
+      const full = rows.length === limit;
+      if (full) {
+        // As in listReceived: rows in the last row's millisecond join this page.
+        const [from, to] = millisecondOf(rows.at(-1)!.createdAt);
+        rows.push(...await db
+          .select()
+          .from(chatShares)
+          .where(
+            and(
+              eq(chatShares.companyId, companyId),
+              eq(chatShares.createdByUserId, userId),
+              gte(chatShares.createdAt, from),
+              lt(chatShares.createdAt, to),
+              notInArray(chatShares.id, rows.map((row) => row.id)),
+            ),
+          )
+          .orderBy(desc(chatShares.createdAt), desc(chatShares.id)));
+      }
       const shareIds = rows.map((row) => row.id);
       const issueIds = [...new Set(rows.map((row) => row.issueId))];
       const [readable, countRows, issueRows, recipientRows] = await Promise.all([
@@ -529,7 +578,7 @@ export function chatShareService(db: Db) {
         recipientsByShare.set(row.shareId, list);
       }
       return {
-        nextBefore: rows.length === limit ? rows.at(-1)!.createdAt.toISOString() : null,
+        nextBefore: full ? rows.at(-1)!.createdAt.toISOString() : null,
         shares: rows
           .filter((row) => readable.has(row.issueId))
           .map((row) => ({
@@ -562,7 +611,11 @@ export function chatShareService(db: Db) {
     },
 
     /** Marks the caller's copy read. `changed` is false when it already was. */
-    async markRead(companyId: string, shareId: string, userId: string): Promise<{ readAt: string; changed: boolean }> {
+    async markRead(
+      companyId: string,
+      shareId: string,
+      userId: string,
+    ): Promise<{ readAt: string; changed: boolean; senderUserId: string | null }> {
       await assertEnabled();
       const mine = and(
         eq(chatShareRecipients.companyId, companyId),
@@ -575,14 +628,20 @@ export function chatShareService(db: Db) {
         .set({ readAt: sql`now()` })
         .where(and(mine, isNull(chatShareRecipients.readAt)))
         .returning({ readAt: chatShareRecipients.readAt });
-      if (updated?.readAt) return { readAt: updated.readAt.toISOString(), changed: true };
+      if (updated?.readAt) {
+        return { readAt: updated.readAt.toISOString(), changed: true, senderUserId: await senderOf(companyId, shareId) };
+      }
       const [existing] = await db.select({ readAt: chatShareRecipients.readAt }).from(chatShareRecipients).where(mine);
       if (!existing?.readAt) throw notFound("Share not found");
-      return { readAt: existing.readAt.toISOString(), changed: false };
+      return { readAt: existing.readAt.toISOString(), changed: false, senderUserId: null };
     },
 
     /** Marks the caller's copy unread again. `changed` is false when it already was. */
-    async markUnread(companyId: string, shareId: string, userId: string): Promise<{ changed: boolean }> {
+    async markUnread(
+      companyId: string,
+      shareId: string,
+      userId: string,
+    ): Promise<{ changed: boolean; senderUserId: string | null }> {
       await assertEnabled();
       const mine = and(
         eq(chatShareRecipients.companyId, companyId),
@@ -590,11 +649,16 @@ export function chatShareService(db: Db) {
         eq(chatShareRecipients.subjectType, "user"),
         eq(chatShareRecipients.subjectId, userId),
       );
-      const [existing] = await db.select({ readAt: chatShareRecipients.readAt }).from(chatShareRecipients).where(mine);
+      // One conditional update, so of two requests at once only one reports a change.
+      const [updated] = await db
+        .update(chatShareRecipients)
+        .set({ readAt: null })
+        .where(and(mine, isNotNull(chatShareRecipients.readAt)))
+        .returning({ id: chatShareRecipients.id });
+      if (updated) return { changed: true, senderUserId: await senderOf(companyId, shareId) };
+      const [existing] = await db.select({ id: chatShareRecipients.id }).from(chatShareRecipients).where(mine);
       if (!existing) throw notFound("Share not found");
-      if (existing.readAt === null) return { changed: false };
-      await db.update(chatShareRecipients).set({ readAt: null }).where(mine);
-      return { changed: true };
+      return { changed: false, senderUserId: null };
     },
   };
 }
