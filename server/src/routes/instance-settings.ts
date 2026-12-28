@@ -18,6 +18,8 @@ import {
   isCloudManagedInstance,
 } from "../services/cloud-instance.js";
 import { getHiddenSettings, hasExperimentalFeatureGrant } from "../services/settings-visibility.js";
+import { applyLiveManagedInstanceConfig } from "../services/managed-config.js";
+import { announceInstanceSettingsChange } from "../services/instance-settings-cache.js";
 import { readIdleSleepSafety } from "../services/idle-sleep-safety.js";
 import { readIdleLocalWork } from "../services/idle-local-work.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -567,6 +569,71 @@ export function instanceSettingsRoutes(
         })();
     const updated = await companySvc.update(primaryCompanyId, { status: "active" }, actor);
     res.json({ status: updated?.status ?? "active", changed: true });
+  });
+
+  // Live-reload Cloud managed-config changes (features and experimental
+  // visibility allowlists) in memory without restarting the container or
+  // taking a task drain. Boot-time sections (`plugins`, `environments`,
+  // `pluginEnvironments`) return 409 so Cloud falls back to a rolling restart.
+  router.put("/instance/managed-config", async (req, res) => {
+    if (
+      req.actor.source !== "cloud_control"
+      || verifiedCloudControlClaims(req)?.action !== "managed-config:apply"
+    ) {
+      throw forbidden("Cloud body-bound managed-config authority is required");
+    }
+    const serialized = (req.body as { serialized?: unknown } | undefined)?.serialized;
+    if (typeof serialized !== "string" || serialized.trim().length === 0) {
+      res.status(400).json({ error: "serialized managed-config JSON string is required" });
+      return;
+    }
+    let result: ReturnType<typeof applyLiveManagedInstanceConfig>;
+    try {
+      result = applyLiveManagedInstanceConfig(serialized);
+    } catch (error) {
+      res.status(400).json({
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    if (!result.applied) {
+      res.status(409).json(result);
+      return;
+    }
+    await announceInstanceSettingsChange(db);
+    const actor = getActorInfo(req);
+    const companyIds = await svc.listCompanyIds();
+    const postCommitActivityPublications: ActivityPublication[] = [];
+    await db.transaction((tx) =>
+      Promise.all(
+        companyIds.map((companyId) =>
+          logActivity(
+            tx as unknown as Db,
+            {
+              companyId,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+              action: "instance.managed_config.live_reloaded",
+              entityType: "instance_settings",
+              entityId: "default",
+              details: {
+                contentHash: result.contentHash,
+              },
+            },
+            postCommitActivityPublications,
+          ),
+        ),
+      ),
+    );
+    publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
+    res.json({
+      applied: true,
+      liveReloaded: true,
+      contentHash: result.contentHash,
+    });
   });
 
   return router;
