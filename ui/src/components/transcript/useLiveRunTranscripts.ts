@@ -107,8 +107,9 @@ function isTerminalStatus(status: string): boolean {
 }
 
 function canReadPersistedLog(run: RunTranscriptSource): boolean {
-  if (isTerminalStatus(run.status) && run.logRef === null && run.hasStoredOutput !== true) {
-    return false;
+  if (isTerminalStatus(run.status)) {
+    if (run.logRef === null && run.hasStoredOutput !== true) return false;
+    if (run.hasStoredOutput === false && !run.logRef) return false;
   }
   return run.status === "running" || isTerminalStatus(run.status);
 }

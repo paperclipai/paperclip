@@ -369,11 +369,8 @@ export function projectGitAuthorizationService(db: Db) {
         if (result.status === "available") {
           return transientGitToken(result.env.PAPERCLIP_GIT_TOKEN);
         }
-        // When a standard-trust foreground workspace prepare has no agent/run-bound GitHub
-        // identity yet, allow falling back to the project's own authorized GitHub grant when
-        // it was authorized by the same responsible user driving this run.
         const isLowTrustAgent =
-          (await areAgentsPositivelyLowTrust(db, input.companyId, [scope.agentId])).has(scope.agentId);
+          (await areAgentsPositivelyLowTrust(db, input.companyId, [scope.agentId])).get(scope.agentId) === true;
         const canFallbackToProjectGrant =
           scope.operation === "prepare" &&
           !isLowTrustAgent &&

@@ -1245,6 +1245,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         adapterType: r.adapterType ?? "",
         runtimeMode: r.runtimeMode,
         hasStoredOutput: r.hasStoredOutput,
+        logRef: r.logRef,
         logBytes: r.logBytes,
       });
     }

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { resolveIssueChatTranscriptRuns } from "@/lib/issueChatTranscriptRuns";
 import {
   setLiveRunTranscriptsAdaptersLoaderForTest,
   useLiveRunTranscripts,
@@ -696,26 +697,41 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     queryClient.clear();
   });
 
-  it("skips persisted /log fetches for terminal runs with logRef: null and no stored output", async () => {
-    const logSpy = vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
-      runId: "run-failed-prestart",
+  it("skips persisted /log fetches for pre-start failed task-thread runs while fetching readable runs", async () => {
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockImplementation(async (runId) => ({
+      runId,
       store: "local_file",
-      logRef: "unexpected",
+      logRef: `${runId}.ndjson`,
       content: "",
       nextOffset: 0,
-    });
+    }));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const container = document.body.appendChild(document.createElement("div"));
     const root = createRoot(container);
-    const runs: RunTranscriptSource[] = [
-      {
-        id: "run-failed-prestart",
-        status: "failed",
-        adapterType: "paperclip_runner",
-        logRef: null,
-        hasStoredOutput: false,
-      },
-    ];
+    const runs = resolveIssueChatTranscriptRuns({
+      linkedRuns: [
+        {
+          runId: "run-failed-prestart",
+          status: "failed",
+          agentId: "agent-1",
+          adapterType: "paperclip_runner",
+          createdAt: "2026-12-28T10:00:00Z",
+          startedAt: null,
+          hasStoredOutput: false,
+          logBytes: null,
+        },
+        {
+          runId: "run-with-log",
+          status: "succeeded",
+          agentId: "agent-1",
+          adapterType: "paperclip_runner",
+          createdAt: "2026-12-28T09:55:00Z",
+          startedAt: "2026-12-28T09:55:01Z",
+          hasStoredOutput: true,
+          logBytes: 128,
+        },
+      ],
+    });
 
     function Probe({ probeRuns }: { probeRuns: RunTranscriptSource[] }) {
       useLiveRunTranscripts({ runs: probeRuns, companyId: "company-1" });
@@ -732,9 +748,11 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
 
     await act(async () => {
       await Promise.resolve();
+      await Promise.resolve();
     });
 
-    expect(logSpy).not.toHaveBeenCalled();
+    expect(logSpy).toHaveBeenCalledWith("run-with-log", expect.any(Number), expect.any(Number), expect.anything());
+    expect(logSpy).not.toHaveBeenCalledWith("run-failed-prestart", expect.anything(), expect.anything(), expect.anything());
 
     await act(async () => {
       root.unmount();

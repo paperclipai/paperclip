@@ -64,6 +64,7 @@ export function resolveIssueChatTranscriptRuns(args: {
       status: run.status,
       adapterType,
       hasStoredOutput: run.hasStoredOutput,
+      logRef: run.logRef,
       logBytes: run.logBytes,
     });
   }

@@ -62,6 +62,7 @@ export interface IssueChatLinkedRun {
   startedAt: Date | string | null;
   finishedAt?: Date | string | null;
   hasStoredOutput?: boolean;
+  logRef?: string | null;
   logBytes?: number | null;
   errorCode?: string | null;
   error?: string | null;
