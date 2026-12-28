@@ -47,10 +47,22 @@ export function computeFuzzyTrgmThreshold(search: TaskSearch): number | null {
   return minThreshold;
 }
 
+export function hasUsableTrigramToken(search: TaskSearch): boolean {
+  return search.tokens.some((token) => token.length >= 3);
+}
+
 /**
  * Probes each search token with a bounded `LIMIT` across single-column GIN
  * arms (`issues.title`, `issues.identifier`, `issues.description`,
  * `issue_comments.body`, `documents.title`, `documents.latest_body`).
+ *
+ * Uses a single-statement 2-phase CTE:
+ * 1. Cheap non-TOAST arms (`it`, `ii`, `dt`, `x`) run first.
+ * 2. TOASTed arms (`id`, `c`, `db`) are guarded by `eligible_tokens` so any
+ *    token that already hit `probeCap` on non-TOAST columns (e.g. a common
+ *    word in `issues.title`) skips `description`, `comments`, and `documents`
+ *    completely.
+ *
  * If ANY token is uncapped (`<= probeCap` rows in every source) and
  * `identStarts` is uncapped, its exact matching issue-ID union (plus
  * `identStarts`) is a proven superset of every literal match.
@@ -64,6 +76,7 @@ export async function probeRareTokenCandidateSuperset(
     includeContext?: boolean;
     issueScopeFilter?: SQL;
     probeCap?: number;
+    inTransaction?: boolean;
   },
 ): Promise<string[] | undefined> {
   const n = taskSearch.tokens.length;
@@ -77,9 +90,10 @@ export async function probeRareTokenCandidateSuperset(
     ? sql`issues.company_id = ${companyId} AND ${visibleIssueCondition()} AND (${options.issueScopeFilter})`
     : sql`issues.company_id = ${companyId} AND ${visibleIssueCondition()}`;
 
-  const allBranches: SQL[] = [];
+  const nonToastBranches: SQL[] = [];
+  const toastBranches: SQL[] = [];
   for (let index = 0; index < n; index += 1) {
-    allBranches.push(
+    nonToastBranches.push(
       sql`(SELECT ${index}::int AS ord, 'it'::text AS src, issues.id::text AS id
            FROM issues
            WHERE ${issueFilter}
@@ -90,36 +104,52 @@ export async function probeRareTokenCandidateSuperset(
            WHERE ${issueFilter}
              AND ${taskSearchTermMatch(sql`issues.identifier`, taskSearch, index)}
            LIMIT ${capPlusOne})`,
-      sql`(SELECT ${index}::int AS ord, 'id'::text AS src, issues.id::text AS id
-           FROM issues
-           WHERE ${issueFilter}
-             AND ${taskSearchTermMatch(sql`issues.description`, taskSearch, index)}
-           LIMIT ${capPlusOne})`,
     );
     if (includeContext) {
-      allBranches.push(
-        sql`(SELECT ${index}::int AS ord, 'c'::text AS src, c.issue_id::text AS id
-             FROM issue_comments c
-             WHERE c.company_id = ${companyId}
-               AND c.deleted_at IS NULL
-               AND ${taskSearchTermMatch(sql`c.body`, taskSearch, index)}
-             LIMIT ${capPlusOne})`,
+      nonToastBranches.push(
         sql`(SELECT ${index}::int AS ord, 'dt'::text AS src, d.issue_id::text AS id
              FROM issue_documents d
              JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
              WHERE d.company_id = ${companyId}
                AND ${taskSearchTermMatch(sql`body.title`, taskSearch, index)}
              LIMIT ${capPlusOne})`,
+      );
+    }
+
+    const tokenEligible = sql`EXISTS (SELECT 1 FROM eligible_tokens WHERE ord = ${index})`;
+    toastBranches.push(
+      sql`(SELECT ${index}::int AS ord, 'id'::text AS src, issues.id::text AS id
+           FROM issues
+           WHERE ${tokenEligible}
+             AND ${issueFilter}
+             AND ${taskSearchTermMatch(sql`issues.description`, taskSearch, index)}
+           LIMIT ${capPlusOne})`,
+    );
+    if (includeContext) {
+      toastBranches.push(
+        sql`(SELECT ${index}::int AS ord, 'c'::text AS src, c.issue_id::text AS id
+             FROM issue_comments c
+             WHERE ${tokenEligible}
+               AND c.company_id = ${companyId}
+               AND c.deleted_at IS NULL
+               AND ${taskSearchTermMatch(sql`c.body`, taskSearch, index)}
+             LIMIT ${capPlusOne})`,
         sql`(SELECT ${index}::int AS ord, 'db'::text AS src, d.issue_id::text AS id
-             FROM issue_documents d
-             JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-             WHERE d.company_id = ${companyId}
-               AND ${taskSearchTermMatch(sql`body.latest_body`, taskSearch, index)}
+             FROM (
+               SELECT id, company_id
+               FROM documents
+               WHERE ${taskSearchTermMatch(sql`latest_body`, taskSearch, index)}
+               ${taskSearch.tokens[index]!.length >= 3 ? sql`OFFSET 0` : sql``}
+             ) body
+             JOIN issue_documents d ON d.document_id = body.id AND d.company_id = body.company_id
+             WHERE ${tokenEligible}
+               AND body.company_id = ${companyId}
+               AND d.company_id = ${companyId}
              LIMIT ${capPlusOne})`,
       );
     }
   }
-  allBranches.push(sql`
+  nonToastBranches.push(sql`
     (SELECT -1::int AS ord, 'x'::text AS src, issues.id::text AS id
      FROM issues
      WHERE ${issueFilter}
@@ -127,7 +157,42 @@ export async function probeRareTokenCandidateSuperset(
      LIMIT ${capPlusOne})
   `);
 
-  const probeRows = await db.execute(sql.join(allBranches, sql` UNION ALL `));
+  const tokenOrdinals = Array.from({ length: n }, (_, index) => sql`${index}::int`);
+  const probeQuery = sql`
+    WITH
+      non_toast_hits AS MATERIALIZED (
+        ${sql.join(nonToastBranches, sql` UNION ALL `)}
+      ),
+      non_toast_counts AS MATERIALIZED (
+        SELECT ord, src, count(*)::int AS cnt
+        FROM non_toast_hits
+        GROUP BY ord, src
+      ),
+      eligible_tokens AS MATERIALIZED (
+        SELECT t.ord
+        FROM unnest(ARRAY[${sql.join(tokenOrdinals, sql`, `)}]::int[]) AS t(ord)
+        WHERE COALESCE((SELECT cnt FROM non_toast_counts WHERE ord = -1 AND src = 'x'), 0) <= ${probeCap}
+          AND COALESCE((SELECT cnt FROM non_toast_counts WHERE ord = t.ord AND src = 'it'), 0) <= ${probeCap}
+          AND COALESCE((SELECT cnt FROM non_toast_counts WHERE ord = t.ord AND src = 'ii'), 0) <= ${probeCap}
+          AND COALESCE((SELECT cnt FROM non_toast_counts WHERE ord = t.ord AND src = 'dt'), 0) <= ${probeCap}
+      )
+    SELECT ord, src, id FROM non_toast_hits
+    UNION ALL
+    ${sql.join(toastBranches, sql` UNION ALL `)}
+  `;
+
+  // PostgreSQL ignores TOAST detoasting cost when comparing Seq Scan vs GIN on
+  // small-heap TOASTed tables like `documents` (e.g. 1,500 rows in 29 pages).
+  // Temporarily disabling seqscan for this GIN-backed probe prevents full-table
+  // TOAST decompression on selective/0-hit terms.
+  const disableSeqScan = options?.inTransaction === true && hasUsableTrigramToken(taskSearch);
+  if (disableSeqScan) {
+    await db.execute(sql`SET LOCAL enable_seqscan = off`);
+  }
+  const probeRows = await db.execute(probeQuery);
+  if (disableSeqScan) {
+    await db.execute(sql`SET LOCAL enable_seqscan = on`);
+  }
   const rawRows = Array.isArray(probeRows)
     ? probeRows
     : (probeRows as { rows?: unknown[] } | null)?.rows ?? [];

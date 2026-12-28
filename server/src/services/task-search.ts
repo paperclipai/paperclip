@@ -219,6 +219,30 @@ export async function probeBroadTaskSearchContext(
   const docTitleTerm = taskSearchTermMatch(sql`body.title`, search, 0);
   const docBodyTerm = taskSearchTermMatch(sql`body.latest_body`, search, 0);
 
+  const docBodyBranch = search.tokens[0]!.length >= 3
+    ? sql`
+        SELECT d.issue_id AS "issueId"
+        FROM (
+          SELECT id, company_id, title
+          FROM documents
+          WHERE ${taskSearchTermMatch(sql`latest_body`, search, 0)}
+          OFFSET 0
+        ) body
+        JOIN issue_documents d ON d.document_id = body.id AND d.company_id = body.company_id
+        WHERE body.company_id = ${companyId}
+          AND d.company_id = ${companyId}
+          AND (body.title IS NULL OR NOT (${docTitleTerm}))
+        LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
+      `
+    : sql`
+        SELECT d.issue_id AS "issueId"
+        FROM issue_documents d
+        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+        WHERE d.company_id = ${companyId}
+          AND (body.title IS NULL OR NOT (${docTitleTerm}))
+          AND ${docBodyTerm}
+        LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
+      `;
   const [commentProbeRows, docProbeRows] = await Promise.all([
     db.execute(sql`
       SELECT c.issue_id AS "issueId"
@@ -239,13 +263,7 @@ export async function probeBroadTaskSearchContext(
       )
       UNION ALL
       (
-        SELECT d.issue_id AS "issueId"
-        FROM issue_documents d
-        JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
-        WHERE d.company_id = ${companyId}
-          AND (body.title IS NULL OR NOT (${docTitleTerm}))
-          AND ${docBodyTerm}
-        LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
+        ${docBodyBranch}
       )
       LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
     `) as unknown as Promise<Array<{ issueId: string }>>,
@@ -360,13 +378,22 @@ export async function runWithTaskSearchContextProbe<T>(
       if (fuzzyThreshold !== null) {
         await tx.execute(sql.raw(`SET LOCAL pg_trgm.word_similarity_threshold = ${fuzzyThreshold.toFixed(2)}`));
       }
-      const contextProbe = includeContext && search.tokens.length === 1
-        ? await probeBroadTaskSearchContext(tx, companyId, search, includeContext)
-        : undefined;
+      let contextProbe: TaskSearchContextProbe | undefined;
+      if (includeContext && search.tokens.length === 1) {
+        const disableSeqScanForProbe = search.tokens[0]!.length >= 3;
+        if (disableSeqScanForProbe) {
+          await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+        }
+        contextProbe = await probeBroadTaskSearchContext(tx, companyId, search, includeContext);
+        if (disableSeqScanForProbe) {
+          await tx.execute(sql`SET LOCAL enable_seqscan = on`);
+        }
+      }
       const literalCandidateIds = options?.enableRareTokenProbe && search.tokens.length >= 2
         ? await probeRareTokenCandidateSuperset(tx, companyId, search, {
             includeContext,
             issueScopeFilter: options.issueScopeFilter,
+            inTransaction: true,
           })
         : undefined;
       return runQuery(tx, contextProbe, {
@@ -425,9 +452,25 @@ export function taskSearchContextMaskQueries(
   // (evaluating only 1 token per branch rather than re-evaluating all N ILIKEs
   // inside bit_or over the union of matches), while emitting compact integer
   // bitmasks so downstream intersection and flag projection stay subplan-free.
+  const hasSmallCandidateSet = literalCandidateIds !== undefined && literalCandidateIds.length > 0;
   let commentHits: SQL;
   if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
     commentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
+  } else if (hasSmallCandidateSet) {
+    // Drive directly from `issue_comments_company_issue_created_at_idx` for the
+    // small pre-pruned candidate set in a single pass instead of N UNION arms.
+    const commentBitmask = taskSearchBitmaskOf(
+      search.patterns.map((_, index) => taskSearchTermMatch(sql`c.body`, search, index)),
+    );
+    commentHits = sql`
+      SELECT c.issue_id, bit_or(${commentBitmask})::int AS mask
+      FROM issue_comments c
+      WHERE c.company_id = ${companyId}
+        AND c.deleted_at IS NULL
+        AND c.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])
+      GROUP BY c.issue_id
+      HAVING bit_or(${commentBitmask})::int <> 0
+    `;
   } else if (n === 1 && contextProbe?.precomputedCommentIssueIds !== undefined) {
     const precomputed = literalCandidateIds
       ? contextProbe.precomputedCommentIssueIds.filter((id) => literalCandidateIds.includes(id))
@@ -485,6 +528,26 @@ export function taskSearchContextMaskQueries(
   let documentHits: SQL;
   if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
     documentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
+  } else if (hasSmallCandidateSet) {
+    // Materialize the small set of linked document IDs first so PostgreSQL
+    // drives from `issue_documents_company_issue_updated_idx` + `documents_pkey`
+    // instead of falling back to a Seq Scan over all `documents`.
+    const docBitmask = taskSearchBitmaskOf(
+      search.patterns.map((_, index) => sql`(${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})`),
+    );
+    documentHits = sql`
+      WITH candidate_issue_docs AS MATERIALIZED (
+        SELECT d.issue_id, d.document_id
+        FROM issue_documents d
+        WHERE d.company_id = ${companyId}
+          AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])
+      )
+      SELECT cid.issue_id, bit_or(${docBitmask})::int AS mask
+      FROM candidate_issue_docs cid
+      JOIN documents body ON body.id = cid.document_id AND body.company_id = ${companyId}
+      GROUP BY cid.issue_id
+      HAVING bit_or(${docBitmask})::int <> 0
+    `;
   } else if (n === 1 && contextProbe?.precomputedDocumentIssueIds !== undefined) {
     const precomputed = literalCandidateIds
       ? contextProbe.precomputedDocumentIssueIds.filter((id) => literalCandidateIds.includes(id))
@@ -553,7 +616,7 @@ export function taskSearchContextMaskQueries(
     );
   }
 
-  const comments = n <= 1
+  const comments = n <= 1 || hasSmallCandidateSet
     ? commentHits
     : sql`
       SELECT issue_id, bit_or(mask)::int AS mask
@@ -563,6 +626,7 @@ export function taskSearchContextMaskQueries(
   const documents = !includeContext
     || n === 0
     || literalCandidateIds?.length === 0
+    || hasSmallCandidateSet
     || (n === 1 && (contextProbe?.precomputedDocumentIssueIds !== undefined || contextProbe?.broadDocumentShortCircuit))
     ? documentHits
     : sql`
@@ -671,7 +735,6 @@ export function taskSearchCtes(
   });
 
   const titleTerms = taskSearchTitleTerms(search);
-  const issueTerms = taskSearchIssueTerms(search);
   const wordTerms = taskSearchWordTerms(search).map(
     (wordTerm, index) => sql`(${titleTerms[index]!} AND ${wordTerm})`,
   );
@@ -802,6 +865,10 @@ export function taskSearchCtes(
     ? sql`LEFT JOIN fuzzy_document_masks dm ON dm.issue_id = issues.id`
     : sql`LEFT JOIN document_masks dm ON dm.issue_id = issues.id`;
 
+  const fuzzyZeroIssueMask = literalCandidateIds?.length === 0;
+  const fuzzyIssueMaskJoin = fuzzyZeroIssueMask
+    ? sql``
+    : sql`LEFT JOIN (SELECT id, bit_or(mask)::int AS mask FROM issue_masks GROUP BY id) im ON im.id = issues.id`;
   const matchedCtes = fuzzyAllowed
     ? sql`
     literal_matches AS MATERIALIZED (
@@ -823,12 +890,13 @@ export function taskSearchCtes(
       UNION ALL
       ${projectFlags({
         fuzzyMatch: sql`true`,
-        issueMaskExpr: taskSearchBitmaskOf(issueTerms),
+        issueMaskExpr: fuzzyZeroIssueMask ? sql`0::int` : sql`COALESCE(im.mask, 0)`,
         commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
         documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
       })}
       FROM fuzzy_candidates fc
       JOIN issues ON issues.id = fc.id
+      ${fuzzyIssueMaskJoin}
       ${fuzzyCommentJoin}
       ${fuzzyDocumentJoin}
     )${includeDisplayStatus ? sql`,

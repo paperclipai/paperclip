@@ -7,7 +7,9 @@ const BROAD_DOCUMENT_BODY_HIT_FLOOR = 40;
 const BROAD_DOCUMENT_SAMPLE_LIMIT = 24;
 const BROAD_DOCUMENT_SAMPLE_MIN_COUNT = 10;
 
-export type DocumentArtifactSearchResolver = () => Promise<SQL<boolean>>;
+export type DocumentArtifactSearchResolver = (() => Promise<SQL<boolean>>) & {
+  isBroadMatch?: () => Promise<boolean>;
+};
 
 export type ArtifactCursor = {
   updatedAt: string;
@@ -40,6 +42,7 @@ export async function runWithArtifactSearchPlanCost<T>(
   db: Db,
   enabled: boolean,
   runQuery: (execDb: Db) => Promise<T>,
+  options?: { disableSeqScan?: boolean },
 ): Promise<T> {
   if (!enabled || typeof db.transaction !== "function") {
     return runQuery(db);
@@ -47,6 +50,9 @@ export async function runWithArtifactSearchPlanCost<T>(
   return db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL random_page_cost = 2.0`);
+      if (options?.disableSeqScan) {
+        await tx.execute(sql`SET LOCAL enable_seqscan = off`);
+      }
       return runQuery(tx as unknown as Db);
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -105,7 +111,7 @@ function nonToastDocumentMatchArms(
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
 }
 
-function hasUsableTrigramLiteral(pattern: string): boolean {
+export function hasUsableTrigramLiteral(pattern: string): boolean {
   let run = 0;
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
@@ -140,13 +146,17 @@ export async function probeBroadDocumentArtifactSearch(
   const sampleAgentGuard = options?.agentAuthoredOnly
     ? sql`AND ("d"."created_by_agent_id" IS NOT NULL OR "d"."updated_by_agent_id" IS NOT NULL)`
     : sql``;
-  const rows = (await db.execute(sql`
+  const probeSql = sql`
     WITH "body_match_floor" AS (
       SELECT 1 AS "ok"
-      FROM ${documents}
-      WHERE "company_id" = ${companyId}
+      FROM (
+        SELECT "company_id", "created_by_agent_id", "updated_by_agent_id"
+        FROM ${documents}
+        WHERE "latest_body" ILIKE ${pattern}
+        OFFSET 0
+      ) AS "doc_floor"
+      WHERE "doc_floor"."company_id" = ${companyId}
         ${floorAgentGuard}
-        AND "latest_body" ILIKE ${pattern}
       LIMIT ${sql.raw(String(BROAD_DOCUMENT_BODY_HIT_FLOOR))}
     ),
     "sampled_ids" AS (
@@ -165,7 +175,14 @@ export async function probeBroadDocumentArtifactSearch(
     INNER JOIN ${documents} AS "doc"
       ON "doc"."id" = "s"."id"
       AND "doc"."company_id" = ${companyId}
-  `)) as unknown as Array<{ matched?: number | string; sampled?: number | string }> | undefined;
+  `;
+  const runProbe = (execDb: Pick<Db, "execute">) =>
+    execDb.execute(probeSql) as unknown as Promise<Array<{ matched?: number | string; sampled?: number | string }> | undefined>;
+  // Force GIN lookup on `documents_latest_body_search_idx` for `body_match_floor`
+  // so small-heap TOASTed `documents` tables do not Seq Scan + detoast every row.
+  const rows = typeof (db as Partial<Db>).transaction === "function"
+    ? await runWithArtifactSearchPlanCost(db as Db, true, (execDb) => runProbe(execDb), { disableSeqScan: true })
+    : await runProbe(db);
   const matched = Number(rows?.[0]?.matched ?? 0);
   const sampled = Number(rows?.[0]?.sampled ?? 0);
   return sampled >= BROAD_DOCUMENT_SAMPLE_MIN_COUNT && matched * 5 >= sampled * 2;
@@ -213,15 +230,27 @@ export function documentArtifactSearchCondition(
   const bodyAgentGuard = agentAuthoredOnly
     ? sql`AND ("doc_body_match"."created_by_agent_id" IS NOT NULL OR "doc_body_match"."updated_by_agent_id" IS NOT NULL)`
     : sql``;
+  const bodyMatchArm = hasUsableTrigramLiteral(pattern)
+    ? sql`SELECT "doc_body_match"."id"
+      FROM (
+        SELECT "id", "company_id", "title", "created_by_agent_id", "updated_by_agent_id"
+        FROM ${documents}
+        WHERE "latest_body" ILIKE ${pattern}
+        OFFSET 0
+      ) AS "doc_body_match"
+      WHERE "doc_body_match"."company_id" = ${companyId}
+        ${bodyAgentGuard}
+        AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})`
+    : sql`SELECT "doc_body_match"."id"
+      FROM ${documents} AS "doc_body_match"
+      WHERE "doc_body_match"."company_id" = ${companyId}
+        ${bodyAgentGuard}
+        AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
+        AND "doc_body_match"."latest_body" ILIKE ${pattern}`;
   return sql<boolean>`${issueDocuments.documentId} IN (
     ${nonToastDocumentMatchArms(companyId, pattern, agentAuthoredOnly)}
     UNION ALL
-    SELECT "doc_body_match"."id"
-    FROM ${documents} AS "doc_body_match"
-    WHERE "doc_body_match"."company_id" = ${companyId}
-      ${bodyAgentGuard}
-      AND ("doc_body_match"."title" IS NULL OR "doc_body_match"."title" NOT ILIKE ${pattern})
-      AND "doc_body_match"."latest_body" ILIKE ${pattern}
+    ${bodyMatchArm}
   )`;
 }
 
@@ -231,17 +260,23 @@ export function createDocumentArtifactSearchResolver(
   pattern: string,
   options?: { agentAuthoredOnly?: boolean },
 ): DocumentArtifactSearchResolver {
+  let broadPromise: Promise<boolean> | null = null;
   let conditionPromise: Promise<SQL<boolean>> | null = null;
-  return () => {
-    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options)
-      .then((broadDocumentMatch) =>
-        documentArtifactSearchCondition(companyId, pattern, {
-          broadDocumentMatch,
-          agentAuthoredOnly: options?.agentAuthoredOnly,
-        }),
-      );
+  const isBroadMatch = () => {
+    broadPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options);
+    return broadPromise;
+  };
+  const resolver: DocumentArtifactSearchResolver = () => {
+    conditionPromise ??= isBroadMatch().then((broadDocumentMatch) =>
+      documentArtifactSearchCondition(companyId, pattern, {
+        broadDocumentMatch,
+        agentAuthoredOnly: options?.agentAuthoredOnly,
+      }),
+    );
     return conditionPromise;
   };
+  resolver.isBroadMatch = isBroadMatch;
+  return resolver;
 }
 
 export async function countMatchingDocumentArtifacts(

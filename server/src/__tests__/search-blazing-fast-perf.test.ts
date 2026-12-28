@@ -319,8 +319,28 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
       ),
     );
     expect(selectiveIssuesCap.result.queries.some((q) => /SET\s+LOCAL\s+random_page_cost/i.test(q.query))).toBe(true);
-    expect(selectiveIssuesCap.result.queries.some((q) => q.query.includes("comment_masks AS MATERIALIZED") && q.query.includes("issues.id = ANY("))).toBe(true);
+    expect(selectiveIssuesCap.result.queries.some((q) => q.query.includes("candidate_issue_docs AS MATERIALIZED") && q.query.includes("issues.id = ANY("))).toBe(true);
     expect(selectiveIssuesCap.result.result).toHaveLength(4);
+
+    // 4b. 0-hit /issues search uses documents_latest_body_search_idx via 2-phase GIN probe (no full documents scan).
+    const zeroHitCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        issueService(txDb).list(companyId, { ...listBase, q: "nonexistentxyz123" }),
+      ),
+    );
+    const zeroHitProbe = zeroHitCap.result.queries.find((q) => q.query.includes("non_toast_hits AS MATERIALIZED"));
+    expect(zeroHitProbe).toBeDefined();
+    const zeroHitProbeIndexes = await explainUsedIndexes(
+      zeroHitProbe!.query,
+      zeroHitProbe!.params,
+      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL enable_seqscan = off"],
+    );
+    expect(zeroHitProbeIndexes.has("documents_latest_body_search_idx")).toBe(true);
+    expect(zeroHitCap.result.result).toHaveLength(0);
+
+    // 4c. Fuzzy /search reuses issue_masks instead of detoasting issues.description on fuzzy_candidates.
+    expect(fuzzyMainQuery!.query).toContain("FROM fuzzy_candidates fc");
+    expect(fuzzyMainQuery!.query).toContain("FROM issue_masks GROUP BY id");
 
     // 5. Statement metering proves overlapped enrichment wave on /search scope=issues and minimal queries on scope=agents.
     const meteredDb = createDb(connectionString, { maxConnections: 6 });

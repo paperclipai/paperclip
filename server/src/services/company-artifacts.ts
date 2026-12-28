@@ -40,6 +40,7 @@ import {
   cursorCondition,
   dedupeWorkProductNotExistsCondition,
   escapeLikePattern,
+  hasUsableTrigramLiteral,
   runWithArtifactSearchPlanCost,
   type ArtifactCursor,
   type DocumentArtifactSearchResolver,
@@ -945,40 +946,66 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           .then((rows) => rows[0] ?? null)
         : Promise.resolve(null);
 
-      const [company, documentSearchCondition, selectedTaskIssue] = await Promise.all([
+      const [company, documentSearchCondition, isBroadDocMatch, selectedTaskIssue] = await Promise.all([
         companyQuery,
         resolveDocumentSearchCondition && includeDocuments ? resolveDocumentSearchCondition() : Promise.resolve(undefined),
+        resolveDocumentSearchCondition?.isBroadMatch && includeDocuments
+          ? resolveDocumentSearchCondition.isBroadMatch()
+          : Promise.resolve(false),
         selectedTaskIssuePromise,
       ]);
 
       if (!company) throw notFound("Company not found");
 
-      let { documentRows, workProductRows, attachmentRows } = await runWithArtifactSearchPlanCost(
-        db,
-        Boolean(q) || useAdaptiveTaskFirstPage,
-        async (execDb) => {
-          const [docs, wps, atts] = await Promise.all([
-            fetchDocumentRows(sourceFetchLimit, undefined, execDb),
-            fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
-            fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
-          ]);
-          if (useAdaptiveTaskFirstPage && sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
-            return resolveAdaptiveFirstPageTaskSources({
-              limit: query.limit,
-              sourceFetchLimit,
-              includeDocuments,
-              includeNonDocuments,
-              documentRows: docs,
-              workProductRows: wps,
-              attachmentRows: atts,
-              fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
-              fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
-              fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
-            });
-          }
-          return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
-        },
-      );
+      const disableDocumentSeqScan = Boolean(q && hasUsableTrigramLiteral(q) && !isBroadDocMatch);
+      let { documentRows, workProductRows, attachmentRows } = useAdaptiveTaskFirstPage
+        ? await runWithArtifactSearchPlanCost(
+            db,
+            true,
+            async (execDb) => {
+              const [docs, wps, atts] = await Promise.all([
+                fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
+                fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
+              ]);
+              if (sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
+                return resolveAdaptiveFirstPageTaskSources({
+                  limit: query.limit,
+                  sourceFetchLimit,
+                  includeDocuments,
+                  includeNonDocuments,
+                  documentRows: docs,
+                  workProductRows: wps,
+                  attachmentRows: atts,
+                  fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
+                  fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
+                  fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
+                });
+              }
+              return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
+            },
+          )
+        : await (async () => {
+            // Run the three independent artifact source queries concurrently on
+            // the pool rather than serializing them inside a single tx connection.
+            const [docs, wps, atts] = await Promise.all([
+              includeDocuments
+                ? runWithArtifactSearchPlanCost(
+                    db,
+                    Boolean(q),
+                    (execDb) => fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                    { disableSeqScan: disableDocumentSeqScan },
+                  )
+                : Promise.resolve([]),
+              includeNonDocuments
+                ? runWithArtifactSearchPlanCost(db, Boolean(q), (execDb) => fetchWorkProductRows(sourceFetchLimit, undefined, execDb))
+                : Promise.resolve([]),
+              includeNonDocuments
+                ? runWithArtifactSearchPlanCost(db, Boolean(q), (execDb) => fetchAttachmentRows(sourceFetchLimit, undefined, execDb))
+                : Promise.resolve([]),
+            ]);
+            return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
+          })();
 
       const artifacts: CompanyArtifact[] = [];
       const artifactSortDates = new Map<string, string>();
