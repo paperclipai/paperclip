@@ -25,7 +25,6 @@ export interface ArtifactSubject {
   /** A versioned task document, as opposed to an attached Markdown file. */
   isTaskDocument?: boolean;
   sizeLabel?: string | null;
-  /** What a pull request or preview is at: "merged", "ready for review". */
   stateLabel?: string | null;
   /** ISO timestamp; a thread attachment has none of its own. */
   updatedAt?: string | null;
@@ -223,11 +222,9 @@ export function displayNameOf(subject: ArtifactSubject): string {
   return ext ? `${subject.title}.${ext}` : subject.title;
 }
 
-/** The artwork an empty view shows, by its filter. */
 export const EMPTY_GRAPHIC_KIND: Record<ArtifactKindFilter, ArtifactKind> = {
   all: "file", upload: "file", file: "file", text: "code", preview: "link",
   pull_request: "pull_request", image: "image", video: "video", document: "document",
 };
 
-/** A chat has no task number; its files name the chat instead of its internal ID. */
 export const sourceLabel = (identifier: string) => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(identifier) ? "Chat" : identifier;

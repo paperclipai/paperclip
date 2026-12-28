@@ -20,14 +20,12 @@ export const updateChatSettingsSchema = z.object({
 }).strict();
 export type UpdateChatSettings = z.infer<typeof updateChatSettingsSchema>;
 
-/** Failures and requests always reach the person; the level only decides about finished work. */
 export function chatUpdateIsDue(level: ChatUpdateLevel, outcome: ChatTaskOutcome) {
   return level !== "needs_me" || (outcome !== "done" && outcome !== "cancelled");
 }
 
 const EMOJI = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200D\uFE0F]*$/u;
 export const commentReactionEmojiSchema = z.string().trim().min(1).max(32).regex(EMOJI, "Use one emoji");
-/** Without a comment ID, an agent reacts to the message its turn answers. */
 export const changeCommentReactionSchema = z.object({
   commentId: z.string().uuid().optional(), emoji: commentReactionEmojiSchema, remove: z.boolean().optional(),
 }).strict();
@@ -49,15 +47,11 @@ export const TASK_GROUP_LABELS: Record<TaskGroup, string> = {
 
 export interface TaskGroupFacts {
   status: string;
-  /** An open request on the task that this viewer may answer. */
   request: "question" | "decision" | null;
   run: "running" | "queued" | null;
-  /** Automatic recovery ended and a person has to act. */
   stopped: boolean;
-  /** Paperclip continues by itself: a scheduled retry or automatic recovery. */
   retrying: boolean;
   nextCheckAt: string | null;
-  /** An agent reviews the task now. */
   agentReview: boolean;
   openBlockers: { identifier: string | null }[];
   assignee: "agent" | "viewer" | "other_person" | null;
@@ -68,7 +62,6 @@ export interface TaskGroupState {
   reason: string;
 }
 
-/** The first rule that matches decides. Every surface that groups tasks uses this order. */
 export function deriveTaskGroup(task: TaskGroupFacts, subtasks: TaskGroupState[] = []): TaskGroupState {
   const is = (group: TaskGroup, reason: string): TaskGroupState => ({ group, reason });
   if (task.status === "done") return is("resolved", "Done");

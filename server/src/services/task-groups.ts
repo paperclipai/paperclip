@@ -6,7 +6,6 @@ import { uuidArrayParam } from "../database-id-filter.js";
 
 type Connection = Pick<Db, "execute">;
 
-/** Interactions that wait for a person. Offers that nobody has to answer are not requests. */
 export const PERSON_REQUEST_KINDS = ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation",
   "request_item_verdicts", "request_decision_view", "connection_intent", "suggest_tasks"] as const;
 
@@ -81,7 +80,6 @@ export async function loadTaskGroupFacts(db: Connection, input: { companyId: str
   return row ? factsFrom(row) : null;
 }
 
-/** The one place that sorts tasks into groups for a person. Callers check read access to the tasks. */
 export async function loadTaskGroups(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId: string }) {
   const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId, true);
   const subtasks = new Map<string, TaskGroupState[]>();

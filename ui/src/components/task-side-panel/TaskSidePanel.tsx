@@ -10,11 +10,9 @@ import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { notifyTaskPluginPanelClosed, taskPluginPanelActivationKey, taskPluginPanelId, type TaskPluginPanel } from "@/hooks/useTaskPluginPanels";
 import { PluginSlotMount } from "@/plugins/slots";
 import { TaskBrowserPanel } from "./TaskBrowserPanel";
-import { TaskPanelReader } from "./browse/TaskPanelReader";
 import { TaskPanelTabIcon } from "./browse/TaskPanelTabIcon";
 import { RightTaskPanel } from "./RightTaskPanel";
 import type { RightTaskStackEntry } from "./right-task-types";
-import { useDottasRightTaskEnabled } from "@/hooks/useDottasRightTaskEnabled";
 import { TaskPanelPeekContext, type TaskPanelPeek, type TaskPanelPeekTarget } from "@/context/TaskPanelPeekContext";
 import { useTaskPanelAllTasks } from "@/hooks/useTaskPanelAllTasks";
 import { useTaskPanelPeople } from "@/hooks/useTaskPanelPeople";
@@ -369,11 +367,9 @@ function TaskSidePanelForScope({
   // agent's output. With the flag off a chat keeps the issue's own panels.
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
-  const { enabled: dottasRightTaskPreference } = useDottasRightTaskEnabled();
   const rightTaskStacksRef = useRef(new Map<string, RightTaskStackEntry[]>());
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
   const coordinatorChat = coordinatorWorkspaceEnabled && Boolean(conversationAgentId);
-  const dottasRightTaskEnabled = dottasRightTaskPreference || coordinatorChat;
   const chatTaskStackRef = useRef<RightTaskStackEntry[] | undefined>(undefined);
   const [chatTaskOpens, setChatTaskOpens] = useState(0);
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
@@ -1150,7 +1146,7 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "attachment") {
     content = <TaskAttachmentPanel key={activeTab.payload.attachmentId} issueId={issue.id} attachmentId={activeTab.payload.attachmentId} />;
   } else if (activeTab.payload.kind === "task") {
-    content = dottasRightTaskEnabled ? (
+    content = (
       <RightTaskPanel
         key={activeTab.id}
         taskRef={activeTab.payload.taskRef}
@@ -1165,8 +1161,6 @@ function TaskSidePanelForScope({
           controller.closeTab(activeTab.id);
         }}
       />
-    ) : (
-      <TaskPanelReader key={activeTab.payload.taskRef} taskRef={activeTab.payload.taskRef} />
     );
   } else if (activeTab.payload.kind === "record") {
     content = <TaskRecordPanel key={activeTab.payload.recordId} companyId={issue.companyId} recordId={activeTab.payload.recordId} />;
@@ -1212,7 +1206,7 @@ function TaskSidePanelForScope({
   }
 
   const contentMode =
-    activeChatTask || (activeTab?.payload.kind === "task" && dottasRightTaskEnabled)
+    activeChatTask || activeTab?.payload.kind === "task"
       ? "full-bleed"
       : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (

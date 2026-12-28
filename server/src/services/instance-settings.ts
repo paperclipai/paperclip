@@ -281,7 +281,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
+      enableDottasRightTask: true,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
@@ -352,7 +352,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableDottasRightTask: false,
+    enableDottasRightTask: true,
     enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
@@ -422,6 +422,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableExternalObjects"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
+      || key === "enableDottasRightTask"
       || key === "enableStatusCards"
       || key === "enableStreamlinedUi"
     ) continue;
@@ -705,6 +706,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableExternalObjects"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
+          || key === "enableDottasRightTask"
           || key === "enableStatusCards"
           || key === "enableStreamlinedUi"
         ) continue;

@@ -11,15 +11,12 @@ const idIn = (context: Record<string, unknown> | null, key: string) => {
   return typeof value === "string" && isUuidLike(value) ? value : null;
 };
 
-/** The person's message that a conversation turn answers now. A steered message moves it. */
 export function turnMessageId(context: Record<string, unknown> | null) {
   return idIn(context, "conversationReplyBoundaryCommentId") ?? idIn(context, "wakeCommentId") ?? idIn(context, "commentId");
 }
 
 const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 
-/** The message of a turn that asked for a new task. A turn can hold several messages, and
- * the latest one can be unrelated, so the message that shares the most words with the task wins. */
 export async function handoffSourceMessage(db: Connection, scope: { companyId: string; issueId: string },
   run: { contextSnapshot: Record<string, unknown> | null; resultJson: Record<string, unknown> | null }, task: { title: string; description: string | null }) {
   const current = turnMessageId(run.contextSnapshot);
@@ -51,8 +48,6 @@ export async function requireReplyTarget(db: Connection, scope: { companyId: str
   return id;
 }
 
-/** An agent's chat reply belongs to the message its turn answers. News about a
- * handed-off task belongs to the message that started the task. */
 export async function agentReplyTarget(db: Connection, scope: { companyId: string; issueId: string }, runId: string) {
   const [run] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId)));
@@ -68,7 +63,6 @@ export async function agentReplyTarget(db: Connection, scope: { companyId: strin
   return findLiveComment(db, scope, turnMessageId(context));
 }
 
-/** Agents read a person's reply together with the message it refers to. */
 export async function withReplyContext<Message extends { id: string; body: string }>(
   db: Connection, scope: { companyId: string }, messages: Message[],
 ): Promise<Message[]> {

@@ -1384,7 +1384,6 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
-  /** An earlier message in the same thread that this one answers. */
   replyToCommentId: z.string().uuid().nullable().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),

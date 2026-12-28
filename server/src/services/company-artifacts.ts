@@ -58,7 +58,6 @@ const ADAPTIVE_TASK_FIRST_PAGE_MULTIPLIER = 6;
 const LIBRARY_LINK_TYPES = { pull_request: ["pull_request"], preview: ["preview_url", "runtime_service"] } as const;
 const LIBRARY_ONLY_KINDS: ReadonlySet<CompanyArtifactsQuery["kind"]> = new Set(["pull_request", "preview", "upload"]);
 
-/** The work product types a library listing shows; null when the kind holds none. */
 function libraryWorkProductTypes(kind: CompanyArtifactsQuery["kind"], library: boolean): string[] | null {
   if (kind === "upload") return null;
   if (kind === "pull_request" || kind === "preview") return [...LIBRARY_LINK_TYPES[kind]];

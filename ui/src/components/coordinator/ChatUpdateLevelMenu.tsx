@@ -16,7 +16,6 @@ const LEVELS: Record<ChatUpdateLevel, { label: string; detail: string; icon: typ
   needs_me: { label: "Only when needed", detail: "Questions, approvals and failures", icon: BellMinus },
 };
 
-/** How much this chat writes on its own about the tasks it started. */
 export function ChatUpdateLevelMenu({ conversationIssueId }: { conversationIssueId: string }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();

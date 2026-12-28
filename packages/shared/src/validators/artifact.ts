@@ -13,7 +13,6 @@ export const companyArtifactGroupBySchema = z.enum(["none", "task", "parent_task
 export const companyArtifactsQuerySchema = z.object({
   view: z.enum(["full", "picker"]).optional().default("full"),
   kind: z.enum(["image", "video", "text", "document", "file", "pull_request", "preview", "upload", "all"]).optional().default("all"),
-  /** `library` adds pull requests, previews and files that people uploaded. */
   scope: z.enum(["artifacts", "library"]).optional().default("artifacts"),
   projectId: z.string().guid().optional(),
   /** Only artifacts attributed to this agent (the `createdByAgent` on each result). */

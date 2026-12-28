@@ -1,7 +1,6 @@
 import type { Check, Trace, TraceMessage, TraceTask } from "./types.js";
 
 export const FINISHED = new Set(["done", "cancelled"]);
-/** Outcomes the person has to hear about in the chat without asking. */
 const REPORTABLE = new Set(["done", "blocked", "in_review"]);
 export const REPORT_DEADLINE_MS = 90_000;
 export const RESPONSE_DEADLINE_MS = 60_000;
@@ -20,7 +19,6 @@ export const agentMessages = (trace: Trace) => trace.messages.filter(message => 
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
 
-/** When the person first sees that the message was received: text, a reaction, a card or a task. */
 export function firstSign(trace: Trace, message: TraceMessage): number | null {
   const times = [
     ...message.reactions.filter(reaction => reaction.actor === "agent").map(reaction => reaction.at),
@@ -31,26 +29,22 @@ export function firstSign(trace: Trace, message: TraceMessage): number | null {
   return times.length ? Math.min(...times) - message.at : null;
 }
 
-/** Outcomes of handed-off tasks and how long the chat took to mention each. */
 export function outcomes(trace: Trace) {
   return handedOff(trace).flatMap(task => {
     const last = task.statuses.at(-1);
     if (!last || !REPORTABLE.has(last.status)) return [];
     const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task));
-    // A request that the chat shows as a card tells the person as well as a message does.
     const card = last.status === "done" ? undefined : trace.cards.find(entry => entry.issueId === task.id && entry.inChat);
     const toldAt = Math.min(report?.at ?? Infinity, card?.at ?? Infinity);
     return [{ task, status: last.status, at: last.at, lagMs: toldAt === Infinity ? null : Math.max(0, toldAt - last.at) }];
   });
 }
 
-/** Messages after the first report that repeat a finished task without the person asking. */
 export function repeatedReports(trace: Trace) {
   let repeated = 0;
   for (const task of handedOff(trace)) {
     const done = task.statuses.find(entry => entry.status === "done");
     if (!done) continue;
-    // A kickoff or an answer from a turn that began before the task finished is not a report of its end.
     const reports = agentMessages(trace).filter(message => message.at >= done.at && mentions(message, task) &&
       !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
     repeated += reports.slice(1).filter((message, index) =>
@@ -85,7 +79,6 @@ export function measure(trace: Trace, startWithoutAsking: boolean) {
 }
 export type Metrics = ReturnType<typeof measure>;
 
-/** Rules every scenario has to meet, whatever it tests. */
 export function universalChecks(trace: Trace, startWithoutAsking: boolean, reportsWithheld = false): Check[] {
   const metrics = measure(trace, startWithoutAsking);
   const silent = outcomes(trace).filter(result => !(reportsWithheld && result.status === "done")).filter(result => result.lagMs === null || result.lagMs > REPORT_DEADLINE_MS);

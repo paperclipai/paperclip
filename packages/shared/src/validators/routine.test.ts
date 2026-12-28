@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  createRoutineSchema,
   routineRevisionSnapshotV1Schema,
   routineVariableSchema,
+  runRoutineSchema,
   updateRoutineSchema,
 } from "./routine.js";
 
@@ -91,6 +93,32 @@ describe("routine validators", () => {
       title: "Daily triage",
       baseRevisionId,
     }).baseRevisionId).toBe(baseRevisionId);
+  });
+
+  it("validates assigneeAdapterOverrides on routine create, update, and run schemas", () => {
+    const overrides = {
+      adapterConfig: {
+        model: "gpt-5.4",
+        modelReasoningEffort: "high",
+      },
+    };
+    expect(createRoutineSchema.parse({
+      title: "Daily triage",
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toEqual(overrides);
+    expect(updateRoutineSchema.parse({
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toEqual(overrides);
+    expect(updateRoutineSchema.parse({
+      assigneeAdapterOverrides: null,
+    }).assigneeAdapterOverrides).toBeNull();
+    expect(runRoutineSchema.parse({
+      assigneeAdapterOverrides: overrides,
+    }).assigneeAdapterOverrides).toEqual(overrides);
+    expect(createRoutineSchema.safeParse({
+      title: "Daily triage",
+      assigneeAdapterOverrides: { adapterConfig: { homeMode: "shared" } },
+    }).success).toBe(false);
   });
 
   it("validates routine activity gate values", () => {

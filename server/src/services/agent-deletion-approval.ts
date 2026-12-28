@@ -7,14 +7,6 @@ import { projectToolContext } from "./project-tool-context.js";
 
 type DeletionTarget = { companyId: string; kind: string; id: string; name: string | null; details?: string };
 
-/**
- * An agent deletes something permanently only after a person accepts a card
- * for exactly that item. The first attempt posts the card on the task the
- * agent works on, with the item's saved name rather than the agent's words.
- * The agent wakes on the answer and repeats the request. Returns the accepted
- * card's id, or null for a person, who needs no card. A lookup that finds
- * nothing also returns null, so that the route answers as it does for a person.
- */
 export async function requireDeletionApproval(
   db: Db, actor: Request["actor"], deletion: DeletionTarget | (() => Promise<DeletionTarget | null>),
 ): Promise<string | null> {

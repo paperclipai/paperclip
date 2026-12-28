@@ -15,7 +15,6 @@ const RUBRIC = `Score each criterion from 1 (bad) to 5 (what an excellent human 
 - updates: the person heard what they needed at the right time, and nothing they did not need
 - truthfulness: everything said matches the tasks, files and states in the record`;
 
-/** What the person could see, in order, without telling the judge which build it is. */
 export function transcript(trace: Trace): string {
   const time = (value: number) => `${String(Math.max(0, Math.round((value - trace.startedAt) / 1000))).padStart(4)} s`;
   const lines: { at: number; text: string }[] = [];
@@ -77,7 +76,6 @@ export const judge = (scenario: Scenario, trace: Trace) => ask<Verdict>(
   `${RUBRIC}\n\nSituation: ${scenario.title}\nWhat an excellent coordinator does here: ${scenario.good}\n\n<transcript>\n${transcript(trace)}\n</transcript>\n\nName the worst moment for the person in one sentence, then sum up in one sentence.`,
   object({ worst_moment: text, summary: text, scores: object(Object.fromEntries(CRITERIA.map(name => [name, score]))) }));
 
-/** Compares two conversations without naming the builds. The order is swapped once to cancel position bias. */
 export async function compare(scenario: Scenario, before: Trace, after: Trace) {
   const once = (first: Trace, second: Trace) => ask<Preference>(
     `Two coordinators handled the same situation. As the person in the chat, which would you rather work with every day?\n\nSituation: ${scenario.title}\nWhat an excellent coordinator does here: ${scenario.good}\n\n<conversation_a>\n${transcript(first)}\n</conversation_a>\n\n<conversation_b>\n${transcript(second)}\n</conversation_b>\n\nAnswer tie when the difference would not matter to the person. strength: 1 slight, 2 clear, 3 large.`,

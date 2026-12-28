@@ -133,7 +133,6 @@ export interface TaskChatReplyTarget {
 }
 
 export interface TaskChatMessageItem {
-  /** The message this one answers, unless it directly follows it. */
   replyTo?: TaskChatReplyTarget;
   reactions?: import("@paperclipai/shared").CommentReaction[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;

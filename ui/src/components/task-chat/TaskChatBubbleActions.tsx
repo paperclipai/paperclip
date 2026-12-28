@@ -35,7 +35,6 @@ export function TaskChatBubbleActions({
   fastResponse,
 }: {
   copyText: string;
-  /** The saved message that reply and reaction act on. */
   message?: Pick<TaskChatMessageItem, "id" | "text" | "authorName" | "isCurrentUser" | "reactions">;
   fastResponse?: boolean;
   feedback?: TaskChatBubbleFeedback | null;

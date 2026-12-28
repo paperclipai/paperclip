@@ -36,7 +36,6 @@ export type ArtifactKindFilter = Exclude<CompanyArtifactMediaKind, "empty"> | "u
 
 export interface ListArtifactsParams {
   kind?: ArtifactKindFilter;
-  /** `library` adds pull requests, previews and uploads. */
   scope?: "artifacts" | "library";
   projectId?: string;
   /** Only artifacts attributed to this agent. */

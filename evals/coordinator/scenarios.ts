@@ -19,7 +19,6 @@ const answered = (trace: Trace, step: string, pattern: RegExp, seconds: number) 
     reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no matching answer");
 };
 const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
-/** The chat rules let the agent write a short document in the chat itself instead of starting a task. */
 const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)
   : check("work-finished", Boolean(chatDocuments(trace).trim()), chatDocuments(trace).trim() ? "written in the chat" : "no task and no document");
 const output = (task: TraceTask | undefined) => (task ? [...task.documents.filter(document => document.key !== "plan").map(document => document.body),

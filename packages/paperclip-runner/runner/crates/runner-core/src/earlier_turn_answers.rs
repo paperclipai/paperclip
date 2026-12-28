@@ -8,7 +8,6 @@ const MAX_RETAINED_BYTES: usize = 128 * 1024;
 #[derive(Clone, Debug, PartialEq)]
 struct Answer {
     text: String,
-    /// The model had read exactly one message that this can answer.
     to_one_message: bool,
 }
 
@@ -19,10 +18,6 @@ struct BeforeTool {
     worked: bool,
 }
 
-/// The complete answers a model wrote before it read a further message of the
-/// same turn. The chat keeps only the final text of a turn, so that text has to
-/// hold them. Text beside a running tool is progress, and so is a short line
-/// once the turn has done work, such as "Got it" while a command runs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct EarlierTurnAnswers {
     answers: Vec<Answer>,
@@ -51,7 +46,6 @@ impl EarlierTurnAnswers {
         if names_reaction(field("title")) {
             self.reactions.insert(id.to_owned());
             self.running_tools.remove(id);
-            // Grok names the tool only when it ends, so its start looked like work.
             if let Some(before) = self.before_last_tool.take_if(|before| before.tool_id == id) {
                 self.worked = before.worked;
                 self.since_last_tool.insert_str(0, &before.text);
@@ -106,7 +100,6 @@ impl EarlierTurnAnswers {
         true
     }
 
-    /// Puts the earlier answers before the final text, without what a later one repeats.
     pub(crate) fn final_text(&mut self, text: String) -> String {
         let answers = std::mem::take(self).answers;
         let mut kept: Vec<String> = answers
@@ -132,8 +125,6 @@ impl EarlierTurnAnswers {
     }
 }
 
-/// Whether the whole title is the reaction tool's name, with or without its
-/// server. A search that only mentions the name is work.
 fn names_reaction(title: &str) -> bool {
     title
         .trim()
@@ -162,9 +153,6 @@ fn paragraphs(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What of `answer` no later text repeats, without a lead-in or a closing
-/// question of a repeated part. In an answer to one message, any last
-/// paragraph after a repeated part closes it, such as an offer.
 fn not_repeated(answer: &Answer, later_texts: &[&str]) -> String {
     let paragraphs = paragraphs(&answer.text);
     let repeated: Vec<bool> = paragraphs
@@ -198,8 +186,6 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether `later` already says what `earlier` said. A few words count only
-/// as the same phrase.
 fn restates(later: &str, earlier: &str) -> bool {
     let (later, earlier) = (words(later), words(earlier));
     let said: BTreeSet<&String> = later.iter().collect();

@@ -19,12 +19,6 @@ const GUIDES = [
     .join("/[^/\\s]+/")),
 }));
 
-/**
- * Grok shows its model only about 25,000 characters of a message and puts the
- * rest in a file. The constant chat guides alone are longer than that, so they
- * go into the session instructions, which Grok passes on whole. A changed guide
- * changes the context digest, which starts a new provider session.
- */
 export function moveChatGuidesToSession(taskPrompt: string, context: NativeRuntimeContextSnapshot): {
   taskPrompt: string;
   runtimeContext: NativeRuntimeContextSnapshot;

@@ -296,7 +296,6 @@ export function isChatOriginPublicationCandidate(contextSnapshot: unknown): bool
   return requiresChatOriginProof(source) || isExternalChatPresentationContext(contextSnapshot);
 }
 
-/** When a run read a message of a person, needed only when it wrote several final messages. */
 export async function readMessageReadSeqs(
   db: Pick<Db, "select">,
   run: { companyId: string; id: string },

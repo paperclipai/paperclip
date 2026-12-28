@@ -29,9 +29,7 @@ export interface CompanyArtifact {
   contentType: string | null;
   contentPath: string | null;
   openPath: string | null;
-  /** Address of a pull request or preview. */
   url?: string | null;
-  /** State of a pull request or preview. */
   status?: string | null;
   uploadedByUserId?: string | null;
   downloadPath: string | null;

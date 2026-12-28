@@ -78,7 +78,6 @@ export interface RightTaskPanelProps {
   centerTaskRefs?: readonly string[];
   /** Close this right-panel task tab (for example, when the root embedded task is hidden). */
   onClose?: () => void;
-  /** The list this task was opened from, shown as the first breadcrumb. */
   parentCrumb?: { label: string; onSelect: () => void };
   opensTasksOnClick?: boolean;
 }
@@ -192,7 +191,7 @@ function EmbeddedTaskSlot({
 }
 
 /**
- * Dotta's Right Task: renders an interactive task in the right side panel using
+ * Renders an interactive task in the right side panel using
  * the real TaskDetailSurface (matching the center pane's header, conversation,
  * and bottom-aligned composer) plus an Open task link up top and a breadcrumb
  * stack whenever anything in that task needs a right-panel view.

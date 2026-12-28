@@ -65,7 +65,6 @@ async function run() {
     save(`${values.label}-${values.agent}`, file);
   });
 }
-/** Applies the current checks and judge to recorded conversations, so a changed rule needs no new model turns. */
 async function rescore(name: string) {
   const file = load(name);
   const results: ResultFile["results"] = [];

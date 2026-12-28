@@ -24,7 +24,6 @@ export async function createFixture(board: Board, provider: Provider, model: str
   if (provider === "opencode" && !model) throw new Error("--agent opencode needs --model, such as openrouter/<vendor>/<model>");
   const value = process.env[profile.key]?.trim();
   if (!value && !profile.loginInstead) throw new Error(`${profile.key} is not set`);
-  // Task prefixes come from the first letters, and companies that share them get ever longer prefixes.
   const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
   const company = await board.post("/companies", { name: `${letters} ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
   await board.post(`/companies/${company.id}/budgets/policies`, { scopeType: "company", scopeId: company.id, amount: 5_000, unpricedUsagePolicy: "allow" });
@@ -43,7 +42,6 @@ export async function createFixture(board: Board, provider: Provider, model: str
 
 export async function runScenario(board: Board, scenario: Scenario, options: { provider: Provider; model?: string; label: string; restart?: string }): Promise<Trace> {
   const { company, agent, chat } = await createFixture(board, options.provider, options.model, scenario.id, scenario.projects);
-  // The first turn of a new agent starts its runtime. Keep that out of the measured conversation.
   await board.post(`/issues/${chat.id}/comments`, { body: "hi! just say hi back", clientRequestId: randomUUID() });
   await until(async () => {
     const comments = await board.get<Row[]>(`/issues/${chat.id}/comments?order=asc`);
@@ -80,7 +78,6 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   while (Date.now() < deadline) {
     await observe();
     if (reached(trace, "tasks-settled")) quietSince ??= Date.now(); else quietSince = null;
-    // Long enough for an update that is still owed, short enough to notice that none comes.
     const owed = handedOff(trace).length ? 100_000 : 15_000;
     if (quietSince && Date.now() - quietSince > owed) break;
     await sleep(POLL_MS);
@@ -96,7 +93,6 @@ async function restart(board: Board, command: string) {
   execFileSync("/bin/sh", ["-c", command], { stdio: "ignore", timeout: 180_000 });
   await until(() => board.get("/health").then(() => true, () => false), 120_000, "The server did not come back");
 }
-/** The chat page hands a message sent during a turn to the running agent. Do the same here. */
 async function steer(board: Board, chatId: string, commentId: string) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const queue = await board.optional(`/issues/${chatId}/queued-comments`).catch(() => null);
@@ -119,12 +115,10 @@ function reached(trace: Trace, state: WaitFor): boolean {
   if (state === "reply") return Boolean(last && trace.messages.some(message => message.actor === "agent" && message.at > last.at));
   if (state === "chat-idle") return Boolean(last) && !chatBusy && reached(trace, "reply");
   if (state === "task-done") {
-    // The agent may write short documents in the chat itself. Then the work is done when the chat is idle.
     return trace.tasks.length === 0 ? reached(trace, "chat-idle") : trace.tasks.some(task => task.statuses.at(-1)?.status === "done");
   }
   if (state === "task-created") return trace.tasks.length > 0;
   if (state === "task-running") {
-    // An agent that works in the chat itself never starts a task run; still send the follow-up while it matters.
     const noTask = trace.tasks.length === 0 && Boolean(last) && trace.endedAt - last!.at > 45_000;
     return noTask || trace.runs.some(run => run.issueId !== trace.chatId && run.status === "running" && Boolean(run.startedAt));
   }
@@ -139,7 +133,6 @@ function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (!asked) return undefined;
   const task = trace.tasks.find(entry => new RegExp(step.replyToAnswerOf!, "i").test(`${entry.title} ${entry.description}`));
   const about = trace.messages.filter(message => message.actor === "agent" && task && message.body.includes(task.identifier));
-  // Prefer a message about this task alone; otherwise reply to the request itself.
   return about.find(message => !trace.tasks.some(other => other !== task && message.body.includes(other.identifier)))?.id ?? asked.id;
 }
 

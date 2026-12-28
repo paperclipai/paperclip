@@ -47,10 +47,6 @@ vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }
 vi.mock("@/hooks/useIssueDocuments", () => ({ useIssueDocuments: () => ({ data: [] }) }));
 vi.mock("@/hooks/useIssuePlanDocument", () => ({ useIssuePlanDocument: () => ({ data: null }) }));
 vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div data-testid="properties" /> }));
-const dottasRightTaskFlag = vi.hoisted(() => ({ enabled: false }));
-vi.mock("@/hooks/useDottasRightTaskEnabled", () => ({
-  useDottasRightTaskEnabled: () => ({ enabled: dottasRightTaskFlag.enabled, loaded: true }),
-}));
 vi.mock("./RightTaskPanel", () => ({
   RightTaskPanel: ({ taskRef, parentCrumb }: { taskRef: string; parentCrumb?: { label: string; onSelect: () => void } }) => (
     <div data-testid="right-task-panel-stub">
@@ -101,7 +97,6 @@ function seed(tabsToSeed = [taskPanelPropertiesTab()]) {
 
 beforeEach(() => {
   window.localStorage.clear();
-  dottasRightTaskFlag.enabled = false;
   coordinatorFlag.enabled = false;
   resetTaskPanelBrowseForTests();
   resetCarriedTaskPanelStateForTests();
@@ -123,19 +118,12 @@ afterEach(async () => {
   await act(async () => root.unmount()); client.clear(); container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals();
 });
 
-it("opens a requested task in its own tab and reads it without a composer", async () => {
+it("opens a requested task in its own tab", async () => {
   seed();
   const onTaskOpened = vi.fn();
   await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 }, onTaskOpened });
   expect(tabs()).toEqual(["Properties", "TASK-2*"]);
   expect(onTaskOpened).toHaveBeenCalledTimes(1);
-  expect(container.querySelector("h2")?.textContent).toBe("Other task");
-  expect(container.textContent).toContain("Draft is ready for review.");
-  expect(container.textContent).toContain("Write the launch post.");
-  expect(container.textContent).toContain("2 updates, newest first");
-  expect(container.querySelector("textarea")).toBeNull();
-  const open = [...container.querySelectorAll("a")].find((link) => link.textContent === "Open task");
-  expect(open?.getAttribute("href")).toBe("/issues/TASK-2");
   expect(readTaskSidePanelState("account", "company", "task", false)?.state.activeTabId).toBe("task:TASK-2");
 });
 
@@ -199,28 +187,13 @@ it("uses a hand-off once, so later tab changes on that task are not replaced", a
   expect(tabs()).toEqual(["Tasks*"]);
 });
 
-it("marks another company's task title as masked for session replay", async () => {
-  seed();
-  selectedCompany.current = { selectedCompanyId: "company" };
-  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
-  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_WORK_CONTENT_CLASS);
-  await act(async () => root.unmount());
-  root = createRoot(container);
-  client.clear();
-  selectedCompany.current = { selectedCompanyId: "another-company" };
-  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 2 } });
-  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_MASK_CLASS);
-  expect(container.querySelector("h2 a")?.className).not.toContain(ANALYTICS_WORK_CONTENT_CLASS);
-});
-
 it("keeps today's tabs when the Tasks tab does not browse and nothing was carried", async () => {
   seed();
   await render({ tasksTab: { count: 0, content: <div data-testid="tasks-index" /> }, taskPeekEnabled: false });
   expect(tabs()).toEqual(["Properties*"]);
 });
 
-it("renders RightTaskPanel in full-bleed mode when Dotta's Right Task is enabled", async () => {
-  dottasRightTaskFlag.enabled = true;
+it("shows a task in the full task view, edge to edge", async () => {
   seed();
   await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
   expect(tabs()).toEqual(["Properties", "TASK-2*"]);

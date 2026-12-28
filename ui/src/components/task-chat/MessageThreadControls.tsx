@@ -14,8 +14,6 @@ import type { TaskChatReplyTarget } from "./task-chat-model";
 const QUICK_REACTIONS = ["👍", "❤️", "🎉", "😄", "👀", "✅", "🙏", "👎"] as const;
 const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
 
-/** The chosen message, and the one each send attempt was started with. A retry of an
- * uncertain send must repeat its original target. */
 export function createReplyDraft() {
   let target: TaskChatReplyTarget | null = null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
@@ -155,7 +153,6 @@ export function MessageReactions({ messageId, reactions, className }: { messageI
   );
 }
 
-/** The line above a message that names what it answers. */
 export function MessageReplyLine({ target }: { target: TaskChatReplyTarget }) {
   return (
     <a href={`#comment-${target.id}`} data-testid="task-chat-reply-line"

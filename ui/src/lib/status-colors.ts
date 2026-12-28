@@ -15,7 +15,6 @@ import type { IssueDisplayStatus } from "@paperclipai/shared";
 // PAP-75 brand mapping ("blue = liveness"): todo → amber (queued), in_progress
 // → blue (live). See `issueStatusColor` below for the canonical chip palette.
 //
-// The brand mapping is the default status palette.
 
 export const progressSegmentClasses: Record<IssueDisplayStatus, string> = uiRefresh ? {
   backlog: "bg-(--status-task-backlog)/40",

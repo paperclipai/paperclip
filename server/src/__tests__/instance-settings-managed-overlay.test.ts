@@ -174,7 +174,8 @@ describe("instanceSettingsService managed overlay", () => {
             && key !== "enableAwsConnector"
             && key !== "enableExternalObjects"
             && key !== "enableFastResponses"
-            && key !== "enableInteractiveDecisionViews")
+            && key !== "enableInteractiveDecisionViews"
+            && key !== "enableDottasRightTask")
           .map((key) => [key, { managed: true, managedBy: "paperclip-cloud" }])),
       );
       for (const key of Object.keys(features).filter((key) =>
@@ -184,7 +185,8 @@ describe("instanceSettingsService managed overlay", () => {
         && key !== "enableAwsConnector"
         && key !== "enableExternalObjects"
         && key !== "enableFastResponses"
-        && key !== "enableInteractiveDecisionViews")) {
+        && key !== "enableInteractiveDecisionViews"
+        && key !== "enableDottasRightTask")) {
         await expect(service.updateExperimental({ [key]: false })).rejects.toMatchObject({
           status: 403,
           details: { code: "settings_operator_managed" },

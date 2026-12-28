@@ -15,9 +15,7 @@ export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 export const COMPLETED_HANDOFF_READ_EVENT = "chat_handoff.completed_read";
 const MAX_ATTEMPTS = 5;
 const LEASE_MS = 60_000;
-/** Lets a request card, a recovery or a second status change settle before the chat speaks. */
 const SETTLE_MS = 4_000;
-/** Older stops were visible before the chat reported them; a rollout must not replay them. */
 const STOPPED_LOOKBACK_MS = 24 * 60 * 60_000;
 type Issue = typeof issues.$inferSelect;
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -95,7 +93,6 @@ export async function recordChatCompletion(tx: Connection, before: Issue, after:
   if (!outcome) return false;
   const [handoff] = await tx.select().from(handoffs).where(and(eq(handoffs.taskId, after.id), eq(handoffs.companyId, after.companyId)));
   if (!handoff) return false;
-  // The person's own change, or one this chat just made for them, is not news to them.
   if (outcome !== "done" && (actor.userId || await isConversationRun(tx, handoff, actor.runId))) return false;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   await tx.insert(deliveries).values({ companyId: after.companyId, taskId: after.id, statusVersion: after.statusVersion, outcome,
@@ -110,7 +107,6 @@ async function isConversationRun(tx: Connection, handoff: typeof handoffs.$infer
   return (run?.nativeIssueId ?? run?.contextSnapshot?.issueId) === handoff.conversationId;
 }
 
-/** Automatic recovery ended on handed-off tasks and only a person can continue them. */
 async function recordStoppedTasks(db: Db) {
   const since = new Date(Date.now() - STOPPED_LOOKBACK_MS);
   const rows = await db.select({ actionId: issueRecoveryActions.id, companyId: issues.companyId, taskId: issues.id, statusVersion: issues.statusVersion })
@@ -126,7 +122,6 @@ async function recordStoppedTasks(db: Db) {
   for (const row of rows) {
     const report = { outcome: "stopped" as const, eventKey: row.actionId, status: "pending" as const, attempts: 0,
       nextAttemptAt: new Date(Date.now() + SETTLE_MS), targetRunId: null, responseCommentId: null, error: null };
-    // Only one report exists for each status version, so a later stop at the same version reuses its row.
     await db.insert(deliveries).values({ companyId: row.companyId, taskId: row.taskId, statusVersion: row.statusVersion, ...report })
       .onConflictDoUpdate({ target: [deliveries.taskId, deliveries.statusVersion], set: report, setWhere: ne(deliveries.eventKey, row.actionId) });
   }
@@ -155,8 +150,6 @@ async function readUpdatePreference(tx: Connection, conversationId: string) {
   return preference ?? null;
 }
 
-/** Whether the chat still has something to say. "no": the person doesn't want it, a request
- * card already asks for it, or the task moved on. "later": its run hasn't ended yet. */
 async function due(tx: Connection, row: Audience): Promise<"yes" | "no" | "later"> {
   if (!current(row)) return "no";
   const { outcome } = row.delivery;
@@ -430,7 +423,6 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     if (!claimed) return;
     try {
       const row = await loadAudience(db, id);
-      // A turn that was already dispatched is settled below, whatever the task does meanwhile.
       const state = !row || !current(row) ? "no" : claimed.targetRunId ? "yes" : await due(db, row);
       if (state === "later") {
         await db.update(deliveries).set({ nextAttemptAt: new Date(Date.now() + 2 * SETTLE_MS) })
@@ -561,7 +553,6 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     nextDueAt = next?.at ? new Date(next.at).getTime() : null;
     return nextDueAt !== null;
   }
-  // An unsettled report is due before the next regular sweep.
   const nextRunAt = () => nextDueAt !== null && nextDueAt > Date.now() ? nextDueAt : null;
   return { deliver, sweepPending, hasPending, nextRunAt };
 }

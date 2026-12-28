@@ -238,7 +238,6 @@ const support = await getEmbeddedPostgresTestSupport();
     const wakeup = vi.fn(async () => null);
     await chatCompletionDeliveryService(db, { wakeup }).deliver(deliveryId);
     if (kind === "reset") {
-      // The work outlives the session, so the new session reports it instead.
       expect(wakeup).toHaveBeenCalledExactlyOnceWith(agentId, expect.objectContaining({
         contextSnapshot: expect.objectContaining({ issueId: chat.id, conversationSessionGeneration: 1 }) }));
       return;

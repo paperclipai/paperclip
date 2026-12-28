@@ -510,7 +510,6 @@ export async function prepareSteeredIdentity(
     eq(issueThreadInteractions.issueId, input.issueId),
     inArray(issueThreadInteractions.status, ["accepted", "answered", "rejected"]),
   )) : [];
-  // An agent's follow-up speaks for the person it works for, so it may only join a run of the same person.
   const agentAuthorUserId = comment?.authorAgentId && comment.onBehalfOfUserId && comment.onBehalfOfUserId === run?.responsibleUserId
     ? comment.onBehalfOfUserId : null;
   const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId ?? agentAuthorUserId;

@@ -6,8 +6,6 @@ import { logger } from "../middleware/logger.js";
 
 const RETRY_DELAYS_MS = [0, 1_000, 3_000, 8_000];
 
-/** A follow-up that a chat agent writes on a task it handed off belongs in the turn that
- * runs there now. The saved queue still delivers it with the next turn when this fails. */
 export async function steerChatFollowUp(db: Db, queue: Pick<QueuedCommentQueue, "readBoardQueue" | "steerQueuedComment">, input: {
   companyId: string; taskId: string; commentId: string; sourceRunId: string | null;
   actor: Parameters<QueuedCommentQueue["readBoardQueue"]>[0]["actor"];

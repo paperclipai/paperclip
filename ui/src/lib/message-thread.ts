@@ -9,7 +9,6 @@ export function toggleReaction(reactions: CommentReaction[], emoji: string, user
   return reactions.flatMap((entry) => entry !== current ? [entry] : actors.length ? [{ emoji, actors }] : []);
 }
 
-/** Comments are cached as pages, windows and single records. Untouched parts keep their identity. */
 export function patchCommentReactions(data: unknown, commentId: string, reactions: CommentReaction[]): unknown {
   if (Array.isArray(data)) {
     let changed = false;

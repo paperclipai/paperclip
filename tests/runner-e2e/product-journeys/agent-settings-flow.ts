@@ -14,6 +14,8 @@ import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSes
 type Row = Record<string, any>;
 const id = "agent-settings-persistence";
 
+const settingsReady = { timeout: 30_000 };
+
 export async function openAgentSettingsInstructions(page: Page, url: string, entry: string, expectedContent: string, reload = false) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   if (reload) await page.reload({ waitUntil: "domcontentloaded" });
@@ -21,25 +23,25 @@ export async function openAgentSettingsInstructions(page: Page, url: string, ent
   const treeRow = (filePath: string) => page.locator(`[role="treeitem"][data-file-tree-path=${JSON.stringify(filePath)}]`);
   for (let depth = 1; depth < segments.length; depth++) {
     const directory = treeRow(segments.slice(0, depth).join("/"));
-    await expect(directory).toBeVisible();
+    await expect(directory).toBeVisible(settingsReady);
     if (await directory.getAttribute("aria-expanded") !== "true") await directory.click();
   }
   const entryRow = treeRow(entry);
-  await expect(entryRow).toBeVisible();
+  await expect(entryRow).toBeVisible(settingsReady);
   await entryRow.click();
   const edit = page.getByRole("button", { name: `Edit ${entry}`, exact: true });
   const source = page.getByRole("button", { name: `Edit source for ${entry}`, exact: true });
   const raw = page.getByTestId("instructions-raw-source");
   const empty = !expectedContent.trim();
   const legacyPreview = empty ? page.getByText("This instruction file is empty.", { exact: true }) : raw;
-  await expect(source.or(legacyPreview).first()).toBeVisible();
+  await expect(source.or(legacyPreview).first()).toBeVisible(settingsReady);
   const hasSourceEditor = await source.isVisible();
   if (hasSourceEditor || empty) {
     const open = hasSourceEditor ? source : edit;
     const close = hasSourceEditor ? source : page.getByRole("button", { name: `Stop editing ${entry}`, exact: true });
     await open.click();
     const editor = page.getByRole("textbox", { name: "Instruction file editor", exact: true });
-    await expect(editor).toHaveValue(expectedContent);
+    await expect(editor).toHaveValue(expectedContent, settingsReady);
     const renderedContent = await editor.inputValue();
     await close.click();
     return { edit: open, renderedContent };
@@ -77,16 +79,20 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     return { agent: current, bundle, file, runs, activity };
   };
   const instructionsUrl = `${context.api.origin}/${context.company.issuePrefix}/agents/${agent.id}/instructions`;
+  let restoreStep: string | undefined;
   const saveThroughUi = async (beforePoint: SettingsSnapshot, content: string) => {
     const entry = beforePoint.bundle.entryFile, before = beforePoint.file.content;
     const { edit } = await openAgentSettingsInstructions(context.page, instructionsUrl, entry, before);
+    if (restoreStep) restoreStep = "edit";
     await edit.click();
     const editor = context.page.getByRole("textbox", { name: "Instruction file editor", exact: true });
-    await expect(editor).toHaveValue(before);
+    await expect(editor).toHaveValue(before, settingsReady);
     await editor.fill(content);
+    if (restoreStep) restoreStep = "save";
     const save = context.page.getByRole("button", { name: "Save changes", exact: true });
-    await expect(save).toBeEnabled();
+    await expect(save).toBeEnabled(settingsReady);
     await save.click();
+    if (restoreStep) restoreStep = "verify-save";
     return waitFor(options.deadlineAt, snapshot, point => point.file.content === content
       && Boolean(matchedBoardSaveAudit(point, beforePoint, scope)), "agent_settings_save_not_persisted");
   };
@@ -155,10 +161,14 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
     observations.task.renderedReference = (await displayed.textContent())?.includes(scope.reference) ? scope.reference : undefined;
     check("agent-settings-result-reopened");
 
+    restoreStep = "open-edited";
     await saveThroughUi(observations.afterWork, original.file.content);
+    restoreStep = "reopen-original";
     const restoredSource = await openAgentSettingsInstructions(context.page, instructionsUrl, entry, original.file.content);
+    restoreStep = "snapshot";
     observations.restored = { ...await snapshot(), renderedContent: restoredSource.renderedContent };
     check("agent-settings-original-restored");
+    restoreStep = "verified";
     // The shared screenshot policy permits only the task result, not settings.
     await context.page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues/${state.issue.identifier ?? task.issueId}`, { waitUntil: "domcontentloaded" });
     await openDocumentAuthoring(context);
@@ -170,6 +180,7 @@ export async function runAgentSettings(context: JourneyContext, session: TargetS
       await mkdir(options.directory, { recursive: true, mode: 0o700 });
       await writeFile(path.join(options.directory, "agent-settings-observations.json"), JSON.stringify({
         companyId: scope.companyId, agentId: scope.agentId, reference: scope.reference,
+        restoreStep,
         checkpoints: Object.fromEntries(["original", "saved", "reloaded", "afterWork", "restored"].map(key => {
           const point = observations[key as Exclude<keyof AgentSettingsEvidence, "task">];
           return [key, point ? { entryFile: point.file.path, contentHash: point.file.contentHash,

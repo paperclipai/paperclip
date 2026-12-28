@@ -37,6 +37,7 @@ import { attachProjectContextInTransaction } from "../services/project-context.j
 import type { StorageService } from "../storage/types.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
 
 function createMemoryStorage(): StorageService {
   const blobs = new Map<string, { buffer: Buffer; contentType: string }>();
@@ -1885,5 +1886,129 @@ const support = await getEmbeddedPostgresTestSupport();
         ),
       );
     expect(linkedRows).toHaveLength(0);
+  });
+
+  it("uses the partial activity_log idempotency index and avoids redundant hydration on project creation", async () => {
+    // Seed enough activity_log rows for this company so Postgres picks an index
+    // scan when a matching index exists instead of scanning the whole table.
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details)
+      select
+        ${companyId}::uuid,
+        'user',
+        ${userId},
+        'issue.updated',
+        'issue',
+        gen_random_uuid()::text,
+        jsonb_build_object('noise', g)
+      from generate_series(1, 2500) as g
+    `);
+    await db.execute(sql`analyze activity_log`);
+
+    const meteredDb = createDb(temp.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, temp.connectionString);
+    const meteredApp = express();
+    meteredApp.use(express.json());
+    meteredApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId,
+        companyIds: [companyId, otherCompanyId],
+        source: "session",
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    meteredApp.use("/api", projectRoutes(meteredDb, storage));
+    meteredApp.use(errorHandler);
+
+    const idempotencyKey = `fast-create-${Date.now()}`;
+
+    let statementsUsed = 0;
+    let waitsUsed = 0;
+    let createdProjectId = "";
+    try {
+      const before = meter.read();
+      const createdRes = await request(meteredApp)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          idempotencyKey,
+          name: "Founders Fast",
+          status: "planned",
+          repositoryIds: [],
+        })
+        .expect(201);
+      const after = meter.read();
+      statementsUsed = after.statements - before.statements;
+      waitsUsed = after.waits - before.waits;
+      createdProjectId = createdRes.body.id;
+
+      expect(createdRes.body).toMatchObject({
+        name: "Founders Fast",
+        urlKey: "founders-fast",
+        goalIds: [],
+        goals: [],
+        workspaces: [],
+        primaryWorkspace: null,
+        managedByPlugin: null,
+      });
+      expect(createdRes.body.workspaceProvider).toBeDefined();
+      expect(createdRes.body.codebase).toBeDefined();
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 5 });
+    }
+
+    // Replaying the exact same idempotency key returns 200 with the same project,
+    // and the actual receipt-lookup query uses the partial index under a generic prepared plan.
+    const { queries: replayQueries } = await captureTransactionQueries(db, async (wrappedDb) => {
+      const replayApp = express();
+      replayApp.use(express.json());
+      replayApp.use((req, _res, next) => {
+        req.actor = {
+          type: "board",
+          userId,
+          companyIds: [companyId, otherCompanyId],
+          source: "session",
+          isInstanceAdmin: false,
+        };
+        next();
+      });
+      replayApp.use("/api", projectRoutes(wrappedDb, storage));
+      replayApp.use(errorHandler);
+
+      const replayRes = await request(replayApp)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          idempotencyKey,
+          name: "Founders Fast",
+          status: "planned",
+          repositoryIds: [],
+        })
+        .expect(200);
+      expect(replayRes.body.id).toBe(createdProjectId);
+    });
+
+    const receiptQuery = replayQueries.find(
+      (q) => /from\s+"activity_log"/i.test(q.query) && q.query.includes("idempotencyKey"),
+    );
+    expect(receiptQuery).toBeDefined();
+
+    const planNodes = await explainGenericPlan(db, receiptQuery!);
+    const seqScans = planNodes.filter(
+      (node) => node.type === "Seq Scan" && node.relation === "activity_log",
+    );
+    const idempotencyIndexScans = planNodes.filter(
+      (node) =>
+        (node.type === "Index Scan" || node.type === "Bitmap Index Scan") &&
+        node.index === "activity_log_company_action_idempotency_key_idx",
+    );
+    expect(seqScans).toHaveLength(0);
+    expect(idempotencyIndexScans.length).toBeGreaterThan(0);
+
+    // Creating a project with repositoryIds: [] should not repeat hydration or
+    // re-query workspace providers multiple times, and should overlap independent reads.
+    expect(statementsUsed).toBeLessThanOrEqual(22);
+    expect(waitsUsed).toBeLessThanOrEqual(20);
   });
 });

@@ -1464,7 +1464,6 @@ export interface ConversationTaskHandoff {
   /** The conversation reply that reported this task's latest completion, once the server
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
-  /** The message in the chat that asked for this task. */
   sourceCommentId?: string | null;
   group?: TaskGroup;
   groupReason?: string;

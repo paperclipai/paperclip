@@ -366,7 +366,6 @@ type Binding = {
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
-  /** The run answers a person in an agent's chat; pinned when the turn opens. */
   conversation?: boolean;
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;

@@ -187,7 +187,7 @@ describe("instance settings service", () => {
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
-      enableDottasRightTask: false,
+      enableDottasRightTask: true,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
       enableStatusCards: false,
@@ -238,14 +238,6 @@ describe("instance settings service", () => {
     expect(
       normalizeExperimentalSettings({ enableRunnerPreviewIngress: true })
         .enableRunnerPreviewIngress,
-    ).toBe(true);
-  });
-
-  it("defaults enableDottasRightTask to false and preserves explicit opt-in", () => {
-    expect(normalizeExperimentalSettings(undefined).enableDottasRightTask).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableDottasRightTask).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableDottasRightTask: true }).enableDottasRightTask,
     ).toBe(true);
   });
 
@@ -318,7 +310,7 @@ describe("instance settings service", () => {
   });
 
   it("keeps promoted features on across stored and managed values", () => {
-    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews"] as const) {
+    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews", "enableDottasRightTask"] as const) {
       expect(instanceExperimentalSettingsSchema.parse({})[key]).toBe(true);
       expect(INSTANCE_FEATURE_CATALOG[key]).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
       expect(normalizeExperimentalSettings({ [key]: false })[key]).toBe(true);

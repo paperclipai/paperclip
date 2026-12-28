@@ -1,6 +1,5 @@
 export type Row = Record<string, any>;
 
-/** The board API of a local instance in trusted mode, as the person uses it. */
 export class Board {
   constructor(readonly baseUrl: string) {
     const host = new URL(baseUrl).hostname;
@@ -28,7 +27,6 @@ export class Board {
   post<T = Row>(path: string, body: unknown = {}) { return this.call<T>("POST", path, body); }
   put<T = Row>(path: string, body: unknown) { return this.call<T>("PUT", path, body); }
   patch<T = Row>(path: string, body: unknown) { return this.call<T>("PATCH", path, body); }
-  /** Null where this build does not have the route yet, so one suite runs on both builds. */
   async optional<T = Row>(path: string): Promise<T | null> {
     try { return await this.get<T>(path); } catch (error) {
       if ([400, 404].includes((error as { status?: number }).status ?? 0)) return null;

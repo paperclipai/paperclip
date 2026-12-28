@@ -29,7 +29,6 @@ export async function withCommentReactions<Comment extends { id: string }>(db: C
   return reactions.size ? comments.map(comment => reactions.has(comment.id) ? { ...comment, reactions: reactions.get(comment.id) } : comment) : comments;
 }
 
-/** Adds or removes one reaction. Without a comment ID an agent reacts to the message its turn answers. */
 export async function changeCommentReaction(db: Db, input: {
   companyId: string; issueId: string; commentId?: string; emoji: string; remove?: boolean; actor: Actor;
 }) {
