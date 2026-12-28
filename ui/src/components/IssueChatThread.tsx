@@ -5577,9 +5577,9 @@ const IssueChatComposer = forwardRef<
       {quote ? (
         <div
           data-testid="issue-chat-composer-quote"
-          className="mb-2 flex items-start gap-2 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5"
+          className="mb-2 flex items-start gap-2 rounded-md border border-border/60 border-l-2 border-l-primary/60 bg-muted/40 py-1.5 pl-2.5 pr-1"
         >
-          <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <div className="min-w-0 flex-1">
             {quote.author ? (
               <div className="text-xs font-medium text-foreground">
@@ -5594,7 +5594,8 @@ const IssueChatComposer = forwardRef<
             type="button"
             data-testid="issue-chat-composer-quote-dismiss"
             aria-label="Remove quoted selection"
-            className="mt-0.5 rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+            title="Remove quote"
+            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={onClearQuote}
           >
             <X className="h-3.5 w-3.5" />
@@ -6043,8 +6044,12 @@ export function IssueChatThread({
         setSelectionQuoteTarget(null);
         return;
       }
+      // Sit above the selection when there is room; flip below near the top
+      // edge, and always below on touch so the OS selection menu stays clear.
+      const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
+      const above = rect.top - 40;
       setSelectionQuoteTarget({
-        top: Math.max(8, rect.top - 40),
+        top: coarse || above < 8 ? rect.bottom + 8 : above,
         left: Math.min(
           Math.max(8, rect.left),
           Math.max(8, window.innerWidth - 150),
@@ -6995,7 +7000,9 @@ export function IssueChatThread({
                 <button
                   type="button"
                   data-testid="issue-chat-selection-quote-button"
-                  className="fixed z-50 inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background/95 px-2 py-1 text-xs font-medium text-foreground shadow-(--shadow-extract-4) backdrop-blur transition-colors hover:bg-muted/60"
+                  aria-label="Quote selection in reply"
+                  title="Quote selection in reply"
+                  className="fixed z-50 inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-popover px-2.5 text-xs font-medium text-popover-foreground shadow-md transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                   style={{
                     top: selectionQuoteTarget.top,
                     left: selectionQuoteTarget.left,
@@ -7010,7 +7017,7 @@ export function IssueChatThread({
                     }
                   }}
                 >
-                  <Quote className="h-3.5 w-3.5" />
+                  <Quote className="h-3.5 w-3.5" aria-hidden="true" />
                   Quote
                 </button>,
                 document.body,
