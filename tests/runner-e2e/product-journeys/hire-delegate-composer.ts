@@ -72,7 +72,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
     const hrefs = await editable.locator("a[data-mention-kind]").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
     if (JSON.stringify(hrefs) !== JSON.stringify(tokens.map(token => token.href))) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
     operation = beforeSubmit ? "wait-for-send" : "click-send";
-    await submitChatComposer(page, timeout, beforeSubmit && (async () => {
+    await submitChatComposer(page, () => timeout(30_000), beforeSubmit && (async () => {
       operation = "save-intent";
       await beforeSubmit();
       operation = "click-send";
