@@ -23,6 +23,12 @@ export interface DirectChatMessage {
 export interface DirectChatLastMessage {
   authorUserId: string;
   body: string | null;
+  /**
+   * True when `body` is only the start of a longer message. A cut can split a
+   * credential so that it is no longer recognized: show such text masked in
+   * session replay, not as work content.
+   */
+  bodyCut: boolean;
   shareId: string | null;
   createdAt: string;
 }
@@ -41,7 +47,7 @@ export interface DirectChatSummary {
    * The unread text messages among them, for the Inbox: how many, and the
    * newest. Null when none is unread. A share has its own Inbox row.
    */
-  unreadText: { count: number; latestBody: string; latestAt: string } | null;
+  unreadText: { count: number; latestBody: string; /** True when `latestBody` is only the start of the message; see `bodyCut`. */ latestBodyCut: boolean; latestAt: string } | null;
 }
 
 /**

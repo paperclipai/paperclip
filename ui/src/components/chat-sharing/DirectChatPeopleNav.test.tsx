@@ -79,6 +79,21 @@ describe("DirectChatPeopleNav", () => {
     expect(rows[0]!.textContent).toContain("Bye for now");
   });
 
+  it("masks a preview the server cut, and shows a whole one as work content", async () => {
+    api.directory.mockResolvedValue(people(1));
+    const chat = (id: string, body: string, bodyCut: boolean) => ({
+      id, companyId: "company-1", userId: `user-${id}`, lastMessageAt: "2026-12-01T10:00:00.000Z", unreadCount: 0,
+      lastMessage: { authorUserId: `user-${id}`, body, bodyCut, shareId: null, createdAt: "2026-12-01T10:00:00.000Z" },
+    });
+    api.list.mockResolvedValue([chat("cut", "The key is sk-live-abc", true), chat("whole", "Lunch at noon?", false)]);
+    await render(<DirectChatPeopleNav companyId="company-1" />);
+    const preview = (text: string) => [...container.querySelectorAll("span")].find((span) => span.textContent === text && span.children.length === 0)!;
+    // A cut can split a credential so that replay redaction no longer finds it.
+    expect(preview("The key is sk-live-abc").className).toContain("ph-mask");
+    expect(preview("The key is sk-live-abc").className).not.toContain("ph-work-content");
+    expect(preview("Lunch at noon?").className).toContain("ph-work-content");
+  });
+
   it("keeps the work for a company of hundreds linear through search and Show more", async () => {
     const count = 400;
     api.directory.mockResolvedValue(people(count));
