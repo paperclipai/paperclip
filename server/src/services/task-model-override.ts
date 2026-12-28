@@ -142,9 +142,10 @@ async function listCatalogModelsForAgent(
   }
 }
 
-const ANTIGRAVITY_CATALOG_FAMILIES = new Map(
-  ANTIGRAVITY_GENERATED_MODEL_CATALOG.families.map((family) => [family.id, family] as const),
-);
+const ANTIGRAVITY_CATALOG_FAMILIES = new Map<
+  string,
+  (typeof ANTIGRAVITY_GENERATED_MODEL_CATALOG.families)[number]
+>(ANTIGRAVITY_GENERATED_MODEL_CATALOG.families.map((family) => [family.id, family] as const));
 
 function canonicalEffortForAntigravityLevel(level: string): string {
   return level === "extra_high" ? "xhigh" : level;
