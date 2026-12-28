@@ -15,7 +15,7 @@ import { connectionActorUserId } from "./tool-access/actor.js";
 import { restConnectorFor } from "./connectors/rest-registry.js";
 import { createConnectionCredentialValidation } from "./tool-access/connections/credential-validation.js";
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
-import { createConnectionInstalls } from "./tool-access/connections/installs.js";
+import { assertPerAgentInstallAdditions, createConnectionInstalls } from "./tool-access/connections/installs.js";
 import { createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionAwaitsFirstSignIn, connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
@@ -3992,7 +3992,7 @@ export function toolAccessService(
         .where(and(eq(toolApplications.id, connection.applicationId), eq(toolApplications.companyId, companyId)))
         .for("update");
       const [lockedConnection] = await tx
-        .select({ id: toolConnections.id, status: toolConnections.status, enabled: toolConnections.enabled })
+        .select({ id: toolConnections.id, status: toolConnections.status, enabled: toolConnections.enabled, credentialPolicy: toolConnections.credentialPolicy })
         .from(toolConnections)
         .where(
           and(
@@ -4178,6 +4178,13 @@ export function toolAccessService(
           ? [[`${binding.targetType}:${binding.targetId}`, { targetType: binding.targetType, targetId: binding.targetId }] as const] : []));
         const removed = input.preserveExistingAccess ? [] : existingInstalls.filter((install) => !desired.has(`${install.targetType}:${install.targetId}`));
         const added = [...desired.values()].filter((binding) => !existingInstalls.some((install) => install.targetType === binding.targetType && install.targetId === binding.targetId));
+        await assertPerAgentInstallAdditions(tx, {
+          companyId,
+          connectionId: connection.id,
+          credentialPolicy: lockedConnection.credentialPolicy,
+          status: lockedConnection.status,
+          additions: added,
+        });
         if (actor?.managementContext) {
           await assertAgentConnectionInstallAccess(tx as unknown as Db, actor.managementContext.actor, companyId,
             [...removed, ...added].filter(target => target.targetType === "agent").map(target => target.targetId));

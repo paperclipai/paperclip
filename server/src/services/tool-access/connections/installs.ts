@@ -8,7 +8,7 @@ import { lockToolAssignmentAgents, lockToolConnectionRuntimeInputs } from "../as
 import type { ActorInfo } from "../types.js";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, teamMembers, teams, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { agents, connectionGrantDelegations, connectionGrants, teamMembers, teams, toolAccessAuditEvents, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { ToolConnection, ToolConnectionInstall, ToolConnectionInstallSnapshot, PutToolConnectionInstalls } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
 import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
@@ -41,6 +41,54 @@ export async function readConnectionInstallRows(
       asc(toolConnectionInstalls.targetId),
     );
   return rows.map(toConnectionInstall);
+}
+
+export async function assertPerAgentInstallAdditions(
+  tx: Pick<Db, "select">,
+  input: {
+    companyId: string;
+    connectionId: string;
+    credentialPolicy: string;
+    status: string;
+    additions: Array<{ targetType: string; targetId: string }>;
+  },
+): Promise<void> {
+  if (input.credentialPolicy !== "per_agent" || input.status === "draft" || input.additions.length === 0) return;
+  if (input.additions.some((install) => install.targetType !== "agent")) {
+    throw unprocessable(
+      "A per-agent connection can only be installed for agents with an active authorization",
+      { code: "agent_authorization_required" },
+    );
+  }
+  const addedAgentIds = input.additions.map((install) => install.targetId);
+  const grants = await tx.select({ id: connectionGrants.id, subjectAgentId: connectionGrants.subjectAgentId })
+    .from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, input.companyId),
+      eq(connectionGrants.connectionId, input.connectionId),
+      eq(connectionGrants.kind, "agent"),
+      eq(connectionGrants.status, "active"),
+    ));
+  const authorized = new Set(grants.map((grant) => grant.subjectAgentId).filter((id): id is string => id !== null));
+  if (grants.length > 0) {
+    const delegations = await tx.select({ agentId: connectionGrantDelegations.agentId })
+      .from(connectionGrantDelegations)
+      .where(and(
+        eq(connectionGrantDelegations.companyId, input.companyId),
+        inArray(connectionGrantDelegations.grantId, grants.map((grant) => grant.id)),
+      ));
+    for (const delegation of delegations) authorized.add(delegation.agentId);
+  }
+  const unauthorizedIds = addedAgentIds.filter((agentId) => !authorized.has(agentId));
+  if (unauthorizedIds.length === 0) return;
+  const rows = await tx.select({ id: agents.id, name: agents.name }).from(agents)
+    .where(and(eq(agents.companyId, input.companyId), inArray(agents.id, unauthorizedIds)));
+  const names = new Map(rows.map((row) => [row.id, row.name]));
+  const unauthorizedAgents = unauthorizedIds.map((agentId) => ({ agentId, name: names.get(agentId) ?? agentId }));
+  throw unprocessable(
+    `These agents have no active authorization for this connection: ${unauthorizedAgents.map((agent) => agent.name).join(", ")}`,
+    { code: "agent_authorization_required", unauthorizedAgents },
+  );
 }
 
 export function createConnectionInstalls(db: Db, { now, getConnectionRow, assertOptionalAgent }: InstallDependencies) {
@@ -406,6 +454,22 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           ...[...requested.entries()].filter(([key]) => !existingKeys.has(key)).map(([, install]) => install)]
           .filter(install => install.targetType === "agent").map(install => install.targetId);
         await assertAgentToolAssignmentInteractions(tx as unknown as Db, sourceAgentId, connection.companyId, changedAgentIds, false);
+        const additions = [...requested.entries()]
+          .filter(([key]) => !existingKeys.has(key))
+          .map(([, install]) => install);
+        const [currentConnection] = await tx.select({ credentialPolicy: toolConnections.credentialPolicy, status: toolConnections.status })
+          .from(toolConnections)
+          .where(and(eq(toolConnections.companyId, connection.companyId), eq(toolConnections.id, connection.id)))
+          .limit(1);
+        if (currentConnection) {
+          await assertPerAgentInstallAdditions(tx, {
+            companyId: connection.companyId,
+            connectionId: connection.id,
+            credentialPolicy: currentConnection.credentialPolicy,
+            status: currentConnection.status,
+            additions,
+          });
+        }
         const removals = existing.filter(
           (install) =>
             !requested.has(`${install.targetType}:${install.targetId}`),
@@ -462,9 +526,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             }
           }
         }
-        const additions = [...requested.entries()]
-          .filter(([key]) => !existingKeys.has(key))
-          .map(([, install]) => install);
         if (additions.length > 0) {
           await tx.insert(toolConnectionInstalls).values(
             additions.map((install) => ({
