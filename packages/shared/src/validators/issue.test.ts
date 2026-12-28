@@ -475,6 +475,40 @@ describe("issue validators", () => {
     expect(parsed.body).toBe("Progress update\n\nNext action.");
   });
 
+  it.each([
+    "Read C:\\Program Files\\runner\\native\\report.md",
+    "Output: d:\\new\\results.txt",
+    "See E:\\repo\\build\\notes",
+    "Read C:\\repo\\native",
+    "C:\\new report.md",
+    "C:\\reports",
+    "Read C:\\new\\running tests",
+    "Move C:\\repo to D:\\new",
+    "C:\\n\\report.txt",
+    "Open C:\\r\\new report.txt",
+    "C:\\n\\reports",
+    "C:\\r\\new",
+    "Copy C:\\repo\\notes.txt to D:\\reports",
+    "Open \\\\build-host\\reports\\nightly.txt",
+  ])("preserves a literal Windows path through both validation passes: %s", (body) => {
+    const comment = addIssueCommentSchema.parse({ body });
+    expect(comment.body).toBe(body);
+    expect(addIssueCommentSchema.parse(comment).body).toBe(body);
+    expect(createIssueSchema.parse({ title: "Build", description: body }).description).toBe(body);
+    expect(updateIssueSchema.parse({ comment: body }).comment).toBe(body);
+  });
+
+  it.each([
+    ["Results:\\nFirst\\r\\nRun 2:\\nDone", "Results:\nFirst\nRun 2:\nDone"],
+    ["Option A:\\nFirst\\nOption B:\\nSecond", "Option A:\nFirst\nOption B:\nSecond"],
+    ["Part a:\\nfirst\\nPart b:\\nsecond", "Part a:\nfirst\nPart b:\nsecond"],
+    ["Choice X:\\r\\n- first\\r\\n- second", "Choice X:\n- first\n- second"],
+    ["Choice X:\\r\\n- Open report.md\\r\\n- Done", "Choice X:\n- Open report.md\n- Done"],
+    ["Option A:\\nOpen report.md\\nOption B:\\nReview notes.txt", "Option A:\nOpen report.md\nOption B:\nReview notes.txt"],
+  ])("still decodes legacy line breaks after a label in %s", (body, expected) => {
+    expect(addIssueCommentSchema.parse({ body }).body).toBe(expected);
+  });
+
   it("accepts structured issue comment presentation and metadata", () => {
     const parsed = addIssueCommentSchema.parse({
       body: "Paperclip needs a disposition before this issue can continue.",
