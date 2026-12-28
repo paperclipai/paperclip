@@ -1,6 +1,9 @@
 import * as React from "react";
 import { Router, UNSAFE_createBrowserHistory as createBrowserHistory, type Location } from "react-router-dom";
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { readPageContentGates } from "./browser-tracing/page-content-gates";
+import { connectivity } from "./connectivity";
+import { hasPendingWrites, subscribePendingWrites } from "./reload-safety";
 
 export const ROUTE_TRANSITION_STALL_MS = 10_000;
 export const ROUTE_TRANSITION_RELOAD_GUARD_MS = 60_000;
@@ -69,13 +72,28 @@ type BrowserRouterProps = {
   stallTimeoutMs?: number;
   onStalled?: () => void;
   /**
-   * Whether a reload would lose nothing (no save in flight, nothing queued).
-   * A stalled navigation waits for this before it reloads.
+   * Whether a reload would lose nothing. A stalled navigation waits for this
+   * before it reloads. Defaults to the service-worker update's rule: online,
+   * no queued or running write, no running mutation.
    */
   canReload?: () => boolean;
   /** Calls the listener whenever the answer of `canReload` may have changed. */
   subscribeReloadSafety?: (listener: () => void) => () => void;
 };
+
+function defaultCanReload(queryClient: QueryClient | undefined): boolean {
+  const snapshot = connectivity.getSnapshot();
+  return snapshot.status === "online"
+    && snapshot.pendingWrites === 0
+    && (queryClient?.isMutating() ?? 0) === 0
+    && !hasPendingWrites();
+}
+
+function defaultSubscribeReloadSafety(queryClient: QueryClient | undefined, listener: () => void): () => void {
+  const cleanups = [connectivity.subscribe(listener), subscribePendingWrites(listener)];
+  if (queryClient) cleanups.push(queryClient.getMutationCache().subscribe(listener));
+  return () => { for (const cleanup of cleanups) cleanup(); };
+}
 
 /**
  * True while the page the user asked for is not on screen yet: React still
@@ -121,9 +139,16 @@ export function BrowserRouter({
     pendingRef.current = pendingLocation !== null;
   });
 
-  const recoveryRef = React.useRef({ onStalled, canReload, subscribeReloadSafety });
+  // Optional so the router still works outside a QueryClientProvider.
+  const queryClient = React.useContext(QueryClientContext);
+  const recovery = {
+    onStalled,
+    canReload: canReload ?? (() => defaultCanReload(queryClient)),
+    subscribeReloadSafety: subscribeReloadSafety ?? ((listener: () => void) => defaultSubscribeReloadSafety(queryClient, listener)),
+  };
+  const recoveryRef = React.useRef(recovery);
   React.useLayoutEffect(() => {
-    recoveryRef.current = { onStalled, canReload, subscribeReloadSafety };
+    recoveryRef.current = recovery;
   });
 
   // Every navigation gets one stall check. The first page load is left to
@@ -153,9 +178,9 @@ export function BrowserRouter({
         return;
       }
       const { onStalled: stalledHandler, canReload: isSafe, subscribeReloadSafety: subscribe } = recoveryRef.current;
-      if (isSafe && !isSafe()) {
+      if (!isSafe()) {
         // A save or queued write would be lost: wait for it, then check again.
-        if (unsubscribeSafety === null && subscribe) unsubscribeSafety = subscribe(tryRecover);
+        if (unsubscribeSafety === null) unsubscribeSafety = subscribe(tryRecover);
         return;
       }
       finish();

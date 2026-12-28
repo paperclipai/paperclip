@@ -15,6 +15,7 @@ import {
 } from "./route-transition";
 import { resetPageContentGatesForTest } from "./browser-tracing/page-content-gates";
 import { useBlockingPageGate } from "../hooks/usePageContentReady";
+import { trackPendingWrite } from "./reload-safety";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -246,6 +247,19 @@ describe("BrowserRouter route transitions", () => {
     await act(async () => { for (const listener of [...listeners]) listener(); });
     expect(onStalled).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
+  });
+
+  it("by default waits for a tracked write before recovering", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    const done = trackPendingWrite();
+    await act(async () => navigate!("/slow"));
+    await act(async () => vi.advanceTimersByTime(5_000));
+    expect(onStalled).not.toHaveBeenCalled();
+
+    await act(async () => done());
+    expect(onStalled).toHaveBeenCalledTimes(1);
   });
 
   it("does not reload once the page arrives while a write is still running", async () => {

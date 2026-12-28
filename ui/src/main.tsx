@@ -98,16 +98,15 @@ startPersistedQueryCache(queryClient, {
 });
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
-// A reload is safe when it cannot interrupt a save or drop a queued write.
-// Shared by service-worker updates and stalled-navigation recovery.
-const canReload = () => connectivity.getSnapshot().status === "online"
-  && connectivity.getSnapshot().pendingWrites === 0 && queryClient.isMutating() === 0 && !hasPendingWrites();
-const subscribeReloadSafety = (listener: () => void) => {
-  const cleanups = [connectivity.subscribe(listener), queryClient.getMutationCache().subscribe(listener), subscribePendingWrites(listener)];
-  return () => { for (const cleanup of cleanups) cleanup(); };
-};
 window.addEventListener("load", () => {
-  startServiceWorkerUpdates({ canReload, subscribeReloadSafety });
+  startServiceWorkerUpdates({
+    canReload: () => connectivity.getSnapshot().status === "online"
+      && connectivity.getSnapshot().pendingWrites === 0 && queryClient.isMutating() === 0 && !hasPendingWrites(),
+    subscribeReloadSafety: listener => {
+      const cleanups = [connectivity.subscribe(listener), queryClient.getMutationCache().subscribe(listener), subscribePendingWrites(listener)];
+      return () => { for (const cleanup of cleanups) cleanup(); };
+    },
+  });
 });
 
 function CompanyAwareBreadcrumbProvider({ children }: { children: React.ReactNode }) {
@@ -137,7 +136,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
         <SentryGate />
         <ProductAnalyticsGate />
         <ThemeProvider>
-          <BrowserRouter canReload={canReload} subscribeReloadSafety={subscribeReloadSafety}>
+          <BrowserRouter>
             <CompanyProvider>
               <ReplayWorkContentVisibility />
               <EditorAutocompleteProvider>
