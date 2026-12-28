@@ -153,6 +153,29 @@ describe("DirectChatPeopleNav", () => {
     expect(container.textContent).toContain("Message 200");
     // The older page was not full, so there is nothing more to ask for.
     expect(container.textContent).not.toContain("Show older conversations");
+
+    // A new conversation pushes chat 199 out of the first page. The older
+    // pages are read again from the new boundary, so chat 199 stays listed.
+    const fresh = { ...chat(-1), id: "chat-new", userId: "gone-new" };
+    const moved = [fresh, ...first.slice(0, 199)];
+    api.list.mockImplementation(async (_company: string, before?: string | null) =>
+      before ? (before === moved[199]!.lastMessageAt ? [chat(199), chat(200)] : [chat(200)]) : moved);
+    await act(async () => { await client.invalidateQueries({ queryKey: ["direct-chats", "company-1", "list"], exact: true }); });
+    for (let turn = 0; turn < 6; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(api.list).toHaveBeenLastCalledWith("company-1", moved[199]!.lastMessageAt);
+    expect(container.querySelectorAll("a")).toHaveLength(203);
+    expect(container.querySelector('a[href="/chats/people/gone-199"]')).not.toBeNull();
+  });
+
+  it("keeps the older-conversations button when a search matches nobody listed", async () => {
+    api.directory.mockResolvedValue(people(1));
+    api.list.mockResolvedValue(Array.from({ length: 200 }, (_unused, n) => ({
+      id: `chat-${n}`, companyId: "company-1", userId: "user-1", unreadCount: 0, lastMessage: null,
+      lastMessageAt: new Date(1_800_000_000_000 - n * 60_000).toISOString(),
+    })));
+    await render(<DirectChatPeopleNav companyId="company-1" search="former teammate" />);
+    expect(container.querySelectorAll("a")).toHaveLength(0);
+    expect(container.textContent).toContain("Show older conversations");
   });
 
   it("keeps the people it has and shows the failure when conversations fail to load", async () => {
