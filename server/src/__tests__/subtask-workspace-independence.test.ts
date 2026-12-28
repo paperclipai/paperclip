@@ -452,4 +452,71 @@ describeEmbeddedPostgres("subtasks never share an ancestor's execution workspace
     expect(viaCreate.projectId).toBe(fixture.projectId);
     expect(viaCreate.projectWorkspaceId).toBe(fixture.projectWorkspaceId);
   });
+
+  it("keeps an explicit cross-project workspace source for every descendant", async () => {
+    const fixture = await seedParentWithRealizedWorkspace();
+    const otherProjectId = randomUUID();
+    const otherProjectWorkspaceId = randomUUID();
+    await db.insert(projects).values({
+      id: otherProjectId,
+      companyId: fixture.companyId,
+      name: "Other project",
+      status: "in_progress",
+    });
+    await db.insert(projectWorkspaces).values({
+      id: otherProjectWorkspaceId,
+      companyId: fixture.companyId,
+      projectId: otherProjectId,
+      name: "Other workspace",
+      cwd: "/workspaces/other",
+      isPrimary: true,
+      sharedWorkspaceKey: "other-workspace-key",
+    });
+    const explicitSource = {
+      version: 1 as const,
+      source: "explicit" as const,
+      selection: {
+        kind: "configured_source" as const,
+        projectWorkspaceId: otherProjectWorkspaceId,
+        mode: "managed_isolated" as const,
+      },
+    };
+    await db.update(issues).set({
+      projectWorkspaceId: otherProjectWorkspaceId,
+      workspaceSelection: explicitSource,
+    }).where(eq(issues.id, fixture.parentIssueId));
+
+    const { issue: child } = await issueService(db).createChild(fixture.parentIssueId, {
+      title: "Child issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(child.projectId).toBe(fixture.projectId);
+    expect(child.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(child.workspaceSelection).toEqual(explicitSource);
+
+    // The child stores the source choice in a form its own subtask recognizes.
+    const { issue: grandchild } = await issueService(db).createChild(child.id, {
+      title: "Grandchild issue",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(grandchild.projectId).toBe(fixture.projectId);
+    expect(grandchild.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(grandchild.workspaceSelection).toEqual(explicitSource);
+
+    // create() with parentId carries the same intent forward.
+    const viaCreate = await issueService(db).create(fixture.companyId, {
+      parentId: fixture.parentIssueId,
+      title: "Child via create",
+    });
+    expect(viaCreate.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+    expect(viaCreate.workspaceSelection).toEqual(explicitSource);
+    const { issue: viaCreateGrandchild } = await issueService(db).createChild(viaCreate.id, {
+      title: "Grandchild via create",
+      status: "todo",
+      priority: "medium",
+    } as Parameters<ReturnType<typeof issueService>["createChild"]>[1]);
+    expect(viaCreateGrandchild.projectWorkspaceId).toBe(otherProjectWorkspaceId);
+  });
 });
