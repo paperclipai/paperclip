@@ -1062,7 +1062,6 @@ export function NewProjectForm({
                   {/* Added Context items (crisp single-line rows, no badges or subtext) */}
                   {hasContextItems && (
                     <div className="divide-y divide-border/70 border-t border-border/70">
-                      {/* Repositories + subordinate private-repo GitHub access note */}
                       {repos.length > 0 && (
                         <div>
                           <div className="divide-y divide-border/70">
@@ -1137,7 +1136,6 @@ export function NewProjectForm({
                             })}
                           </div>
 
-                          {/* Private repo GitHub consent note nested under repositories */}
                           {needsGitConsent && (
                             <div className="pb-3 pl-10 pr-3.5 pt-0.5">
                               <ProjectGitConnectionChoice

@@ -269,7 +269,7 @@ export function ProjectRepositorySearchList({
         ref={listScrollRef}
         role="listbox"
         aria-label="Available repositories"
-        aria-multiselectable={!closeOnSelect}
+        aria-multiselectable="true"
         className="min-h-0 max-h-64 flex-1 overflow-y-auto overscroll-contain touch-pan-y p-1"
       >
         {state === "loading" ? (

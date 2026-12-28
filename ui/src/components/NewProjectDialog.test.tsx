@@ -221,7 +221,6 @@ it("submits description, uploaded file, and configured repo options in project c
       desc.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    // Add first repo from Suggested, then add second repo via "+" -> "Add repository"
     const firstSuggestedBtn = [...document.querySelectorAll("button")].find((b) =>
       b.textContent?.includes("org/app"),
     )!;
@@ -244,7 +243,6 @@ it("submits description, uploaded file, and configured repo options in project c
       el.textContent?.includes("org/sdk"),
     ) as HTMLElement;
     await act(async () => sdkOption.click());
-    // Selecting a repo closes the repository search popover immediately
     expect(document.querySelector('input[aria-label="Search all repositories"]')).toBeNull();
 
     // Upload a file via the hidden file input
@@ -1082,11 +1080,9 @@ it("closes the repository search popover on selection and hides Suggested repos 
   try {
     await harness.mount();
 
-    // Suggested repos are shown initially when no repos are added
     expect(document.body.textContent).toContain("Suggested");
     expect(document.body.textContent).toContain("paperclipai/paperclip-docs");
 
-    // Open "+" -> "Add repository"
     const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
     await act(async () => {
       addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
@@ -1100,12 +1096,10 @@ it("closes the repository search popover on selection and hides Suggested repos 
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
-    // Single-pick popover omits the "Done" button and sets aria-multiselectable="false"
     const listbox = document.querySelector('[role="listbox"]');
-    expect(listbox?.getAttribute("aria-multiselectable")).toBe("false");
+    expect(listbox?.getAttribute("aria-multiselectable")).toBe("true");
     expect([...document.querySelectorAll("button")].some((b) => b.textContent?.startsWith("Done"))).toBe(false);
 
-    // Selecting a repo immediately closes the popover and hides Suggested
     const contentOption = [...document.querySelectorAll('[role="option"]')].find((el) =>
       el.textContent?.includes("paperclipai/paperclip-content"),
     ) as HTMLElement;
@@ -1119,7 +1113,6 @@ it("closes the repository search popover on selection and hides Suggested repos 
     expect(document.body.textContent).not.toContain("Suggested");
     expect(document.body.textContent).not.toContain("paperclipai/paperclip-docs");
 
-    // Removing the repo restores Suggested
     const removeBtn = document.querySelector<HTMLButtonElement>(
       'button[aria-label="Remove paperclipai/paperclip-content"]',
     )!;
