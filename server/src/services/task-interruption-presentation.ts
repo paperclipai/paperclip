@@ -17,6 +17,11 @@ import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js"
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  readWorkspaceProviderFailure,
+  workspaceProviderFailureMessage,
+} from "./workspace-provider-failure.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -305,15 +310,20 @@ function readFailedRunAiConnectionId(run: ProjectionRun): string | null {
   return null;
 }
 
+function isPrivateProjectAccessDenied(run?: ProjectionRun): boolean {
+  const detail = run?.resultJson?.projectAccessDenied;
+  return Boolean(detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project");
+}
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
-  const detail = run.resultJson?.projectAccessDenied;
-  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+  if (isPrivateProjectAccessDenied(run)) {
     return undefined;
   }
+  const detail = run.resultJson?.projectAccessDenied;
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -587,6 +597,36 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
       },
     };
+  }
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && run.errorCode === PROJECT_ACCESS_DENIED && isPrivateProjectAccessDenied(run)) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "private_project_access_denied",
+        message: "This agent does not have access to this private project. Add the agent to the project’s access members, then retry.",
+      },
+    };
+  }
+  if (run.status === "failed" && run.errorCode === WORKSPACE_PROVIDER_FAILED_CODE) {
+    const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
+    const providerMessage = workspaceProviderFailureMessage(workspaceProviderFailure);
+    if (providerMessage) {
+      const formatted = /[.!?]$/.test(providerMessage) ? providerMessage : `${providerMessage}.`;
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: workspaceProviderFailure?.reason
+            ? `${WORKSPACE_PROVIDER_FAILED_CODE}:${workspaceProviderFailure.reason}`
+            : WORKSPACE_PROVIDER_FAILED_CODE,
+          message: formatted,
+        },
+      };
+    }
   }
   if (aiAuthRepaired && !hasUnfinishedRepairedAiRecovery({
     runResultJson: run.resultJson,

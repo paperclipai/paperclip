@@ -13,9 +13,11 @@ import {
   Database,
   Folder,
   FolderOpen,
+  Globe,
   Hash,
   Link2,
   List,
+  Lock,
   Mail,
   MoreHorizontal,
   Paperclip,
@@ -262,6 +264,8 @@ interface RecordFolderTreeRailProps {
   activeFolderPrefix: string | null;
   onSelectFolder?: (folderPrefix: string | null) => void;
   onRenameFolder?: (folderPrefix: string) => void;
+  onShareFolder?: (node: RecordDatabaseFolderNode) => void;
+  onToggleFolderPrivacy?: (node: RecordDatabaseFolderNode) => void;
 }
 
 export function RecordFolderTreeRail({
@@ -269,6 +273,8 @@ export function RecordFolderTreeRail({
   activeFolderPrefix,
   onSelectFolder,
   onRenameFolder,
+  onShareFolder,
+  onToggleFolderPrivacy,
 }: RecordFolderTreeRailProps) {
   const [expanded, setExpanded] = useState<Set<string>>(() => {
     const initial = new Set<string>();
@@ -356,10 +362,19 @@ export function RecordFolderTreeRail({
                 <Folder className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
               )}
               <span className="truncate font-mono text-xs">{node.name}</span>
+              {node.accessMode === "restricted" ? (
+                <span
+                  role="img"
+                  aria-label="Private namespace"
+                  className="inline-flex shrink-0 items-center text-muted-foreground"
+                >
+                  <Lock className="size-3" aria-hidden="true" />
+                </span>
+              ) : null}
             </Link>
           </div>
 
-          {onRenameFolder ? (
+          {onRenameFolder || onShareFolder || onToggleFolderPrivacy ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -373,10 +388,31 @@ export function RecordFolderTreeRail({
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
-                <DropdownMenuItem onClick={() => onRenameFolder(node.path)}>
-                  <Pencil className="size-3.5" />
-                  Rename
-                </DropdownMenuItem>
+                {onShareFolder ? (
+                  <DropdownMenuItem onClick={() => onShareFolder(node)}>
+                    <Users className="size-3.5" />
+                    {node.canManageAccess !== false ? "Share…" : "View access"}
+                  </DropdownMenuItem>
+                ) : null}
+                {onToggleFolderPrivacy && node.canManageAccess !== false ? (
+                  node.accessMode === "restricted" ? (
+                    <DropdownMenuItem onClick={() => onToggleFolderPrivacy(node)}>
+                      <Globe className="size-3.5" />
+                      Open to company…
+                    </DropdownMenuItem>
+                  ) : (
+                    <DropdownMenuItem onClick={() => onToggleFolderPrivacy(node)}>
+                      <Lock className="size-3.5" />
+                      Make private
+                    </DropdownMenuItem>
+                  )
+                ) : null}
+                {onRenameFolder ? (
+                  <DropdownMenuItem onClick={() => onRenameFolder(node.path)}>
+                    <Pencil className="size-3.5" />
+                    Rename
+                  </DropdownMenuItem>
+                ) : null}
               </DropdownMenuContent>
             </DropdownMenu>
           ) : null}

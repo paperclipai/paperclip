@@ -1,6 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -2911,38 +2912,17 @@ function StreamlinedInbox({
             />
           </Tabs>
         )}
-        search={(
-          <div className="relative ml-auto w-full sm:w-(--sz-220px)">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="search"
-              placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldBlurPageSearchOnEnter({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                })) {
-                  e.currentTarget.blur();
-                  return;
-                }
-
-                if (shouldBlurPageSearchOnEscape({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                  currentValue: e.currentTarget.value,
-                })) {
-                  e.currentTarget.blur();
-                }
-              }}
-              className="h-8 w-full pl-8 text-xs"
-              data-page-search-target="true"
-            />
-          </div>
-        )}
         controls={(
           <>
+          <ToolbarSearch
+            expandable
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            label={`Search ${surfaceLabel.toLowerCase()}`}
+            placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
+            inputType="search"
+            pageSearchTarget
+          />
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover

@@ -295,6 +295,8 @@ export const queryKeys = {
       ["records", companyId, "database", dbRef, "views"] as const,
     permissions: (companyId: string, dbRef: string) =>
       ["records", companyId, "database", dbRef, "permissions"] as const,
+    folderPermissions: (companyId: string, prefix: string) =>
+      ["records", companyId, "folder-permissions", prefix] as const,
     query: (companyId: string, dbRef: string, query: object) =>
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
