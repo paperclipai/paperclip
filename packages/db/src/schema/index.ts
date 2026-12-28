@@ -90,6 +90,7 @@ export {
 } from "./chat_channels.js";
 export { issueRelations } from "./issue_relations.js";
 export { routines, routineRevisions, routineTriggers, routineWebhookTestReceipts, routineRuns } from "./routines.js";
+export { routineAccessMembers } from "./routine_access_members.js";
 export { companyRoutineTemplates } from "./company_routine_templates.js";
 export {
   cases,

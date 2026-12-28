@@ -375,6 +375,7 @@ import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { createInlineMessageImageMaterializer } from "./inline-message-images.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
@@ -3366,6 +3367,12 @@ export class SessionAuthorityEpoch {
 
   get revoked(): boolean {
     return this.#revoked;
+  }
+
+  readRemoteWorkspaceFile(filePath: string, maxBytes: number): Promise<Buffer> | null {
+    if (this.#revoked) return null;
+    const reader = this.#authority.binding.readRemoteApiFile;
+    return reader ? reader(filePath, maxBytes) : null;
   }
 
   revoke(): void {
@@ -16387,6 +16394,24 @@ async function executePaperclipNativeSessionAttempt(
     }
   };
   let completedConversationReply: PrpEvent | null = null;
+  const inlineImageSessionScopeId = nativeSessionScopeKey(input.execution);
+  const isRemoteExecutionTarget = input.runnerExecutionTarget?.kind === "remote";
+  const materializeInlineImages = createInlineMessageImageMaterializer({
+    db: input.db,
+    companyId: input.execution.binding.companyId,
+    issueId: input.execution.binding.issueId,
+    runId: input.execution.binding.runId,
+    agentId: input.execution.binding.agentId,
+    workspaceRoot: isRemoteExecutionTarget ? undefined : (input.execution.workspace.cwd ?? undefined),
+    readWorkspaceFile: isRemoteExecutionTarget
+      ? async (relPath, maxBytes) => {
+          const readPromise = sessionToolAuthorityEpochs
+            .get(inlineImageSessionScopeId)
+            ?.readRemoteWorkspaceFile(relPath, maxBytes);
+          return readPromise ? await readPromise : null;
+        }
+      : undefined,
+  });
   const createControlPlanePort = () => new PaperclipControlPlanePort(
     input.db,
     {
@@ -16405,6 +16430,7 @@ async function executePaperclipNativeSessionAttempt(
       secrets: input.outputSecrets,
       assertControllerActive,
       assertRunAdmissionActive,
+      materializeInlineImages,
       taskSessionPublication: input.taskSessionPublication,
       taskSessionPublicationOwner: input.taskSessionPublication ? {
         ...input.execution.binding, authorityRunId: input.execution.binding.runId,

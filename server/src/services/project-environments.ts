@@ -1,6 +1,6 @@
 import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
-import { and, eq, notInArray } from "drizzle-orm";
-import { agents, builtInManagedResources, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { builtInManagedResources, type Db } from "@paperclipai/db";
 import type { ProjectEnvironmentOptions } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { environmentService } from "./environments.js";
@@ -23,39 +23,20 @@ export interface ProjectCreationEnvironment {
 export async function projectEnvironmentOptionsWithProviders(
   db: Db,
   companyId: string,
-  actor: ProjectCreationEnvironment = {},
+  _actor: ProjectCreationEnvironment = {},
 ): Promise<{
   options: ProjectEnvironmentOptions;
   providers: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
 }> {
   const svc = environmentService(db);
-  const actorPreferredEnvironmentPromise = actor.agentId
-    ? db
-      .select({ environmentId: agents.defaultEnvironmentId })
-      .from(agents)
-      .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)))
-      .then((rows) => rows[0]?.environmentId ?? null)
-    : actor.userId
-      ? db
-        .select({ environmentId: agents.defaultEnvironmentId })
-        .from(agents)
-        .innerJoin(userCompanyPreferences, and(
-          eq(userCompanyPreferences.primaryAgentId, agents.id),
-          eq(userCompanyPreferences.companyId, companyId),
-          eq(userCompanyPreferences.userId, actor.userId),
-        ))
-        .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "pending_approval"])))
-        .then((rows) => rows[0]?.environmentId ?? null)
-      : Promise.resolve(null);
-  const [settings, environments, providers, bindings, actorPreferredEnvironmentId] = await Promise.all([
+  const [settings, environments, providers, bindings] = await Promise.all([
     instanceSettingsService(db).get(),
     svc.list({ status: "active" }),
     listProjectWorkspaceProviders(db, companyId),
     db.select({ environmentId: builtInManagedResources.resourceId, companyId: builtInManagedResources.companyId })
       .from(builtInManagedResources).where(eq(builtInManagedResources.resourceKind, "environment")),
-    actorPreferredEnvironmentPromise,
   ]);
-  const preferredEnvironmentId = actorPreferredEnvironmentId ?? settings.defaultEnvironmentId;
+  const preferredEnvironmentId = settings.defaultEnvironmentId;
   let preferred = environments.find(environment => environment.id === preferredEnvironmentId)
     ?? (!preferredEnvironmentId ? environments.find(environment => environment.driver === "local") : undefined);
   const forcedKubernetes = settings.general.executionMode === "kubernetes";
@@ -87,10 +68,26 @@ export async function projectEnvironmentOptionsWithProviders(
     }
     group.environments.push({ id: environment.id, name: environment.name });
   }
-  for (const group of groups) group.environments.sort((a, b) => a.name.localeCompare(b.name));
-  groups.sort((a, b) => a.environments[0].name.localeCompare(b.environments[0].name));
   const defaultAvailable = preferred && groups.some(group => group.environments.some(environment => environment.id === preferred.id));
-  const defaultEnvironmentId = defaultAvailable ? preferred!.id : groups.length === 1 ? groups[0].environments[0].id : null;
+  const preferredId = defaultAvailable ? preferred!.id : null;
+  for (const group of groups) {
+    group.environments.sort((a, b) => {
+      if (preferredId) {
+        if (a.id === preferredId) return -1;
+        if (b.id === preferredId) return 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }
+  groups.sort((a, b) => {
+    if (preferredId) {
+      const aDefault = a.environments[0]?.id === preferredId;
+      const bDefault = b.environments[0]?.id === preferredId;
+      if (aDefault !== bDefault) return aDefault ? -1 : 1;
+    }
+    return a.environments[0].name.localeCompare(b.environments[0].name);
+  });
+  const defaultEnvironmentId = preferredId ?? (groups.length === 1 ? groups[0].environments[0].id : null);
   return {
     options: {
       groups,

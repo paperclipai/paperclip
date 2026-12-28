@@ -80,3 +80,28 @@ test("waits for the source control when an empty file is still loading", async (
   expect(opened.renderedContent).toBe("");
   await expect(page.getByRole("textbox", { name: "Instruction file editor" })).toBeHidden();
 });
+
+test("can restore after the edited source takes longer than the default assertion timeout to load", async ({ page }) => {
+  const url = "https://settings-navigation.test/QA/agents/disposable/instructions";
+  await page.route(url, route => route.fulfill({ contentType: "text/html", body: `
+    <div role="treeitem" data-file-tree-path="AGENTS.md">AGENTS.md</div>
+    <button aria-label="Edit source for AGENTS.md" hidden>Source</button>
+    <textarea aria-label="Instruction file editor" hidden>Edited</textarea>
+    <script>
+      const source = document.querySelector('button');
+      source.onclick = () => {
+        const editor = document.querySelector('textarea');
+        editor.hidden = !editor.hidden;
+      };
+      document.querySelector('[role="treeitem"]').onclick = () => {
+        setTimeout(() => { source.hidden = false; }, 5200);
+      };
+    </script>
+  ` }));
+
+  const opened = await openAgentSettingsInstructions(page, url, "AGENTS.md", "Edited");
+  await opened.edit.click();
+  const editor = page.getByRole("textbox", { name: "Instruction file editor" });
+  await editor.fill("Original");
+  await expect(editor).toHaveValue("Original");
+});

@@ -210,3 +210,18 @@ test("handoff sends once when Send becomes temporarily unavailable after the tri
   expect(intents).toBe(1);
   await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
 });
+
+test("handoff keeps a committed agent mention when the click times out", async ({ page }) => {
+  const key = "slow-mention-click";
+  await open(page, key);
+  await page.evaluate(() => {
+    // The editor commits on pointerdown. Delay acknowledgement past the click budget.
+    document.addEventListener("pointerdown", () => {
+      const until = performance.now() + 5_200;
+      while (performance.now() < until) continue;
+    }, { once: true, capture: true });
+  });
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});

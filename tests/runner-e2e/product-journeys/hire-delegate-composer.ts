@@ -47,9 +47,15 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       const option = menu.getByRole("button").filter({ has: page.getByText(token.name, { exact: true }) });
       await option.first().waitFor({ state: "visible", timeout: timeout() });
       if (await option.count() !== 1) throw new JourneyError("failed", "hire_handoff_mention_ambiguous");
-      await option.click({ timeout: timeout() });
-      operation = `verify-${token.kind}-mention`;
       const chip = editable.locator(`a[data-mention-kind="${token.kind}"]`).last();
+      try {
+        await option.click({ timeout: timeout() });
+      } catch (error) {
+        // Pointerdown can commit the mention before Playwright acknowledges the click.
+        // Never replay it. Require the visible chip and verify its target below.
+        if (!(error instanceof Error && error.name === "TimeoutError") || !await chip.isVisible()) throw error;
+      }
+      operation = `verify-${token.kind}-mention`;
       await chip.waitFor({ state: "visible", timeout: timeout() });
       if (await chip.getAttribute("href") !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
