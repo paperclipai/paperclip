@@ -137,6 +137,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
+import { discardedInteractionWakeExists } from "../queued-interaction-response.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
@@ -2470,6 +2471,7 @@ export function recoveryService(
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
+        discardedWake: discardedInteractionWakeExists(companyId, issueId),
       })
       .from(issueThreadInteractions)
       .where(
@@ -5951,7 +5953,7 @@ export function recoveryService(
           acceptedContinuationInteraction.id,
         );
 
-        if (!successfulRunSinceResolution) {
+        if (!successfulRunSinceResolution && !acceptedContinuationInteraction.discardedWake) {
           if (
             recoveryNow.getTime() - acceptedInteractionResolvedAt.getTime() <
             INTERACTION_CONTINUATION_RECOVERY_GRACE_MS
