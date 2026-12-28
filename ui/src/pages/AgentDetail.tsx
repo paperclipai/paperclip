@@ -50,6 +50,7 @@ import { useDialogActions } from "../context/DialogContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
 import {
   AGENT_DETAIL_STALE_TIME_MS,
   agentDetailQueryKey,
@@ -1985,10 +1986,7 @@ export function ConfigurationTab({
   const canCreateSkills = agent.permissions?.canCreateSkills !== false;
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   const canInstallPlugins = Boolean(agent.access?.canInstallPlugins);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const { data: boardAccess } = useQuery(currentBoardAccessQueryOptions({ enabled: true }));
   // Only an instance admin can change the plugin-install grant; the server
   // refuses the change from anyone else.
   const canManagePluginInstall =

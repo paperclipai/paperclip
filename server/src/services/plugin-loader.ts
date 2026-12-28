@@ -28,7 +28,7 @@ import { finishServiceShutdown } from "../shutdown.js";
  * @see PLUGIN_SPEC.md §12 — Process Model
  */
 import { existsSync } from "node:fs";
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -60,6 +60,111 @@ import { managedPluginWorkerEnvGrant } from "./managed-plugin-worker-env.js";
 import { createWorkScheduler } from "./work-scheduler.js";
 
 const execFileAsync = promisify(execFile);
+
+type NpmExecFile = (
+  file: string,
+  args: readonly string[],
+  options: { timeout: number },
+) => Promise<unknown>;
+
+type LockPackageEntry = { version?: string; resolved?: string; integrity?: string; link?: boolean };
+
+async function readLockPackages(lockPath: string): Promise<Record<string, LockPackageEntry> | null> {
+  if (!existsSync(lockPath)) return null;
+  const lock = JSON.parse(await readFile(lockPath, "utf8")) as { packages?: Record<string, LockPackageEntry> };
+  return lock.packages ?? null;
+}
+
+/**
+ * Resolve `npm install <spec>` against a copy of the install directory's
+ * package.json and lockfile, and refuse it when any package already in the
+ * lockfile would change or go. When it only adds packages, return the staged
+ * package.json and lockfile, so the live install can reify exactly what was
+ * checked.
+ */
+export async function stageAddOnlyNpmInstall(
+  installDir: string,
+  spec: string,
+  runNpm: NpmExecFile = execFileAsync,
+): Promise<{ packageJson: string; packageLock: string }> {
+  const liveLockPath = path.join(installDir, "package-lock.json");
+  const before = await readLockPackages(liveLockPath);
+  if (!before && existsSync(path.join(installDir, "node_modules"))) {
+    throw new Error(
+      `Cannot check that installing ${spec} leaves installed plugins unchanged: ${liveLockPath} is missing or has no packages map. Ask an instance admin to install it.`,
+    );
+  }
+
+  const stagingDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-plugin-stage-"));
+  try {
+    for (const file of ["package.json", "package-lock.json"]) {
+      const livePath = path.join(installDir, file);
+      if (existsSync(livePath)) await copyFile(livePath, path.join(stagingDir, file));
+    }
+    try {
+      await runNpm(
+        "npm",
+        ["install", spec, "--prefix", stagingDir, "--save", "--ignore-scripts", "--package-lock-only"],
+        { timeout: 120_000 },
+      );
+    } catch (err) {
+      throw new Error(`npm install failed for ${spec}: ${String(err)}`);
+    }
+    const after = (await readLockPackages(path.join(stagingDir, "package-lock.json"))) ?? {};
+    const changed = Object.entries(before ?? {})
+      .filter(([key, entry]) => {
+        if (key === "") return false;
+        const next = after[key];
+        return !next
+          || next.version !== entry.version
+          || next.resolved !== entry.resolved
+          || next.integrity !== entry.integrity
+          || next.link !== entry.link;
+      })
+      .map(([key]) => key);
+    if (changed.length > 0) {
+      throw new Error(
+        `Installing ${spec} would change packages that are already installed (${changed.slice(0, 5).join(", ")}${changed.length > 5 ? ", ..." : ""}). Only an instance admin can upgrade plugins.`,
+      );
+    }
+    return {
+      packageJson: await readFile(path.join(stagingDir, "package.json"), "utf8"),
+      packageLock: await readFile(path.join(stagingDir, "package-lock.json"), "utf8"),
+    };
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Install only what {@link stageAddOnlyNpmInstall} checked: write the staged
+ * package.json and lockfile into the install directory and reify them. If
+ * the install fails, put the previous package.json and lockfile back.
+ */
+export async function installAddOnlyNpmPackage(
+  installDir: string,
+  spec: string,
+  runNpm: NpmExecFile = execFileAsync,
+): Promise<void> {
+  const staged = await stageAddOnlyNpmInstall(installDir, spec, runNpm);
+  const files = [
+    { path: path.join(installDir, "package.json"), staged: staged.packageJson },
+    { path: path.join(installDir, "package-lock.json"), staged: staged.packageLock },
+  ];
+  const previous = await Promise.all(files.map((file) =>
+    existsSync(file.path) ? readFile(file.path, "utf8") : Promise.resolve(null)));
+  await mkdir(installDir, { recursive: true });
+  try {
+    for (const file of files) await writeFile(file.path, file.staged, "utf8");
+    await runNpm("npm", ["install", "--prefix", installDir, "--ignore-scripts"], { timeout: 120_000 });
+  } catch (err) {
+    await Promise.all(files.map((file, index) => {
+      const content = previous[index];
+      return content === null ? rm(file.path, { force: true }) : writeFile(file.path, content, "utf8");
+    }));
+    throw new Error(`npm install failed for ${spec}: ${String(err)}`);
+  }
+}
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "../../..");
 export const BUNDLED_LOCAL_PLUGIN_ROOT = path.join(REPO_ROOT, "packages", "plugins");
@@ -386,6 +491,14 @@ export interface PluginInstallOptions {
    * Defaults to the localPluginDir configured on the service.
    */
   installDir?: string;
+
+  /**
+   * Refuse an npm install that would change or remove any package already in
+   * the install directory's lockfile. The new lockfile is resolved in a
+   * staging directory first, so a refused install leaves the live files as
+   * they were. Set for callers that may install but not upgrade.
+   */
+  addOnly?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,17 +1454,21 @@ export function pluginLoader(
         "plugin-loader: fetching plugin from npm",
       );
 
-      try {
-        // Use execFile (not exec) to avoid shell injection from package name/version.
-        // --ignore-scripts prevents preinstall/install/postinstall hooks from
-        // executing arbitrary code on the host before manifest validation.
-        await execFileAsync(
-          "npm",
-          ["install", spec, "--prefix", targetInstallDir, "--save", "--ignore-scripts"],
-          { timeout: 120_000 }, // 2 minute timeout for npm install
-        );
-      } catch (err) {
-        throw new Error(`npm install failed for ${spec}: ${String(err)}`);
+      // Use execFile (not exec) to avoid shell injection from package name/version.
+      // --ignore-scripts prevents preinstall/install/postinstall hooks from
+      // executing arbitrary code on the host before manifest validation.
+      if (installOptions.addOnly) {
+        await installAddOnlyNpmPackage(targetInstallDir, spec);
+      } else {
+        try {
+          await execFileAsync(
+            "npm",
+            ["install", spec, "--prefix", targetInstallDir, "--save", "--ignore-scripts"],
+            { timeout: 120_000 }, // 2 minute timeout for npm install
+          );
+        } catch (err) {
+          throw new Error(`npm install failed for ${spec}: ${String(err)}`);
+        }
       }
 
       // Resolve the package path after installation

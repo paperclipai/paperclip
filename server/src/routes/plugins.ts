@@ -1356,7 +1356,13 @@ export function pluginRoutes(
     try {
       const installOptions = canonicalLocalPath !== undefined
         ? { localPath: canonicalLocalPath }
-        : { packageName: trimmedPackage, version: version?.trim() };
+        : {
+          packageName: trimmedPackage,
+          version: version?.trim(),
+          // An agent's grant covers install only, so its npm install must not
+          // change any package that is already installed.
+          ...(req.actor.type === "agent" ? { addOnly: true } : {}),
+        };
 
       const discovered = await loader.installPlugin(installOptions);
 

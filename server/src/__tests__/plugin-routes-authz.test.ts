@@ -354,6 +354,7 @@ describe("plugin install and upgrade authz", () => {
     expect(loader.installPlugin).toHaveBeenCalledWith({
       packageName: "paperclip-plugin-example",
       version: undefined,
+      addOnly: true,
     });
     expect(mockLifecycle.load).toHaveBeenCalledWith(pluginId);
   }, 20_000);
