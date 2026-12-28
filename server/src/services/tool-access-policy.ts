@@ -4,6 +4,7 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { getActorTeamIds, safeTeamUuidSql } from "./authorization-read-scope.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import type { PgInsertValue } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -3496,7 +3497,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           ? "rate_limited"
           : "denied";
     const gatewayTokenId = input.runContext?.gatewayTokenId ?? null;
-    const invocationValues: typeof toolInvocations.$inferInsert = {
+    const invocationValues: PgInsertValue<typeof toolInvocations> = {
       companyId: ctx.companyId,
       idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null : idempotencyKey,
       actorType: ctx.actorType,
