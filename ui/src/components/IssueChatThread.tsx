@@ -5212,7 +5212,7 @@ const IssueChatComposer = forwardRef<
       queueViewportRestore(viewportSnapshot);
       await sendPromise;
       if (quoteAttemptRef.current?.attemptId === attemptId) quoteAttemptRef.current = null;
-      onClearQuote?.(submittedQuote);
+      if (submittedQuote) onClearQuote?.(submittedQuote);
       // Settle the captured task even if the user navigated away. The exact
       // attempt guard preserves any newer submission in this or another tab.
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
