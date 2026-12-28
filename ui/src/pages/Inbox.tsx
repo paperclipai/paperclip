@@ -1060,6 +1060,8 @@ function StreamlinedInbox({
     ? receivedChatShares ?? NO_CHAT_SHARES : NO_CHAT_SHARES;
   const markChatShareReadMutation = useMutation({
     mutationFn: (shareId: string) => chatSharesApi.markRead(selectedCompanyId!, shareId),
+    // A failure is shown as a toast; the unread dot comes back with the refetch.
+    meta: { errorToast: true },
     onSuccess: ({ readAt }, shareId) => {
       if (!selectedCompanyId) return;
       queryClient.setQueryData<InfiniteData<ReceivedChatSharesPage, string | null>>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
@@ -1080,6 +1082,8 @@ function StreamlinedInbox({
   const markChatShareRead = markChatShareReadMutation.mutate;
   const markChatShareUnreadMutation = useMutation({
     mutationFn: (shareId: string) => chatSharesApi.markUnread(selectedCompanyId!, shareId),
+    // A failure is shown as a toast; the share stays read.
+    meta: { errorToast: true },
     onSuccess: (_result, shareId) => {
       if (!selectedCompanyId) return;
       queryClient.setQueryData<InfiniteData<ReceivedChatSharesPage, string | null>>(queryKeys.chatShares.received(selectedCompanyId), (current) =>
