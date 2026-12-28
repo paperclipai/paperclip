@@ -16,6 +16,7 @@ import type {
   ListRecordDocumentRevisionsResponse,
   ListRecordHistoryResponse,
   ModifyRecordRelationsDto,
+  PutRecordDatabaseFolderPermissionsDto,
   PutRecordDatabasePermissionsDto,
   PutRecordDocumentBodyDto,
   PutRecordDocumentBodyResponse,
@@ -25,6 +26,7 @@ import type {
   RecordChangeEventKind,
   RecordColumn,
   RecordDatabaseDetail,
+  RecordDatabaseFolderPermissionsResponse,
   RecordDatabasePermissionsResponse,
   RecordDocumentRevisionSummary,
   RecordHydratedAttachment,
@@ -142,6 +144,20 @@ export const recordsApi = {
   renameFolder: (companyId: string, body: RenameRecordDatabaseFolderDto) =>
     api.post<RenameRecordDatabaseFolderResponse>(
       `/companies/${encodeURIComponent(companyId)}/record-databases/folders/rename`,
+      body,
+    ),
+
+  getFolderPermissions: (companyId: string, prefix: string) =>
+    api.get<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions${buildQueryString([["prefix", prefix]])}`,
+    ),
+
+  putFolderPermissions: (
+    companyId: string,
+    body: PutRecordDatabaseFolderPermissionsDto,
+  ) =>
+    api.put<RecordDatabaseFolderPermissionsResponse>(
+      `/companies/${encodeURIComponent(companyId)}/record-databases/folders/permissions`,
       body,
     ),
 
