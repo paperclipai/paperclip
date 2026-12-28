@@ -343,6 +343,7 @@ const state = vi.hoisted(() => ({
       cleanup: vi.fn(async () => undefined),
     }),
   ),
+  steeredCommentAttachments: vi.fn(async (): Promise<Map<string, { ids: string[]; byteSize: number }>> => new Map()),
   renderNativeRunnerStagedAttachmentPrompt: vi.fn(() => ""),
   resolveCurrentWakeCommentsBinding: vi.fn(
     async (): Promise<Record<string, unknown> | null> => null,
@@ -441,6 +442,7 @@ vi.mock("./assigned-mcp-tools.js", async (importOriginal) => ({
 
 vi.mock("./native-runner-file-handoff.js", () => ({
   stageNativeRunnerWakeAttachments: state.stageNativeRunnerWakeAttachments,
+  steeredCommentAttachments: state.steeredCommentAttachments,
   renderNativeRunnerStagedAttachmentPrompt:
     state.renderNativeRunnerStagedAttachmentPrompt,
 }));
@@ -13200,15 +13202,162 @@ describe("native session same-turn steering", () => {
     });
   });
 
-  async function startActiveSession() {
+  async function startActiveSession(useRunnerd = false) {
     const running = executePaperclipNativeSession({
       db: leaseDb(),
       execution,
       runnerInstanceId: "runner",
+      useRunnerd,
     });
     await vi.waitFor(() => expect(state.release).toBeTypeOf("function"));
     return { running };
   }
+
+  describe("with attachments", () => {
+    const commentId = "10000000-0000-4000-8000-000000000301";
+    const message = "Look ![shot](/api/attachments/10000000-0000-4000-8000-000000000302/content)";
+    const cleanup = vi.fn(async () => undefined);
+    const staged = (unavailableReason: string | null = null, ids = ["shot"]) => ({
+      attachments: ids.map((id) => ({ id, unavailableReason })), cleanup,
+    });
+    const send = (timeoutMs?: number) => steerNativeSession({
+      runId: execution.binding.runId, message, correlationId: commentId, timeoutMs,
+    });
+
+    async function withRunnerd(check: () => Promise<void>) {
+      const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+      const home = await mkdtemp(join(tmpdir(), "paperclip-steered-files-"));
+      process.env.PAPERCLIP_HOME = home;
+      const { running } = await startActiveSession(true);
+      state.stageNativeRunnerWakeAttachments.mockClear();
+      state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot"], byteSize: 1 }]]));
+      state.renderNativeRunnerStagedAttachmentPrompt.mockReturnValue("staged files");
+      cleanup.mockClear();
+      try {
+        await check();
+      } finally {
+        state.release?.();
+        await running;
+        await closeIdleWarmNativeSessionsForRestart();
+        if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+        await rm(home, { recursive: true, force: true });
+        state.steeredCommentAttachments.mockReset().mockResolvedValue(new Map());
+        state.renderNativeRunnerStagedAttachmentPrompt.mockReset().mockReturnValue("");
+      }
+    }
+
+    it("stages the files first, sends them with the message, and clears them with the run", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => {
+          expect(steer).not.toHaveBeenCalled();
+          return staged();
+        });
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledWith(expect.objectContaining({ steeredCommentId: commentId }));
+        expect(steer).toHaveBeenCalledExactlyOnceWith({
+          turnId: "provider-turn-1",
+          message: { role: "user", text: `${message}\n\nstaged files` },
+          correlationId: commentId,
+        });
+        expect(cleanup).not.toHaveBeenCalled();
+      });
+      expect(cleanup).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the message queued when a file cannot be staged, and stages again on retry", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged("attachment_staging_failed"));
+        await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(steer).not.toHaveBeenCalled();
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged());
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(steer).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("does not deliver a message late when staging is slow, and reuses the files on retry", async () => {
+      await withRunnerd(async () => {
+        let finishStaging!: (stage: ReturnType<typeof staged>) => void;
+        const files = new Promise<ReturnType<typeof staged>>((resolve) => { finishStaging = resolve; });
+        state.stageNativeRunnerWakeAttachments.mockReturnValueOnce(files);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        finishStaging(staged());
+        await files;
+        expect(steer).not.toHaveBeenCalled();
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("stages again when the message's files changed before a retry", async () => {
+      await withRunnerd(async () => {
+        let finishStaging!: (stage: ReturnType<typeof staged>) => void;
+        const files = new Promise<ReturnType<typeof staged>>((resolve) => { finishStaging = resolve; });
+        state.stageNativeRunnerWakeAttachments.mockReturnValueOnce(files);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        finishStaging(staged());
+        state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot", "second"], byteSize: 2 }]]));
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged());
+        await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(steer).not.toHaveBeenCalled();
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, ["shot", "second"]));
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(3);
+      });
+    });
+
+    it.each([
+      ["files", { ids: Array.from({ length: 20 }, (_, index) => `file-${index}`), byteSize: 20 }, 5],
+      ["bytes", { ids: ["large"], byteSize: 1024 ** 3 }, 2],
+    ])("keeps messages queued after a run reaches its limit of steered %s", async (_label, files, messages) => {
+      await withRunnerd(async () => {
+        for (let index = 0; index <= messages; index += 1) {
+          const correlationId = `message-${index}`;
+          state.steeredCommentAttachments.mockResolvedValue(new Map([[correlationId, files]]));
+          if (index < messages) state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, files.ids));
+          const sent = steerNativeSession({ runId: execution.binding.runId, message, correlationId });
+          if (index < messages) await expect(sent).resolves.toEqual({ turnId: "provider-turn-1" });
+          else await expect(sent).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        }
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(messages);
+      });
+    });
+
+    it("cancels a stalled copy when the run ends", async () => {
+      let signal: AbortSignal | undefined;
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(((input: { signal: AbortSignal }) => {
+          signal = input.signal;
+          return new Promise((_resolve, reject) => {
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+          });
+        }) as never);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(signal?.aborted).toBe(false);
+      });
+      expect(signal?.aborted).toBe(true);
+    });
+
+    it("does not steer into a turn that ended while the files were staged", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => {
+          snapshot.mockResolvedValue({ activeTurnId: null });
+          return staged();
+        });
+        await expect(send()).rejects.toMatchObject({ code: "steering_stale_turn" });
+        expect(steer).not.toHaveBeenCalled();
+      });
+    });
+
+    it("keeps the message queued when the session cannot stage files", async () => {
+      const { running } = await startActiveSession();
+      await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+      expect(steer).not.toHaveBeenCalled();
+      state.release?.();
+      await running;
+    });
+  });
 
   it("correlates the queued comment with the active provider turn acknowledgement", async () => {
     const { running } = await startActiveSession();
