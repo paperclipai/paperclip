@@ -419,7 +419,7 @@ function resolveDurationSeconds(
  * the caller's return on the slower of the two promises, so it does not
  * remove the delay.
  */
-export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+export async function emitAgentTaskRun(db: Db, run: TelemetryRun, before?: RunFailureTransitionState | null): Promise<void> {
   if (
     isPendingNativeRetry({
       status: run.status,
@@ -429,7 +429,8 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
   ) {
     return;
   }
-  if (isHeartbeatRunTerminalStatus(run.status)) finishRunTrace(run);
+  const wasTerminal = before && isHeartbeatRunTerminalStatus(before.status) && !isPendingNativeRetry(before);
+  if (!wasTerminal && isHeartbeatRunTerminalStatus(run.status)) finishRunTrace(run);
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();

@@ -29,9 +29,9 @@ export function configureRunSampling(RatioSampler: new (ratio: number) => {
   const arg = process.env.OTEL_TRACES_SAMPLER_ARG?.trim();
   const ratio = arg ? Number(arg) : 1;
   const sampler = new RatioSampler(ratio >= 0 && ratio <= 1 ? ratio : 1);
-  sampleRoot = mode === "parentbased_traceidratio"
+  sampleRoot = mode === "parentbased_traceidratio" || mode === "traceidratio"
     ? id => sampler.shouldSample(ROOT_CONTEXT, id).decision === 2
-    : () => mode !== "parentbased_always_off";
+    : () => mode !== "parentbased_always_off" && mode !== "always_off";
 }
 
 function runIdentity(runId: string) {

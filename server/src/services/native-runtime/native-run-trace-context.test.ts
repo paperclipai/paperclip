@@ -1,4 +1,4 @@
-import { configureRunSampling, finishRunTrace, runIdGenerator } from "../../task-run-trace.js";
+import { configureRunSampling, finishRunTrace, runIdGenerator, runParent } from "../../task-run-trace.js";
 import { context, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { RandomIdGenerator, TraceIdRatioBasedSampler, AlwaysOffSampler, ParentBasedSampler, TracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace";
@@ -108,4 +108,11 @@ it.each([0, 0.5, 1])("agrees with the SDK root sampler at ratio %s", async ratio
     trace.disable();
     await provider.shutdown();
   }
+});
+
+it.each(["always_off", "traceidratio"])("propagates the %s sampling decision", mode => {
+  vi.stubEnv("OTEL_TRACES_SAMPLER", mode);
+  vi.stubEnv("OTEL_TRACES_SAMPLER_ARG", "0");
+  configureRunSampling(TraceIdRatioBasedSampler);
+  expect(trace.getSpanContext(runParent("unsampled"))?.traceFlags).toBe(TraceFlags.NONE);
 });

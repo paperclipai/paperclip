@@ -1,4 +1,4 @@
-import { finishRunTrace, runIdGenerator } from "../task-run-trace.js";
+import { finishRunTrace, runIdGenerator, runParent } from "../task-run-trace.js";
 import { getActiveStepContext } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
 import { context, trace, TraceFlags } from "@opentelemetry/api";
@@ -245,7 +245,7 @@ it("does not inherit another run when a new attempt's tracer lookup fails", asyn
   const spans = exporter.getFinishedSpans();
   const outer = spans.find(span => span.name === "task.execution_attempt")!;
   const inner = spans.find(span => span.name === "workspace.sources")!;
-  expect(inner.parentSpanContext).toBeUndefined();
+  expect(inner.parentSpanContext).toEqual(trace.getSpanContext(runParent("inner")));
   expect(inner.spanContext().traceId).not.toBe(outer.spanContext().traceId);
   expect(inner.attributes["paperclip.task.run.run_id"]).toBe(createHash("sha256").update("inner").digest("hex").slice(0, 12));
 });
@@ -357,4 +357,20 @@ it("retains local preparation rows and distinguishes callback from wrapper", asy
   expect(spans.filter(span => span.name === "heartbeat.prepare.workspace")).toHaveLength(1);
   expect(spans.filter(span => span.name === "execution.dispatch_admission")
     .map(span => span.attributes["paperclip.task.run.dispatch_boundary"])).toEqual(["wrapper", "callback"]);
+});
+
+it("keeps a real named parent when local history replays the same operation", async () => {
+  await withRunExecutionTiming("replay", async () => {
+    const session = createNativeRunTrace({ runId: "replay" });
+    const name = "native.controller.backend_setup";
+    const parent = session.start(name);
+    await session.record({ name, startedAtMs: 100, endedAtMs: 200, preparationExport: "local" });
+    await session.measure("native.controller.assigned_mcp", async () => {}, { parentName: name });
+    await session.end(parent);
+    await session.finish("ok");
+  });
+  const spans = exporter.getFinishedSpans();
+  const parent = spans.find(span => span.name === "native.controller.backend_setup")!;
+  expect(spans.find(span => span.name === "native.controller.assigned_mcp")?.parentSpanContext?.spanId)
+    .toBe(parent.spanContext().spanId);
 });

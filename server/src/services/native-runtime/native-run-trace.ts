@@ -551,7 +551,7 @@ export function createNativeRunTrace(input: {
     };
     scopes.add(state);
     openScopes.add(state);
-    namedScopes.set(name, state);
+    if (span !== NOOP_SPAN) namedScopes.set(name, state);
     return state;
   };
 

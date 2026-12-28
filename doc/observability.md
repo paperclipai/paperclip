@@ -231,7 +231,9 @@ sends events to an external ingest origin, declare that origin via
 With OTLP enabled, schema 4 groups attempts under `Process task run`.
 Core exports the root after the terminal write, using the saved creation and
 finish times. A queued cancellation can have no children. A pending retry
-leaves the root open. Look for attempts before the root arrives. Workers must
+leaves the root open. The first terminal transition sets the root outcome.
+A later status repair does not export a second root. Look for attempts
+before the root arrives. Workers must
 use the same sampler configuration. Sampling can omit the entire run.
 
 Filter by service and `paperclip.task.run.run_id` as before. Group by trace

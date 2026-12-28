@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { EXECUTION_PREPARATION_SPAN_ATTRS, getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
-import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
+import { isSpanContextValid, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
 import { noteRunStartupStep } from "./run-startup-stage.js";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
@@ -297,9 +297,9 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   }
   try {
     const local = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
-    const parent = independent ? runParent(runId) : local;
+    const parent = local ?? runParent(runId);
     const ambient = local ? undefined : trace.getActiveSpan()?.spanContext();
-    const trigger = ambient && (!parent || ambient.traceId !== trace.getSpanContext(parent)?.traceId) ? ambient : undefined;
+    const trigger = ambient && ambient.traceId !== trace.getSpanContext(parent)?.traceId ? ambient : undefined;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
@@ -309,9 +309,9 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
-    }, parent ?? ROOT_CONTEXT, span => {
+    }, parent, span => {
       let childContext: Context | undefined;
-      try { childContext = trace.setSpan(parent ?? ROOT_CONTEXT, span); } catch {}
+      try { childContext = trace.setSpan(parent, span); } catch {}
       return run(span, childContext);
     });
     void Promise.resolve(traced).catch(() => undefined);
