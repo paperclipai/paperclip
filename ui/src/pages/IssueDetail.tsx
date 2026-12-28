@@ -4757,15 +4757,19 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
   }, [issue?.id, openTaskSidePanel, isMobile]);
+  const tasksOpenBesideChat = isEmbeddedPanel
+    ? embeddedPanel?.opensTasksOnClick === true
+    : coordinatorWorkspaceEnabled && Boolean(issue?.conversationAgentId);
   const pageTaskPeek = useMemo<TaskPanelPeek | null>(() => (
     streamlinedTaskDetailEnabled && issue?.id
       ? {
           open: handleOpenTaskInPanel,
           isOpen: () => false,
+          opensOnClick: tasksOpenBesideChat,
           currentTaskRefs: [issue.id, ...(issue.identifier ? [issue.identifier] : [])],
         }
       : null
-  ), [streamlinedTaskDetailEnabled, issue?.id, issue?.identifier, handleOpenTaskInPanel]);
+  ), [streamlinedTaskDetailEnabled, issue?.id, issue?.identifier, handleOpenTaskInPanel, tasksOpenBesideChat]);
   const handleOpenTextAttachment = useCallback((id: string, title: string) => {
     if (!issue?.id) return;
     if (embeddedPanelRef.current) {

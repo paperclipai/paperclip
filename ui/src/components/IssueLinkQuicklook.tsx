@@ -498,7 +498,7 @@ export const IssueLinkQuicklook = React.forwardRef<
             linkTo={detailPath}
             linkState={prefetchedState}
             compact
-            sidePanelAction={peek && peekable ? {
+            sidePanelAction={peek && peekable && !peek.opensOnClick ? {
               shown: peek.isOpen(peekRef),
               onSelect: () => {
                 close();

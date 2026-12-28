@@ -369,9 +369,13 @@ function TaskSidePanelForScope({
   // agent's output. With the flag off a chat keeps the issue's own panels.
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
-  const { enabled: dottasRightTaskEnabled } = useDottasRightTaskEnabled();
+  const { enabled: dottasRightTaskPreference } = useDottasRightTaskEnabled();
   const rightTaskStacksRef = useRef(new Map<string, RightTaskStackEntry[]>());
   const conversationAgentId = agentChatEnabled ? issue.conversationAgentId ?? null : null;
+  const coordinatorChat = coordinatorWorkspaceEnabled && Boolean(conversationAgentId);
+  const dottasRightTaskEnabled = dottasRightTaskPreference || coordinatorChat;
+  const chatTaskStackRef = useRef<RightTaskStackEntry[] | undefined>(undefined);
+  const [chatTaskOpens, setChatTaskOpens] = useState(0);
   const showRelatedTasks = showSubtasksTab && !conversationAgentId;
   const viewer = useTaskSidePanelFileRouting();
   const artifactUploads = useIssueArtifactUploads(issue);
@@ -700,8 +704,7 @@ function TaskSidePanelForScope({
     if (!openTask) return;
     userInteractedRef.current = true;
     setLauncherOpen(false);
-    controller.openTab(taskPanelTaskTab(openTask.taskRef, openTask.title));
-    if (viewer.state || viewer.browse) viewer.close();
+    openTaskInPanelRef.current(openTask);
     onTaskOpened?.();
   }, [controller.openTab, openTask, onTaskOpened]);
 
@@ -727,9 +730,14 @@ function TaskSidePanelForScope({
     userInteractedRef.current = true;
   }
 
+  const activeChatTask = activeTab?.payload.kind === "agent-tasks" && coordinatorChat && activeTab.payload.taskRef
+    ? { taskRef: activeTab.payload.taskRef, title: activeTab.payload.taskTitle ?? null }
+    : null;
+  const scrollKey = activeChatTask ? `${controller.activeTabId}:task` : controller.activeTabId;
+
   function captureScroll() {
-    if (controller.activeTabId && bodyRef.current) {
-      scrollPositionsRef.current.set(controller.activeTabId, bodyRef.current.scrollTop);
+    if (scrollKey && bodyRef.current) {
+      scrollPositionsRef.current.set(scrollKey, bodyRef.current.scrollTop);
     }
   }
 
@@ -749,9 +757,9 @@ function TaskSidePanelForScope({
   }
 
   useLayoutEffect(() => {
-    const top = scrollPositionsRef.current.get(controller.activeTabId ?? "") ?? 0;
+    const top = scrollPositionsRef.current.get(scrollKey ?? "") ?? 0;
     return scheduleTaskPaneScroll(bodyRef.current, top);
-  }, [controller.activeTabId]);
+  }, [scrollKey]);
   useEffect(() => {
     if (activeTab) return;
     window.requestAnimationFrame(() => {
@@ -777,7 +785,7 @@ function TaskSidePanelForScope({
   }
 
   function carryTabsToOpenedTask(event: ReactMouseEvent<HTMLElement>) {
-    if (!taskPeekEnabled || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (!taskPeekEnabled || coordinatorChat || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
     if (!anchor || anchor.getAttribute("target") === "_blank") return;
     const taskRef = parseIssuePathIdFromPath(anchor.getAttribute("href"));
@@ -788,8 +796,19 @@ function TaskSidePanelForScope({
   function openTaskInPanel(target: TaskPanelPeekTarget) {
     captureScroll();
     markInteracted();
-    controller.openTab(taskPanelTaskTab(target.taskRef, target.title));
+    if (coordinatorChat) {
+      chatTaskStackRef.current = undefined;
+      setChatTaskOpens((count) => count + 1);
+      controller.openTab(taskPanelAgentTasksTab());
+      controller.updateTab("agent-tasks", {
+        payload: { kind: "agent-tasks", taskRef: target.taskRef, taskTitle: target.title ?? null },
+      });
+    } else controller.openTab(taskPanelTaskTab(target.taskRef, target.title));
     if (viewer.state || viewer.browse) viewer.close();
+  }
+  function showChatTaskList() {
+    chatTaskStackRef.current = undefined;
+    controller.updateTab("agent-tasks", { payload: { kind: "agent-tasks" } });
   }
   const openTaskInPanelRef = useRef(openTaskInPanel);
   openTaskInPanelRef.current = openTaskInPanel;
@@ -797,7 +816,8 @@ function TaskSidePanelForScope({
     open: (target) => openTaskInPanelRef.current(target),
     isOpen: (taskRef) => controller.tabs.some((tab) => tab.id === `task:${taskRef}`),
     currentTaskRefs: [issue.id, ...(issue.identifier ? [issue.identifier] : [])],
-  } : null, [taskPeekEnabled, controller.tabs, issue.id, issue.identifier]);
+    opensOnClick: coordinatorChat,
+  } : null, [taskPeekEnabled, controller.tabs, issue.id, issue.identifier, coordinatorChat]);
 
   function openDocument(document: Pick<IssueDocument, "key" | "title">) {
     markInteracted();
@@ -1058,7 +1078,26 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "agent-tasks") {
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
-        ? <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+        ? <>
+            <div hidden={activeChatTask !== null}>
+              <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+            </div>
+            {activeChatTask ? (
+              <RightTaskPanel
+                key={`${activeChatTask.taskRef}:${chatTaskOpens}`}
+                taskRef={activeChatTask.taskRef}
+                initialTitle={activeChatTask.title}
+                initialStack={chatTaskStackRef.current}
+                onStackChange={(nextStack) => {
+                  chatTaskStackRef.current = nextStack;
+                }}
+                centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+                parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
+                opensTasksOnClick
+                onClose={showChatTaskList}
+              />
+            ) : null}
+          </>
         : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {
@@ -1172,7 +1211,7 @@ function TaskSidePanelForScope({
   }
 
   const contentMode =
-    activeTab?.payload.kind === "task" && dottasRightTaskEnabled
+    activeChatTask || (activeTab?.payload.kind === "task" && dottasRightTaskEnabled)
       ? "full-bleed"
       : activeTab?.contentMode ?? "full-bleed";
   const header = <>{tabStrip}{hasArtifactUploadSlot ? (
