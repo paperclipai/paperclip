@@ -576,6 +576,67 @@ describe("task project-access interruption", () => {
     }
   });
 
+  it("explains private project access denial instead of falling back to the generic failure message", () => {
+    const privateDenial = {
+      ...run,
+      error: "Project is private and the actor is not an access member.",
+      resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+    };
+    const presentation = projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: false });
+    expect(presentation).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "private_project_access_denied",
+        message: expect.stringMatching(/private project/i),
+      },
+    });
+    expect(presentation).not.toHaveProperty("projectAccess");
+    // An old assignee's private project denial does not blame the new assignee.
+    expect(projectTaskInterruption(issue, { run: { ...privateDenial, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("retryWait");
+    // Active work and higher-priority user gates still win over the failed run message.
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
+  });
+
+  it("explains workspace_provider_failed credential failures instead of falling back to the generic failure message", () => {
+    const credentialFailure = {
+      ...run,
+      errorCode: "workspace_provider_failed",
+      error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying",
+      resultJson: {
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "credential_unavailable",
+          retryable: false,
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: credentialFailure, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "workspace_provider_failed:credential_unavailable",
+          message: expect.stringContaining("Git credential"),
+        },
+      });
+    // Raw/unrecognized provider reasons never leak into task interruption messages.
+    expect(projectTaskInterruption(issue, {
+      run: {
+        ...credentialFailure,
+        error: "raw secret provider error",
+        resultJson: { workspaceProviderFailure: { kind: "provider", reason: "unknown_raw", retryable: false } },
+      },
+      agent,
+      paused: false,
+      approval: false,
+    })).not.toHaveProperty("retryWait");
+  });
+
   it("keeps approval, pause, running and completed states authoritative", () => {
     expect(projectTaskInterruption(issue, { run, agent, paused: false, approval: true })).toMatchObject({ userAction: "approval" });
     expect(projectTaskInterruption(issue, { run, agent, paused: true, approval: false })).toMatchObject({ userAction: "resume" });

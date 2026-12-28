@@ -4121,15 +4121,22 @@
     {
       "idx": 590,
       "version": "7",
-      "when": 1798481427766,
-      "tag": "0590_complete_lethal_legion",
+      "when": 1798480918523,
+      "tag": "0590_neat_speed_demon",
       "breakpoints": true
     },
     {
       "idx": 591,
       "version": "7",
-      "when": 1798481640589,
-      "tag": "0591_legal_ikaris",
+      "when": 1798487252814,
+      "tag": "0591_jittery_carmella_unuscione",
+      "breakpoints": true
+    },
+    {
+      "idx": 592,
+      "version": "7",
+      "when": 1798487309274,
+      "tag": "0592_daily_captain_universe",
       "breakpoints": true
     }
   ]
