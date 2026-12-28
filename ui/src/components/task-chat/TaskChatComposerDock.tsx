@@ -8,9 +8,14 @@ interface TaskChatComposerDockProps {
   streamlined: boolean;
   concealed?: boolean;
   placeholder?: boolean;
+  /**
+   * Takes the dock out of the layout while it stays mounted, so its children
+   * keep their state. Chat sharing uses it while its own dock is shown.
+   */
+  hidden?: boolean;
 }
 
-export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false }: TaskChatComposerDockProps) {
+export function TaskChatComposerDock({ children, mobile, streamlined, concealed = false, placeholder = false, hidden = false }: TaskChatComposerDockProps) {
   const dockRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (placeholder) return;
@@ -42,6 +47,8 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     if (coordinator) dock.addEventListener("wheel", forwardGapWheel, { passive: false });
     const measure = () => {
       if (thread.dataset.takeoverScrollScrub === "true") return;
+      // A hidden dock has no height; the dock shown in its place reports its own.
+      if (dock.dataset.dockHidden === "true") return;
       thread.style.setProperty("--task-composer-dock-height", `${dock.getBoundingClientRect().height}px`);
     };
     measure();
@@ -57,6 +64,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
     ref={dockRef}
     data-testid={placeholder ? "task-chat-loading-composer" : "task-chat-composer-dock"}
     data-conversation-typography=""
+    data-dock-hidden={hidden ? "true" : undefined}
     inert={concealed || placeholder}
     aria-hidden={concealed || placeholder || undefined}
     className={cn(
@@ -65,6 +73,7 @@ export function TaskChatComposerDock({ children, mobile, streamlined, concealed 
       // session replay. The task chat container itself carries no mask.
       ANALYTICS_MASK_CLASS,
       concealed && "invisible",
+      hidden && "hidden",
       mobile
         ? cn("w-auto px-1 pb-1", streamlined ? "-mx-2" : "mx-2")
         : "mx-auto w-full px-1 pb-1 md:px-4 md:pb-2",

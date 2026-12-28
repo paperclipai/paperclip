@@ -96,7 +96,8 @@ export function ChatSharesSent() {
     return [...byId.values()];
   }, [sent.data]);
 
-  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: shares.length > 0 }));
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: shares.length > 0 }));
+  const directory = directoryQuery.data;
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const needsAgents = shares.some((share) => share.recipients.some((recipient) => recipient.type === "agent"));
   const agentsQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId && needsAgents });
@@ -124,6 +125,14 @@ export function ChatSharesSent() {
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
           <p>Unable to load sent shares: {describeError(sent.error).body}</p>
           <Button variant="outline" size="sm" onClick={() => void sent.refetch()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
+      {shares.length > 0 && directoryQuery.error && !directory ? (
+        <div role="alert" data-testid="sent-shares-people-error" className="flex items-center gap-2 text-sm text-destructive">
+          <p>Unable to load people's names: {describeError(directoryQuery.error).body}</p>
+          <Button variant="outline" size="sm" disabled={directoryQuery.isFetching} onClick={() => void directoryQuery.refetch()}>
             Retry
           </Button>
         </div>

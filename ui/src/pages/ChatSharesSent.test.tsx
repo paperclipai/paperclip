@@ -94,6 +94,19 @@ describe("ChatSharesSent", () => {
     expect(row()).toContain("To A removed agent");
   });
 
+  it("shows a failed lookup of people's names with a retry", async () => {
+    api.sent.mockResolvedValue({ shares: [sent()], nextBefore: null });
+    const loaded = await api.directory();
+    api.directory.mockReset();
+    api.directory.mockRejectedValueOnce(new Error("offline")).mockResolvedValue(loaded);
+    await render();
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-people-error"]')).not.toBeNull());
+    expect(container.querySelector('[data-sent-share-row="share-1"]')!.textContent).toContain("Someone");
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="sent-shares-people-error"] button')!.click());
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-people-error"]')).toBeNull());
+    expect(container.querySelector('[data-sent-share-row="share-1"]')!.textContent).not.toContain("Someone");
+  });
+
   it("lists sent shares with their recipients and read state, and loads older ones on demand", async () => {
     api.sent.mockImplementation(async (_companyId: string, before: string | null) =>
       before ? { shares: [sent({ id: "share-old", recipients: [{ type: "user", id: "maya", readAt: null }] })], nextBefore: null }
