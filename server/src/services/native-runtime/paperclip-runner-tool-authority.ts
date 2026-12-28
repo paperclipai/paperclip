@@ -907,9 +907,21 @@ export class PaperclipRunnerToolAuthority {
     return null;
   }
 
-  async #agentNotFound(actorId: string): Promise<Error> {
-    const actors = await this.db.select({ id: agents.id, name: agents.name }).from(agents)
+  async #agentNotFound(actorId: string, privacyActor?: Parameters<typeof filterReadableAgentsForPrivacy>[2]): Promise<Error> {
+    const rawActors = await this.db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      })
+      .from(agents)
       .where(and(eq(agents.companyId, this.binding.companyId), sql`${agents.status} <> 'terminated'`));
+    const actors = privacyActor
+      ? await filterReadableAgentsForPrivacy(this.db, this.binding.companyId, privacyActor, rawActors)
+      : rawActors.filter((actor) => actor.visibility !== "private");
     const closest = actors.map(actor => ({ actor, score: idSimilarity(actorId, actor.id) }))
       .filter(candidate => candidate.score >= 8)
       .sort((left, right) => right.score - left.score).slice(0, 3)
@@ -1694,18 +1706,24 @@ export class PaperclipRunnerToolAuthority {
       case "write_document": return this.#writeDocument(input);
       case "list_agents": {
         const listed = await agentService(this.db).list(this.binding.companyId);
-        const readable = await filterReadableAgentsForPrivacy(this.db, this.#privacyActor(context.run), listed);
+        const readable = await filterReadableAgentsForPrivacy(
+          this.db,
+          this.binding.companyId,
+          this.#privacyActor(context.run),
+          listed,
+        );
         return { actors: readable.map(redactedActor) };
       }
       case "get_agent": {
         const actorId = requiredString(input.actorId);
+        const privacyActor = this.#privacyActor(context.run);
         const actor = await agentService(this.db).getById(actorId);
         if (
           !actor ||
           actor.companyId !== this.binding.companyId ||
-          !(await canActorReadPrivateAgent(this.db, this.#privacyActor(context.run), actor))
+          !(await canActorReadPrivateAgent(this.db, privacyActor, actor))
         ) {
-          throw await this.#agentNotFound(actorId);
+          throw await this.#agentNotFound(actorId, privacyActor);
         }
         return { actor: redactedActor(actor) };
       }
