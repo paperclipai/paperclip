@@ -787,11 +787,9 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       const affectedAgentIds = [
         ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
       ];
-      if (affectedAgentIds.length > 0) {
-        await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
-          logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
-        });
-      }
+      await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
+        logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+      });
       const affectedProjectIds = [...new Set(ownedProjects.map((row) => row.id))];
       if (affectedProjectIds.length > 0) {
         await reconcileProjectsBudgetHolds(db, companyId, affectedProjectIds).catch((err) => {
