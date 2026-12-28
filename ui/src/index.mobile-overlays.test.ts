@@ -111,6 +111,10 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     expect(css).toMatch(
       /\.paperclip-app-shell\[data-mobile="true"\]:not\(\[data-keyboard-open="true"\]\)\s+#main-content\[data-mobile-nav="hidden"\]\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-composer-dock"\]\s*\{[^}]*transform:\s*translateY\([^;]+\);[^}]*visibility:\s*hidden;[^}]*pointer-events:\s*none;/s,
     );
+    // A pinned dock (the selection actions of Chat sharing) is not hidden with the navigation bar.
+    expect(css).toMatch(
+      /#main-content\[data-mobile-nav="hidden"\]\s+\[data-task-chat-shell\]\s+\[data-testid="task-chat-composer-dock"\]\[data-dock-pinned="true"\]\s*\{[^}]*transform:\s*translateY\(0\);[^}]*visibility:\s*visible;[^}]*pointer-events:\s*auto;/s,
+    );
 
     // Thread content reserves invariant resting bottom padding for the overlaid
     // dock and bottom nav so the latest message stays clear of both bars.
