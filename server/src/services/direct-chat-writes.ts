@@ -39,11 +39,14 @@ export async function touchDirectChats(
     )
     .onConflictDoUpdate({
       target: [directChats.companyId, directChats.userLowId, directChats.userHighId],
+      // now() is the time this transaction started. A request that waited
+      // behind a newer one must not move a time back, so each keeps the later
+      // of the stored value and now(). greatest() ignores a null.
       set: {
-        lastMessageAt: sql`now()`,
+        lastMessageAt: sql`greatest(${directChats.lastMessageAt}, now())`,
         ...(readNow ? {
-          userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then now() else ${directChats.userLowLastReadAt} end`,
-          userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then now() else ${directChats.userHighLastReadAt} end`,
+          userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then greatest(${directChats.userLowLastReadAt}, now()) else ${directChats.userLowLastReadAt} end`,
+          userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then greatest(${directChats.userHighLastReadAt}, now()) else ${directChats.userHighLastReadAt} end`,
         } : {}),
       },
     })
