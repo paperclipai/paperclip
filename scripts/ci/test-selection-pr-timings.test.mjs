@@ -45,6 +45,29 @@ test("gh api opts into escape sequences, falls back for older gh, and strips col
   resetGhApiForTests();
 });
 
+test("gh api retries a server error, and stops at a client error or after three retries", async () => {
+  resetGhApiForTests();
+  const failure = (stderr) => Object.assign(new Error("Command failed"), { stderr });
+  const attempts = async (stderr, failures) => {
+    let calls = 0;
+    const waits = [];
+    const run = async () => {
+      calls += 1;
+      if (calls <= failures) throw failure(stderr);
+      return { stdout: '{"ok":true}' };
+    };
+    const outcome = await ghApi("/repos/x/actions/runs", { run, sleep: async (ms) => { waits.push(ms); } })
+      .catch((error) => error.message);
+    return { calls, waits, outcome };
+  };
+  const recovered = await attempts("gh: Server Error (HTTP 502)", 2);
+  assert.deepEqual(recovered, { calls: 3, waits: [2_000, 10_000], outcome: { ok: true } });
+  const exhausted = await attempts("gh: Server Error (HTTP 502)", 9);
+  assert.equal(exhausted.calls, 4);
+  assert.match(exhausted.outcome, /HTTP 502/);
+  assert.equal((await attempts("gh: Not Found (HTTP 404)", 9)).calls, 1);
+});
+
 test("gh api allows a large server shard log to finish downloading and never prints a partial log", async () => {
   resetGhApiForTests();
   const seen = [];

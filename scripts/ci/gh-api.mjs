@@ -27,14 +27,24 @@ function conciseError(endpoint, error) {
     { stderr: error?.stderr, code: error?.code, killed: error?.killed, signal: error?.signal });
 }
 
+export function isTransientGhError(error) {
+  return /\(HTTP 5\d\d\)|connection reset|unexpected EOF|TLS handshake timeout/i.test(String(error?.stderr ?? ""));
+}
+
+const retryDelaysMs = [2_000, 10_000, 30_000];
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // Calls `gh api` with argv only; no shell sees the endpoint. `run` exists for tests.
-export async function ghApi(endpoint, { json = true, run = execute } = {}) {
+export async function ghApi(endpoint, { json = true, run = execute, sleep = pause } = {}) {
   const options = { encoding: "utf8", ...(json ? jsonFetchOptions : logFetchOptions) };
   const call = async flags => {
-    try {
-      return await run("gh", ["api", ...flags, endpoint], options);
-    } catch (error) {
-      throw conciseError(endpoint, error);
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await run("gh", ["api", ...flags, endpoint], options);
+      } catch (error) {
+        if (attempt >= retryDelaysMs.length || !isTransientGhError(error)) throw conciseError(endpoint, error);
+        await sleep(retryDelaysMs[attempt]);
+      }
     }
   };
   let result;
