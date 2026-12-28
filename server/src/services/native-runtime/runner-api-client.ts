@@ -84,6 +84,10 @@ export function validateRunnerApiCall(value: unknown, context: RunnerApiContext)
   if (input.body !== undefined && !input.files?.length && contentType.includes("json")) {
     const requestSchema = operation.requestBody?.content?.[contentType]?.schema as JsonSchema | undefined;
     const bodyType = requestBodyType(requestSchema);
+    if (bodyType === "object" || bodyType === "array") {
+      const decoded = decodeJsonBodyString(input.body);
+      if (decoded !== undefined) input = { ...input, body: decoded };
+    }
     if (bodyType === "object" && (!input.body || typeof input.body !== "object" || Array.isArray(input.body))) {
       throw badRequest("This operation requires body to be a JSON object. Pass the object directly, not a JSON-encoded string. "
         + `For example: ${runnerApiCallExample(operation, input.pathParams)}`);
@@ -148,6 +152,18 @@ function requestBodyType(schema: JsonSchema | undefined): string | undefined {
   const alternatives = schema?.oneOf ?? schema?.anyOf;
   const type = alternatives?.[0]?.type;
   return type && alternatives?.every(alternative => alternative.type === type) ? type : undefined;
+}
+
+function decodeJsonBodyString(body: unknown): Record<string, unknown> | unknown[] | undefined {
+  if (typeof body !== "string") return undefined;
+  const text = body.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  try {
+    const decoded: unknown = JSON.parse(text);
+    return decoded !== null && typeof decoded === "object" ? decoded as Record<string, unknown> | unknown[] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function exampleBody(schema: JsonSchema | undefined): unknown {

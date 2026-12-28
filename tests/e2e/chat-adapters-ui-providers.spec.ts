@@ -177,7 +177,13 @@ test.describe("native chat adapter UI", () => {
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
     available = true;
-    await retryButton.click();
+    // Retry and Continue are the same DOM node. Playwright holds that element
+    // while it settles a pointer click, so a setup-options refetch that lands
+    // first replaces the button's action and the pending click provisions the
+    // app instead of refreshing the options. Dispatching the click runs the
+    // Retry handler on the resolved button at once; the refetch it starts
+    // still renders the workspace picker.
+    await retryButton.dispatchEvent("click");
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
