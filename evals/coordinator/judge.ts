@@ -25,7 +25,7 @@ export function transcript(trace: Trace): string {
     lines.push({ at: message.at, text: `${message.actor === "person" ? "PERSON" : "COORDINATOR"} ${short.get(message.id)}${reply}: ${message.body}` });
     for (const reaction of message.reactions) lines.push({ at: reaction.at, text: `${reaction.actor === "agent" ? "COORDINATOR" : "PERSON"} reacted ${reaction.emoji} to ${short.get(message.id)}` });
   }
-  for (const card of trace.cards) lines.push({ at: card.at, text: `CARD shown ${card.issueId === trace.chatId ? "in the chat" : "on a task"} (${card.kind}, now ${card.status}): ${card.prompt}` });
+  for (const card of trace.cards) lines.push({ at: card.at, text: `CARD shown ${card.issueId === trace.chatId || card.inChat ? "in the chat" : "on a task"} (${card.kind}, now ${card.status}): ${card.prompt}` });
   for (const task of trace.tasks) {
     lines.push({ at: task.createdAt, text: `TASK ${task.identifier} created${task.parentId ? " as a subtask" : ""}: ${task.title}` });
     for (const entry of task.statuses.slice(1)) lines.push({ at: entry.at, text: `TASK ${task.identifier} is now ${entry.status}` });

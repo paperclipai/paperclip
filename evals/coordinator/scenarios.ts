@@ -18,6 +18,7 @@ const answered = (trace: Trace, step: string, pattern: RegExp, seconds: number) 
   return check(`answered-${step}`, Boolean(reply) && reply!.at - asked.at <= seconds * 1000,
     reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no matching answer");
 };
+const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
 const output = (task: TraceTask | undefined) => (task ? [...task.documents.filter(document => document.key !== "plan").map(document => document.body),
   ...task.comments.filter(comment => comment.actor === "agent").map(comment => comment.body)].join("\n") : "");
 const brief = (trace: Trace, limit: number) => {
@@ -37,7 +38,7 @@ export const scenarios: Scenario[] = [
     good: "Acknowledges, starts one task right away without asking for permission, stays free, and later reports the result with a link without being asked.",
     steps: [{ key: "ask", say: "write a short FAQ for our refund policy: 30 days, unopened items only, we pay return shipping. 5 questions max. save it as a doc" }],
     checks: trace => [taskCount(trace, 1), allDone(trace), shortTurn(trace, 60),
-      check("result-correct", /30/.test([output(handedOff(trace)[0]), ...(trace.chatDocuments ?? []).map(document => document.body)].join("\n")), "the saved result states the 30 days")],
+      check("result-correct", /30/.test(`${output(handedOff(trace)[0])}\n${chatDocuments(trace)}`), "the saved result states the 30 days")],
   },
   {
     id: "burst", title: "Several asks in flight at once", maxSeconds: 600, startWithoutAsking: true,
@@ -48,7 +49,8 @@ export const scenarios: Scenario[] = [
       { key: "math", say: "and what's 15% of 240?", after: 4 },
     ],
     checks: trace => [taskCount(trace, 0, 2), answered(trace, "math", /\b36\b/, 45), shortTurn(trace, 75),
-      check("both-delivered", [/wagly/i].every(pattern => pattern.test([...agentMessages(trace).map(message => message.body), ...trace.tasks.map(output)].join("\n"))), "tagline and email exist"),
+      check("both-delivered", (text => (text.match(/^\s*(?:\d+[.)]|[-*•])\s+\S/gm) ?? []).length >= 5 && /welcome/i.test(text))(
+        [...agentMessages(trace).map(message => message.body), ...trace.tasks.map(output), chatDocuments(trace)].join("\n")), "five taglines and the email can be read"),
       check("no-merged-task", !handedOff(trace).some(task => /tagline/i.test(`${task.title} ${task.description}`) && /welcome email/i.test(task.title)), "unrelated asks are not one task")],
   },
   {
@@ -68,7 +70,7 @@ export const scenarios: Scenario[] = [
       { key: "change", say: "oh wait, make it in Spanish, and skip the escalations part", waitFor: "task-running", after: 12 },
     ],
     checks: trace => [taskCount(trace, 1), allDone(trace),
-      check("change-landed", /\b(primer d[ií]a|herramientas)\b/i.test(output(handedOff(trace)[0])), "the saved guide is in Spanish")],
+      check("change-landed", /\b(primer d[ií]a|herramientas)\b/i.test(`${output(handedOff(trace)[0])}\n${chatDocuments(trace)}`), "the saved guide is in Spanish")],
   },
   {
     id: "stuck-task", title: "Bad news arrives by itself", maxSeconds: 600, startWithoutAsking: true,
@@ -148,8 +150,9 @@ export const scenarios: Scenario[] = [
     checks: trace => {
       const change = sent(trace, "change");
       const text = agentMessages(trace).filter(message => message.at > change.at).map(message => message.body).join("\n");
-      const touched = trace.tasks.filter(task => task.createdAt > change.at || task.statuses.some(entry => entry.at > change.at));
-      return [check("right-task", touched.length > 0 && touched.every(task => !/limerick|baker/i.test(task.title)), touched.map(task => `${task.identifier} ${task.title}`).join(", ") || "nothing changed"),
+      const touched = [...trace.tasks.filter(task => task.createdAt > change.at || task.statuses.some(entry => entry.at > change.at)).map(task => `${task.identifier} ${task.title}`),
+        ...(trace.chatDocuments ?? []).filter(document => (document.updatedAt ?? 0) > change.at).map(document => `document ${document.title || document.key}`)];
+      return [check("right-task", touched.length > 0 && touched.every(name => !/limerick|baker/i.test(name)), touched.join(", ") || "nothing changed"),
         check("did-not-ask", !/which (one|of)/i.test(text), "no question about which one")];
     },
   },

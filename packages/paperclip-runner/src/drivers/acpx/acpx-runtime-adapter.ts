@@ -140,7 +140,7 @@ interface AcpxRuntimeExtensionBoundary {
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
 
-const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
+const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. The person keeps only your final response of this turn; the messages before it fold away with the work. If you already answered an earlier message in this turn, put that answer into the final response again, complete. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
 
 function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
   method: string;

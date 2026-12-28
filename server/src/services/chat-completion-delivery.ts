@@ -7,7 +7,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, type ChatTaskOutcome } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
-import { findLiveComment, turnMessageId } from "./comment-replies.js";
+import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -76,8 +76,8 @@ export async function recordChatHandoff(tx: Connection, task: Issue, actorRunId:
   const [source] = await tx.select().from(issues).where(and(eq(issues.id, sourceId), eq(issues.companyId, task.companyId)));
   if (!source?.conversationAgentId || source.conversationAgentId !== run.agentId ||
     source.conversationSessionGeneration !== run.contextSnapshot?.conversationSessionGeneration) return;
-  await recordAcceptedChatHandoff(tx, task, source, 
-    await findLiveComment(tx, { companyId: source.companyId, issueId: source.id }, turnMessageId(run.contextSnapshot)));
+  await recordAcceptedChatHandoff(tx, task, source,
+    await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task));
 }
 
 const REPORTED_STATUSES: Partial<Record<string, ChatTaskOutcome>> = {

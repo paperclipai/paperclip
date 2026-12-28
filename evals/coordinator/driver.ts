@@ -127,7 +127,7 @@ function empty(scenario: Scenario, options: { provider: Provider; label: string 
 async function documentsOf(board: Board, issueId: string): Promise<TraceTask["documents"]> {
   const rows = await board.get<Row[]>(`/issues/${issueId}/documents`);
   const documents = await Promise.all(rows.map(row => board.get(`/issues/${issueId}/documents/${encodeURIComponent(row.key)}`)));
-  return documents.map(row => ({ key: row.key, title: row.title ?? "", body: row.body ?? "" }));
+  return documents.map(row => ({ key: row.key, title: row.title ?? "", body: row.body ?? "", ...(row.updatedAt ? { updatedAt: Date.parse(row.updatedAt) } : {}) }));
 }
 async function snapshot(board: Board, previous: Trace, scope: {
   companyId: string; chatId: string; warmup: Set<string>; steps: Map<string, string>; history: Map<string, Pick<TraceTask, "statuses" | "groups">>;

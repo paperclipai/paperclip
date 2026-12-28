@@ -16,6 +16,28 @@ export function turnMessageId(context: Record<string, unknown> | null) {
   return idIn(context, "conversationReplyBoundaryCommentId") ?? idIn(context, "wakeCommentId") ?? idIn(context, "commentId");
 }
 
+const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+
+/** The message of a turn that asked for a new task. A turn can hold several messages, and
+ * the latest one can be unrelated, so the message that shares the most words with the task wins. */
+export async function handoffSourceMessage(db: Connection, scope: { companyId: string; issueId: string },
+  run: { contextSnapshot: Record<string, unknown> | null; resultJson: Record<string, unknown> | null }, task: { title: string; description: string | null }) {
+  const current = turnMessageId(run.contextSnapshot);
+  const batch = run.contextSnapshot?.wakeCommentIds;
+  const steered = run.resultJson?.queuedSteeringAcknowledgements;
+  const ids = [...new Set([current, idIn(run.contextSnapshot, "wakeCommentId"), idIn(run.contextSnapshot, "commentId"),
+    ...(Array.isArray(batch) ? batch : []), ...(steered && typeof steered === "object" ? Object.keys(steered) : [])])]
+    .filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  if (ids.length < 2) return findLiveComment(db, scope, current);
+  const messages = await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
+    .where(and(inArray(issueComments.id, ids), eq(issueComments.issueId, scope.issueId), eq(issueComments.companyId, scope.companyId),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id);
+  const taskWords = words(`${task.title} ${task.description ?? ""}`);
+  const ranked = messages.map(message => ({ id: message.id, shared: [...words(message.body)].filter(word => taskWords.has(word)).length }))
+    .sort((a, b) => b.shared - a.shared);
+  return ranked[0]?.shared ? ranked[0].id : findLiveComment(db, scope, current);
+}
+
 export async function findLiveComment(db: Connection, scope: { companyId: string; issueId: string }, commentId: string | null) {
   if (!commentId || !isUuidLike(commentId)) return null;
   const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),

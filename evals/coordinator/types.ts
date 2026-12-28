@@ -23,7 +23,7 @@ export interface TraceTask {
   statuses: { status: string; at: number }[];
   /** Observed task group changes, when the server reports groups. */
   groups: { group: string; at: number }[];
-  documents: { key: string; title: string; body: string }[];
+  documents: { key: string; title: string; body: string; updatedAt?: number }[];
   comments: { actor: Actor; body: string; at: number }[];
 }
 export interface TraceCard {

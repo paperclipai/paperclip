@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -686,6 +686,23 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     const prepared = await prepareChatCompletionTurn(db, run);
     expect(chatCompletionInstruction(prepared.contextSnapshot!)).toContain(`"outcome":"${status}"`);
     expect(await agentReplyTarget(db, { companyId: f.company.id, issueId: f.issue.id }, run.id)).toBe(f.asked.id);
+  });
+
+  it("links a task to the message that asked for it when a later message joined the turn", async () => {
+    const f = await handedOffTask();
+    const [aside] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: f.user.id, body: "btw what is the capital of Australia?" }).returning();
+    const [turn] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "running",
+      contextSnapshot: { issueId: f.issue.id, wakeCommentId: f.asked.id, conversationReplyBoundaryCommentId: aside.id, conversationSessionGeneration: 0 },
+      resultJson: { queuedSteeringAcknowledgements: { [aside.id]: { status: "acknowledged" } } } }).returning();
+    const sourceOf = async (title: string) => {
+      const [task] = await db.insert(issues).values({ companyId: f.company.id, title, status: "todo", createdByAgentId: f.agent.id }).returning();
+      await recordChatHandoff(db, task, turn.id);
+      return (await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task.id)))[0].sourceCommentId;
+    };
+    expect(await sourceOf("Prepare the launch note")).toBe(f.asked.id);
+    expect(await sourceOf("Look up Australia")).toBe(aside.id);
+    expect(await sourceOf("Unrelated")).toBe(aside.id);
   });
 
   it("reports work that stopped for good once, also when the person only wants to hear about what needs them", async () => {

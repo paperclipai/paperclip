@@ -64,7 +64,7 @@ import { boundedText, record, text, userInput } from "./codex-driver-values.js";
 /** TurnStartParams.summary: provider-written reasoning summaries for every turn. */
 export const CODEX_REASONING_SUMMARY = "auto";
 
-const CODEX_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call or wait, write one short message to the user that says what you understood or changed. Do this also when the message only repeats or confirms something, and when an earlier message already got such an answer. Then continue.</system-reminder>";
+const CODEX_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call or wait, write one short message to the user that says what you understood or changed. Do this also when the message only repeats or confirms something, and when an earlier message already got such an answer. Then continue. The person keeps only your final response of this turn; the messages before it fold away with the work. If you already answered an earlier message in this turn, put that answer into the final response again, complete.</system-reminder>";
 
 /** Bounded backoff for transient Codex history flush lag when reconciling a persisted active turn. */
 const MISSING_TURN_RECONCILE_RETRY_DELAYS_MS = [100, 250, 500] as const;
