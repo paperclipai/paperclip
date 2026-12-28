@@ -16,8 +16,6 @@ export function resumeQuestionFields(i?: Row): Row[] {
   if (payload?.questionSet !== undefined) {
     return Array.isArray(payload.questionSet?.questions) ? payload.questionSet.questions : [];
   }
-  // Board-created choices can retain only the compatibility form. Live provider
-  // requests still need their canonical presentation for companion validation.
   if (i?.continuationPolicy !== "wake_assignee" || payload?.runtimeRequestId !== undefined) return [];
   const parsed = askUserQuestionsPayloadSchema.safeParse(payload);
   if (!parsed.success) return [];
