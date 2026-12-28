@@ -3063,7 +3063,7 @@ function StandardConnectionSetupFlow({
           />
           {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
-            <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
+            <Button type="button" variant="ghost" onClick={host === "dialog" && onCancel ? cancelSetup : backToGallery}>Back</Button>
             <Button
               type="button"
               disabled={galleryQuery.isFetching}
