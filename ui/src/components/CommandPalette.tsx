@@ -190,7 +190,6 @@ export function CommandPalette({
   const { enabled: teamsEnabled } = useTeamsEnabled();
   const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
-  const recordsEnabled = experimentalSettings?.enableRecords === true;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
   const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
 
@@ -425,10 +424,8 @@ export function CommandPalette({
       { label: "Routines", path: "/routines", icon: Repeat, keywords: ["schedules", "cron", "recurring", "automation"] },
       { label: "Routines Directory", path: "/routines/directory", icon: BookOpen, keywords: ["routine templates", "templates", "catalog"] },
       { label: "Artifacts", path: "/artifacts", icon: Package, keywords: ["files", "deliverables", "outputs"] },
+      { label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] },
     ];
-    if (recordsEnabled) {
-      items.push({ label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] });
-    }
     items.push({ label: "Goals", path: "/goals", icon: Target, keywords: ["okrs", "objectives", "mission"] });
     if (isolatedWorkspacesEnabled) {
       items.push({ label: "Workspaces", path: "/workspaces", icon: GitBranch, keywords: ["execution workspaces", "isolated workspaces", "worktrees"] });
@@ -457,7 +454,6 @@ export function CommandPalette({
     combinedInboxTasksEnabled,
     conferenceRoomChatEnabled,
     isolatedWorkspacesEnabled,
-    recordsEnabled,
     responsibilitiesEnabled,
   ]);
 

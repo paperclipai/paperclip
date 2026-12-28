@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { parseObject } from "../../adapters/utils.js";
@@ -39,6 +40,20 @@ export function previewGrokDirectChatTools<T extends { operationId: string }>(to
 
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
 
+export function grokOperationRequestId(scope: string, phase: string) {
+  const bytes = createHash("sha256").update(JSON.stringify(["grok-chat-v1", scope, phase])).digest();
+  bytes[6] = (bytes[6]! & 0x0f) | 0x80;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString("hex", 0, 16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+export const grokShortReplyArguments = z.object({
+  summary: z.string().refine(value => value.trim().length > 0),
+  satisfiedContract: z.string().min(1),
+  feedbackReceipt: z.uuid().optional(),
+}).strict();
+
 export const compactGrokReplyReportSchema = z.object({
   name: z.literal("paperclip_finish"),
   arguments: z.object({
@@ -66,6 +81,24 @@ export function isCompactGrokReplyReport(
     report.arguments.completionClaim.contractRevision === contract.revision &&
     report.arguments.completionClaim.criteria.length === contract.criterionIds.length &&
     contract.criterionIds.every((id, index) => report.arguments.completionClaim.criteria[index]?.criterionId === id);
+}
+
+export function expandGrokShortReply(
+  input: z.infer<typeof grokShortReplyArguments>,
+  template: NonNullable<ReturnType<typeof compactGrokChatOffer>>["replyReport"],
+) {
+  const { completionClaim } = template.arguments;
+  if (input.satisfiedContract !== completionClaim.contractRevision) return undefined;
+  return compactGrokReplyReportSchema.parse({
+    name: "paperclip_finish",
+    arguments: {
+      ...template.arguments, summary: input.summary, reportedWorkDisposition: "completed",
+      completionClaim: {
+        ...completionClaim, objectiveSatisfied: true,
+        criteria: completionClaim.criteria.map(criterion => ({ ...criterion, status: "satisfied" })),
+      },
+    },
+  });
 }
 
 export function compactGrokChatOffer<T extends { operationId: string }>(input: {
@@ -119,11 +152,11 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
     offerView: "compact_direct_chat" as const,
     text: JSON.stringify(compactModel),
     ...preview,
-    completionInstructions: 'For a self-contained plain-text reply with no other actions, replace separate accept and pre-finish inbox calls with paperclip_grok_tool({assignmentId, requestId: finishRequestId, name: "paperclip_grok_accept_and_reply", arguments: {acceptRequestId, reportRequestId, report: replyReport}}), using three distinct stable UUIDs. ' +
-      "Set replyReport.arguments.reportedWorkDisposition to completed, summary to the exact reply, completionClaim.objectiveSatisfied to true, every criterion status to satisfied only when met, and remainingWork, evidence, and verification to empty arrays. Paperclip checks feedback and publishes the reply. " +
-      "If feedback_required, read get_task_history, incorporate it, revise the report, then retry with the same IDs. For pending acceptance, report, or finish, check paperclip_grok_operation_status with acceptRequestId, reportRequestId, or finishRequestId for that phase. After a lost response, reconcile its phase before retrying with the same IDs and report. " +
-      "Use the usual accept, full read, report, and finish tools for blocking, evidence, verification, other requested actions, or any request that is not a self-contained reply.",
-    toolUsageInstructions: "Use the compact accept-and-reply shortcut only for a self-contained plain-text reply with no other actions. For another workflow, native app, evidence, blocking, or deferred operation, call paperclip_grok_accept and then paperclip_grok_read once with this assignmentId to load the full context and catalog. Incorporate new feedback with get_task_history. Honor existing permissions and approvals.",
+    completionInstructions: "For a self-contained text reply with no other actions, copy replyCall into paperclip_grok_tool and set only arguments.summary to the exact answer. " +
+      "satisfiedContract explicitly claims the objective and ALL listed criteria are satisfied, with no remaining work, evidence or verification. Only claim it when true. " +
+      "paperclip_grok_accept_and_reply handles acceptance, feedback, report and finish. On feedback_required apply the returned corrections, add arguments.feedbackReceipt and retry the same call with the revised answer. Read history only if explicitly requested. " +
+      "Check paperclip_grok_operation_status only for pending or lost responses. On loss check replyCall.requestId first. If no finish exists, repeat the identical call. Keep IDs stable. Stop on completion.",
+    toolUsageInstructions: "For other work, blocking, evidence, verification or deferred tools, use paperclip_grok_accept then paperclip_grok_read once. Honor all permissions and approvals.",
     replyReport: {
       name: "paperclip_finish",
       arguments: {

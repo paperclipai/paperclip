@@ -3816,6 +3816,34 @@ describe("renderPaperclipWakePrompt - task watchdog", () => {
     expect(prompt).not.toContain("watched issue tree moving");
   });
 
+  it("renders the scheduled timer section when taskTimer context is present", () => {
+    const prompt = renderPaperclipWakePrompt({
+      reason: "issue_timer_due",
+      issue: {
+        id: "issue-1",
+        identifier: "PAP-15368",
+        title: "Mayer chat",
+        status: "done",
+        workMode: "standard",
+      },
+      taskTimer: {
+        timerId: "timer-123",
+        label: "Remind to switch routine to Private",
+        prompt: "Check whether the routine UI is live and remind the user.",
+        fireAt: "2026-12-28T22:00:00.000Z",
+        timezone: "America/Los_Angeles",
+      },
+      commentWindow: { requestedCount: 0, includedCount: 0, missingCount: 0 },
+      comments: [],
+      fallbackFetchNeeded: false,
+    });
+
+    expect(prompt).toContain("## Scheduled Timer Due");
+    expect(prompt).toContain("timer-123");
+    expect(prompt).toContain("Remind to switch routine to Private");
+    expect(prompt).toContain("Check whether the routine UI is live and remind the user.");
+  });
+
   it("suppresses planning-mode directives on a watchdog wake even if workMode is planning", () => {
     const prompt = renderPaperclipWakePrompt({
       ...baseWatchdogPayload,

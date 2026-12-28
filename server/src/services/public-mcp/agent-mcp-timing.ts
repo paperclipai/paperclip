@@ -4,7 +4,8 @@ import { performance } from "node:perf_hooks";
 import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type Span } from "@opentelemetry/api";
 
 type Phase = "authenticate" | "resolve" | "call";
-type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck";
+type GrokPhase = "connection" | "admission" | "contact" | "dispatch" | "recheck"
+  | "short_reply" | "full_reply" | "accept" | "offer";
 type GrokPhaseDurations = Map<GrokPhase, number>;
 const grokPhaseDurations = new AsyncLocalStorage<GrokPhaseDurations>();
 const toolFamilies = new Set([
