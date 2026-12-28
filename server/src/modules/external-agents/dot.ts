@@ -26,7 +26,8 @@ import { and, asc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
-import { consumeDotHistoryReceipt, hasUnreadGrokChatFeedback, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
+import { consumeDotHistoryReceipt, deferRecordedGrokChatReply, unreadGrokChatFeedbackIds, publishDeferredGrokChatFeedback } from "../../services/dot-assignment-follow-up.js";
+import { deriveCommentId } from "../run-dispatch/index.js";
 import { getStorageService } from "../../storage/index.js";
 import { agents, companies, heartbeatRuns, issues, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
@@ -542,7 +543,10 @@ function createBroker(db: Db) {
         return { bindingId: b.id, generation: b.generation, items, nextCursor: paused ? after : items.at(-1)?.id ?? after };
       });
     },
-    async read(principal: McpPrincipal, assignmentId: string, options: { compactChatOffer?: boolean } = {}) {
+    async read(principal: McpPrincipal, assignmentId: string, options: {
+      compactChatOffer?: boolean;
+      compactReply?: z.infer<typeof compactGrokReplyReportSchema>;
+    } = {}) {
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
       const grok = binding.providerKind === "grok_bot";
       const toolPrefix = grok ? "paperclip_grok" : "paperclip_dot";
@@ -559,7 +563,8 @@ function createBroker(db: Db) {
         ? tools.filter(tool => tool.operationId !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME)
         : undefined;
       const standardLowRiskGrok = isStandardLowRiskGrokAssignment(binding, issue, run);
-      const toolPreview = standardLowRiskGrok && grokTools && assignment.status === "offered" && directChatReply
+      const toolPreview = standardLowRiskGrok && grokTools &&
+        (assignment.status === "offered" || (options.compactReply && assignment.status === "accepted")) && directChatReply
         ? previewGrokDirectChatTools(grokTools)
         : undefined;
       const ordinaryGrokTask = standardLowRiskGrok && run?.invocationSource === "assignment" &&
@@ -584,12 +589,18 @@ function createBroker(db: Db) {
       const assignmentInboxInstructions = assignmentInboxAfter === undefined
         ? ""
         : ` ${grokAssignmentInboxInstructions()}`;
-      const compact = options.compactChatOffer && toolPreview && grokTools && assignmentInboxAfter !== undefined
+      const compact = (options.compactChatOffer || options.compactReply) && toolPreview && grokTools && assignmentInboxAfter !== undefined
         ? compactGrokChatOffer({
           projection: assignment.projection, context: run?.contextSnapshot,
           runnerProfile: run?.runnerProfileJson, tools: grokTools, assignmentInboxAfter,
         })
         : undefined;
+      if (options.compactReply) {
+        if (!compact) throw fail("This shortcut is only available for a current compact direct operator chat.");
+        if (!isCompactGrokReplyReport(options.compactReply, assignment.projection.completionContract)) {
+          throw fail("The shortcut accepts only the completed plain-text reply report from this compact offer.");
+        }
+      }
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
@@ -630,7 +641,7 @@ function createBroker(db: Db) {
       requestId: string,
       reportRequestId: string,
       report: z.infer<typeof grokInlineReportSchema>,
-      wait?: NativeOperationOptions,
+      wait?: NativeOperationOptions & { beforeFinish?: NativeOperationOptions["beforeReserve"] },
     ): Promise<Record<string, unknown>> {
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
       const receipt = await nativeBroker.submitInlineGrokReport(principal, assignmentId, reportRequestId, report, wait);
@@ -645,7 +656,7 @@ function createBroker(db: Db) {
 
       const result = await this.grokCompletionReport(principal, assignmentId, reportRequestId);
       const finish = await nativeBroker.operation(principal, assignmentId, requestId, "finish", { result }, undefined,
-        wait && { deadline: wait.deadline });
+        wait && { deadline: wait.deadline, beforeReserve: wait.beforeFinish });
       return { ...finish, phase: "finish" };
     },
     async grokAccept(principal: McpPrincipal, assignmentId: string, requestId: string) {
@@ -654,22 +665,19 @@ function createBroker(db: Db) {
       const current = await authorizeAssignment(principal, assignmentId);
       if (!current.issue || !await canCombineGrokChatReply(current)) return receipt;
       await publishGrokFeedback(principal, current.binding, assignmentId);
-      const unread = await hasUnreadGrokChatFeedback(db, current.binding, assignmentId, current.issue);
+      const unread = (await unreadGrokChatFeedbackIds(db, current.binding, assignmentId, current.issue)).length > 0;
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
       return { ...receipt, feedback: unread
         ? { status: "feedback_required", message: GROK_FEEDBACK_REQUIRED }
         : { status: "clear" }, completionInstructions: GROK_CHAT_REPLY_INSTRUCTIONS };
     },
     async grokReportAndFinish(principal: McpPrincipal, assignmentId: string, requestId: string,
-      { reportRequestId, report }: z.infer<typeof grokReportAndFinishArguments>) {
+      { reportRequestId, report }: z.infer<typeof grokReportAndFinishArguments>, compactReply = false) {
       if (reportRequestId === requestId) throw fail("Use a distinct finish requestId.");
       const deadline = performance.now() + GROK_CONNECTED_RECEIPT_WAIT_MS;
       const current = await authorizeAcceptedGrokAssignment(principal, assignmentId);
       if (!await canCombineGrokChatReply(current)) throw fail("Use the usual completion tools for this assignment.");
-      const [existing] = await db.select({ id: operations.id }).from(operations).where(and(
-        eq(operations.companyId, current.binding.companyId), eq(operations.assignmentId, assignmentId),
-        eq(operations.requestId, reportRequestId)));
-      if (!existing) await publishGrokFeedback(principal, current.binding, assignmentId);
+      await publishGrokFeedback(principal, current.binding, assignmentId);
       try {
         const outcome = await this.grokFinishInline(principal, assignmentId, requestId, reportRequestId, report, {
           deadline,
@@ -677,10 +685,20 @@ function createBroker(db: Db) {
             const queryDb = tx as unknown as Db;
             const latest = await authorizeAcceptedGrokAssignment(principal, assignmentId, queryDb);
             if (!latest.issue || !await canCombineGrokChatReply(latest, queryDb)) throw fail("Use the usual completion tools for this assignment.");
-            if (await hasUnreadGrokChatFeedback(queryDb, latest.binding, assignmentId, latest.issue)) {
+            if ((await unreadGrokChatFeedbackIds(queryDb, latest.binding, assignmentId, latest.issue)).length) {
               throw new GrokChatFeedbackRequired();
             }
           },
+          beforeFinish: compactReply ? async tx => {
+            const queryDb = tx as unknown as Db;
+            const latest = await authorizeAcceptedGrokAssignment(principal, assignmentId, queryDb);
+            if (!latest.issue || !latest.run || !await canCombineGrokChatReply(latest, queryDb)) throw fail("Chat authority changed.");
+            const unread = await unreadGrokChatFeedbackIds(queryDb, latest.binding, assignmentId, latest.issue);
+            const original = deriveCommentId(latest.run.contextSnapshot);
+            if (unread.length && original) {
+              await deferRecordedGrokChatReply(queryDb, latest.binding, assignmentId, latest.run, original, unread);
+            }
+          } : undefined,
         });
         return outcome.phase === "report" && outcome.status === "pending" ? {
           ...outcome,
@@ -696,31 +714,18 @@ function createBroker(db: Db) {
       if (new Set([acceptRequestId, reportRequestId, finishRequestId]).size !== 3) {
         throw fail("Use distinct accept, report, and finish request IDs.");
       }
-      const current = await authorizeAssignment(principal, assignmentId);
-      const [priorAcceptance] = await db.select({ status: operations.status, command: operations.command })
-        .from(operations).where(and(eq(operations.companyId, current.binding.companyId),
-          eq(operations.assignmentId, assignmentId), eq(operations.requestId, acceptRequestId)));
-      const acceptedByThisRequest = priorAcceptance?.command?.action === "accept";
-      if (!current.issue || !isStandardLowRiskGrokAssignment(current.binding, current.issue, current.run) ||
-        !await isDirectOperatorChatMessage(db, current.binding, current.issue, current.run)) {
-        throw fail("This shortcut is only available for a direct operator chat reply.");
-      }
-      if (current.assignment.status === "offered") {
-        const offer = await this.read(principal, assignmentId, { compactChatOffer: true });
-        if (offer.offerView !== "compact_direct_chat") {
-          throw fail("This shortcut is only available when the compact direct chat offer is current.");
+      const offer = await this.read(principal, assignmentId, { compactReply: report });
+      if (offer.status === "accepted") {
+        const [priorAcceptance] = await db.select({ command: operations.command })
+          .from(operations).where(and(eq(operations.companyId, principal.grant.companyId),
+            eq(operations.assignmentId, assignmentId), eq(operations.requestId, acceptRequestId)));
+        if (priorAcceptance?.command?.action !== "accept") {
+          throw fail("Retry the compact chat reply with the original acceptance request ID.");
         }
-      } else if (current.assignment.status !== "accepted" || !acceptedByThisRequest) {
-        throw fail("This shortcut requires its own accepted compact direct chat offer.");
       }
-      const completionContract = current.assignment.projection.completionContract;
-      if (!isCompactGrokReplyReport(report, completionContract)) {
-        throw fail("The shortcut accepts only the completed plain-text reply report from this compact offer.");
-      }
-
-      const acceptance = await this.grokAccept(principal, assignmentId, acceptRequestId);
+      const acceptance = await nativeBroker.operation(principal, assignmentId, acceptRequestId, "accept", {});
       if (acceptance.status !== "accepted") return { ...acceptance, phase: "accept" };
-      return this.grokReportAndFinish(principal, assignmentId, finishRequestId, { reportRequestId, report });
+      return this.grokReportAndFinish(principal, assignmentId, finishRequestId, { reportRequestId, report }, true);
     },
     operation: nativeBroker.operation,
     async tasks(principal: McpPrincipal, after: string | null = null) {
@@ -1116,7 +1121,7 @@ export function createDotRunnerMcpTools(
   }));
   const offerOption = { includeAssignment: z.boolean().optional() };
   const grokAck = grokWakeAcknowledgementSchema.extend(offerOption);
-  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo correlationId, bindingId and bindingGeneration. For verification also echo the challenge. For mailbox_updated, includeAssignment=true requests the inline offer. Eligible direct chat offers may be inline by default. If only assignmentId is returned, use paperclip_grok_read. Accept offered work separately. Never repeat accepted, settled or fenced work.", schema: grokAck });
+  grokDefinitions.push({ name: "paperclip_grok_ack_wake", description: "Acknowledge an exact routine wake through this fixed agent connection. Echo correlationId, bindingId and bindingGeneration. For verification also echo the challenge. For mailbox_updated, includeAssignment=true requests the inline offer. Eligible direct chat offers may be inline by default. If only assignmentId is returned, use paperclip_grok_read. Follow the offer's completionInstructions. Use paperclip_grok_accept_and_reply through paperclip_grok_tool for eligible compact text replies. Accept other offered work separately. Never repeat accepted, settled or fenced work.", schema: grokAck });
   if (transfers) grokDefinitions.push(
     { name: "paperclip_grok_get_upload_url", description: "Get a bounded ten-minute grant to attach exact file bytes to this accepted work session's task. Use your own HTTP/file tools, not a Paperclip filesystem. Compute SHA-256 and size, PUT those bytes, and cite the returned publication.evidenceRef in your completion report. Keep requestId stable after a lost response. Revocation, pause, expiry and reassignment invalidate the grant.", schema: uploadSchema.omit({ companyId: true }).extend({ assignmentId: z.uuid() }) },
     { name: "paperclip_grok_get_download_url", description: "Get a ten-minute download grant for one attachment of this accepted work session's task. Current session authority is rechecked on download; the grant is not a general file credential.", schema: z.object({ assignmentId: z.uuid(), attachmentId: z.uuid() }).strict() },

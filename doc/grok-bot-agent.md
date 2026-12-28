@@ -192,8 +192,12 @@ offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
 answer a self-contained text request from the pairing operator in one
 `paperclip_grok_tool` call. Acceptance, report and finish each keep a
 distinct stable request ID. The wake acknowledgment alone never accepts work.
-If new feedback blocks publication, read the latest history and incorporate
-the correction on the accepted assignment. Never start a second turn.
+If feedback blocks the report, read the latest history, incorporate the
+correction and retry with the same IDs. The Runner's first accepted report
+is final. If another operator message is queued before the finish is
+reserved, Paperclip completes the recorded turn without posting its answer
+and carries the original question into the queued follow-up. Never start
+another turn yourself.
 
 For separate acceptance, follow the acceptance receipt's completion instructions
 when present. Otherwise check the inbox. Verify each completion criterion
