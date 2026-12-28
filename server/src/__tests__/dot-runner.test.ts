@@ -3261,8 +3261,6 @@ describe("durable Dot Runner integration", () => {
           const deliveryHeld = new Promise<void>(resolve => { releaseDelivery = resolve; });
           let decided: unknown;
           const execute = PaperclipRunnerToolAuthority.prototype.execute;
-          // Delay delivery to the test runner only after the real authority has
-          // rejected this exact request. No synthetic disconnect or mutation.
           const delayDelivery = vi.spyOn(PaperclipRunnerToolAuthority.prototype, "execute")
             .mockImplementation(async function (this: PaperclipRunnerToolAuthority, call) {
               const result = await execute.call(this, call);
@@ -3297,8 +3295,6 @@ describe("durable Dot Runner integration", () => {
           }, { timeout: 5000 });
           expect((await db.select().from(issues).where(eq(issues.id, blockedTarget!.id)))[0]?.monitorNextCheckAt).toBeNull();
           await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, blockedTarget!.id));
-          // The original failed request is terminal; new eligibility does not
-          // let an exact replay of that request schedule the target.
           expect(await f.broker.operation(f.principal, assignment!.id, blockedRequestId, "tool", blockedInput))
             .toMatchObject({ status: "completed", isError: true, result: { code: "task_monitor_target_ineligible" } });
           expect((await db.select().from(issues).where(eq(issues.id, blockedTarget!.id)))[0]?.monitorNextCheckAt).toBeNull();
@@ -3313,8 +3309,6 @@ describe("durable Dot Runner integration", () => {
             });
           }, { timeout: 5000 });
           await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, blockedTarget!.id));
-          // Re-reading the exact external request must return the old terminal
-          // receipt rather than dispatch again against the now-blocked task.
           expect(await f.broker.operation(f.principal, assignment!.id, successfulRequestId, "tool", monitorInput))
             .toMatchObject({ status: "completed", isError: false, result: { monitor: { nextCheckAt: future } } });
           await schedule(future, false);

@@ -139,8 +139,6 @@ describe.skipIf(!recoveryPostgresSupport.supported)("native task monitors", () =
       expect((await readTarget()).monitorNextCheckAt?.toISOString()).toBe(value.monitor.nextCheckAt);
       expect(notices).toEqual(["intent", "settled"]);
 
-      // The original schedule's reply could have been lost after COMMIT. Later
-      // clearing and blocking the target cannot turn the old success into a failure.
       await authority.execute({ tool: "set_task_monitor", callId: randomUUID(),
         arguments: { taskId: targetId, idempotencyKey: "clear-before-replay", monitor: null } });
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, targetId));

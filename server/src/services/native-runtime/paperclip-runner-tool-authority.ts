@@ -4141,8 +4141,6 @@ export class PaperclipRunnerToolAuthority {
         replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
         return { taskId: target.id, status: target.status, monitor: replayMonitor };
       }
-      // Eligibility governs a new write, not replay of an exact committed receipt.
-      // Only this known rejection on an authorized target can settle as a tool error.
       if (!["in_progress", "in_review"].includes(target.status)) {
         ineligibleStatusError = forbidden("Monitors require an in-progress or in-review task assigned to this agent");
         throw ineligibleStatusError;
@@ -4178,7 +4176,6 @@ export class PaperclipRunnerToolAuthority {
       replayMonitor = summarizeIssueMonitor(target, normalizeIssueExecutionPolicy(target.executionPolicy));
     } }).catch((error: unknown) => {
       if (external && ineligibleStatusError && error === ineligibleStatusError) {
-        // External dispatchers must receive a tool result to settle the request.
         return { outcome: "failed", code: "task_monitor_target_ineligible", retryable: false, message: ineligibleStatusError.message };
       }
       if (!external || !scheduleError || error !== scheduleError) throw error;
