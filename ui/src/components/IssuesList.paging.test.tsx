@@ -91,6 +91,16 @@ it("renders provided board pages without per-status requests", async () => {
   expect(api.listCompact).not.toHaveBeenCalled();
 });
 
+it("asks for the most recently updated tasks in each board column", async () => {
+  settings.streamlined = true;
+  localStorage.setItem("provided-pages:company-1", JSON.stringify({ viewMode: "board", groupBy: "none", nestingEnabled: false }));
+  listProps = { pagedIssuesProvided: false };
+  await render(tasks);
+  const columnRequests = api.listCompact.mock.calls.map(([, filters]) => filters).filter(filters => filters.displayStatus);
+  expect(columnRequests.map(filters => filters.displayStatus)).toEqual(expect.arrayContaining(["todo", "done"]));
+  for (const filters of columnRequests) expect(filters).toMatchObject({ sortField: "updated", sortDir: "desc" });
+});
+
 it.each([
   { local: false },
   { local: true },

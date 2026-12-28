@@ -1008,6 +1008,8 @@ function StreamlinedIssuesList({
           projectId,
           displayStatus: status,
           limit: ISSUE_BOARD_COLUMN_RESULT_LIMIT,
+          sortField: "updated",
+          sortDir: "desc",
           ...creationRequestFilters,
         }, { signal }).then((rows) => rows as Issue[]),
       enabled: !!selectedCompanyId && viewState.viewMode === "board" && !searchWithinLoadedIssues && !pagedIssuesProvided,
