@@ -47,7 +47,7 @@ function makeDoc(overrides: Record<string, unknown> = {}) {
     mode: "cloud",
     catalogVersion: "2026.1228.0",
     features: {
-      enableRecords: false,
+      enableTeams: false,
     },
     plugins: {
       autoInstall: ["daytona"],
@@ -74,7 +74,7 @@ describe("live managed-config reload", () => {
     expect(beforeHidden.has("instance.experimental.enableDecisionPrioritization")).toBe(false);
 
     const updatedRaw = makeDoc({
-      features: { enableRecords: true },
+      features: { enableTeams: true },
       visibleExperimentalSettings: [
         "enableDecisionPrioritization",
         "enableThreeColumnDecisionInbox",
@@ -88,7 +88,7 @@ describe("live managed-config reload", () => {
     }
 
     const active = getManagedInstanceConfig();
-    expect(active?.features.enableRecords).toBe(true);
+    expect(active?.features.enableTeams).toBe(true);
     expect(active?.visibleExperimentalSettings).toEqual([
       "enableDecisionPrioritization",
       "enableThreeColumnDecisionInbox",
@@ -231,7 +231,7 @@ describe("live managed-config reload", () => {
 
     it("live-reloads features and visibleExperimentalSettings with a valid body-bound assertion", async () => {
       const nextDoc = makeDoc({
-        features: { enableRecords: true },
+        features: { enableTeams: true },
         visibleExperimentalSettings: ["enableThreeColumnDecisionInbox"],
       });
       const body = JSON.stringify({ serialized: nextDoc });
@@ -248,7 +248,7 @@ describe("live managed-config reload", () => {
         liveReloaded: true,
         contentHash: createHash("sha256").update(nextDoc, "utf8").digest("hex"),
       });
-      expect(getManagedInstanceConfig()?.features.enableRecords).toBe(true);
+      expect(getManagedInstanceConfig()?.features.enableTeams).toBe(true);
       expect(getHiddenSettings().has("instance.experimental.enableThreeColumnDecisionInbox")).toBe(false);
 
       // Replay of the same single-use assertion is rejected.
@@ -283,7 +283,7 @@ describe("live managed-config reload", () => {
     });
 
     it("does not apply live config when the audit transaction fails", async () => {
-      const nextDoc = makeDoc({ features: { enableRecords: true } });
+      const nextDoc = makeDoc({ features: { enableTeams: true } });
       const body = JSON.stringify({ serialized: nextDoc });
       const token = signAssertion(body);
       const app = createApp(
@@ -302,7 +302,7 @@ describe("live managed-config reload", () => {
         .send(body)
         .expect(500);
 
-      expect(getManagedInstanceConfig()?.features.enableRecords).toBe(false);
+      expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);
     });
 
     it("refreshes managed values and write enforcement on an existing instanceSettingsService after live reload", async () => {
@@ -328,9 +328,9 @@ describe("live managed-config reload", () => {
       const existingSvc = createRealInstanceSettingsService(fakeDb as never);
 
       const before = await existingSvc.getExperimentalReadOnly(fakeDb as never);
-      expect(before.enableRecords).toBe(false);
+      expect(before.enableTeams).toBe(false);
 
-      const nextDoc = makeDoc({ features: { enableRecords: true } });
+      const nextDoc = makeDoc({ features: { enableTeams: true } });
       const body = JSON.stringify({ serialized: nextDoc });
       const token = signAssertion(body);
       await request(createApp())
@@ -341,10 +341,10 @@ describe("live managed-config reload", () => {
         .expect(200);
 
       const after = await existingSvc.getExperimentalReadOnly(fakeDb as never);
-      expect(after.enableRecords).toBe(true);
-      expect(after.managedKeys?.enableRecords).toBeDefined();
+      expect(after.enableTeams).toBe(true);
+      expect(after.managedKeys?.enableTeams).toBeDefined();
 
-      await expect(existingSvc.updateExperimental({ enableRecords: false })).rejects.toThrow(
+      await expect(existingSvc.updateExperimental({ enableTeams: false })).rejects.toThrow(
         /cannot be disabled on this instance/,
       );
     });
