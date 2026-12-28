@@ -21,8 +21,9 @@ export interface AgentChatPickerPerson {
   unread: number;
 }
 
-/** People entries mounted in the picker at once; a search narrows to the matches. */
+/** People entries mounted in the picker at first, and added by each "Show more". */
 const PICKER_PEOPLE_LIMIT = 4;
+const PICKER_PEOPLE_BATCH = 8;
 
 export interface AgentChatPickerProps {
   agents: Agent[];
@@ -98,11 +99,49 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
       setOpeningId(null);
     }
   }
-  // The entries a search matches, a few at a time: the list of people can be the whole company.
-  const visiblePeople = useMemo(() => {
+  // The entries a search matches, a few at a time: the list of people can be
+  // the whole company. "Show more" reveals the next batch, so every match stays reachable.
+  const [peopleShown, setPeopleShown] = useState(PICKER_PEOPLE_LIMIT);
+  const matchedPeople = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase();
-    return (people ?? []).filter((person) => !needle || person.name.toLocaleLowerCase().includes(needle)).slice(0, PICKER_PEOPLE_LIMIT);
+    return (people ?? []).filter((person) => !needle || person.name.toLocaleLowerCase().includes(needle));
   }, [people, search]);
+  const visiblePeople = matchedPeople.slice(0, peopleShown);
+  const hiddenPeople = matchedPeople.length - visiblePeople.length;
+  const peopleGroup = visiblePeople.length > 0 ? (
+            <CommandGroup heading="People">
+              {visiblePeople.map((person) => (
+                <CommandItem
+                  key={person.id}
+                  value={`person:${person.id}`}
+                  keywords={[person.name]}
+                  onSelect={() => { onSelectPerson?.(person.id); onComplete(); }}
+                  disabled={openingId !== null}
+                  className="gap-3 px-3 py-3"
+                >
+                  <Avatar className="size-8">
+                    {person.image ? <AvatarImage src={person.image} alt="" /> : null}
+                    <AvatarFallback>{personInitials(person.name)}</AvatarFallback>
+                  </Avatar>
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="truncate font-medium">{person.name}</span>
+                    <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
+                  </span>
+                  {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
+                </CommandItem>
+              ))}
+              {hiddenPeople > 0 ? (
+                <CommandItem
+                  value="people:more"
+                  keywords={matchedPeople.slice(peopleShown).map((person) => person.name)}
+                  onSelect={() => setPeopleShown((count) => count + PICKER_PEOPLE_BATCH)}
+                  className="px-3 py-2 text-xs text-muted-foreground"
+                >
+                  Show {Math.min(hiddenPeople, PICKER_PEOPLE_BATCH)} more {hiddenPeople === 1 ? "person" : "people"}
+                </CommandItem>
+              ) : null}
+            </CommandGroup>
+  ) : null;
   return (
     <Command>
       <CommandInput
@@ -126,6 +165,10 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
         </div>
       ) : loading ? (
         <p role="status" className="p-4 text-sm text-muted-foreground">Loading agents…</p>
+      ) : null}
+      {error || loading ? (
+        // People load on their own: they stay reachable while agents load or fail.
+        peopleGroup ? <CommandList>{peopleGroup}</CommandList> : null
       ) : (
         <CommandList>
           <CommandEmpty>
@@ -137,30 +180,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
               </> : <span className="text-xs text-muted-foreground">Create an agent from the Agents page to start chatting.</span>}
             </div>
           </CommandEmpty>
-          {visiblePeople.length > 0 ? (
-            <CommandGroup heading="People">
-              {visiblePeople.map((person) => (
-                <CommandItem
-                  key={person.id}
-                  value={`person:${person.id}`}
-                  keywords={[person.name]}
-                  onSelect={() => { onSelectPerson?.(person.id); onComplete(); }}
-                  disabled={openingId !== null}
-                  className="gap-3 px-3 py-3"
-                >
-                  <Avatar className="size-8">
-                    {person.image ? <AvatarImage src={person.image} alt="" /> : null}
-                    <AvatarFallback>{personInitials(person.name)}</AvatarFallback>
-                  </Avatar>
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate font-medium">{person.name}</span>
-                    <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
-                  </span>
-                  {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          ) : null}
+          {peopleGroup}
           <CommandGroup>
             {orderedAgents.map((agent) => {
               const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
