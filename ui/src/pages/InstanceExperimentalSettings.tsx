@@ -276,7 +276,6 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableInstallableRoutines =
     experimentalQuery.data?.enableInstallableRoutines === true;
-  const enableRecords = experimentalQuery.data?.enableRecords === true;
   const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableChatSharing = experimentalQuery.data?.enableChatSharing === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
@@ -580,28 +579,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableOpenAiDot"
           managed={managedKeys.enableOpenAiDot}
           ariaLabel="Toggle OpenAI Dot experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Record Databases"
-          description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
-          footnote="Turning this off hides the Databases web UI routes; agent APIs, CLI commands, and existing database and record data remain active."
-          action={
-            enableRecords ? (
-              <Button asChild variant="outline" size="sm">
-                <Link to="/records">
-                  Open Databases
-                  <ArrowUpRight className="size-3.5" />
-                </Link>
-              </Button>
-            ) : null
-          }
-          checked={enableRecords}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableRecords: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableRecords"
-          managed={managedKeys.enableRecords}
-          ariaLabel="Toggle Record Databases experimental setting"
         />
 
         <ExperimentalToggleCard
