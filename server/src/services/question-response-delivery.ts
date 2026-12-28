@@ -26,6 +26,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
 const DELIVERY_CLAIM_REFRESH_MS = 10_000;
@@ -886,6 +887,33 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0] ?? null),
       ]);
     const adapter = agent?.adapterType ?? "unknown";
+    const discardedWake = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, interaction.companyId),
+          eq(agentWakeupRequests.status, "cancelled"),
+          eq(agentWakeupRequests.error, QUEUED_MESSAGE_DISCARD_REASON),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${interaction.issueId}`,
+          sql`${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'`,
+          sql`${agentWakeupRequests.payload} ->> 'interactionId' = ${interaction.id}`,
+          sql`${agentWakeupRequests.payload} ->> 'interactionStatus' = ${interaction.status}`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+    if (discardedWake) {
+      return recordTerminal({
+        delivery: claimed,
+        interaction,
+        status: "failed",
+        mode: null,
+        targetRunId: null,
+        adapter,
+        errorCode: "queued_comment_discarded",
+      });
+    }
     if (
       !issue ||
       !issue.assigneeAgentId ||
