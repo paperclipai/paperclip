@@ -18,7 +18,7 @@ Start a local instance, then:
 export ANTHROPIC_API_KEY=...   # Claude agents and the judge
 export OPENAI_API_KEY=...      # Codex agents
 export GEMINI_API_KEY=...      # Antigravity agents
-export XAI_API_KEY=...         # Grok agents
+export XAI_API_KEY=...         # Grok agents; leave it out to use the `grok` login in the server's home folder
 export OPENROUTER_API_KEY=...  # OpenCode agents, with --model openrouter/<vendor>/<model>
 TSX="node cli/node_modules/tsx/dist/cli.mjs evals/coordinator/run.ts"
 

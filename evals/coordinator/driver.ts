@@ -7,14 +7,14 @@ import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
 const POLL_MS = 1_000;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const at = (value: unknown) => typeof value === "string" ? Date.parse(value) : 0;
-interface Profile { key: string; aliases: string[]; config: Record<string, unknown> }
+interface Profile { key: string; /** Without the key, the agent uses the login in the home folder of the server. */ loginInstead?: boolean; aliases: string[]; config: Record<string, unknown> }
 export type Provider = "claude" | "codex" | "antigravity" | "grok" | "opencode";
 const acpx = (acpxAgent: string) => ({ provider: "acpx", acpxAgent, acpxPermissionMode: "approve-all" });
 export const PROVIDERS: Record<Provider, Profile> = {
   claude: { key: "ANTHROPIC_API_KEY", aliases: [], config: acpx("claude") },
   codex: { key: "OPENAI_API_KEY", aliases: ["CODEX_API_KEY"], config: { provider: "codex", codexPermissionMode: "never" } },
   antigravity: { key: "GEMINI_API_KEY", aliases: [], config: { ...acpx("antigravity"), model: "gemini-3.1-pro-low" } },
-  grok: { key: "XAI_API_KEY", aliases: [], config: { ...acpx("grok"), model: "grok-4.7" } },
+  grok: { key: "XAI_API_KEY", loginInstead: true, aliases: [], config: { ...acpx("grok"), model: "grok-4.7" } },
   opencode: { key: "OPENROUTER_API_KEY", aliases: [], config: { provider: "opencode", opencodePermissionMode: "allow" } },
 };
 const OPENCODE_KEYS: Record<string, string> = { openrouter: "OPENROUTER_API_KEY", anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", google: "GEMINI_API_KEY", xai: "XAI_API_KEY" };
@@ -23,17 +23,17 @@ export async function createFixture(board: Board, provider: Provider, model: str
   const profile = provider === "opencode" && model ? { ...PROVIDERS.opencode, key: OPENCODE_KEYS[model.split("/")[0]!] ?? PROVIDERS.opencode.key } : PROVIDERS[provider];
   if (provider === "opencode" && !model) throw new Error("--agent opencode needs --model, such as openrouter/<vendor>/<model>");
   const value = process.env[profile.key]?.trim();
-  if (!value) throw new Error(`${profile.key} is not set`);
+  if (!value && !profile.loginInstead) throw new Error(`${profile.key} is not set`);
   // Task prefixes come from the first letters, and companies that share them get ever longer prefixes.
   const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
   const company = await board.post("/companies", { name: `${letters} ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
   await board.put(`/companies/${company.id}/workspace-preferences/me`, { coordinatorWorkspaceEnabled: true, timeZone: "America/Chicago" });
-  const secret = await board.post(`/companies/${company.id}/secrets`, { name: profile.key, key: profile.key, value, description: "Model provider credential" });
-  const reference = { type: "secret_ref", secretId: secret.id, version: "latest" };
+  const secret = value ? await board.post(`/companies/${company.id}/secrets`, { name: profile.key, key: profile.key, value, description: "Model provider credential" }) : null;
+  const reference = secret && { type: "secret_ref", secretId: secret.id, version: "latest" };
   const agent = await board.post(`/companies/${company.id}/agents`, {
     name: "Mayer", role: "ceo", title: "Chief of staff", capabilities: "Coordinates and completes the company's work",
     adapterType: "paperclip_runner", budgetMonthlyCents: 0, runtimeConfig: {},
-    adapterConfig: { ...profile.config, ...(model ? { model } : {}), env: Object.fromEntries([profile.key, ...profile.aliases].map(name => [name, reference])) },
+    adapterConfig: { ...profile.config, ...(model ? { model } : {}), env: reference ? Object.fromEntries([profile.key, ...profile.aliases].map(name => [name, reference])) : {} },
   });
   for (const project of projects ?? []) await board.post(`/companies/${company.id}/projects`, project);
   const chat = await board.post(`/companies/${company.id}/chats/${agent.id}`);
