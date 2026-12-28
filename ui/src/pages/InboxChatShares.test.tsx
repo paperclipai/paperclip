@@ -269,6 +269,28 @@ describe("Inbox received chat shares", () => {
     await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).toBeNull());
   });
 
+  it("does not say the Inbox is empty while conversations are still loading", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.inboxMine.mockResolvedValue({ userId: "user-1", issues: [], contextIssues: [], failureRuns: [], failureIssueIds: [] });
+    api.receivedShares.mockResolvedValue({ shares: [], nextBefore: null });
+    let answer: (chats: unknown[]) => void = () => {};
+    api.directChats.mockImplementation(() => new Promise((resolve) => { answer = resolve; }));
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><Inbox tab="mine" surfaceLabel="Inbox" /></QueryClientProvider>);
+    });
+    await vi.waitFor(() => expect(api.directChats).toHaveBeenCalled());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 30)); });
+    expect(container.textContent).not.toMatch(/inbox zero/i);
+
+    await act(async () => {
+      answer([{
+        id: "chat-user-2", companyId: "company-1", userId: "user-2", lastMessageAt: "2026-12-03T10:00:00.000Z", lastMessage: null,
+        unreadCount: 1, unreadText: { count: 1, latestBody: "Lunch at noon?", latestAt: "2026-12-03T10:00:00.000Z" },
+      }]);
+    });
+    await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).not.toBeNull());
+  });
+
   it("keeps the work for a full list of unread conversations linear", async () => {
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
     const count = 200;
