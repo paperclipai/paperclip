@@ -57,7 +57,11 @@ export function MinichatTriggerButton({
           </Button>
         </TooltipTrigger>
         <TooltipContent side="bottom">
-          <span>Chat about this {context.kindLabel.toLowerCase()}</span>
+          <span>
+            {context.kindLabel.toLowerCase().endsWith("s")
+              ? `Chat about ${context.kindLabel.toLowerCase()}`
+              : `Chat about this ${context.kindLabel.toLowerCase()}`}
+          </span>
         </TooltipContent>
       </Tooltip>
     </TooltipProvider>

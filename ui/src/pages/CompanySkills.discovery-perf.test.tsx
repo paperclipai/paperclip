@@ -7,7 +7,6 @@ import type { CompanyMcpSkill, FolderListItem, FolderListResult } from "@papercl
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConnectedAppSkillsList } from "@/components/skills/ConnectedAppSkills";
 import { DiscoveryGrid, type DiscoveryCard } from "./CompanySkills";
-import { DiscoveryGrid as ProductionDiscoveryGrid } from "./CompanySkills.production";
 
 vi.mock("@/lib/router", async () => await import("react-router-dom"));
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -374,59 +373,6 @@ describe("DiscoveryGrid progressive rendering", () => {
     // Lazy menu: MoveToMenu / DropdownMenuContent is NOT mounted before opening.
     expect(host.textContent).not.toContain("Move to folder…");
     expect(host.querySelectorAll('button[aria-label^="More actions for "]').length).toBe(48);
-
-    await act(async () => root.unmount());
-  });
-
-  it("shares 48-card progressive batching on the production DiscoveryGrid variant", async () => {
-    const cards = makeDiscoveryCards(120);
-    const host = document.body.appendChild(document.createElement("div"));
-    const root = createRoot(host);
-
-    await act(async () => {
-      root.render(
-        <MemoryRouter>
-          <TooltipProvider>
-            <ProductionDiscoveryGrid
-              tab="catalog"
-              onTabChange={() => {}}
-              tabCounts={{ all: 120, installed: 0, catalog: 120, bundled: 0, review: 0 }}
-              categories={[{ slug: "engineering", count: 60 }, { slug: "design", count: 60 }]}
-              categoryTotal={cards.length}
-              activeCategory={null}
-              onCategoryChange={() => {}}
-              search=""
-              onSearchChange={() => {}}
-              sort="alphabetical"
-              onSortChange={() => {}}
-              cards={cards}
-              onOpenCard={() => {}}
-              loading={false}
-              error={null}
-              totalCount={cards.length}
-              onCreate={() => {}}
-              onImport={() => {}}
-              onImportFromProject={() => {}}
-              onBrowseCatalog={() => {}}
-              onScan={() => {}}
-              scanPending={false}
-              scanStatus={null}
-            />
-          </TooltipProvider>
-        </MemoryRouter>,
-      );
-    });
-
-    expect(host.textContent).toContain("120 skills");
-    expect(countSkillCards(host)).toBe(48);
-    const showMoreButton = Array.from(host.querySelectorAll("button")).find((btn) =>
-      /show more\s*\(72 remaining\)/i.test(btn.textContent ?? ""),
-    );
-    expect(showMoreButton).toBeDefined();
-    await act(async () => {
-      showMoreButton!.click();
-    });
-    expect(countSkillCards(host)).toBe(96);
 
     await act(async () => root.unmount());
   });

@@ -13,6 +13,7 @@ import {
   type PredecessorRetirementFallback,
 } from "../native-runtime/predecessor-retirement.js";
 import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
+import { readUnconfirmedPluginCheckpointStatus } from "../plugin-checkpoint-status-diagnostics.js";
 import {
   hasPortableTaskOwnershipUnverifiedError,
   PORTABLE_TASK_OWNERSHIP_UNVERIFIED_PREFIX,
@@ -104,7 +105,7 @@ import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancell
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
-import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
+import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
@@ -170,16 +171,27 @@ type TaskSession = Awaited<ReturnType<RunState["getTaskSession"]>> | null;
 function classifyPreExecutionNativePlatformErrorCode(
   error: unknown,
   depth = 0,
-): "runner_remote_process_identity_unavailable" | "native_log_source_coverage_unproven" | "runner_harness_state_mismatch" | null {
+):
+  | "runner_remote_process_identity_unavailable"
+  | "native_log_source_coverage_unproven"
+  | "runner_harness_state_mismatch"
+  | "native_session_supervisor_busy"
+  | null {
   if (!error || depth > 5) return null;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\bnative_session_supervisor_busy\b/.test(message)) {
+    return "native_session_supervisor_busy";
+  }
   if (/\brunner_remote_process_identity_unavailable\b/.test(message)) {
     return "runner_remote_process_identity_unavailable";
   }
   if (/\bnative_log_source_coverage_unproven\b/.test(message)) {
     return "native_log_source_coverage_unproven";
   }
-  if (/\brunner_state_identity_mismatch:\s*prior_attach_failed\b/.test(message)) {
+  if (
+    /\brunner_state_identity_mismatch:\s*(?:prior_attach_failed|prior_owner_terminal_state_indeterminate)\b/.test(message) ||
+    /\bprior_owner_terminal_state_indeterminate\b/.test(message)
+  ) {
     return "runner_harness_state_mismatch";
   }
   if (typeof error === "object") {
@@ -404,7 +416,7 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
       return "chat_failed_run_retry_not_authorized";
     }
     if (
-      (cause.status === 403 || cause.status === 409 || cause.status === 422) &&
+      (cause.status === 403 || cause.status === 404 || cause.status === 409 || cause.status === 422) &&
       code &&
       NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code)
     ) {
@@ -1074,6 +1086,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       keepIdleOnFailure:
         outcome === "failed" &&
         (autoRetryScheduled ||
+          runErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE ||
           (finalizedRun
             ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
             : runErrorCode === "provider_quota") ||
@@ -1930,6 +1943,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const deferPredecessorRetirementReport = !stoppedDuringFailure && Boolean(predecessorRetirementFallback)
       && failureErrorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
     const pluginTaskError = !stoppedDuringFailure ? readPluginTaskError(err) : null;
+    const pluginTaskCheckpointStatus = !stoppedDuringFailure ? readUnconfirmedPluginCheckpointStatus(err) : null;
     const workspaceProviderFailure = !stoppedDuringFailure ? findWorkspaceProviderFailureSummary(err) : null;
     const nativePreDispatchFailure = !stoppedDuringFailure && nativeTerminalFailureCode === null
       ? await nativePreDispatchFailureResult(run.id, nativeDispatchMayHaveStarted) : null;
@@ -1945,6 +1959,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           ...parseObject(stopSnapshot?.resultJson),
           ...(failureCause && !stoppedDuringFailure ? { failureCause } : {}),
           ...(pluginTaskError ? { pluginTaskError } : {}),
+          ...(pluginTaskCheckpointStatus ? { pluginTaskCheckpointStatus } : {}),
           ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}),
           ...(providerFailure ? { providerFailure: { ...providerFailure,
             message: redactCurrentUserText(identityRedactor.redact(providerFailure.message), currentUserRedactionOptions) } } : {}),
@@ -2463,6 +2478,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null;
     const repositoryCatalogUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findRepositoryCatalogUnavailableError(outerErr) : null;
+    const reviewedChatBindingDenied = outerErr instanceof ReviewedChatBindingDeniedError;
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ReviewedChatBindingNotReadyError
       ? outerErr : null;
@@ -2596,6 +2612,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(isAiProviderBudgetExhaustedError(outerErr)
+        ? {
+            aiProviderBudgetExhausted: {
+              pluginKey: outerErr.pluginKey,
+              ...(outerErr.connectionId ? { connectionId: outerErr.connectionId } : {}),
+            },
+          }
+        : {}),
       ...(failureCause ? { failureCause } : {}),
       ...(repositoryCatalogUnavailable ? { errorFamily: "transient_upstream",
         ...(repositoryCatalogUnavailable.retryAt ? { retryNotBefore: new Date(repositoryCatalogUnavailable.retryAt).toISOString() } : {}),
@@ -2617,7 +2641,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...reviewedChatBindingDenialResultJson(outerErr),
       ...(remoteWorkspaceRestoreFailure ? { remoteWorkspaceRestore: {
         step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable } } : {}),
-      ...(!providerDispatchStarted
+      ...(!providerDispatchStarted && !reviewedChatBindingDenied
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
       ...(!providerDispatchStarted && !signal.aborted
@@ -2740,7 +2764,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
-        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
+        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED && !reviewedChatBindingDenied) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
@@ -2835,7 +2859,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        keepIdleOnFailure:
+          Boolean(nonRetryablePreflightCode) ||
+          controllerLeaseLost ||
+          setupRetryScheduled ||
+          setupFailureErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
       }).catch(() => undefined);
     }
     } finally {

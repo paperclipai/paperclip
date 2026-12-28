@@ -991,6 +991,10 @@ async function resolveCloudTenantActorOnce(
   if (ownerRead.status === "rejected") throw ownerRead.reason;
   const additionalMemberships = membershipsRead.value;
   const isInstanceAdmin = ownerRead.value;
+  const supportSession = req.header("x-paperclip-cloud-support-session")?.trim() === "1";
+  // Like the role, these grants belong to this authenticated request only.
+  // Never persist them in the membership sync or its debounce cache.
+  const grants = supportSession ? undefined : req.header("x-paperclip-cloud-experimental-grants");
 
   return {
     type: "board",
@@ -1012,7 +1016,8 @@ async function resolveCloudTenantActorOnce(
     // Paperclip staff entering through Cloud's audited admin stack login.
     // Trusted only on this path: the marker rides with the verified tenant
     // token, and Cloud drops browser-supplied `x-paperclip-cloud-*` headers.
-    ...(req.header("x-paperclip-cloud-support-session")?.trim() === "1" ? { supportSession: true } : {}),
+    ...(supportSession ? { supportSession: true } : {}),
+    ...(grants ? { experimentalFeatureGrants: grants.split(",").map(key => key.trim()) } : {}),
   };
 }
 

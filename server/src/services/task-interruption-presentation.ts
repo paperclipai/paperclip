@@ -8,7 +8,7 @@ import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js"
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { agents, agentWakeupRequests, chatActions, companies, environmentLeases, heartbeatRuns, issueRecoveryActions,
   issues, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
-import { HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
+import { AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE, HEARTBEAT_RUN_STATUSES, readProviderFailure, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import { reportTaskInterruptionFailure } from "../error-reporter.js";
 import { isAiAuthenticationActionRequired, isAiAuthenticationBlocked, isAiAuthenticationRepairable } from "./ai-auth-failure.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
@@ -17,6 +17,11 @@ import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js"
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  readWorkspaceProviderFailure,
+  workspaceProviderFailureMessage,
+} from "./workspace-provider-failure.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -124,6 +129,7 @@ type ProjectionRun = Pick<typeof heartbeatRuns.$inferSelect,
   /** A cleanup-gate refusal after this run's own provider turn completed; its work is saved. */
   completedTurnCleanup?: boolean;
   undone?: boolean;
+  aiConnectionId?: string | null;
 };
 type ProjectionWait = { id: string; requestedAt: Date; sourceRunId?: string | null; executionWaitReason?: string | null;
   preparationStatus?: string | null; preparationRetryAt?: number | string | null; preparationUpdatedAt?: Date | null;
@@ -138,7 +144,7 @@ type ProjectionState = {
   retryWait?: ProjectionWait;
   /** The pending queued message this run was interrupted for, if any. */
   interruptWait?: ProjectionWait;
-  agent?: Pick<typeof agents.$inferSelect, "status" | "pauseReason">;
+  agent?: Pick<typeof agents.$inferSelect, "status" | "pauseReason"> & { aiConnectionId?: string | null };
   projectAccessAllowed?: boolean;
   projectAccessProjectId?: string | null;
   workspaceSelectionAvailable?: boolean;
@@ -265,15 +271,59 @@ const admissionWaitMessages: Record<string, string> = {
 
 const SAVED_COMMITS_NOT_RESTORED_MESSAGE = "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.";
 
+function readFailedRunAiConnectionId(run: ProjectionRun): string | null {
+  if (typeof run.aiConnectionId === "string" && run.aiConnectionId.trim()) {
+    return run.aiConnectionId.trim();
+  }
+  const budgetExhausted = run.resultJson?.aiProviderBudgetExhausted;
+  if (budgetExhausted && typeof budgetExhausted === "object" && !Array.isArray(budgetExhausted)) {
+    const cid = (budgetExhausted as Record<string, unknown>).connectionId;
+    if (typeof cid === "string" && cid.trim()) return cid.trim();
+  }
+  const incomplete = run.resultJson?.configurationIncomplete;
+  if (!incomplete || typeof incomplete !== "object" || Array.isArray(incomplete)) return null;
+  const record = incomplete as Record<string, unknown>;
+  const selectionFailure = record.selectionFailure;
+  if (selectionFailure && typeof selectionFailure === "object" && !Array.isArray(selectionFailure)) {
+    const cid = (selectionFailure as Record<string, unknown>).connectionId;
+    if (typeof cid === "string" && cid.trim()) return cid.trim();
+  }
+  if (typeof record.fingerprint === "string") {
+    if (record.fingerprint.startsWith("ai-router:")) {
+      const poolId = record.fingerprint.slice("ai-router:".length).trim();
+      if (poolId) return poolId;
+    }
+    if (record.fingerprint.startsWith("ai:")) {
+      const jsonStart = record.fingerprint.indexOf("{");
+      if (jsonStart !== -1) {
+        try {
+          const parsed = JSON.parse(record.fingerprint.slice(jsonStart)) as Record<string, unknown>;
+          if (typeof parsed.connectionId === "string" && parsed.connectionId.trim()) {
+            return parsed.connectionId.trim();
+          }
+        } catch {
+          // Ignore malformed historical fingerprints.
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function isPrivateProjectAccessDenied(run?: ProjectionRun): boolean {
+  const detail = run?.resultJson?.projectAccessDenied;
+  return Boolean(detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project");
+}
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
-  const detail = run.resultJson?.projectAccessDenied;
-  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+  if (isPrivateProjectAccessDenied(run)) {
     return undefined;
   }
+  const detail = run.resultJson?.projectAccessDenied;
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -324,7 +374,17 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry) return issue.status === "blocked" && input.agentBlockerNeedsPerson
     ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
   const aiAuthRepaired = Boolean(input.aiAuthenticationRepaired && run.status === "failed" && isAiAuthenticationRepairable(run));
-  const providerFailure = !aiAuthRepaired && (run.status === "failed" || run.status === "scheduled_retry")
+  const aiProviderBudgetExhausted = run.status === "failed" && run.errorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE;
+  const failedRunAiConnectionId = run.status === "failed" ? readFailedRunAiConnectionId(run) : null;
+  const aiConnectionSuperseded = Boolean(
+    run.status === "failed"
+    && run.agentId === issue.assigneeAgentId
+    && failedRunAiConnectionId
+    && agent?.aiConnectionId
+    && failedRunAiConnectionId !== agent.aiConnectionId,
+  );
+  const providerFailure = !aiAuthRepaired && !aiConnectionSuperseded && !aiProviderBudgetExhausted
+    && (run.status === "failed" || run.status === "scheduled_retry")
     ? readProviderFailure(run.resultJson?.providerFailure) : null;
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
@@ -342,7 +402,7 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     : run.status === "scheduled_retry" ? readSetupCommandFailure(run.resultJson, null) : null;
   if (setupFailure) base.setupFailure = setupFailure;
   const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval || run.errorCode === "native_provider_approval_required" ? "approval"
-    : !aiAuthRepaired && isAiAuthenticationBlocked(run) ? "reconnect"
+    : !aiAuthRepaired && !aiConnectionSuperseded && !aiProviderBudgetExhausted && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
       : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
@@ -506,9 +566,20 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     return { ...base, state: "failed", canRetry: false,
       retryWait: { reason: "cleanup_quarantined", message: NATIVE_CLEANUP_SETTLING_MESSAGE } };
   }
-  if (run.status === "failed" && isProviderQuotaActionRequired(run, new Date(now)))
+  if (aiProviderBudgetExhausted && !aiConnectionSuperseded) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,
+        message: "This model provider’s credit limit was reached. Connect another model provider, then retry.",
+      },
+    };
+  }
+  if (!aiConnectionSuperseded && !aiProviderBudgetExhausted && run.status === "failed" && isProviderQuotaActionRequired(run, new Date(now)))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "provider_billing", canRetry: true };
-  if (!aiAuthRepaired && run.status === "failed" && isAiAuthenticationActionRequired(run))
+  if (!aiAuthRepaired && !aiConnectionSuperseded && !aiProviderBudgetExhausted && run.status === "failed" && isAiAuthenticationActionRequired(run))
     return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "reconnect", canRetry: true };
   // A /swarm the swarm route refused for a reason the person must change (the
   // model, a planning run, extra tool servers): Retry would meet the same
@@ -526,6 +597,36 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
       },
     };
+  }
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && run.errorCode === PROJECT_ACCESS_DENIED && isPrivateProjectAccessDenied(run)) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "private_project_access_denied",
+        message: "This agent does not have access to this private project. Add the agent to the project’s access members, then retry.",
+      },
+    };
+  }
+  if (run.status === "failed" && run.errorCode === WORKSPACE_PROVIDER_FAILED_CODE) {
+    const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
+    const providerMessage = workspaceProviderFailureMessage(workspaceProviderFailure);
+    if (providerMessage) {
+      const formatted = /[.!?]$/.test(providerMessage) ? providerMessage : `${providerMessage}.`;
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: workspaceProviderFailure?.reason
+            ? `${WORKSPACE_PROVIDER_FAILED_CODE}:${workspaceProviderFailure.reason}`
+            : WORKSPACE_PROVIDER_FAILED_CODE,
+          message: formatted,
+        },
+      };
+    }
   }
   if (aiAuthRepaired && !hasUnfinishedRepairedAiRecovery({
     runResultJson: run.resultJson,

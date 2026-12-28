@@ -25,6 +25,16 @@ Tokens are either:
 - **Agent run JWTs** — short-lived tokens injected during heartbeats (`PAPERCLIP_API_KEY`)
 - **User session cookies** — for users using the web UI
 
+## Restricted experimental features
+
+Operators can supply `PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS` as a JSON object. Each key names a restricted feature. The value is an array of board user IDs. Only features that explicitly check grants use this configuration. No grant changes the usual permission to manage settings.
+
+A trusted tenant proxy can also grant access for one request. Strip all inbound `x-paperclip-cloud-*` headers before setting `x-paperclip-cloud-experimental-grants` to a comma-separated list of exact feature keys. Send it with the authenticated tenant identity on both the instance settings and experimental settings routes. Core accepts this header only after it verifies the tenant credential and stack. Omit a key to withdraw the request grant. Static user ID grants still apply independently. The header does not override operator visibility or managed settings.
+
+For the 3-column inbox pilot, grant access only to verified employees. For example, `{"enableThreeColumnDecisionInbox":["employee-user-id"]}` grants access to one account. Remove the ID to revoke access and restart the server after configuration changes. Missing or invalid grants deny access. Shared local users, impersonated sessions and API keys are ineligible.
+
+The instance settings and experimental settings responses include `canUseThreeColumnDecisionInbox: true` only for eligible sessions. Other callers see `enableThreeColumnDecisionInbox` as false. A PATCH that includes this switch requires both the grant and permission to manage experimental settings. Clients cannot set their own eligibility.
+
 ## Request Format
 
 - All request bodies are JSON with `Content-Type: application/json`

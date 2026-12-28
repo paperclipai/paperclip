@@ -24,6 +24,7 @@ import {
   NativeFinalizationMissingError,
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
+  NativeProviderTerminalFailure,
   NativeSessionCloseUnrecoverableError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionProtocolIntegrityError,
@@ -12262,5 +12263,272 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("honors a live startup deadline extension during in-flight attachRun", async () => {
+    vi.useFakeTimers();
+    try {
+      let deadlineAtMs = Date.now() + 1_000;
+      const controller = new AbortController();
+      let finishAttach!: () => void;
+      const attachRun = vi.fn(() => new Promise<void>((resolve) => {
+        finishAttach = resolve;
+      }));
+      const priorSession: NativeSession = {
+        identity: () => ({ ...identity, runId: "prior-run" }),
+        async capabilities() { return capabilities; },
+        attachRun,
+        startTurn: vi.fn(async () => ({ turnId: "turn-extended" })),
+        async result() { return null; },
+        async snapshot() {
+          return {
+            backendKind: "mock",
+            sessionId: identity.sessionId,
+            identity,
+            providerSessionId: "provider-extended",
+            cursor: "1",
+            activeTurnId: null,
+            pendingRuntimeRequests: [],
+            lineage: [],
+          };
+        },
+        async *events() {
+          yield {
+            ...runnerEvent(1, "turn.started", {}),
+            runId: identity.runId,
+            turnId: "turn-extended",
+          };
+          yield {
+            ...runnerEvent(2, "run.result.proposed", {
+              schema: "paperclip.run_result.v1",
+              reportedWorkDisposition: "done",
+              summary: "Completed",
+              completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+              evidence: [],
+              verification: [],
+              attentionRequests: [],
+              artifacts: [],
+            }),
+            runId: identity.runId,
+            turnId: "turn-extended",
+          };
+          yield {
+            ...runnerEvent(3, "turn.completed", {}),
+            runId: identity.runId,
+            turnId: "turn-extended",
+          };
+        },
+        close: vi.fn(async () => undefined),
+      };
+      const backend: NativeSessionBackend = {
+        async descriptor() { return { kind: "mock", name: "extend-startup", version: "1", capabilities }; },
+        async openSession() { return priorSession; },
+      };
+      const controlPlane: ControlPlanePort = {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent() { return { cursor: 1, highestContiguousSourceSeq: 1, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        completeRun: vi.fn(async () => undefined),
+      };
+
+      const execution = executeNativeSession({
+        input,
+        backend,
+        controlPlane,
+        runnerInstanceId: "runner-extend",
+        controlPlaneInstanceId: "control-extend",
+        existingSession: priorSession,
+        startup: {
+          get deadlineAtMs() { return deadlineAtMs; },
+          signal: controller.signal,
+        },
+      }).catch((error: unknown) => error);
+
+      await vi.waitFor(() => expect(attachRun).toHaveBeenCalledOnce());
+      // Extend the shared startup context deadline while attachRun is still waiting.
+      deadlineAtMs = Date.now() + 5_000;
+      await vi.advanceTimersByTimeAsync(2_000);
+      finishAttach();
+
+      const outcome = await execution;
+      expect(outcome).toMatchObject({
+        terminal: { turnTerminalState: "completed", runTerminalState: "succeeded" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves native_execution_startup_expired as primary error when attachRun quarantine close fails", async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      const closeFailure = new NativeSessionCloseUnrecoverableError();
+      const scopedPriorIdentity = { ...identity, companyId: "attach-expiry-co", runId: "prior-run" };
+      const priorSession: NativeSession = {
+        identity: () => scopedPriorIdentity,
+        async capabilities() { return capabilities; },
+        attachRun: vi.fn(() => new Promise<void>(() => {})),
+        startTurn: vi.fn(),
+        async result() { return null; },
+        async snapshot() {
+          return {
+            backendKind: "mock",
+            sessionId: identity.sessionId,
+            identity: scopedPriorIdentity,
+            providerSessionId: "provider-quarantine",
+            cursor: null,
+            activeTurnId: null,
+            pendingRuntimeRequests: [],
+            lineage: [],
+          };
+        },
+        async *events() {},
+        close: vi.fn(async () => { throw closeFailure; }),
+      };
+      const backend: NativeSessionBackend = {
+        async descriptor() { return { kind: "mock", name: "attach-expiry", version: "1", capabilities }; },
+        async openSession() { return priorSession; },
+      };
+      const controlPlane: ControlPlanePort = {
+        async openRun() {},
+        async checkpointSession() {},
+        async appendEvent() { return { cursor: 0, highestContiguousSourceSeq: 0, disposition: "committed" }; },
+        async replayEvents() { return { events: [], highestContiguousSourceSeq: 0 }; },
+        completeRun: vi.fn(async () => undefined),
+      };
+
+      const rejected = executeNativeSession({
+        input: { ...input, binding: { ...input.binding, companyId: "attach-expiry-co", runId: "attach-expiry-run" } },
+        backend,
+        controlPlane,
+        runnerInstanceId: "runner-attach-expiry",
+        controlPlaneInstanceId: "control-attach-expiry",
+        existingSession: priorSession,
+        startup: { deadlineAtMs: Date.now() + 200, signal: controller.signal },
+      }).catch((error: unknown) => error);
+
+      await vi.advanceTimersByTimeAsync(250);
+      const failure = await rejected;
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toBe("native_execution_startup_expired");
+      expect(completeTerminatedLocalNativeSessionCleanup({
+        companyId: "attach-expiry-co",
+        runId: "attach-expiry-run",
+        runnerInstanceId: "runner-attach-expiry",
+      })).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves event consumption failure cause on restored stopped turns without settling permanently as NativeProviderTerminalFailure", async () => {
+    const scopeRun = { ...identity, companyId: "consumption-restore-co", runId: "consumption-restore-run" };
+    const scopedInput = { ...input, binding: { ...input.binding, companyId: scopeRun.companyId, runId: scopeRun.runId } };
+    const checkpoint: PersistedNativeSession = {
+      backendKind: "mock",
+      sessionId: scopeRun.sessionId,
+      identity: scopeRun,
+      providerSessionId: "provider-consumption-restore",
+      cursor: "0",
+      activeTurnId: "turn-consumption-1",
+      pendingRuntimeRequests: [],
+      lineage: [],
+    };
+    const checkpointSession = vi.fn(async (_snapshot: PersistedNativeSession) => {});
+    const session: NativeSession = {
+      identity: () => scopeRun,
+      async capabilities() { return capabilities; },
+      startTurn: vi.fn(),
+      revokeTurnPublication: vi.fn(),
+      async result() { return null; },
+      async snapshot() {
+        return {
+          ...checkpoint,
+          activeTurnId: null,
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "failed",
+            runTerminalState: "failed",
+            reportedWorkDisposition: "yielded",
+          },
+          terminalTurns: [{
+            turnId: "turn-consumption-1",
+            status: "failed",
+            fingerprint: "fp-consumption-1",
+            error: {
+              code: "provider_turn_lost_on_restore",
+              recoverable: true,
+              eventConsumptionFailure: true,
+              cause: "appendEvent deadlock detected",
+              message: "Native session event consumption failed before runner suspension: appendEvent deadlock detected",
+            },
+          }],
+        };
+      },
+      async *events() {
+        yield {
+          ...runnerEvent(2, "turn.failed", {
+            status: "failed",
+            error: {
+              code: "provider_turn_lost_on_restore",
+              recoverable: true,
+              eventConsumptionFailure: true,
+              cause: "appendEvent deadlock detected",
+              message: "Native session event consumption failed before runner suspension: appendEvent deadlock detected",
+            },
+          }),
+          sourceEventId: "evt-consumption-stop",
+          runId: scopeRun.runId,
+          normalizedSessionId: scopeRun.sessionId,
+          turnId: "turn-consumption-1",
+        };
+      },
+      close: vi.fn(async () => undefined),
+    };
+    const backend: NativeSessionBackend = {
+      async descriptor() { return { kind: "mock", name: "consumption-restore", version: "1", capabilities }; },
+      async openSession() { return session; },
+      async recoverSession() { return { recovered: true, session }; },
+    };
+    const controlPlane: ControlPlanePort = {
+      async openRun() {},
+      checkpointSession,
+      async appendEvent(event) {
+        const seq = "sourceSeq" in event ? event.sourceSeq : 0;
+        return { cursor: seq, highestContiguousSourceSeq: seq, disposition: "committed" };
+      },
+      async replayEvents(request) {
+        const allEvents: PrpEvent[] = [{
+          ...runnerEvent(1, "turn.started", {}),
+          sourceEventId: "evt-1",
+          runId: scopeRun.runId,
+          normalizedSessionId: scopeRun.sessionId,
+          turnId: "turn-consumption-1",
+        }];
+        return {
+          events: allEvents.filter((event) => event.sourceSeq > request.afterSourceSeq),
+          highestContiguousSourceSeq: 1,
+        };
+      },
+      completeRun: vi.fn(async () => undefined),
+    };
+
+    const failure = await executeNativeSession({
+      input: scopedInput,
+      backend,
+      controlPlane,
+      persistedSession: checkpoint,
+      runnerInstanceId: "runner-consumption-restore",
+      controlPlaneInstanceId: "control-consumption-restore",
+      resumeInterruptedTurn: false,
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(NativeProviderTerminalFailure);
+    expect((failure as Error).message).toContain("appendEvent deadlock detected");
+    expect(checkpointSession).toHaveBeenCalled();
+    expect(checkpointSession.mock.calls.every(([saved]) => saved.terminal?.runTerminalState !== "failed")).toBe(true);
   });
 });

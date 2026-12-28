@@ -480,3 +480,9 @@ export const SettingsMobile: Story = {
   args: { initialView: "general", mobile: true },
   globals: { viewport: { value: "mobile1", isRotated: false } },
 };
+
+export const ProjectTasksMobile: Story = {
+  name: "07 · Main project page (Tasks · Mobile)",
+  args: { initialView: "tasks", mobile: true },
+  globals: { viewport: { value: "mobile1", isRotated: false } },
+};

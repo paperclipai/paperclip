@@ -158,7 +158,9 @@ import {
   canBoardConfirmOwnerStop,
   canBoardResolveRecoveryAction,
   isRetainedWorkspaceExportCause,
+  isWorkspaceExportRecoverySuperseded,
   readRecoveryReconcileWorkspaceId,
+  selectCurrentLiveRunIds,
 } from "../lib/recovery-reconcile";
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
@@ -193,8 +195,19 @@ import {
   isQueuedInterruptHandoff,
   mergePendingIssueQueuedComments,
   normalizeIssueQueuedCommentQueue,
+  pendingSendEntryIds,
   startingQueuedCommentIds,
 } from "../lib/issue-queued-comment-queue";
+import {
+  agentUsuallySteers,
+  CONVERSATION_LIVE_STEERING_GRACE_MS,
+  LIVE_STEERING_GRACE_MS,
+  liveSteeringPlacements,
+  steeredMessageAnchorAt,
+  type LivePlacement,
+} from "../lib/live-steering";
+import { useSentWhileIdle, useStartedRuns } from "../hooks/useMessageStart";
+import { useLiveSteeringDelivery, useLiveSteeringState, useTurnHandover } from "../hooks/useLiveSteering";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import {
   hasLegacyIssueDetailQuery,
@@ -410,6 +423,7 @@ import {
 import { hasAssignedBacklogBlocker } from "../lib/issue-blockers";
 import {
   Activity as ActivityIcon,
+  AlertCircle,
   AlertTriangle,
   Archive,
   ArrowLeft,
@@ -658,6 +672,7 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   consumedByRunId?: string | null;
   consumedQueueIds?: string[];
   steeredIntoRunId?: string | null;
+  steeringAcknowledged?: boolean;
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 };
@@ -712,17 +727,18 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; runIds: readonly string[] };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, runIds: [] };
 
 function summarizeLiveRuns(
-  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
+  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "id" | "status" | "startedAt" | "execution">>,
 ): LiveRunSummary {
   if (!runs.length) return EMPTY_LIVE_RUN_SUMMARY;
   return {
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    runIds: runs.map(run => run.id),
   };
 }
 
@@ -1437,6 +1453,8 @@ type IssueDetailChatTabProps = {
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
+  sentWhileIdleCommentIds: ReadonlySet<string>;
+  sendingComments: readonly OptimisticIssueComment[];
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1617,6 +1635,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   initialHistoryError = false,
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
+  sentWhileIdleCommentIds,
+  sendingComments,
   interactions,
   documents,
   createdTasks,
@@ -1821,6 +1841,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     enabled: queuedCommentQueueEnabled,
     refetchInterval: (query) => {
       if (!queuedCommentQueueEnabled) return false;
+      if (query.state.data?.entries.length && query.state.data.protocol === "paperclip_runner_v1" &&
+        query.state.data.steeringDisposition === "temporarily_unavailable") return 1500;
       const hasPendingEntries =
         (query.state.data?.entries.length ?? 0) > 0 || locallyQueuedCommentRunIds.size > 0;
       if (hasLiveConnection) {
@@ -1846,6 +1868,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     >
   >(() => new Map());
+  const [editingQueuedCommentId, setEditingQueuedCommentId] = useState<string | null>(null);
+  const liveSteering = useLiveSteeringState(issueId, authoritativeQueuedCommentQueue,
+    conversationMode ? CONVERSATION_LIVE_STEERING_GRACE_MS : LIVE_STEERING_GRACE_MS);
   const [localInterruptPlacements, setLocalInterruptPlacements] = useState<
     ReadonlyMap<
       string,
@@ -2021,6 +2046,33 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       hasStoredOutput: (run.logBytes ?? 0) > 0,
     }));
   }, [liveRunIds, resolvedLinkedRuns]);
+  const runUsuallySteers = useCallback((runId: string) => {
+    const run = resolvedActiveRun?.id === runId ? resolvedActiveRun : resolvedLiveRuns.find((candidate) => candidate.id === runId);
+    return run ? run.adapterType === "paperclip_runner" && agentUsuallySteers(agentMap.get(run.agentId))
+      : agentUsuallySteers(agentMap.get(issueAssigneeAgentId ?? ""));
+  }, [agentMap, issueAssigneeAgentId, resolvedActiveRun, resolvedLiveRuns]);
+  const joiningPlacements = useMemo(() => !queuedCommentQueueEnabled ? new Map<string, LivePlacement>() :
+    liveSteeringPlacements({
+      comments,
+      queue: authoritativeQueuedCommentQueue,
+      locallyQueuedRunIds: locallyQueuedCommentRunIds,
+      activeRun: interruptibleIssueRun,
+      currentUserId,
+      liveRunIds,
+      expectsSteering: runUsuallySteers,
+      failedKeys: liveSteering.failedKeys,
+      endedKeys: liveSteering.endedKeys,
+      editingCommentId: editingQueuedCommentId,
+      graceExpired: liveSteering.graceExpired,
+    }), [authoritativeQueuedCommentQueue, comments, currentUserId, editingQueuedCommentId, interruptibleIssueRun, liveRunIds, runUsuallySteers,
+    liveSteering.endedKeys, liveSteering.failedKeys, liveSteering.graceExpired, locallyQueuedCommentRunIds, queuedCommentQueueEnabled]);
+  const withdrawnCommentIds = useMemo(() => new Set(resolvedActivity.flatMap((event) =>
+    (event.action === "issue.queued_comment_discarded" || event.action === "issue.comment_cancelled") &&
+      typeof event.details?.commentId === "string" ? [event.details.commentId] : [])), [resolvedActivity]);
+  const livePlacements = useTurnHandover({
+    issueId, placements: joiningPlacements, liveRunIds, queue: authoritativeQueuedCommentQueue, discardedIds: withdrawnCommentIds,
+  });
+  const startedRuns = useStartedRuns(issueId, resolvedActiveRun, resolvedLiveRuns);
   const commentsWithRunMeta = useMemo<IssueDetailComment[]>(() => {
     const activeRunStartedAt =
       interruptibleIssueRun?.startedAt ??
@@ -2044,6 +2096,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         sequence: number;
         anchorMs: number;
         kind: "run_start" | "steer";
+        acknowledged?: boolean;
         queueIds: Set<string>;
       }
     >();
@@ -2094,8 +2147,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
       });
     }
-    for (const run of [resolvedActiveRun, ...resolvedLiveRuns]) {
-      if (!run || run.status !== "running" || !run.startedAt) continue;
+    for (const run of startedRuns) {
+      if (!run.startedAt) continue;
       const anchorAt = new Date(run.startedAt).toISOString();
       for (const commentId of [run.contextCommentId, run.contextWakeCommentId]) {
         if (!commentId) continue;
@@ -2117,9 +2170,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     // Same-turn steering has a durable PRP acknowledgement and a matching
-    // activity fact keyed by commentId/targetRunId. Its acknowledgement time,
-    // not the comment submission time, is the causal conversation slot. Use
-    // only the first acknowledgement; an idempotent replay emits a diagnostic
+    // activity fact keyed by commentId/targetRunId. A message that joined the
+    // turn right away keeps its submission slot; one that waited in the queue
+    // takes the acknowledgement time, its causal conversation slot. Use only the first acknowledgement; an idempotent replay emits a diagnostic
     // activity row with duplicate=true but must not move the message later.
     const steeringEvents = resolvedActivity
       .filter((evt) => evt.action === "issue.queued_comment_steered")
@@ -2128,6 +2181,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime(),
       );
     const steeringSequenceByRunId = new Map<string, number>();
+    const sentAtByCommentId = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
     for (const evt of steeringEvents) {
       const details = evt.details ?? {};
       if (details["duplicate"] === true) continue;
@@ -2138,12 +2192,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ? details["targetRunId"]
           : null;
       if (!commentId || !targetRunId) continue;
-      const anchorAt =
-        evt.createdAt instanceof Date
-          ? evt.createdAt.toISOString()
-          : evt.createdAt;
+      if (!Number.isFinite(new Date(evt.createdAt).getTime())) continue;
+      const anchorAt = steeredMessageAnchorAt(evt.createdAt, sentAtByCommentId.get(commentId));
       const anchorMs = new Date(anchorAt).getTime();
-      if (!Number.isFinite(anchorMs)) continue;
       const sequence = steeringSequenceByRunId.get(targetRunId) ?? 0;
       steeringSequenceByRunId.set(targetRunId, sequence + 1);
       inputPlacementByCommentId.set(commentId, {
@@ -2152,6 +2203,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         sequence,
         anchorMs,
         kind: "steer",
+        acknowledged: true,
         queueIds: inputPlacementByCommentId.get(commentId)?.queueIds ?? new Set(),
       });
     }
@@ -2160,9 +2212,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     // their submission time in the conversation, not in the queue.
     const firstTurnRunId = authoritativeQueuedCommentQueue?.targetRunId ?? null;
     if (firstTurnRunId) {
-      const createdAtById = new Map(comments.map((comment) => [comment.id, comment.createdAt]));
       authoritativeQueuedCommentQueue?.firstTurnCommentIds?.forEach((commentId, sequence) => {
-        const createdAt = createdAtById.get(commentId);
+        const createdAt = sentAtByCommentId.get(commentId);
         if (inputPlacementByCommentId.has(commentId) || !createdAt) return;
         const anchorAt = new Date(createdAt).toISOString();
         inputPlacementByCommentId.set(commentId, {
@@ -2175,7 +2226,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         });
       });
     }
-    for (const [commentId, placement] of localSteeringPlacements) {
+    for (const [commentId, placement] of [...localSteeringPlacements, ...livePlacements]) {
       if (inputPlacementByCommentId.has(commentId)) continue;
       inputPlacementByCommentId.set(commentId, {
         runId: placement.targetRunId,
@@ -2222,6 +2273,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const loadedCommentIds = new Set(comments.map((comment) => comment.id));
     for (const placement of [
       ...localSteeringPlacements.values(),
+      ...livePlacements.values(),
       ...localInterruptPlacements.values(),
     ]) {
       if (placement.comment && !loadedCommentIds.has(placement.comment.id)) {
@@ -2303,7 +2355,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               consumedByRunId: inputPlacement.runId,
               consumedQueueIds: [...inputPlacement.queueIds],
               ...(inputPlacement.kind === "steer"
-                ? { steeredIntoRunId: inputPlacement.runId }
+                ? { steeredIntoRunId: inputPlacement.runId, steeringAcknowledged: inputPlacement.acknowledged === true }
                 : {}),
               conversationAnchorAt: inputPlacement.anchorAt,
               conversationAnchorSequence: inputPlacement.sequence,
@@ -2473,19 +2525,26 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     classicTaskInterfaceEnabled,
     interactions,
     liveRunIds,
+    livePlacements,
     localSteeringPlacements,
     localInterruptPlacements,
     locallyQueuedCommentRunIds,
     queuedCommentReason,
     resolvedActivity,
     resolvedLinkedRuns,
-    resolvedActiveRun,
-    resolvedLiveRuns,
+    startedRuns,
     interruptibleIssueRun,
   ]);
-  const startingCommentIds = useMemo(() =>
-    startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns),
-    [authoritativeQueuedCommentQueue, resolvedLinkedRuns]);
+  const pendingSendIds = useMemo(
+    () => pendingSendEntryIds(authoritativeQueuedCommentQueue, sendingComments),
+    [authoritativeQueuedCommentQueue, sendingComments]);
+  const startingCommentIds = useMemo(() => {
+    const sent = new Set([...sentWhileIdleCommentIds, ...pendingSendIds]);
+    const answersSent = [interruptibleIssueRun?.contextCommentId, interruptibleIssueRun?.contextWakeCommentId]
+      .some((id) => id != null && sent.has(id));
+    return startingQueuedCommentIds(authoritativeQueuedCommentQueue, resolvedLinkedRuns,
+      interruptibleIssueRun?.status === "running" && !answersSent ? undefined : sent);
+  }, [authoritativeQueuedCommentQueue, interruptibleIssueRun, pendingSendIds, resolvedLinkedRuns, sentWhileIdleCommentIds]);
   const effectiveQueuedCommentQueue = useMemo(() => {
     if (!queuedCommentQueueEnabled) return null;
     const deliveredCommentRunIds = new Map<string, string>();
@@ -2503,6 +2562,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             (entry) =>
               !consumedQueuedCommentIds.has(entry.comment.id) &&
               !discardedQueuedCommentIds.has(entry.comment.id) &&
+              !livePlacements.has(entry.comment.id) &&
               !deliveredCommentQueueIds.get(entry.comment.id)?.includes(
                 authoritativeQueuedCommentQueue.queueId ?? "",
               ) &&
@@ -2551,6 +2611,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     consumedQueuedCommentIds,
     discardedQueuedCommentIds,
     issueId,
+    livePlacements,
     liveRunIds,
     liveRuntimeRun,
     assigneeUsesPaperclipRunner,
@@ -2567,7 +2628,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const commentsForThread = useMemo(
     () =>
       [...commentsWithRunMeta, ...(authoritativeQueuedCommentQueue?.entries ?? [])
-        .filter(entry => startingCommentIds.has(entry.comment.id) &&
+        .filter(entry => startingCommentIds.has(entry.comment.id) && !pendingSendIds.has(entry.comment.id) &&
           !commentsWithRunMeta.some(comment => comment.id === entry.comment.id))
         .map((entry): IssueDetailComment => entry.comment)].flatMap((comment) => {
         if (discardedQueuedCommentIds.has(comment.id) || comment.undoneAt) return [];
@@ -2594,6 +2655,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       discardedQueuedCommentIds,
       localInterruptPlacements,
       authoritativeQueuedCommentQueue,
+      pendingSendIds,
       startingCommentIds,
     ],
   );
@@ -2611,8 +2673,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [issueId, issueQueryRef],
   );
   const undoableId = useMemo(
-    () => visibleQueuedCommentQueue ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
-    [commentsForThread, currentUserId, interactions, visibleQueuedCommentQueue],
+    () => authoritativeQueuedCommentQueue?.entries.length ? null : undoableMessageId(commentsForThread, interactions, currentUserId),
+    [commentsForThread, currentUserId, interactions, authoritativeQueuedCommentQueue],
   );
 
   const storeQueuedCommentQueue = useCallback(
@@ -2708,14 +2770,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
 
   const steerQueuedComment = useCallback(
-    async (commentId: string, revision: string) => {
-      const queueId = effectiveQueuedCommentQueue?.queueId;
-      const targetRunId = effectiveQueuedCommentQueue?.targetRunId;
+    async (commentId: string, revision: string, liveQueue?: IssueQueuedCommentQueue) => {
+      const queue = liveQueue ?? effectiveQueuedCommentQueue;
+      const queueId = queue?.queueId;
+      const targetRunId = queue?.targetRunId;
       if (!queueId || !targetRunId)
         throw new Error(
           "The queued message no longer has an active run target.",
         );
-      const anchorAt = new Date().toISOString();
+      const comment = queue.entries.find((entry) => entry.comment.id === commentId)?.comment;
+      const anchorAt = (liveQueue && comment ? new Date(comment.createdAt) : new Date()).toISOString();
       setLocalSteeringPlacements((current) => {
         const next = new Map(current);
         const sequence = [...current.values()].filter(
@@ -2725,9 +2789,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           targetRunId,
           anchorAt,
           sequence,
-          comment: effectiveQueuedCommentQueue?.entries.find(
-            (entry) => entry.comment.id === commentId,
-          )?.comment,
+          comment,
         });
         return next;
       });
@@ -2746,6 +2808,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         // control as soon as delivery is acknowledged, even on a slow refetch.
         storeQueuedCommentQueue(nextQueue);
         void Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueId) }),
           invalidateCommentInputFacts(queryClient, issueQueryRef, commentId),
           queryClient.invalidateQueries({
             queryKey: queryKeys.issues.comments(issueId),
@@ -2775,6 +2838,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       storeQueuedCommentQueue,
     ],
   );
+
+  useLiveSteeringDelivery({
+    enabled: queuedCommentQueueEnabled,
+    queue: authoritativeQueuedCommentQueue,
+    failedKeys: liveSteering.failedKeys,
+    consumedIds: consumedQueuedCommentIds,
+    editingCommentId: editingQueuedCommentId,
+    steer: (entry, queue) => steerQueuedComment(entry.comment.id, queue.revision, queue),
+    fail: liveSteering.fail,
+  });
 
   const interruptQueuedComments = useCallback(
     async (runId: string | null) => {
@@ -3121,6 +3194,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onEditQueuedComment={editQueuedComment}
             onReorderQueuedComments={reorderQueuedComments}
             onSteerQueuedComment={steerQueuedComment}
+            onQueuedCommentEditingChange={setEditingQueuedCommentId}
             onDiscardQueuedComment={discardQueuedComment}
             onDeleteComment={onDeleteComment}
             onCancelQueued={onCancelQueued}
@@ -3689,6 +3763,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [optimisticComments, setOptimisticComments] = useState<
     OptimisticIssueComment[]
   >([]);
+  const [sentWhileIdleCommentIds, markSentWhileIdle] = useSentWhileIdle();
   const [locallyQueuedCommentRunIds, setLocallyQueuedCommentRunIds] = useState<
     Map<string, string>
   >(() => new Map());
@@ -5910,7 +5985,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.issues.queuedComments(issueId ?? comment.issueId),
         });
-      }
+      } else if (context?.optimisticCommentId) markSentWhileIdle(comment.id);
       if (issue?.conversationAgentId) {
         captureAgentChatMessageSent(
           issue.originKind === "onboarding_chat" ? "onboarding_chat" : "agent_chat",
@@ -6457,7 +6532,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.issues.queuedComments(issueId!),
         });
-      }
+      } else if (comment && context?.optimisticCommentId) markSentWhileIdle(comment.id);
       if (comment) {
         if (paginatedConversation) retainComment(comment);
         if (context?.optimisticCommentId)
@@ -9479,9 +9554,12 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           }
         >
           {error && coreIssueQuery.data && !isTransientError(error) ? (
-            <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-              Some task details could not be loaded.
-              <Button type="button" variant="ghost" size="sm" onClick={() => void refetchIssueDetail()}>Retry</Button>
+            <div className={cn("pt-4", shellSectionClass)}>
+              <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
+                <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                <span className="min-w-0 flex-1">Some task details could not be loaded.</span>
+                <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => void refetchIssueDetail()}>Retry</Button>
+              </div>
             </div>
           ) : null}
           {/* Parent chain breadcrumb (redesign: rendered inside the thread viewport) */}
@@ -9490,7 +9568,20 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
 
           {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
-          {resolvedDetailTab === "chat" && issue.activeRecoveryAction && (
+          {resolvedDetailTab === "chat" &&
+            issue.activeRecoveryAction &&
+            !isWorkspaceExportRecoverySuperseded(issue.activeRecoveryAction, {
+              issueStatus: issue.status,
+              hasLiveRuns,
+              liveRunIds: selectCurrentLiveRunIds({
+                liveRunIds: liveRunSummary.runIds,
+                activeRunIds: activeRunSummary.runIds,
+                hasActiveRun: resolvedHasActiveRun,
+                executionRunId: issue.executionRunId,
+              }),
+              executionRunId: issue.executionRunId,
+              retryOptimistic: taskRetry.optimistic,
+            }) && (
             <Suspense fallback={null}>
               <LazyWorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction.id}`}
                 className={shellSectionClass}
@@ -9529,22 +9620,28 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             </div>
           )}
           {treeControlWakeWarning ? (
-            <p
-              role="alert"
-              className={cn("text-sm text-muted-foreground", shellSectionClass)}
-            >
-              {treeControlWakeWarning}
-            </p>
+            <div className={cn("pt-4", shellSectionClass)}>
+              <div
+                role="alert"
+                className="flex items-center gap-3 rounded-lg border border-warning/25 bg-warning-surface p-4 text-sm text-foreground"
+              >
+                <AlertTriangle className="size-5 shrink-0 text-warning" aria-hidden="true" />
+                <span className="min-w-0 flex-1">{treeControlWakeWarning}</span>
+              </div>
+            </div>
           ) : null}
           {executeTreeControl.error &&
             !treeControlOpen &&
             executeTreeControl.variables?.feedback !== "composer" && (
-              <p
-                role="alert"
-                className={cn("text-sm text-destructive", shellSectionClass)}
-              >
-                {describeError(executeTreeControl.error).body}
-              </p>
+              <div className={cn("pt-4", shellSectionClass)}>
+                <div
+                  role="alert"
+                  className="flex items-center gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground"
+                >
+                  <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{describeError(executeTreeControl.error).body}</span>
+                </div>
+              </div>
             )}
 
           {taskChatShellEnabled ? null : issueHeaderBlock}
@@ -9909,12 +10006,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                     </Suspense>
                   ) : null}
                     {(childIssuesError || createdTasksQuery.isError) && (
-                      <div role="alert" className="flex items-center gap-2 px-4 text-sm text-destructive">
-                        <span>Could not load created tasks.</span>
-                        <Button variant="ghost" size="sm" onClick={() => {
-                          void refetchChildIssues();
-                          void createdTasksQuery.refetch();
-                        }}>Retry</Button>
+                      <div className={cn("pt-4", shellSectionClass)}>
+                        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
+                          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                          <span className="min-w-0 flex-1">Could not load created tasks.</span>
+                          <Button variant="outline" size="sm" className="shrink-0" onClick={() => {
+                            void refetchChildIssues();
+                            void createdTasksQuery.refetch();
+                          }}>Retry</Button>
+                        </div>
                       </div>
                     )}
                   </>}
@@ -10031,6 +10131,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                     void refetchWorkProducts();
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
+                  sentWhileIdleCommentIds={sentWhileIdleCommentIds}
+                  sendingComments={optimisticComments}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}
@@ -10123,13 +10225,11 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
                   composerDisabledReason={
-                    issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
-                      ? "Agent Chat is disabled in Experimental settings."
-                      : cloudTrial.llmBlocked
-                        ? "Connect a model provider to send messages."
-                        : treeControlStateError
-                          ? "Couldn’t check whether this task is paused. Refresh to try again."
-                          : null
+                    cloudTrial.llmBlocked
+                      ? "Connect a model provider to send messages."
+                      : treeControlStateError
+                        ? "Couldn’t check whether this task is paused. Refresh to try again."
+                        : null
                   }
                   composerHint={composerHint}
                   queuedCommentReason={queuedCommentReason}
@@ -10539,7 +10639,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               useSidePanel={taskChatShellEnabled}
             />
           ) : null}
-          {!isEmbeddedPanel ? <ScrollToBottom /> : null}
+          {!isEmbeddedPanel && !taskChatShellEnabled ? <ScrollToBottom /> : null}
         </div>
       </IssueGalleryContext.Provider></TextAttachmentContext.Provider></TaskRecordPanelContext.Provider></TaskPanelPeekContext.Provider>
       </AgentChatReadProvider>

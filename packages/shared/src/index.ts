@@ -15,6 +15,7 @@ export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js"
 export * from "./slack-app-manifest.js";
 export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
+export * from "./model-upgrades.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./responsibility-bars.js";
@@ -1819,6 +1820,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -2607,6 +2610,7 @@ export {
   routineVariableSchema,
   runRoutineSchema,
   rotateRoutineTriggerSecretSchema,
+  addRoutineAccessMemberSchema,
   routineRevisionSnapshotRoutineV1Schema,
   routineRevisionSnapshotTriggerV1Schema,
   routineRevisionSnapshotV1Schema,
@@ -2667,6 +2671,7 @@ export {
   type UpdateRoutineTrigger,
   type RunRoutine,
   type RotateRoutineTriggerSecret,
+  type AddRoutineAccessMember,
   createCostEventSchema,
   createServiceCostEventSchema,
   createFinanceEventSchema,

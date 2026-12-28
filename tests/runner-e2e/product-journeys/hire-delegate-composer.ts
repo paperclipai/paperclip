@@ -6,7 +6,7 @@ import { submitChatComposer } from "../user-actions.js";
 import { JourneyError } from "./types.js";
 
 export async function sendHireHandoffMessage(page: Page, text: string, references: Readonly<{ teammate: string; project: string }>, deadlineAt: number, beforeSubmit?: () => Promise<void>) {
-  const timeout = (maximum = 5_000) => {
+  const timeout = (maximum = 30_000) => {
     const remaining = Math.min(maximum, deadlineAt - Date.now());
     if (remaining <= 0) throw new JourneyError("failed", "hire_handoff_editor_not_ready");
     return remaining;
@@ -36,7 +36,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
   try {
     await editable.waitFor({ state: "visible", timeout: timeout(30_000) });
     operation = "clear-editor";
-    await editable.fill("");
+    await editable.fill("", { timeout: timeout() });
     let offset = 0;
     for (const token of tokens) {
       operation = `type-${token.kind}-mention`;
@@ -47,24 +47,36 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
       const option = menu.getByRole("button").filter({ has: page.getByText(token.name, { exact: true }) });
       await option.first().waitFor({ state: "visible", timeout: timeout() });
       if (await option.count() !== 1) throw new JourneyError("failed", "hire_handoff_mention_ambiguous");
-      await option.click({ timeout: timeout() });
-      operation = `verify-${token.kind}-mention`;
       const chip = editable.locator(`a[data-mention-kind="${token.kind}"]`).last();
+      try {
+        await option.click({ timeout: timeout() });
+      } catch (error) {
+        // Pointerdown can commit the mention before Playwright acknowledges the click.
+        // Never replay it. Require the visible chip and verify its target below.
+        if (!(error instanceof Error && error.name === "TimeoutError") || !await chip.isVisible()) throw error;
+      }
+      operation = `verify-${token.kind}-mention`;
       await chip.waitFor({ state: "visible", timeout: timeout() });
       if (await chip.getAttribute("href") !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-      // Mention insertion leaves the caret after one editor-added space. Remove
-      // that space through the normal keyboard path; the next source slice owns
-      // its exact whitespace (including punctuation directly after a mention).
-      const hasInsertedSpace = await editable.evaluate(element => {
-        const selection = element.ownerDocument.getSelection();
-        const node = selection?.anchorNode;
-        return Boolean(selection?.isCollapsed && node?.nodeType === Node.TEXT_NODE
-          && element.contains(node) && selection.anchorOffset > 0
-          && node.textContent?.slice(selection.anchorOffset - 1, selection.anchorOffset) === " ");
-      });
+      // Mention insertion leaves the caret after one editor-added space. Poll briefly
+      // so main-thread load or post-click focus restoration cannot falsely trip the check,
+      // then remove that space through the normal keyboard path.
+      const caretDeadline = Math.min(deadlineAt, Date.now() + 5_000);
+      let hasInsertedSpace = false;
+      while (Date.now() < caretDeadline) {
+        hasInsertedSpace = await editable.evaluate(element => {
+          const selection = element.ownerDocument.getSelection();
+          const node = selection?.anchorNode;
+          return Boolean(selection?.isCollapsed && node?.nodeType === Node.TEXT_NODE
+            && element.contains(node) && selection.anchorOffset > 0
+            && node.textContent?.slice(selection.anchorOffset - 1, selection.anchorOffset) === " ");
+        });
+        if (hasInsertedSpace) break;
+        await new Promise(resolve => setTimeout(resolve, Math.min(50, Math.max(1, caretDeadline - Date.now()))));
+      }
       if (!hasInsertedSpace) throw new JourneyError("failed", "hire_handoff_caret_mismatch");
-      await editable.press("Backspace");
+      await editable.press("Backspace", { timeout: timeout() });
       offset = token.at + token.markdown.length;
     }
     operation = "complete-draft";
@@ -72,7 +84,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
     const hrefs = await editable.locator("a[data-mention-kind]").evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
     if (JSON.stringify(hrefs) !== JSON.stringify(tokens.map(token => token.href))) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
     operation = beforeSubmit ? "wait-for-send" : "click-send";
-    await submitChatComposer(page, timeout, beforeSubmit && (async () => {
+    await submitChatComposer(page, () => timeout(30_000), beforeSubmit && (async () => {
       operation = "save-intent";
       await beforeSubmit();
       operation = "click-send";
