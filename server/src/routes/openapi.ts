@@ -5684,7 +5684,10 @@ registry.registerPath({
   summary: "Discover GitHub repositories available to the current user",
   description:
     "Deduplicates repositories across usable personal and company-shared GitHub connections. Failed connections are reported without discarding successful results.",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ refresh: z.enum(["true", "false", "1", "0"]).optional() }),
+  },
   responses: {
     200: r.ok(
       z.object({

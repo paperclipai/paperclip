@@ -27,6 +27,9 @@ const mockGetTelemetryClient = vi.hoisted(() => vi.fn());
 const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
+const mockToolAccessService = vi.hoisted(() => ({
+  listProjectRepositories: vi.fn(),
+}));
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: mockGetTelemetryClient,
@@ -52,6 +55,10 @@ vi.mock("../services/secrets.js", () => ({
 vi.mock("../services/workspace-runtime.js", () => ({
   startRuntimeServicesForWorkspaceControl: vi.fn(),
   stopRuntimeServicesForProjectWorkspace: vi.fn(),
+}));
+
+vi.mock("../services/tool-access.js", () => ({
+  toolAccessService: () => mockToolAccessService,
 }));
 
 function registerModuleMocks() {
@@ -88,6 +95,10 @@ function registerModuleMocks() {
   vi.doMock("../services/workspace-runtime.js", () => ({
     startRuntimeServicesForWorkspaceControl: vi.fn(),
     stopRuntimeServicesForProjectWorkspace: vi.fn(),
+  }));
+
+  vi.doMock("../services/tool-access.js", () => ({
+    toolAccessService: () => mockToolAccessService,
   }));
 }
 
@@ -282,5 +293,24 @@ describe("project env routes", () => {
         },
       }),
     );
+  });
+
+  it("forwards refresh=true on GET /companies/:companyId/project-repositories to listProjectRepositories", async () => {
+    mockToolAccessService.listProjectRepositories.mockResolvedValue({
+      repositories: [{ id: "1", fullName: "cryppadotta/paperclip-ceo", url: "https://github.com/cryppadotta/paperclip-ceo", connections: ["GitHub"] }],
+      connections: [{ id: "conn-1", name: "GitHub" }],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+
+    const app = await createApp();
+
+    const normalRes = await request(app).get("/api/companies/company-1/project-repositories");
+    expect(normalRes.status, JSON.stringify(normalRes.body)).toBe(200);
+    expect(mockToolAccessService.listProjectRepositories).toHaveBeenLastCalledWith("company-1", "board-user", true);
+
+    const refreshRes = await request(app).get("/api/companies/company-1/project-repositories?refresh=true");
+    expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
+    expect(mockToolAccessService.listProjectRepositories).toHaveBeenLastCalledWith("company-1", "board-user", true, { refresh: true });
   });
 });

@@ -4976,37 +4976,46 @@ export function toolAccessService(
     companyId: string,
     userId: string | null,
     localTrusted = false,
-    options?: { requiredRepositoryIds?: readonly string[] },
+    options?: { requiredRepositoryIds?: readonly string[]; refresh?: boolean },
   ): Promise<GitHubRepositoryCatalogResult> => {
     const cache = getGitHubRepositoryCatalogCache(db);
     const cacheKey = githubRepositoryCatalogCacheKey(companyId, userId, localTrusted);
     const nowMs = now().getTime();
     const requiredIds = options?.requiredRepositoryIds;
+    const refresh = options?.refresh === true;
 
-    const cached = cache.entries.get(cacheKey);
-    if (cached) {
-      if (cached.expiresAt > nowMs) {
-        const allowCachedEntry = !(requiredIds?.length && cached.stale);
-        const cachedRepoIds = allowCachedEntry && requiredIds?.length
-          ? new Set(cached.value.repositories.map((repository) => repository.id))
-          : null;
-        const satisfiesRequired =
-          allowCachedEntry &&
-          (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
-        if (satisfiesRequired) {
-          // Refresh LRU recency on cache hit.
+    if (refresh) {
+      cache.entries.delete(cacheKey);
+    } else {
+      const cached = cache.entries.get(cacheKey);
+      if (cached) {
+        if (cached.expiresAt > nowMs) {
+          const allowCachedEntry = !(requiredIds?.length && cached.stale);
+          const cachedRepoIds = allowCachedEntry && requiredIds?.length
+            ? new Set(cached.value.repositories.map((repository) => repository.id))
+            : null;
+          const satisfiesRequired =
+            allowCachedEntry &&
+            (!requiredIds?.length || requiredIds.every((id) => cachedRepoIds!.has(id)));
+          if (satisfiesRequired) {
+            // Refresh LRU recency on cache hit.
+            cache.entries.delete(cacheKey);
+            cache.entries.set(cacheKey, cached);
+            return cloneGitHubRepositoryCatalogResult(cached.value);
+          }
+        } else {
           cache.entries.delete(cacheKey);
-          cache.entries.set(cacheKey, cached);
-          return cloneGitHubRepositoryCatalogResult(cached.value);
         }
-      } else {
-        cache.entries.delete(cacheKey);
       }
     }
 
-    const inflightKey = requiredIds?.length
-      ? `${cacheKey}:req:${[...new Set(requiredIds)].sort().join(",")}`
-      : cacheKey;
+    const inflightKey = refresh
+      ? requiredIds?.length
+        ? `${cacheKey}:refresh:req:${[...new Set(requiredIds)].sort().join(",")}`
+        : `${cacheKey}:refresh`
+      : requiredIds?.length
+        ? `${cacheKey}:req:${[...new Set(requiredIds)].sort().join(",")}`
+        : cacheKey;
     const existingInflight = cache.inflight.get(inflightKey);
     if (existingInflight) {
       return cloneGitHubRepositoryCatalogResult(await existingInflight.promise);
@@ -5016,7 +5025,7 @@ export function toolAccessService(
     let usedStalePersisted = false;
     const pending = listGitHubRepositories(companyId, userId, localTrusted, {
       ...options,
-      preferPersistedCatalog: true,
+      preferPersistedCatalog: !refresh,
       onStaleReused: () => {
         usedStalePersisted = true;
       },
@@ -5025,7 +5034,17 @@ export function toolAccessService(
         result.failedConnectionCount === 0 &&
         (cache.companyGenerations.get(companyId) ?? 0) === startGeneration
       ) {
-        cache.entries.delete(cacheKey);
+        if (refresh) {
+          // Bump generation and evict other company entries so older in-flight
+          // non-refresh reads cannot overwrite this fresher snapshot and sibling
+          // viewers sharing an org grant observe the refreshed catalog.
+          cache.companyGenerations.set(companyId, startGeneration + 1);
+          for (const [key, entry] of cache.entries) {
+            if (entry.companyId === companyId) cache.entries.delete(key);
+          }
+        } else {
+          cache.entries.delete(cacheKey);
+        }
         cache.entries.set(cacheKey, {
           companyId,
           expiresAt: now().getTime() + GITHUB_REPOSITORY_CATALOG_TTL_MS,

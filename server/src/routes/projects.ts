@@ -397,7 +397,12 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const viewer = await repositoryViewer(req);
-    res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
+    const refresh = req.query.refresh === "true" || req.query.refresh === "1";
+    res.json(
+      refresh
+        ? await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted, { refresh: true })
+        : await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted),
+    );
   });
 
   router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {

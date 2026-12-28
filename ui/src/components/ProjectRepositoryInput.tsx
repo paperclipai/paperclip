@@ -1,4 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useCallback } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ProjectRepository } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
 import { RepositoryEditor } from "./RepositoryEditor";
@@ -17,6 +18,22 @@ export function useProjectRepositoryOptions(companyId: string, options?: { enabl
     staleTime: PROJECT_REPOSITORY_OPTIONS_STALE_TIME_MS,
     refetchOnWindowFocus: false,
   });
+}
+
+export function useRefreshProjectRepositoryOptions(companyId: string) {
+  const queryClient = useQueryClient();
+  const mutation = useMutation({
+    mutationFn: (targetCompanyId: string) =>
+      projectsApi.repositoryOptions(targetCompanyId, { refresh: true }),
+    onSuccess: (data, targetCompanyId) => {
+      queryClient.setQueryData(repositoryOptionsKey(targetCompanyId), data);
+    },
+  });
+  const refresh = useCallback(() => {
+    if (!companyId || mutation.isPending) return;
+    mutation.mutate(companyId);
+  }, [companyId, mutation]);
+  return { refresh, isRefreshing: mutation.isPending };
 }
 
 export function ProjectRepositoryInput({ companyId, selected, onChange, onConnect, disabled, defaultId, onDefaultChange }: {
