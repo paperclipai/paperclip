@@ -4128,8 +4128,22 @@
     {
       "idx": 591,
       "version": "7",
+      "when": 1798488620834,
+      "tag": "0591_lean_amphibian",
+      "breakpoints": true
+    },
+    {
+      "idx": 592,
+      "version": "7",
+      "when": 1798488687073,
+      "tag": "0592_exotic_mathemanic",
+      "breakpoints": true
+    },
+    {
+      "idx": 593,
+      "version": "7",
       "when": 1798494288574,
-      "tag": "0591_sticky_skreet",
+      "tag": "0593_sticky_skreet",
       "breakpoints": true
     }
   ]
