@@ -3361,7 +3361,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           rateLimitState: accessDecision.rateLimitState ?? null,
         },
       }).returning();
-      const [toolCallEvent] = await db.insert(toolCallEvents).values({
+      const toolCallEventParents = [
+        ...parentRows(heartbeatRuns, [runId]),
+        ...parentRows(agents, [ctx.agentId]),
+        ...parentRows(issues, [ctx.issueId]),
+        ...parentRows(companies, [input.companyId]),
+        ...parentRows(toolConnections, [ctx.connectionId]),
+        ...parentRows(toolApplications, [ctx.applicationId]),
+        ...parentRows(toolCatalogEntries, [ctx.catalogEntryId]),
+      ];
+      const [toolCallEvent] = await writeOwnedWithParentLocks(db, toolCallEventParents, runner => runner.insert(toolCallEvents).values({
         companyId: input.companyId,
         eventType: eventType as typeof toolCallEvents.$inferInsert["eventType"],
         actorType: ctx.actorType,
@@ -3392,7 +3401,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           upstreamToolName: ctx.upstreamToolName,
           riskLevel: ctx.riskLevel,
         },
-      }).returning();
+      }).returning());
       return { legacyAuditEvent, toolCallEvent };
     } catch (error) {
       await recordToolRuntimeAuditWriteFailure(db, input.companyId);
