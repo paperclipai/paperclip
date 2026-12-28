@@ -14,17 +14,12 @@ const api = vi.hoisted(() => ({
   send: vi.fn(),
   markRead: vi.fn(),
   experimentalSettings: vi.fn(),
+  directory: vi.fn(),
 }));
 
 vi.mock("@/api/directChats", () => ({ directChatsApi: { getThread: api.getThread, send: api.send, markRead: api.markRead } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
-vi.mock("@/api/access", () => ({
-  accessApi: {
-    listUserDirectory: async () => ({
-      users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
-    }),
-  },
-}));
+vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "user-1" }, session: { userId: "user-1" } }) } }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
@@ -64,6 +59,9 @@ describe("DirectChat", () => {
     Element.prototype.scrollIntoView = vi.fn();
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
     api.markRead.mockResolvedValue({ changed: true });
+    api.directory.mockResolvedValue({
+      users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
+    });
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -148,6 +146,22 @@ describe("DirectChat", () => {
     await act(async () => { retry.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
     for (let turn = 0; turn < 4; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     expect(container.textContent).toContain("No messages yet");
+  });
+
+  it("shows a failed lookup of names with a retry, and keeps the messages", async () => {
+    const loaded = await api.directory();
+    api.directory.mockReset();
+    api.directory.mockRejectedValueOnce(new Error("names down")).mockResolvedValue(loaded);
+    api.getThread.mockResolvedValue(thread([shareMessage]));
+    await render();
+    expect(container.querySelector('[data-testid="direct-chat-share"]')).not.toBeNull();
+    expect(container.textContent).toContain("names down");
+    expect(container.textContent).not.toContain("Dana Sender");
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => { retry.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    for (let turn = 0; turn < 3; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).not.toContain("names down");
+    expect(container.textContent).toContain("Dana Sender");
   });
 
   it("keeps the messages and shows a notice when a refresh fails", async () => {
