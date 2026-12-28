@@ -3197,9 +3197,14 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
-    it.each(["openai_dot", "grok_bot", "muse"])("refuses switching a %s bridge peer to a host adapter without the host-command grant", async (provider) => {
+    it.each([
+      ["openai_dot", {}],
+      ["openai_dot with workspace access", { dotWorkspaceAccess: true }],
+      ["grok_bot", {}],
+      ["muse", {}],
+    ])("refuses switching a %s bridge peer to a host adapter without the host-command grant", async (label, extra) => {
       mockAgentService.getById.mockResolvedValue({ ...peerAgent, adapterType: "paperclip_runner",
-        adapterConfig: { provider }, defaultEnvironmentId: null });
+        adapterConfig: { provider: label.split(" ")[0], ...extra }, defaultEnvironmentId: null });
       const app = createApp(granteeActor());
 
       const res = await requestApp(app, (baseUrl) => request(baseUrl)
@@ -3253,6 +3258,32 @@ describe("agent permission routes", () => {
 
       expect(res.status, JSON.stringify(res.body)).toBe(200);
       expect(mockAgentService.update).toHaveBeenCalledWith(agentId, expect.objectContaining({ defaultEnvironmentId: null }), expect.anything());
+    });
+
+    it("lets the grant holder convert a legacy peer with a saved cwd through a runner-only change", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, adapterConfig: { ...peerAgent.adapterConfig, cwd: "/srv/work" } });
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runner: "paperclip" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalledWith(agentId,
+        expect.objectContaining({ adapterType: "paperclip_runner", adapterConfig: expect.objectContaining({ cwd: "/srv/work" }) }), expect.anything());
+    });
+
+    it("refuses the same runner-only change from an agent without the grant", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, adapterConfig: { ...peerAgent.adapterConfig, cwd: "/srv/work" } });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ runner: "paperclip" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
     it("lets the grant holder set a peer's workspace strategy commands", async () => {
