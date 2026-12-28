@@ -58,6 +58,11 @@ vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
   useResponsibilitiesEnabled: () => ({ enabled: false }),
 }));
 vi.mock("@/lib/router", () => ({
+  Link: ({ to, children, ...props }: { to: string; children?: ReactNode; [key: string]: unknown }) => (
+    <a href={to} {...props}>
+      {children}
+    </a>
+  ),
   useNavigate: () => api.navigate,
   useLocation: () => ({ pathname: "/ACME/issues", search: "", hash: "" }),
 }));

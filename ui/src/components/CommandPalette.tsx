@@ -1,8 +1,11 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
+import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { useState, useEffect, useMemo } from "react";
-import { useLocation, useNavigate } from "@/lib/router";
+import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -21,21 +24,53 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import {
+  BookOpen,
+  Bot,
+  Boxes,
+  Building2,
+  CircleCheck,
   CircleDot,
   Compass,
-  Bot,
-  Hexagon,
-  Target,
-  LayoutDashboard,
-  Inbox,
+  Cpu,
+  Database,
   DollarSign,
-  History,
-  SquarePen,
+  Download,
   FileCode2,
+  FlaskConical,
+  FolderGit2,
+  GanttChartSquare,
+  GitBranch,
+  Hexagon,
+  History,
+  Inbox,
+  KeyRound,
+  LayoutDashboard,
+  Link2,
+  MessageCircle,
+  MessageSquareText,
+  MessagesSquare,
+  MonitorCog,
+  Package,
+  PencilRuler,
+  Play,
   Plus,
+  Puzzle,
+  Repeat,
+  Scale,
   Search,
+  Settings,
+  Shield,
+  ShieldCheck,
+  SquarePen,
+  Target,
+  Unplug,
+  Upload,
+  UserRoundPen,
+  Users,
+  UsersRound,
+  Wallet,
+  type LucideIcon,
 } from "lucide-react";
-import { Identity } from "./Identity";
 import { agentUrl, cn, projectUrl } from "../lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
@@ -96,6 +131,13 @@ function scoreProjectMatch(name: string, description: string, q: string): number
   return null;
 }
 
+interface CommandPageItem {
+  label: string;
+  path: string;
+  icon: LucideIcon;
+  keywords?: string[];
+}
+
 export function CommandPalette({
   initialOpen = false,
   onMounted,
@@ -116,7 +158,12 @@ export function CommandPalette({
   const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
+  const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
+  const recordsEnabled = experimentalSettings?.enableRecords === true;
+  const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
+  const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
 
   useEffect(() => {
     onMounted?.();
@@ -278,11 +325,108 @@ export function CommandPalette({
       .map((entry) => entry.project);
   }, [projects, quickSearchQuery]);
 
+  const pageItems = useMemo<CommandPageItem[]>(() => {
+    const items: CommandPageItem[] = [
+      // One Dashboard: the Responsibilities home while that experiment is on, the classic one otherwise.
+      responsibilitiesEnabled
+        ? { label: "Dashboard", path: "/responsibilities", icon: Compass, keywords: ["responsibilities", "home", "overview"] }
+        : { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard, keywords: ["home", "overview"] },
+      { label: "Chat", path: "/chats", icon: MessageCircle, keywords: ["chats", "messages", "conversations", "agent chat"] },
+      ...(combinedInboxTasksEnabled
+        ? [
+            { label: "Inbox", path: "/decisions", icon: Inbox, keywords: ["decisions", "needs me", "what needs me", "attention"] },
+            { label: "My work", path: "/issues?view=mine", icon: CircleCheck, keywords: ["mine", "my tasks", "assigned"] },
+          ]
+        : [
+            { label: "Inbox", path: "/inbox", icon: Inbox, keywords: ["notifications", "unread"] },
+            { label: "Decisions", path: "/decisions", icon: Scale, keywords: ["needs me", "what needs me", "attention"] },
+          ]),
+      { label: "Tasks", path: "/issues", icon: CircleDot, keywords: ["issues", "tickets", "work"] },
+      { label: "Projects", path: "/projects", icon: Hexagon, keywords: ["repos", "repositories"] },
+      { label: "Routines", path: "/routines", icon: Repeat, keywords: ["schedules", "cron", "recurring", "automation"] },
+      { label: "Routines Directory", path: "/routines/directory", icon: BookOpen, keywords: ["routine templates", "templates", "catalog"] },
+      { label: "Artifacts", path: "/artifacts", icon: Package, keywords: ["files", "deliverables", "outputs"] },
+    ];
+    if (recordsEnabled) {
+      items.push({ label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] });
+    }
+    items.push({ label: "Goals", path: "/goals", icon: Target, keywords: ["okrs", "objectives", "mission"] });
+    if (isolatedWorkspacesEnabled) {
+      items.push({ label: "Workspaces", path: "/workspaces", icon: GitBranch, keywords: ["execution workspaces", "isolated workspaces", "worktrees"] });
+    }
+    if (conferenceRoomChatEnabled) {
+      items.push({ label: "Conference Room", path: "/board-chat", icon: MessagesSquare, keywords: ["board chat", "group chat"] });
+    }
+    items.push(
+      { label: "Agents", path: "/agents", icon: Bot, keywords: ["org", "organization", "workforce"] },
+      { label: "Skills", path: "/skills", icon: Boxes, keywords: ["skill library", "capabilities"] },
+      { label: "Skill Sources", path: "/skills/sources", icon: FolderGit2, keywords: ["skills", "github", "repositories"] },
+      { label: "My Skills", path: "/skills/studio", icon: PencilRuler, keywords: ["skill studio", "author skills", "custom skills"] },
+      { label: "Plugins", path: "/apps", icon: Unplug, keywords: ["apps", "integrations", "connectors", "marketplace", "tools"] },
+      { label: "Approvals", path: "/approvals/pending", icon: ShieldCheck, keywords: ["pending approvals", "reviews", "gates"] },
+      { label: "Activity", path: "/activity", icon: History, keywords: ["audit", "log", "events"] },
+      { label: "Runs", path: "/activity/runs", icon: Play, keywords: ["heartbeats", "executions", "audit"] },
+      { label: "Commentary", path: "/activity/commentary", icon: MessageSquareText, keywords: ["agent commentary", "audit"] },
+      { label: "Costs", path: "/activity/costs", icon: DollarSign, keywords: ["spend", "billing", "usage", "tokens", "audit"] },
+      { label: "Budgets", path: "/activity/budgets", icon: Wallet, keywords: ["limits", "spend", "caps", "audit"] },
+      { label: "Timeline", path: "/activity/timeline", icon: GanttChartSquare, keywords: ["schedule", "gantt", "audit"] },
+      { label: "Search", path: "/search", icon: Search, keywords: ["find", "full search"] },
+      { label: "Companies", path: "/companies", icon: Building2, keywords: ["organizations", "orgs"] },
+    );
+    return items;
+  }, [
+    combinedInboxTasksEnabled,
+    conferenceRoomChatEnabled,
+    isolatedWorkspacesEnabled,
+    recordsEnabled,
+    responsibilitiesEnabled,
+  ]);
+
+  const settingsItems = useMemo<CommandPageItem[]>(() => {
+    const showPage = (pageKey: string) => hiddenSettingsLoaded && !hiddenSettings.has(pageKey);
+    const items: CommandPageItem[] = [
+      { label: "Settings", path: "/company/settings", icon: Settings, keywords: ["company settings", "general", "preferences", "organization"] },
+    ];
+    if (showPage("instance.profile")) {
+      items.push({ label: "Profile", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/profile`, icon: UserRoundPen, keywords: ["account", "me", "user", "preferences"] });
+    }
+    if (showPage("company.members")) {
+      items.push({ label: "Members", path: "/company/settings/members", icon: Users, keywords: ["people", "users", "invites", "join requests", "roles"] });
+    }
+    if (teamsEnabled) {
+      items.push({ label: "Teams", path: "/company/settings/teams", icon: UsersRound, keywords: ["groups", "departments", "org"] });
+    }
+    if (showPage("company.secrets")) {
+      items.push({ label: "Secrets", path: "/company/settings/secrets", icon: KeyRound, keywords: ["env", "api keys", "credentials", "tokens"] });
+    }
+    if (showPage("instance.environments")) {
+      items.push({ label: "Environments", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, icon: MonitorCog, keywords: ["sandboxes", "runtimes", "machines"] });
+    }
+    items.push({ label: "Connections", path: "/company/settings/connections", icon: Link2, keywords: ["oauth", "credentials", "integrations"] });
+    if (showPage("instance.access")) {
+      items.push({ label: "Access", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, icon: Shield, keywords: ["instance access", "permissions", "security", "admins"] });
+    }
+    if (showPage("company.export")) {
+      items.push({ label: "Export", path: "/company/export", icon: Download, keywords: ["backup", "export company", "download"] });
+    }
+    if (showPage("company.import")) {
+      items.push({ label: "Import", path: "/company/import", icon: Upload, keywords: ["restore", "import company", "upload"] });
+    }
+    if (showPage("instance.experimental")) {
+      items.push({ label: "Experimental", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`, icon: FlaskConical, keywords: ["feature flags", "flags", "beta", "labs"] });
+    }
+    if (showPage("instance.plugins")) {
+      items.push({ label: "System plugins", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`, icon: Puzzle, keywords: ["installed plugins", "plugin manager"] });
+    }
+    if (showPage("instance.adapters")) {
+      items.push({ label: "Adapters", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, icon: Cpu, keywords: ["agent adapters", "models", "providers", "harnesses"] });
+    }
+    return items;
+  }, [hiddenSettings, hiddenSettingsLoaded, teamsEnabled]);
+
   const showSearchAll = searchQuery.length > 0;
   const showPromotedProjects = showSearchAll && matchedProjects.length > 0;
   const taskLimit = showPromotedProjects ? TASK_LIMIT_WITH_PROJECTS : TASK_LIMIT;
-  const showEmptyHint =
-    showSearchAll && visibleIssues.length === 0 && matchedProjects.length === 0;
 
   return (
     <CommandDialog open={open} onOpenChange={(v) => {
@@ -295,11 +439,6 @@ export function CommandPalette({
         onValueChange={setQuery}
         onKeyDown={(event) => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
-            event.preventDefault();
-            goFullSearch();
-            return;
-          }
-          if (event.key === "Enter" && showEmptyHint) {
             event.preventDefault();
             goFullSearch();
           }
@@ -421,46 +560,71 @@ export function CommandPalette({
         <CommandSeparator />
 
         <CommandGroup heading="Pages">
-          {/* One Dashboard: the Responsibilities home while that experiment is on, the classic one otherwise. */}
-          {responsibilitiesEnabled ? (
-            <CommandItem onSelect={() => go("/responsibilities")}>
-              <Compass className="mr-2 h-4 w-4" />
-              Dashboard
+          {pageItems.map(({ label, path, icon: Icon, keywords }) => (
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (
+                    event.button === 0 &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.shiftKey &&
+                    !event.altKey
+                  ) {
+                    setOpen(false);
+                  }
+                }}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
-          ) : (
-            <CommandItem onSelect={() => go("/dashboard")}>
-              <LayoutDashboard className="mr-2 h-4 w-4" />
-              Dashboard
+          ))}
+        </CommandGroup>
+
+        <CommandSeparator />
+
+        <CommandGroup heading="Settings">
+          {settingsItems.map(({ label, path, icon: Icon, keywords }) => (
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (
+                    event.button === 0 &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.shiftKey &&
+                    !event.altKey
+                  ) {
+                    setOpen(false);
+                  }
+                }}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
-          )}
-          <CommandItem onSelect={() => go(combinedInboxTasksEnabled ? "/issues?view=mine" : "/inbox")}>
-            <Inbox className="mr-2 h-4 w-4" />
-            {combinedInboxTasksEnabled ? "My work" : "Inbox"}
-          </CommandItem>
-          <CommandItem onSelect={() => go("/issues")}>
-            <CircleDot className="mr-2 h-4 w-4" />
-            Tasks
-          </CommandItem>
-          <CommandItem onSelect={() => go("/projects")}>
-            <Hexagon className="mr-2 h-4 w-4" />
-            Projects
-          </CommandItem>
-          <CommandItem onSelect={() => go("/goals")}>
-            <Target className="mr-2 h-4 w-4" />
-            Goals
-          </CommandItem>
-          <CommandItem onSelect={() => go("/agents")}>
-            <Bot className="mr-2 h-4 w-4" />
-            Agents
-          </CommandItem>
-          <CommandItem onSelect={() => go("/costs")}>
-            <DollarSign className="mr-2 h-4 w-4" />
-            Costs
-          </CommandItem>
-          <CommandItem onSelect={() => go("/activity")}>
-            <History className="mr-2 h-4 w-4" />
-            Activity
-          </CommandItem>
+          ))}
         </CommandGroup>
 
         {visibleIssues.length > 0 && (

@@ -1,4 +1,5 @@
 import { withoutGoogleActivityDetailsForSupportSession } from "../services/cloud-support-session.js";
+import { privateChatActivityCondition } from "../services/chat-share-activity.js";
 import { issueDisplayStatusSql } from "../services/issue-display-status.js";
 import { Router } from "express";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
@@ -384,8 +385,8 @@ export function userProfileRoutes(db: Db) {
             eq(activityLog.companyId, companyId),
             eq(activityLog.actorType, "user"),
             eq(activityLog.actorId, userId),
-            // A profile shows work, not who this person writes to in private.
-            sql`${activityLog.entityType} <> 'direct_chat'`,
+            // A profile shows work, not what this person shares or writes in private.
+            privateChatActivityCondition(null),
           ),
         )
         .orderBy(desc(activityLog.createdAt))

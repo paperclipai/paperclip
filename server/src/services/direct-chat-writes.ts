@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, directChatMessages, directChats } from "@paperclipai/db";
+import { directChatMessages, directChats } from "@paperclipai/db";
 
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -74,17 +74,4 @@ export async function postShareToDirectChats(
       chatShareId: input.shareId,
     })),
   );
-}
-
-/**
- * Keeps activity entries about a conversation between two people to those
- * two. Every reader of the activity log that can return rows of other
- * people applies it; with no viewer, no such entry is returned.
- */
-export function directChatActivityCondition(viewerUserId?: string | null) {
-  const ordinary = sql`${activityLog.entityType} <> 'direct_chat'`;
-  if (!viewerUserId) return sql<boolean>`${ordinary}`;
-  return sql<boolean>`(${ordinary}
-    or (${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${viewerUserId})
-    or coalesce(${activityLog.details} -> 'recipientUserIds', '[]'::jsonb) @> to_jsonb(${viewerUserId}::text))`;
 }
