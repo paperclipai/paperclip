@@ -445,6 +445,7 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { IssuePrivacyActions } from "@/components/IssuePrivacyActions";
+import { IssueTimersHeaderPill } from "@/components/IssueTimersSurface";
 import type { ShareSheetImplicitPrincipal } from "@/components/IssueShareSheet";
 import {
   deriveOriginatingActor,
@@ -9201,6 +9202,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               <SlidersHorizontal className="h-4 w-4" />
             </Button>
           ) : null}
+          <IssueTimersHeaderPill issueId={issue.id} />
           <IssuePrivacyActions
                 issue={issue}
                 companyId={issue.companyId}

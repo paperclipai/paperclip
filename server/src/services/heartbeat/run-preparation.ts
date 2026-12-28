@@ -3119,6 +3119,7 @@ export async function buildPaperclipWakePayload(input: {
     executionStage:
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
+    taskTimer: (input.contextSnapshot.taskTimer ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
     continuationSummary: safeContinuationSummary
       ? {

@@ -864,6 +864,13 @@ type PaperclipWakePayload = {
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
+  taskTimer: {
+    timerId: string;
+    label: string;
+    prompt: string;
+    fireAt: string;
+    timezone: string | null;
+  } | null;
   interactionId: string | null;
   sourceRunId: string | null;
   interactionKind: string | null;
@@ -1881,6 +1888,21 @@ export function normalizePaperclipWakePayload(
     payload.livenessContinuation,
   );
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
+  const rawTaskTimer = parseObject(payload.taskTimer);
+  const taskTimerId = asString(rawTaskTimer.timerId, "").trim();
+  const taskTimerLabel = asString(rawTaskTimer.label, "").trim();
+  const taskTimerPrompt = asString(rawTaskTimer.prompt, "").trim();
+  const taskTimerFireAt = asString(rawTaskTimer.fireAt, "").trim();
+  const taskTimer =
+    taskTimerId && taskTimerPrompt
+      ? {
+          timerId: taskTimerId,
+          label: taskTimerLabel || taskTimerPrompt.slice(0, 120),
+          prompt: taskTimerPrompt,
+          fireAt: taskTimerFireAt,
+          timezone: asString(rawTaskTimer.timezone, "").trim() || null,
+        }
+      : null;
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
     ? payload.childIssueSummaries
@@ -1958,6 +1980,7 @@ export function normalizePaperclipWakePayload(
     !dispositionRepair &&
     !livenessContinuation &&
     !taskWatchdog &&
+    !taskTimer &&
     !checkboxSelection &&
     !questionResponse &&
     !executionWorkspace &&
@@ -2011,6 +2034,7 @@ export function normalizePaperclipWakePayload(
     dispositionRepair,
     livenessContinuation,
     taskWatchdog,
+    taskTimer,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
     interactionKind: asString(payload.interactionKind, "").trim() || null,
@@ -2138,6 +2162,7 @@ function hasNormalizedPaperclipExternalChatContext(
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
     normalized.taskWatchdog ||
+    normalized.taskTimer ||
     normalized.skillTest ||
     normalized.interactionKind ||
     normalized.interactionStatus ||
@@ -2220,6 +2245,7 @@ function isNormalizedPaperclipExternalChatQuestionResponseTurn(
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
     normalized.taskWatchdog ||
+    normalized.taskTimer ||
     normalized.skillTest ||
     normalized.checkboxSelection ||
     normalized.agentMessage ||
@@ -3205,6 +3231,23 @@ function renderPaperclipWakePromptBody(
         "",
       );
     }
+  }
+
+  if (normalized.taskTimer) {
+    const timer = normalized.taskTimer;
+    lines.push(
+      "",
+      "## Scheduled Timer Due",
+      "",
+      `A one-shot timer scheduled on this task/chat is now due.`,
+      `- timer id: ${timer.timerId}`,
+      `- label: ${timer.label}`,
+      ...(timer.fireAt ? [`- scheduled for: ${timer.fireAt}${timer.timezone ? ` (${timer.timezone})` : ""}`] : []),
+      "",
+      "Timer instruction:",
+      markdownFencedText(timer.prompt),
+      "",
+    );
   }
 
   if (normalized.taskWatchdog) {

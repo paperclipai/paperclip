@@ -317,6 +317,7 @@ export const queryKeys = {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
   },
   issues: {
+    timers: (id: string) => ["issues", id, "timers"] as const,
     recoveryActions: (id: string, actionId: string | null, runId: string | null) =>
       ["issues", id, "recovery-actions", actionId, runId] as const,
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,

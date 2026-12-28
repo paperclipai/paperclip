@@ -223,6 +223,8 @@ import {
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 import { measureToolPhase } from "./native-tool-trace.js";
+import { issueTimerService } from "../issue-timers.js";
+import { createIssueTimerSchema } from "@paperclipai/shared";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -233,7 +235,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "submit_complaint", "submit_suggestion",
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
   "search_api", "call_api", "hire_agent",
-  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "request_human_input",
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
@@ -245,7 +247,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
 export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "get_identity", "list_people",
   "request_human_input",
-  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "create_task", "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
@@ -859,6 +861,8 @@ export class PaperclipRunnerToolAuthority {
     else if (call.tool === "request_human_input") recovered = await this.#requestHumanInput(input, null, true);
     else if (call.tool === "reassign_task") recovered = await this.#reassignTask(input, true);
     else if (call.tool === "set_task_monitor") recovered = await this.#setTaskMonitor(input, true);
+    else if (call.tool === "schedule_timer") recovered = await this.#scheduleTimer(input, true);
+    else if (call.tool === "cancel_task_timer") recovered = await this.#cancelTaskTimer(input, true);
     else if (typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()) {
       // The other semantic mutations retain their original input and use
       // requiredString for their retry key. A null effect is receipt-only.
@@ -1721,6 +1725,9 @@ export class PaperclipRunnerToolAuthority {
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
+      case "schedule_timer": return this.#scheduleTimer(input);
+      case "list_task_timers": return this.#listTaskTimers(input);
+      case "cancel_task_timer": return this.#cancelTaskTimer(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
@@ -4168,6 +4175,109 @@ export class PaperclipRunnerToolAuthority {
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
+  }
+
+  async #resolveTimerTarget(
+    conn: Pick<Db, "select">,
+    targetTaskId: string | undefined,
+  ): Promise<{ id: string; companyId: string; status: string; assigneeAgentId: string | null }> {
+    const taskId = targetTaskId?.trim() || this.binding.issueId;
+    const [target] = await conn
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+      })
+      .from(issues)
+      .where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId)))
+      .limit(1);
+    if (!target) throw notFound("Task not found");
+    if (target.assigneeAgentId !== this.binding.agentId) {
+      throw forbidden("Timers can only be managed on tasks assigned to this agent");
+    }
+    return target;
+  }
+
+  async #scheduleTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const parsed = createIssueTimerSchema.safeParse({
+      fireAt: rawInput.fireAt,
+      label: rawInput.label,
+      prompt: rawInput.prompt,
+      timezone: rawInput.timezone ?? null,
+      idempotencyKey,
+    });
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues[0]?.message ?? "Invalid timer input");
+    }
+    let replayed = false;
+    const result = await this.#withMutationReceipt("schedule_timer", idempotencyKey, rawInput, async (tx) => {
+      const target = await this.#resolveTimerTarget(tx, taskId);
+      const scheduled = await issueTimerService(tx as unknown as Db).schedule(
+        this.binding.companyId,
+        target.id,
+        parsed.data,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+      );
+      replayed = scheduled.replayed;
+      return { taskId: target.id, timer: scheduled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async () => {
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    return { ...record(result), replayed };
+  }
+
+  async #listTaskTimers(rawInput: Record<string, unknown>): Promise<unknown> {
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const includeCompleted = rawInput.includeCompleted === true;
+    const target = await this.#resolveTimerTarget(this.db, taskId);
+    const timers = await issueTimerService(this.db).listForIssue(
+      this.binding.companyId,
+      target.id,
+      { includeCompleted },
+    );
+    return { taskId: target.id, timers };
+  }
+
+  async #cancelTaskTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const timerId = requiredString(rawInput.timerId);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    let replayed = false;
+    const result = await this.#withMutationReceipt("cancel_task_timer", idempotencyKey, rawInput, async (tx) => {
+      const target = await this.#resolveTimerTarget(tx, taskId);
+      const cancelled = await issueTimerService(tx as unknown as Db).cancel(
+        this.binding.companyId,
+        target.id,
+        timerId,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+      );
+      replayed = cancelled.alreadyCancelled;
+      return { taskId: target.id, timer: cancelled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async () => {
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    return { ...record(result), replayed };
   }
 
   async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
