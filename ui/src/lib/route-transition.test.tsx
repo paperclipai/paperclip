@@ -13,6 +13,8 @@ import {
   reloadForStalledRouteTransition,
   useRouteTransition,
 } from "./route-transition";
+import { resetPageContentGatesForTest } from "./browser-tracing/page-content-gates";
+import { useBlockingPageGate } from "../hooks/usePageContentReady";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -60,6 +62,14 @@ describe("BrowserRouter route transitions", () => {
   let navigate: ReturnType<typeof useNavigate> | null = null;
   let resolveSlowPage: (() => void) | null = null;
   let SlowPage: React.LazyExoticComponent<React.ComponentType>;
+  let resolveNestedPage: (() => void) | null = null;
+  let NestedPage: React.LazyExoticComponent<React.ComponentType>;
+
+  // A full-page loading state, like PaperclipLoading.
+  function BlockingFallback() {
+    useBlockingPageGate();
+    return <div>NESTED_LOADING</div>;
+  }
 
   function NavigateProbe() {
     navigate = useNavigate();
@@ -71,10 +81,14 @@ describe("BrowserRouter route transitions", () => {
     return <span data-testid="pending">{pendingLocation?.pathname ?? ""}</span>;
   }
 
-  function renderApp(onStalled: () => void, stallTimeoutMs = 10_000) {
+  function renderApp(
+    onStalled: () => void,
+    stallTimeoutMs = 10_000,
+    safety: Pick<React.ComponentProps<typeof BrowserRouter>, "canReload" | "subscribeReloadSafety"> = {},
+  ) {
     act(() => {
       root.render(
-        <BrowserRouter stallTimeoutMs={stallTimeoutMs} onStalled={onStalled}>
+        <BrowserRouter stallTimeoutMs={stallTimeoutMs} onStalled={onStalled} {...safety}>
           <NavigateProbe />
           <PendingProbe />
           <React.Suspense fallback={<div>LOADING</div>}>
@@ -82,6 +96,14 @@ describe("BrowserRouter route transitions", () => {
               <Route path="/home" element={<div>HOME_PAGE</div>} />
               <Route path="/fast" element={<div>FAST_PAGE</div>} />
               <Route path="/slow" element={<SlowPage />} />
+              <Route
+                path="/nested"
+                element={(
+                  <React.Suspense fallback={<BlockingFallback />}>
+                    <NestedPage />
+                  </React.Suspense>
+                )}
+              />
             </Routes>
           </React.Suspense>
         </BrowserRouter>,
@@ -97,6 +119,14 @@ describe("BrowserRouter route transitions", () => {
     root = createRoot(container);
     navigate = null;
     resolveSlowPage = null;
+    resolveNestedPage = null;
+    resetPageContentGatesForTest();
+    NestedPage = React.lazy(
+      () =>
+        new Promise<{ default: React.ComponentType }>((resolve) => {
+          resolveNestedPage = () => resolve({ default: () => <div>NESTED_PAGE</div> });
+        }),
+    );
     SlowPage = React.lazy(
       () =>
         new Promise<{ default: React.ComponentType }>((resolve) => {
@@ -159,6 +189,89 @@ describe("BrowserRouter route transitions", () => {
     await act(async () => vi.advanceTimersByTime(10_000));
     expect(onStalled).not.toHaveBeenCalled();
     expect(indicator()).toBeNull();
+  });
+
+  it("recovers a route whose own Suspense boundary never finishes loading", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/nested"));
+    // React commits the new boundary's fallback, so the transition is over...
+    expect(container.textContent).toContain("NESTED_LOADING");
+    expect(pending()).toBe("");
+    // ...but the page never arrives.
+    await act(async () => vi.advanceTimersByTime(4_999));
+    expect(onStalled).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTime(1));
+    expect(onStalled).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not flag a route whose own Suspense boundary finishes in time", async () => {
+    const onStalled = vi.fn();
+    renderApp(onStalled, 5_000);
+
+    await act(async () => navigate!("/nested"));
+    expect(container.textContent).toContain("NESTED_LOADING");
+    await act(async () => {
+      resolveNestedPage!();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("NESTED_PAGE");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(onStalled).not.toHaveBeenCalled();
+  });
+
+  it("waits for unfinished writes before recovering", async () => {
+    const onStalled = vi.fn();
+    let safe = false;
+    const listeners = new Set<() => void>();
+    renderApp(onStalled, 5_000, {
+      canReload: () => safe,
+      subscribeReloadSafety: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+
+    await act(async () => navigate!("/slow"));
+    await act(async () => vi.advanceTimersByTime(5_000));
+    expect(onStalled).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(1);
+
+    // Another change that is still unsafe changes nothing.
+    await act(async () => { for (const listener of [...listeners]) listener(); });
+    expect(onStalled).not.toHaveBeenCalled();
+
+    safe = true;
+    await act(async () => { for (const listener of [...listeners]) listener(); });
+    expect(onStalled).toHaveBeenCalledTimes(1);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("does not reload once the page arrives while a write is still running", async () => {
+    const onStalled = vi.fn();
+    let safe = false;
+    const listeners = new Set<() => void>();
+    renderApp(onStalled, 5_000, {
+      canReload: () => safe,
+      subscribeReloadSafety: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    });
+
+    await act(async () => navigate!("/slow"));
+    await act(async () => vi.advanceTimersByTime(5_000));
+    await act(async () => {
+      resolveSlowPage!();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(container.textContent).toContain("SLOW_PAGE");
+
+    safe = true;
+    await act(async () => { for (const listener of [...listeners]) listener(); });
+    expect(onStalled).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(0);
   });
 
   it("keeps a plain react-router NavLink working inside it", async () => {

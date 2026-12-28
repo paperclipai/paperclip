@@ -1,5 +1,6 @@
 import * as React from "react";
 import { Router, UNSAFE_createBrowserHistory as createBrowserHistory, type Location } from "react-router-dom";
+import { readPageContentGates } from "./browser-tracing/page-content-gates";
 
 export const ROUTE_TRANSITION_STALL_MS = 10_000;
 export const ROUTE_TRANSITION_RELOAD_GUARD_MS = 60_000;
@@ -67,7 +68,25 @@ type BrowserRouterProps = {
   window?: Window;
   stallTimeoutMs?: number;
   onStalled?: () => void;
+  /**
+   * Whether a reload would lose nothing (no save in flight, nothing queued).
+   * A stalled navigation waits for this before it reloads.
+   */
+  canReload?: () => boolean;
+  /** Calls the listener whenever the answer of `canReload` may have changed. */
+  subscribeReloadSafety?: (listener: () => void) => () => void;
 };
+
+/**
+ * True while the page the user asked for is not on screen yet: React still
+ * shows the previous page, or a full-page loading state is mounted (a route
+ * Suspense fallback or `PaperclipLoading`, which register a blocking gate).
+ * The second case covers a Suspense boundary that mounts with the new route:
+ * React commits its fallback, so the transition ends but the page never comes.
+ */
+function navigationIncomplete(pending: boolean): boolean {
+  return pending || readPageContentGates().blockingCount > 0;
+}
 
 export function BrowserRouter({
   basename,
@@ -75,6 +94,8 @@ export function BrowserRouter({
   window: windowProp,
   stallTimeoutMs = ROUTE_TRANSITION_STALL_MS,
   onStalled,
+  canReload,
+  subscribeReloadSafety,
 }: BrowserRouterProps) {
   const historyRef = React.useRef<ReturnType<typeof createBrowserHistory> | null>(null);
   if (historyRef.current == null) {
@@ -82,42 +103,81 @@ export function BrowserRouter({
   }
   const history = historyRef.current;
   const [state, setState] = React.useState({ action: history.action, location: history.location });
-  const [requestedLocation, setRequestedLocation] = React.useState<Location>(history.location);
+  const [requested, setRequested] = React.useState({ location: history.location, navigation: 0 });
+  const requestedLocation = requested.location;
 
   React.useLayoutEffect(
     () =>
       history.listen((update) => {
-        setRequestedLocation(update.location);
+        setRequested((current) => ({ location: update.location, navigation: current.navigation + 1 }));
         React.startTransition(() => setState(update));
       }),
     [history],
   );
 
   const pendingLocation = requestedLocation.key !== state.location.key ? requestedLocation : null;
-  const pendingKey = pendingLocation?.key ?? null;
+  const pendingRef = React.useRef(false);
+  React.useLayoutEffect(() => {
+    pendingRef.current = pendingLocation !== null;
+  });
 
+  const recoveryRef = React.useRef({ onStalled, canReload, subscribeReloadSafety });
+  React.useLayoutEffect(() => {
+    recoveryRef.current = { onStalled, canReload, subscribeReloadSafety };
+  });
+
+  // Every navigation gets one stall check. The first page load is left to
+  // chunk-load recovery and the app's own error handling.
+  const navigation = requested.navigation;
   React.useEffect(() => {
-    if (pendingKey === null || typeof document === "undefined") return;
+    if (navigation === 0 || typeof document === "undefined") return;
     let timer: ReturnType<typeof setTimeout> | null = null;
-    const arm = () => {
-      if (timer !== null) clearTimeout(timer);
-      timer = setTimeout(() => {
-        timer = null;
-        if (document.visibilityState !== "visible") return;
-        if (onStalled) onStalled();
-        else reloadForStalledRouteTransition();
-      }, stallTimeoutMs);
+    let unsubscribeSafety: (() => void) | null = null;
+    let finished = false;
+
+    const stopWaitingForSafety = () => {
+      unsubscribeSafety?.();
+      unsubscribeSafety = null;
     };
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") arm();
-    };
-    arm();
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
+    const finish = () => {
+      finished = true;
       if (timer !== null) clearTimeout(timer);
+      timer = null;
+      stopWaitingForSafety();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [pendingKey, stallTimeoutMs, onStalled]);
+    const tryRecover = () => {
+      if (finished || timer !== null || document.visibilityState !== "visible") return;
+      if (!navigationIncomplete(pendingRef.current)) {
+        finish();
+        return;
+      }
+      const { onStalled: stalledHandler, canReload: isSafe, subscribeReloadSafety: subscribe } = recoveryRef.current;
+      if (isSafe && !isSafe()) {
+        // A save or queued write would be lost: wait for it, then check again.
+        if (unsubscribeSafety === null && subscribe) unsubscribeSafety = subscribe(tryRecover);
+        return;
+      }
+      finish();
+      if (stalledHandler) stalledHandler();
+      else reloadForStalledRouteTransition();
+    };
+    const arm = () => {
+      if (timer !== null) clearTimeout(timer);
+      stopWaitingForSafety();
+      timer = setTimeout(() => {
+        timer = null;
+        tryRecover();
+      }, stallTimeoutMs);
+    };
+    function onVisibility() {
+      if (document.visibilityState === "visible") arm();
+    }
+
+    arm();
+    document.addEventListener("visibilitychange", onVisibility);
+    return finish;
+  }, [navigation, stallTimeoutMs]);
 
   const value = React.useMemo<RouteTransitionState>(() => ({ pendingLocation }), [pendingLocation]);
 
