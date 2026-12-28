@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from "react";
+import { compactAdjacentErrors } from "../task-chat/adjacent-errors";
 import type { IssueAttachment } from "@paperclipai/shared";
 import { Check, Copy, Share } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -15,8 +16,12 @@ import { describeSelection, selectionAsMarkdown } from "./share-items";
 /** Mounts selection state for a thread only while the Chat sharing setting is on. */
 export function ChatShareScope({ items, children }: { items: readonly TaskChatItem[]; children: ReactNode }) {
   const enabled = useChatSharingEnabled();
+  // Selection works on the rows the thread displays. The thread folds a
+  // recovery message into the failure beside it, so that hidden row must not
+  // be picked by Select all or a range.
+  const shown = useMemo(() => (enabled ? compactAdjacentErrors(items).items : items), [enabled, items]);
   if (!enabled) return <>{children}</>;
-  return <ChatShareSelectionProvider items={items}>{children}</ChatShareSelectionProvider>;
+  return <ChatShareSelectionProvider items={shown}>{children}</ChatShareSelectionProvider>;
 }
 
 function useAttachmentsByComment(attachments: readonly IssueAttachment[]) {

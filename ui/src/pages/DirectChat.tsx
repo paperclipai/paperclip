@@ -205,6 +205,18 @@ function DirectChatConversation() {
   const notFound = <p className="text-sm text-muted-foreground">Conversation not found.</p>;
   if (!otherUserId) return notFound;
   if (!settingsSettled) return <p role="status" className="text-sm text-muted-foreground">Loading conversation…</p>;
+  // A failed settings read is not "off": say so, with a retry, before deciding the page does not exist.
+  if (settingsQuery.error && settingsQuery.data === undefined) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={settingsQuery.error}
+        action="load this conversation"
+        onRetry={() => void settingsQuery.refetch()}
+        retrying={settingsQuery.isFetching}
+      />
+    );
+  }
   if (!enabled) return notFound;
   if (thread.error && !thread.data) {
     return (

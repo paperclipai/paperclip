@@ -35,6 +35,7 @@ import {
 } from "@paperclipai/db";
 import {
   countUndismissedSidebarJoinRequests,
+  hiddenSidebarChatShareIds,
   loadUnreadSidebarChatShares,
   loadUnreadSidebarDirectChats,
   sidebarBadgeService,
@@ -440,7 +441,8 @@ export function sidebarBadgeRoutes(db: Db) {
       // Sent after the dismissals statement returns, not beside it, so the
       // route keeps at most three statements in flight.
       const unreadChatSharesPromise = chatSharingEnabled && shareUserId
-        ? dismissedAtByKeyPromise.then(() => loadUnreadSidebarChatShares(db, companyId, shareUserId))
+        ? dismissedAtByKeyPromise.then((dismissed) =>
+          loadUnreadSidebarChatShares(db, companyId, shareUserId, hiddenSidebarChatShareIds(dismissed)))
         : Promise.resolve(undefined);
       // After the shares statement, for the same reason.
       const unreadDirectChatsPromise = chatSharingEnabled && shareUserId
