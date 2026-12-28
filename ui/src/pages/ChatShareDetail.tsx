@@ -45,7 +45,8 @@ export function ChatShareDetail() {
   const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);
 
-  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: !!share }));
+  const directory = directoryQuery.data;
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const needsAgents = !!share
     && (share.items.some((item) => item.snapshot.authorAgentId) || share.recipients.some((recipient) => recipient.type === "agent"));
@@ -125,6 +126,25 @@ export function ChatShareDetail() {
 
   return (
     <div className="space-y-6 max-w-3xl">
+      {/* The messages stay; a failed lookup of names is said, with a retry. */}
+      {directoryQuery.error && !directory ? (
+        <QueryErrorState
+          size="inline"
+          error={directoryQuery.error}
+          action="load people's names"
+          onRetry={() => void directoryQuery.refetch()}
+          retrying={directoryQuery.isFetching}
+        />
+      ) : null}
+      {needsAgents && agentsQuery.error && !agents ? (
+        <QueryErrorState
+          size="inline"
+          error={agentsQuery.error}
+          action="load agent names"
+          onRetry={() => void agentsQuery.refetch()}
+          retrying={agentsQuery.isFetching}
+        />
+      ) : null}
       {markRead.error && share ? (
         <QueryErrorState
           size="inline"
@@ -146,15 +166,6 @@ export function ChatShareDetail() {
         </div>
         {note ? (
           <p className={cn("text-sm whitespace-pre-wrap break-words", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p>
-        ) : null}
-        {sentByMe && agentsQuery.error && !agents && share.recipients.some((recipient) => recipient.type === "agent") ? (
-          <QueryErrorState
-            size="inline"
-            error={agentsQuery.error}
-            action="load agent names"
-            onRetry={() => void agentsQuery.refetch()}
-            retrying={agentsQuery.isFetching}
-          />
         ) : null}
         {sentByMe ? (
           <ul data-testid="chat-share-recipients" className="flex list-none flex-col gap-1 p-0 pt-2 border-t border-border/60">
