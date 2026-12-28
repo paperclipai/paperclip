@@ -172,6 +172,7 @@ describe("agent settings production-surface orchestration", () => {
     expect(artifact).not.toContain(f.original); expect(artifact).not.toContain("adapterConfig");
     expect(artifact).not.toContain("must-not-be-retained");
     const saved = JSON.parse(artifact); expect(saved.checks.every((row: any) => row.passed)).toBe(true);
+    expect(saved.restoreStep).toBe("verified");
     expect(saved.taskObservation).toEqual({ issueId: "task", runIds: ["run"],
       runs: [{ id: "run", status: "succeeded", nativePhase: "committed" }] });
     expect(saved.checkpoints.original.contentHash).toBe(saved.checkpoints.restored.contentHash);
