@@ -62,6 +62,76 @@ function SharedInChat({
   );
 }
 
+/**
+ * The message composer of a conversation. It holds the draft itself, so a key
+ * press renders this form and not the messages above it.
+ */
+function DirectChatComposer({
+  companyId,
+  otherUserId,
+  otherName,
+  enabled,
+}: {
+  companyId: string;
+  otherUserId: string;
+  otherName: string;
+  enabled: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState("");
+  // One id per submitted text, so a retry after a lost response does not send
+  // the message twice, and an edited retry is a new message.
+  const submittedRef = useRef<{ body: string; id: string } | null>(null);
+  const send = useMutation({
+    mutationFn: (body: string) => {
+      if (submittedRef.current?.body !== body) submittedRef.current = { body, id: crypto.randomUUID() };
+      return directChatsApi.send(companyId, otherUserId, { body, clientRequestId: submittedRef.current.id });
+    },
+    onSuccess: (_message, body) => {
+      if (submittedRef.current?.body === body) submittedRef.current = null;
+      // Text typed while the message was on its way stays in the composer.
+      setDraft((current) => (current.trim() === body ? "" : current));
+      void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    },
+  });
+  const text = draft.trim();
+  const canSend = enabled && text.length > 0 && text.length <= DIRECT_CHAT_MAX_MESSAGE_LENGTH && !send.isPending;
+  const submit = (event?: FormEvent) => {
+    event?.preventDefault();
+    if (canSend) send.mutate(text);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) submit(event);
+  };
+  return (
+    <form
+      onSubmit={submit}
+      className="mobile-nav-composer sticky bottom-(--tc-composer-bottom) z-20 flex shrink-0 flex-col gap-2 border-t border-border bg-background py-3 md:static"
+    >
+      {send.error ? (
+        <p role="alert" className="text-sm text-destructive">
+          Couldn&apos;t send the message. {describeError(send.error).body}
+        </p>
+      ) : null}
+      <div className="flex items-end gap-2">
+        <Textarea
+          aria-label={`Message ${otherName}`}
+          placeholder={`Message ${otherName}`}
+          value={draft}
+          rows={1}
+          maxLength={DIRECT_CHAT_MAX_MESSAGE_LENGTH}
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={onKeyDown}
+          className="max-h-40 min-h-9 flex-1 resize-none"
+        />
+        <Button type="submit" size="icon" aria-label="Send message" disabled={!canSend}>
+          <SendHorizontal className="size-4" aria-hidden="true" />
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 /** One conversation per mount: a draft, its retry id and the read state never follow the viewer to another person. */
 export function DirectChat() {
   const { userId } = useParams<{ userId: string }>();
@@ -203,32 +273,6 @@ function DirectChatConversation() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newestId]);
 
-  const [draft, setDraft] = useState("");
-  // One id per submitted text, so a retry after a lost response does not send
-  // the message twice, and an edited retry is a new message.
-  const submittedRef = useRef<{ body: string; id: string } | null>(null);
-  const send = useMutation({
-    mutationFn: (body: string) => {
-      if (submittedRef.current?.body !== body) submittedRef.current = { body, id: crypto.randomUUID() };
-      return directChatsApi.send(companyId, otherUserId!, { body, clientRequestId: submittedRef.current.id });
-    },
-    onSuccess: (_message, body) => {
-      if (submittedRef.current?.body === body) submittedRef.current = null;
-      // Text typed while the message was on its way stays in the composer.
-      setDraft((current) => (current.trim() === body ? "" : current));
-      void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
-    },
-  });
-  const text = draft.trim();
-  const canSend = enabled && text.length > 0 && text.length <= DIRECT_CHAT_MAX_MESSAGE_LENGTH && !send.isPending;
-  const submit = (event?: FormEvent) => {
-    event?.preventDefault();
-    if (canSend) send.mutate(text);
-  };
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) submit(event);
-  };
-
   const notFound = <p className="text-sm text-muted-foreground">Conversation not found.</p>;
   if (!otherUserId) return notFound;
   if (!settingsSettled) return <p role="status" className="text-sm text-muted-foreground">Loading conversation…</p>;
@@ -357,31 +401,7 @@ function DirectChatConversation() {
         {/* On a phone the page scrolls under the pinned composer and the navigation. */}
         <div ref={endRef} aria-hidden="true" className="scroll-mb-40 md:scroll-mb-0" />
       </div>
-      <form
-        onSubmit={submit}
-        className="mobile-nav-composer sticky bottom-(--tc-composer-bottom) z-20 flex shrink-0 flex-col gap-2 border-t border-border bg-background py-3 md:static"
-      >
-        {send.error ? (
-          <p role="alert" className="text-sm text-destructive">
-            Couldn&apos;t send the message. {describeError(send.error).body}
-          </p>
-        ) : null}
-        <div className="flex items-end gap-2">
-          <Textarea
-            aria-label={`Message ${otherName}`}
-            placeholder={`Message ${otherName}`}
-            value={draft}
-            rows={1}
-            maxLength={DIRECT_CHAT_MAX_MESSAGE_LENGTH}
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={onKeyDown}
-            className="max-h-40 min-h-9 flex-1 resize-none"
-          />
-          <Button type="submit" size="icon" aria-label="Send message" disabled={!canSend}>
-            <SendHorizontal className="size-4" aria-hidden="true" />
-          </Button>
-        </div>
-      </form>
+      <DirectChatComposer companyId={companyId} otherUserId={otherUserId} otherName={otherName} enabled={enabled} />
     </div>
   );
 }
