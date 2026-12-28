@@ -72,6 +72,27 @@ function findSubplan(
   return null;
 }
 
+const TOAST_VOCAB = [
+  "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+  "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+  "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+  "yankee", "zulu", "worker", "queue", "stream", "buffer", "socket", "router",
+];
+
+function makeIncompressibleToastText(seed: number, wordCount = 900): string {
+  let state = (seed * 2654435761 + 1013904223) >>> 0;
+  const words = new Array<string>(wordCount);
+  for (let i = 0; i < wordCount; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    words[i] = `${TOAST_VOCAB[state % TOAST_VOCAB.length]!}${(state >>> 16) % 997}`;
+  }
+  return words.join(" ");
+}
+
+function planSharedBuffers(node: Record<string, unknown>): number {
+  return Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0);
+}
+
 describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", () => {
   const ctx = useEmbeddedPostgres("touched-by-user-recent-perf-");
   const at = (minute: number) => new Date(Date.UTC(2026, 9, 1, 0, minute));
@@ -512,6 +533,291 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
       const participantCte = findSubplan(planTree, "CTE participant_ids");
       expect(participantCte).not.toBeNull();
       expect(countRelationScanNodes(participantCte!, "issue_comments")).toBe(1);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("avoids detoasting unrelated company recovery logs in recent_company_logs_scan and reuses above-watermark matches on scan-cap overflow", async () => {
+    const companyId = randomUUID();
+    const userId = `toast-user-${randomUUID()}`;
+    const otherUserId = `toast-other-${randomUUID()}`;
+
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Zero Toast & Watermark Co",
+      issuePrefix: `Z${companyId.slice(0, 6).toUpperCase()}`,
+    });
+
+    // 600 user-participated issues:
+    // - seed_top (100 rows): updatedAt in [at(500), at(599)] -> t_cutoff = at(500)
+    // - remaining_eligible (500 rows): updatedAt in [at(0), at(499)]
+    const participatedIssues = Array.from({ length: 600 }, (_, index) => ({
+      id: randomUUID(),
+      companyId,
+      title: `toast-participated-${index}`,
+      status: index % 3 === 0 ? "done" : "in_progress",
+      createdByUserId: userId,
+      createdAt: at(0),
+      updatedAt: at(index),
+    }));
+
+    const noiseIssues = Array.from({ length: 20 }, (_, index) => ({
+      id: randomUUID(),
+      companyId,
+      title: `toast-noise-${index}`,
+      status: "blocked",
+      createdByUserId: otherUserId,
+      createdAt: at(0),
+      updatedAt: at(600 + index),
+    }));
+
+    await ctx.db.insert(issues).values([...participatedIssues, ...noiseIssues]);
+
+    const autoCleanupOnlyIssue = participatedIssues[11]!;
+    const autoCleanupOverOlderCanonicalIssue = participatedIssues[12]!;
+    const manualRecoveryResolvedIssue = participatedIssues[13]!;
+
+    // 500 TOAST-heavy `issue.recovery_action_resolved` rows on UNRELATED noise issues after t_cutoff.
+    const toastNoiseLogs = Array.from({ length: 500 }, (_, index) => ({
+      companyId,
+      entityType: "issue",
+      entityId: noiseIssues[index % noiseIssues.length]!.id,
+      actorType: "system",
+      actorId: "recovery-worker",
+      action: "issue.recovery_action_resolved",
+      details: {
+        source: "source_revalidation",
+        trigger: index % 2 === 0 ? "read_projection" : "background_sweep",
+        diagnosticBlob: makeIncompressibleToastText(1000 + index, 900),
+      },
+      createdAt: at(610 + (index % 50)),
+    }));
+
+    await ctx.db.insert(activityLog).values([
+      ...toastNoiseLogs,
+      {
+        companyId,
+        entityType: "issue",
+        entityId: autoCleanupOnlyIssue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.recovery_action_resolved",
+        details: {
+          source: "source_revalidation",
+          trigger: "read_projection",
+          diagnosticBlob: makeIncompressibleToastText(9001, 900),
+        },
+        createdAt: at(760),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: autoCleanupOverOlderCanonicalIssue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.updated",
+        details: { status: "in_progress" },
+        createdAt: at(730),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: autoCleanupOverOlderCanonicalIssue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.recovery_action_resolved",
+        details: {
+          source: "source_revalidation",
+          trigger: "read_projection",
+          diagnosticBlob: makeIncompressibleToastText(9002, 900),
+        },
+        createdAt: at(770),
+      },
+      {
+        companyId,
+        entityType: "issue",
+        entityId: manualRecoveryResolvedIssue.id,
+        actorType: "user",
+        actorId: otherUserId,
+        action: "issue.recovery_action_resolved",
+        details: {
+          source: "manual_resolution",
+          trigger: "board_action",
+          diagnosticBlob: makeIncompressibleToastText(9003, 900),
+        },
+        createdAt: at(740),
+      },
+    ]);
+
+    await ctx.db.execute(sql`ANALYZE issues, issue_comments, activity_log`);
+
+    const filters = await recentFilters(userId, { limit: 100 });
+    const topIds = await compareScanAndParticipation(companyId, filters);
+    expect(topIds).not.toContain(autoCleanupOnlyIssue.id);
+    expect(topIds).toContain(autoCleanupOverOlderCanonicalIssue.id);
+    expect(topIds).toContain(manualRecoveryResolvedIssue.id);
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const captured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, { ...filters, touchedCandidates: "participation" }),
+      );
+      const candidateQuery = captured.queries.find((q) =>
+        q.query.includes("recent_company_logs_scan AS MATERIALIZED"),
+      );
+      expect(candidateQuery).toBeDefined();
+
+      const planTree = await explainGenericPlanTree(planDb, candidateQuery!);
+      const logsScan = findSubplan(planTree, "CTE recent_company_logs_scan");
+      const logsAggCte = findSubplan(planTree, "CTE recent_company_logs");
+      expect(logsScan).not.toBeNull();
+      expect(logsAggCte).not.toBeNull();
+      // 500 6KB TOASTed noise rows consume >3,000 buffers if details is detoasted during
+      // recent_company_logs_scan or before the remaining_eligible join in recent_company_logs.
+      expect(
+        planSharedBuffers(logsScan!),
+        `expected recent_company_logs_scan not to detoast unrelated recovery details, got buffers=${planSharedBuffers(logsScan!)}`,
+      ).toBeLessThan(120);
+      expect(
+        planSharedBuffers(logsAggCte!),
+        `expected recent_company_logs to filter remaining_eligible before detoasting recovery details, got buffers=${planSharedBuffers(logsAggCte!)}`,
+      ).toBeLessThan(60);
+
+      // Now push BOTH company-wide post-cutoff comments and logs above
+      // PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP:
+      // - 350 remaining_eligible issues get canonical comments & logs in the newest window (above watermark)
+      // - 1 remaining_eligible issue ties at the watermark timestamp
+      // - 1 remaining_eligible issue sits between t_cutoff and the watermark
+      const watermarkTs = at(800);
+      const aboveWatermarkIssues = participatedIssues.slice(50, 400);
+      const tieAtWatermarkIssue = participatedIssues[40]!;
+      const belowWatermarkIssue = participatedIssues[41]!;
+
+      await ctx.db.insert(issueComments).values([
+        ...aboveWatermarkIssues.map((issue, idx) => ({
+          companyId,
+          issueId: issue.id,
+          authorUserId: otherUserId,
+          body: `above-watermark comment ${idx}`,
+          createdAt: at(900 + (idx % 120)),
+        })),
+        {
+          companyId,
+          issueId: tieAtWatermarkIssue.id,
+          authorUserId: otherUserId,
+          body: "tie-at-watermark comment",
+          createdAt: watermarkTs,
+        },
+        {
+          companyId,
+          issueId: belowWatermarkIssue.id,
+          authorUserId: otherUserId,
+          body: "below-watermark comment",
+          createdAt: at(655),
+        },
+      ]);
+
+      await ctx.db.$client.unsafe(
+        `INSERT INTO issue_comments (company_id, issue_id, author_user_id, body, created_at)
+         SELECT $1::uuid, $2::uuid, $3::text, 'noise comment ' || g,
+                CASE WHEN g <= $4 THEN $5::timestamptz + ((g % 90) + 1) * interval '1 minute'
+                     ELSE $5::timestamptz
+                END
+         FROM generate_series(1, $6::int) g`,
+        [
+          companyId,
+          noiseIssues[0]!.id,
+          otherUserId,
+          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP - 300,
+          watermarkTs.toISOString(),
+          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 200,
+        ],
+      );
+
+      await ctx.db.insert(activityLog).values([
+        ...aboveWatermarkIssues.map((issue, idx) => ({
+          companyId,
+          entityType: "issue",
+          entityId: issue.id,
+          actorType: "user",
+          actorId: otherUserId,
+          action: "issue.updated",
+          createdAt: at(900 + (idx % 120)),
+        })),
+        {
+          companyId,
+          entityType: "issue",
+          entityId: tieAtWatermarkIssue.id,
+          actorType: "user",
+          actorId: otherUserId,
+          action: "issue.updated",
+          createdAt: watermarkTs,
+        },
+        {
+          companyId,
+          entityType: "issue",
+          entityId: belowWatermarkIssue.id,
+          actorType: "user",
+          actorId: otherUserId,
+          action: "issue.updated",
+          createdAt: at(650),
+        },
+      ]);
+
+      await ctx.db.$client.unsafe(
+        `INSERT INTO activity_log (company_id, entity_type, entity_id, actor_type, actor_id, action, created_at)
+         SELECT $1::uuid, 'issue', $2::text, 'user', $3::text, 'issue.updated',
+                CASE WHEN g <= $4 THEN $5::timestamptz + ((g % 90) + 1) * interval '1 minute'
+                     ELSE $5::timestamptz
+                END
+         FROM generate_series(1, $6::int) g`,
+        [
+          companyId,
+          noiseIssues[0]!.id,
+          otherUserId,
+          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP - 300,
+          watermarkTs.toISOString(),
+          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 200,
+        ],
+      );
+
+      await ctx.db.execute(sql`ANALYZE issue_comments, activity_log`);
+
+      await compareScanAndParticipation(companyId, filters);
+      await compareScanAndParticipation(
+        companyId,
+        await recentFilters(userId, { limit: 100, offset: 300 }),
+      );
+
+      const overflowCaptured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, { ...filters, touchedCandidates: "participation" }),
+      );
+      const overflowQuery = overflowCaptured.queries.find((q) =>
+        q.query.includes("recent_company_logs_scan AS MATERIALIZED"),
+      );
+      expect(overflowQuery).toBeDefined();
+      const overflowPlan = await explainGenericPlanTree(planDb, overflowQuery!);
+      const rankedSubplan = findSubplan(overflowPlan, "CTE ranked") ?? overflowPlan;
+      const remainingProbedCommentLoops = maxRelationScanLoops(
+        rankedSubplan,
+        "issue_comments",
+      );
+      const remainingProbedLogLoops = maxRelationScanLoops(
+        rankedSubplan,
+        "activity_log",
+      );
+      // 350 of the 500 remaining_eligible issues matched strictly above the scan watermark,
+      // so fallback LATERAL probes must only inspect the <=150 remaining issues (not all 500).
+      expect(
+        remainingProbedCommentLoops,
+        `expected above-watermark comment matches to skip LATERAL fallback, got loops=${remainingProbedCommentLoops}`,
+      ).toBeLessThanOrEqual(200);
+      expect(
+        remainingProbedLogLoops,
+        `expected above-watermark log matches to skip LATERAL fallback, got loops=${remainingProbedLogLoops}`,
+      ).toBeLessThanOrEqual(200);
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
