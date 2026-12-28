@@ -371,46 +371,7 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     });
   }
 
-  it("renders the classic ResponsibilityDetail view when experimental.enableRecords is false", async () => {
-    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
-      enableRecords: false,
-      enableResponsibilities: true,
-    });
-    mockResponsibilitiesApi.get.mockResolvedValue({
-      id: "resp-1",
-      companyId: "comp-1",
-      ownerUserId: "user-1",
-      title: "Classic Fundraising",
-      status: "active",
-      projects: [],
-      tasks: [],
-      routines: [],
-      skills: [],
-      rollup: {
-        health: "on_track",
-        workSummary: [],
-        projects: 0,
-        routines: 0,
-        openTasks: 0,
-        blockedTasks: 0,
-        doneTasks: 0,
-      },
-    });
-
-    await renderResponsibilityPage();
-
-    expect(mockResponsibilitiesApi.get).toHaveBeenCalledWith("resp-1");
-    expect(mockCoordinationApi.getResponsibilityOverview).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-testid="legacy-responsibility-view"]')?.textContent).toContain(
-      "Classic Fundraising",
-    );
-  });
-
-  it("renders ResponsibilityCoordinationView when experimental.enableRecords is true without raw CEL or context subtext", async () => {
-    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
-      enableRecords: true,
-      enableResponsibilities: true,
-    });
+  it("renders ResponsibilityCoordinationView without raw CEL or context subtext", async () => {
     mockCoordinationApi.getResponsibilityOverview.mockResolvedValue(buildOverviewFixture());
 
     await renderResponsibilityPage();

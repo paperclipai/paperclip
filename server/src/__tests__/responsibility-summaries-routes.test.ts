@@ -202,6 +202,6 @@ describeEmbeddedPostgres("responsibility summary routes", () => {
     const missingOwner = await request(agentApp).get(`/api/companies/${company.id}/responsibilities/summary`);
     expect(missingOwner.status).toBe(403);
     expect((await request(agentApp).get(`/api/companies/${company.id}/responsibilities/summary?ownerUserId=${OWNER}`)).status).toBe(403);
-    expect((await request(agentApp).get(`/api/responsibilities/${created.body.id}/summary`)).status).toBe(403);
+    expect((await request(agentApp).get(`/api/responsibilities/${created.body.id}/summary`)).status).toBe(200);
   });
 });

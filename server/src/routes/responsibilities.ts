@@ -8,7 +8,6 @@ import {
   fileResponsibilityItemsSchema,
   linkResponsibilitySchema,
   listResponsibilitiesQuerySchema,
-  proposeResponsibilitySchema,
   responsibilityLinkLookupQuerySchema,
   unfileResponsibilityItemsSchema,
   updateResponsibilitySchema,
@@ -53,7 +52,7 @@ import {
   type ResponsibilityLookupTarget,
   type ResponsibilityReadScope,
 } from "../services/responsibilities.js";
-import { AGENT_PERSON_RULE, agentActsForResponsibilityOwner, agentPersonInCompany } from "./agent-person-authz.js";
+import { AGENT_PERSON_RULE, agentActsForResponsibilityOwner } from "./agent-person-authz.js";
 import {
   assertBoard,
   assertBoardOrAgent,
@@ -104,18 +103,8 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
   const references = issueReferenceService(db);
   const heartbeat = opts.heartbeat ?? heartbeatService(db);
 
-  /**
-   * The create body for this actor: a person, or an agent acting for a person
-   * in the company, may send only a title (the bar is set later); any other
-   * agent proposing one must always send the whole bar.
-   */
-  async function validateCreateResponsibility(req: Request, _res: Response, next: NextFunction) {
-    const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-    const fullCreate =
-      recordsEnabled ||
-      req.actor.type !== "agent" ||
-      (await agentPersonInCompany(db, req, req.params.companyId as string)) !== null;
-    req.body = (fullCreate ? createResponsibilitySchema : proposeResponsibilitySchema).parse(req.body);
+  function validateCreateResponsibility(req: Request, _res: Response, next: NextFunction) {
+    req.body = createResponsibilitySchema.parse(req.body);
     next();
   }
 
@@ -161,21 +150,11 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     return { issueReadCondition, projectReadCondition, skillReadCondition };
   }
 
-  const boardCanManageOwner = boardCanManageResponsibilityOwner;
-
-  function assertBoardCanManage(req: Request, row: { companyId: string; ownerUserId: string }) {
-    if (!boardCanManageOwner(req, row.companyId, row.ownerUserId)) {
-      throw forbidden("Only the person who owns this responsibility can change it");
-    }
-  }
-
   async function loadForRead(req: Request, res: Response, reporting = false) {
     const row = await getAccessibleResource(req, res, svc.getById(req.params.id as string), NOT_FOUND);
     if (!row) return null;
     await assertCompanyRead(req, row.companyId);
     if (!(reporting && agentMayReportFor(req, row.ownerUserId) && row.status === "active")) {
-      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
       if (
         (req.method === "GET" || req.method === "HEAD") &&
         isBreakGlassRequested(req.query as Record<string, unknown>)
@@ -187,7 +166,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           resourceType: "responsibility",
           resourceId: row.id,
         });
-      } else if (recordsEnabled || isTeamOrRestricted) {
+      } else {
         const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
         await assertResponsibilityCoordinationAccessInTx({
           tx: db,
@@ -196,14 +175,12 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           actor: coordActor,
           action: "read",
         });
-      } else {
-        await dashboardOwner(db, req, row.companyId, row.ownerUserId);
       }
     }
     return row;
   }
 
-  /** Load for a mutation: board users must manage the owner (or hold edit/manage coordination access when Records are enabled or team-scoped); agents pass the company-scope boundary. */
+  /** Load for a mutation: board users must hold edit/manage coordination access; agents pass the company-scope boundary. */
   async function loadForWrite(
     req: Request,
     res: Response,
@@ -212,20 +189,14 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const row = await loadForRead(req, res);
     if (!row) return null;
     if (req.actor.type === "board") {
-      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
-      if (recordsEnabled || isTeamOrRestricted) {
-        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
-        await assertResponsibilityCoordinationAccessInTx({
-          tx: db,
-          responsibilityId: row.id,
-          companyId: row.companyId,
-          actor: coordActor,
-          action: requiredBoardAction,
-        });
-      } else {
-        assertBoardCanManage(req, row);
-      }
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: row.id,
+        companyId: row.companyId,
+        actor: coordActor,
+        action: requiredBoardAction,
+      });
     }
     return row;
   }
@@ -237,27 +208,21 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }
   }
 
-  /** A board user who manages the owner (or holds coordination access when Records are enabled or team-scoped), or an agent acting for someone who does (versioned as the agent's change). */
+  /** A board user who holds coordination access, or an agent acting for someone who does (versioned as the agent's change). */
   async function assertWriter(
     req: Request,
     row: { id: string; companyId: string; ownerUserId: string; ownerTeamId?: string | null; accessMode?: string | null },
     requiredBoardAction: "edit" | "manage" = "edit",
   ) {
     if (req.actor.type === "board") {
-      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
-      const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
-      if (recordsEnabled || isTeamOrRestricted) {
-        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
-        await assertResponsibilityCoordinationAccessInTx({
-          tx: db,
-          responsibilityId: row.id,
-          companyId: row.companyId,
-          actor: coordActor,
-          action: requiredBoardAction,
-        });
-      } else {
-        assertBoardCanManage(req, row);
-      }
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: row.id,
+        companyId: row.companyId,
+        actor: coordActor,
+        action: requiredBoardAction,
+      });
       return null;
     }
     const personUserId = await agentActsForResponsibilityOwner(db, req, row.companyId, row.ownerUserId);
@@ -391,7 +356,6 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     }, async ({ svc: scoped, areas }: ScopedServices) => {
       // The area by title is made in the same transaction, so a refused create leaves no area behind.
       const area = areaTitle ? await areas.create(companyId, ownerUserId, { title: areaTitle }, areaActorFor(req, actsFor)) : null;
-      const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
       const result = await scoped.create(
         companyId,
         { ...body, ...(area ? { areaId: area.area.id } : {}) },
@@ -400,7 +364,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
             : { type: "agent", agentId: actor.actorId },
         ownerUserId,
         // An agent's retry, or two of its calls at once, reuse the live one with that title.
-        { reuseLiveTitle: req.actor.type === "agent", barOptional: recordsEnabled },
+        { reuseLiveTitle: req.actor.type === "agent", barOptional: true },
       );
       return { ...result, newArea: area?.created ? area.area : null };
     });
@@ -432,7 +396,7 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
     const reporting = req.body.metricCurrent !== undefined && Object.keys(req.body).length === 1;
     const row = await loadForRead(req, res, reporting);
     if (!row) return;
-    if (req.actor.type === "board" && ((await settings.getExperimental()).enableRecords === true || Boolean(row.ownerTeamId) || row.accessMode === "restricted")) {
+    if (req.actor.type === "board") {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       await assertResponsibilityCoordinationAccessInTx({
         tx: db,
@@ -461,16 +425,14 @@ export function responsibilityRoutes(db: Db, opts: { heartbeat?: IssueAssignment
           `Only the person who owns this responsibility can change it, and this agent's run does not act for such a person. ${AGENT_PERSON_RULE}.`,
         );
       }
-      if ((await settings.getExperimental()).enableRecords === true) {
-        const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
-        await assertResponsibilityCoordinationAccessInTx({
-          tx: db,
-          responsibilityId: row.id,
-          companyId: row.companyId,
-          actor: coordActor,
-          action: "edit",
-        });
-      }
+      const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
+      await assertResponsibilityCoordinationAccessInTx({
+        tx: db,
+        responsibilityId: row.id,
+        companyId: row.companyId,
+        actor: coordActor,
+        action: "edit",
+      });
     }
     const { areaTitle, ...patch } = req.body as typeof req.body & { areaTitle?: string };
     if (areaTitle && patch.areaId !== undefined) throw unprocessable("Send areaId or areaTitle, not both");
