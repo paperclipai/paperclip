@@ -184,8 +184,6 @@ describe("Home-company agent permission grants", () => {
     const f = await seed(), actor = await administrator(f);
     const keyScope = kind === "skill_test" ? { kind, issueId: randomUUID() } : { kind, parentIssueId: randomUUID() };
     const api = app({ ...actor, keyScope, keyId: randomUUID() });
-    // The actor has full management authority and the recipient has an existing grant.
-    // A refusal must therefore come from credential restriction, not missing grants.
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "agent", principalId: f.agentId,
       permissionKey: grant.permissionKey, scope: null });
     const before = await db.select().from(principalPermissionGrants);

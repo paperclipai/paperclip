@@ -12,7 +12,6 @@ import { assertAuthenticated, assertCompanyAccess, getActorInfo, hasCompanyAcces
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();
 
-  // Agent grants are administered only in the recipient's home company.
   async function authorize(req: Request, txDb: Db, id: string) {
     assertAuthenticated(req);
     if (!isUuidLike(id)) throw badRequest("Agent ID must be a UUID");
