@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, sql, type SQLWrapper } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -40,6 +41,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 type SourceIssue = IssuePrivacyRow & { identifier: string | null; title: string };
 type ShareRow = typeof chatShares.$inferSelect;
+
+/** Not one of `ids`, bound as one array parameter however many there are. */
+const notInUuidArray = (column: SQLWrapper, ids: readonly string[]) => sql`${column} <> all(${sql.param([...ids])}::uuid[])`;
 
 /** The millisecond a stored time falls in, as a half-open range. */
 const millisecondOf = (value: Date): [Date, Date] => [new Date(value.getTime()), new Date(value.getTime() + 1)];
@@ -316,13 +320,13 @@ export function chatShareService(db: Db) {
     const shareIds = rows.map((row) => row.id);
     const issueIds = [...new Set(rows.map((row) => row.issueId))];
     const [itemRows, recipientRows, issueRows] = await Promise.all([
-      db.select().from(chatShareItems).where(inArray(chatShareItems.shareId, shareIds)).orderBy(asc(chatShareItems.position)),
+      db.select().from(chatShareItems).where(inUuidArray(chatShareItems.shareId, shareIds)).orderBy(asc(chatShareItems.position)),
       db
         .select()
         .from(chatShareRecipients)
-        .where(inArray(chatShareRecipients.shareId, shareIds))
+        .where(inUuidArray(chatShareRecipients.shareId, shareIds))
         .orderBy(asc(chatShareRecipients.createdAt)),
-      db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
+      db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inUuidArray(issues.id, issueIds)),
     ]);
     const issueById = new Map(issueRows.map((row) => [row.id, row]));
     // Applied again on the way out, so a share stored before the setting was
@@ -466,7 +470,7 @@ export function chatShareService(db: Db) {
               eq(chatShareRecipients.subjectId, userId),
               gte(chatShareRecipients.createdAt, from),
               lt(chatShareRecipients.createdAt, to),
-              notInArray(chatShares.id, rows.map((row) => row.share.id)),
+              notInUuidArray(chatShares.id, rows.map((row) => row.share.id)),
             ),
           )
           .orderBy(desc(chatShareRecipients.createdAt), desc(chatShareRecipients.id)));
@@ -482,9 +486,9 @@ export function chatShareService(db: Db) {
             artifacts: sql<number>`count(*) filter (where ${chatShareItems.itemType} <> 'comment')::int`,
           })
           .from(chatShareItems)
-          .where(inArray(chatShareItems.shareId, shareIds))
+          .where(inUuidArray(chatShareItems.shareId, shareIds))
           .groupBy(chatShareItems.shareId),
-        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
+        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inUuidArray(issues.id, issueIds)),
       ]);
       const counts = new Map(countRows.map((row) => [row.shareId, row]));
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
@@ -546,7 +550,7 @@ export function chatShareService(db: Db) {
               eq(chatShares.createdByUserId, userId),
               gte(chatShares.createdAt, from),
               lt(chatShares.createdAt, to),
-              notInArray(chatShares.id, rows.map((row) => row.id)),
+              notInUuidArray(chatShares.id, rows.map((row) => row.id)),
             ),
           )
           .orderBy(desc(chatShares.createdAt), desc(chatShares.id)));
@@ -562,9 +566,9 @@ export function chatShareService(db: Db) {
             artifacts: sql<number>`count(*) filter (where ${chatShareItems.itemType} <> 'comment')::int`,
           })
           .from(chatShareItems)
-          .where(inArray(chatShareItems.shareId, shareIds))
+          .where(inUuidArray(chatShareItems.shareId, shareIds))
           .groupBy(chatShareItems.shareId),
-        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inArray(issues.id, issueIds)),
+        db.select({ id: issues.id, identifier: issues.identifier, title: issues.title }).from(issues).where(inUuidArray(issues.id, issueIds)),
         db
           .select({
             shareId: chatShareRecipients.shareId,
@@ -573,7 +577,7 @@ export function chatShareService(db: Db) {
             readAt: chatShareRecipients.readAt,
           })
           .from(chatShareRecipients)
-          .where(inArray(chatShareRecipients.shareId, shareIds))
+          .where(inUuidArray(chatShareRecipients.shareId, shareIds))
           .orderBy(asc(chatShareRecipients.createdAt), asc(chatShareRecipients.id)),
       ]);
       const counts = new Map(countRows.map((row) => [row.shareId, row]));
