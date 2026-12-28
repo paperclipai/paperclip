@@ -101,7 +101,7 @@ test("private repo project setup auto-selects default GitHub connection and lets
     connections: ["Dotta's Github"],
     private: true,
   };
-  await page.route(`**/api/companies/${company.id}/projects/environment-options`, (route) =>
+  await page.route(`**/api/companies/${company.id}/project-environments`, (route) =>
     route.fulfill({
       json: {
         groups: [

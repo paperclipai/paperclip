@@ -68,6 +68,17 @@ export function ProjectGitConnectionChoice({ companyId, projectId, value, onChan
           : "Connect your GitHub account and give it access to this project's private repositories."}
       </p>
     )}
-    {onConnect && available?.length === 0 && optionsView.kind !== "error" && <Button type="button" variant="link" disabled={disabled} onClick={onConnect}>Connect GitHub</Button>}
+    {onConnect && optionsView.kind !== "error" && (
+      <Button
+        type="button"
+        variant="link"
+        size={available?.length ? "sm" : undefined}
+        className={available?.length ? "h-auto p-0 text-xs" : undefined}
+        disabled={disabled}
+        onClick={onConnect}
+      >
+        {available?.length ? "Connect another account" : "Connect GitHub"}
+      </Button>
+    )}
   </div>;
 }
