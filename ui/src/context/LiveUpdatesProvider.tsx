@@ -2060,7 +2060,7 @@ function buildDirectChatToast(
       label: "Open chat",
       href: applyCompanyPrefix(directChatPath(authorId, shareId ?? undefined), extractCompanyPrefixFromPath(pathname)),
     },
-    dedupeKey: shareId ? `chat-share:${shareId}` : `direct-chat:${authorId}`,
+    dedupeKey: shareId ? `chat-share:${shareId}` : `direct-chat:${companyId}:${authorId}`,
   };
 }
 
