@@ -343,6 +343,7 @@ const state = vi.hoisted(() => ({
       cleanup: vi.fn(async () => undefined),
     }),
   ),
+  steeredCommentAttachments: vi.fn(async (): Promise<Map<string, { ids: string[]; byteSize: number }>> => new Map()),
   renderNativeRunnerStagedAttachmentPrompt: vi.fn(() => ""),
   resolveCurrentWakeCommentsBinding: vi.fn(
     async (): Promise<Record<string, unknown> | null> => null,
@@ -441,6 +442,7 @@ vi.mock("./assigned-mcp-tools.js", async (importOriginal) => ({
 
 vi.mock("./native-runner-file-handoff.js", () => ({
   stageNativeRunnerWakeAttachments: state.stageNativeRunnerWakeAttachments,
+  steeredCommentAttachments: state.steeredCommentAttachments,
   renderNativeRunnerStagedAttachmentPrompt:
     state.renderNativeRunnerStagedAttachmentPrompt,
 }));
@@ -13200,15 +13202,162 @@ describe("native session same-turn steering", () => {
     });
   });
 
-  async function startActiveSession() {
+  async function startActiveSession(useRunnerd = false) {
     const running = executePaperclipNativeSession({
       db: leaseDb(),
       execution,
       runnerInstanceId: "runner",
+      useRunnerd,
     });
     await vi.waitFor(() => expect(state.release).toBeTypeOf("function"));
     return { running };
   }
+
+  describe("with attachments", () => {
+    const commentId = "10000000-0000-4000-8000-000000000301";
+    const message = "Look ![shot](/api/attachments/10000000-0000-4000-8000-000000000302/content)";
+    const cleanup = vi.fn(async () => undefined);
+    const staged = (unavailableReason: string | null = null, ids = ["shot"]) => ({
+      attachments: ids.map((id) => ({ id, unavailableReason })), cleanup,
+    });
+    const send = (timeoutMs?: number) => steerNativeSession({
+      runId: execution.binding.runId, message, correlationId: commentId, timeoutMs,
+    });
+
+    async function withRunnerd(check: () => Promise<void>) {
+      const previousPaperclipHome = process.env.PAPERCLIP_HOME;
+      const home = await mkdtemp(join(tmpdir(), "paperclip-steered-files-"));
+      process.env.PAPERCLIP_HOME = home;
+      const { running } = await startActiveSession(true);
+      state.stageNativeRunnerWakeAttachments.mockClear();
+      state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot"], byteSize: 1 }]]));
+      state.renderNativeRunnerStagedAttachmentPrompt.mockReturnValue("staged files");
+      cleanup.mockClear();
+      try {
+        await check();
+      } finally {
+        state.release?.();
+        await running;
+        await closeIdleWarmNativeSessionsForRestart();
+        if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+        else process.env.PAPERCLIP_HOME = previousPaperclipHome;
+        await rm(home, { recursive: true, force: true });
+        state.steeredCommentAttachments.mockReset().mockResolvedValue(new Map());
+        state.renderNativeRunnerStagedAttachmentPrompt.mockReset().mockReturnValue("");
+      }
+    }
+
+    it("stages the files first, sends them with the message, and clears them with the run", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => {
+          expect(steer).not.toHaveBeenCalled();
+          return staged();
+        });
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledWith(expect.objectContaining({ steeredCommentId: commentId }));
+        expect(steer).toHaveBeenCalledExactlyOnceWith({
+          turnId: "provider-turn-1",
+          message: { role: "user", text: `${message}\n\nstaged files` },
+          correlationId: commentId,
+        });
+        expect(cleanup).not.toHaveBeenCalled();
+      });
+      expect(cleanup).toHaveBeenCalledOnce();
+    });
+
+    it("keeps the message queued when a file cannot be staged, and stages again on retry", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged("attachment_staging_failed"));
+        await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(steer).not.toHaveBeenCalled();
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged());
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(steer).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("does not deliver a message late when staging is slow, and reuses the files on retry", async () => {
+      await withRunnerd(async () => {
+        let finishStaging!: (stage: ReturnType<typeof staged>) => void;
+        const files = new Promise<ReturnType<typeof staged>>((resolve) => { finishStaging = resolve; });
+        state.stageNativeRunnerWakeAttachments.mockReturnValueOnce(files);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        finishStaging(staged());
+        await files;
+        expect(steer).not.toHaveBeenCalled();
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledOnce();
+      });
+    });
+
+    it("stages again when the message's files changed before a retry", async () => {
+      await withRunnerd(async () => {
+        let finishStaging!: (stage: ReturnType<typeof staged>) => void;
+        const files = new Promise<ReturnType<typeof staged>>((resolve) => { finishStaging = resolve; });
+        state.stageNativeRunnerWakeAttachments.mockReturnValueOnce(files);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        finishStaging(staged());
+        state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot", "second"], byteSize: 2 }]]));
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged());
+        await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(steer).not.toHaveBeenCalled();
+        state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, ["shot", "second"]));
+        await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(3);
+      });
+    });
+
+    it.each([
+      ["files", { ids: Array.from({ length: 20 }, (_, index) => `file-${index}`), byteSize: 20 }, 5],
+      ["bytes", { ids: ["large"], byteSize: 1024 ** 3 }, 2],
+    ])("keeps messages queued after a run reaches its limit of steered %s", async (_label, files, messages) => {
+      await withRunnerd(async () => {
+        for (let index = 0; index <= messages; index += 1) {
+          const correlationId = `message-${index}`;
+          state.steeredCommentAttachments.mockResolvedValue(new Map([[correlationId, files]]));
+          if (index < messages) state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, files.ids));
+          const sent = steerNativeSession({ runId: execution.binding.runId, message, correlationId });
+          if (index < messages) await expect(sent).resolves.toEqual({ turnId: "provider-turn-1" });
+          else await expect(sent).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        }
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(messages);
+      });
+    });
+
+    it("cancels a stalled copy when the run ends", async () => {
+      let signal: AbortSignal | undefined;
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(((input: { signal: AbortSignal }) => {
+          signal = input.signal;
+          return new Promise((_resolve, reject) => {
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+          });
+        }) as never);
+        await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        expect(signal?.aborted).toBe(false);
+      });
+      expect(signal?.aborted).toBe(true);
+    });
+
+    it("does not steer into a turn that ended while the files were staged", async () => {
+      await withRunnerd(async () => {
+        state.stageNativeRunnerWakeAttachments.mockImplementationOnce(async () => {
+          snapshot.mockResolvedValue({ activeTurnId: null });
+          return staged();
+        });
+        await expect(send()).rejects.toMatchObject({ code: "steering_stale_turn" });
+        expect(steer).not.toHaveBeenCalled();
+      });
+    });
+
+    it("keeps the message queued when the session cannot stage files", async () => {
+      const { running } = await startActiveSession();
+      await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+      expect(steer).not.toHaveBeenCalled();
+      state.release?.();
+      await running;
+    });
+  });
 
   it("correlates the queued comment with the active provider turn acknowledgement", async () => {
     const { running } = await startActiveSession();
@@ -37625,6 +37774,7 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         itemId: "item-1",
       };
       const nextExec = structuredClone(fixture.next);
+      nextExec.completionContract = { ...nextExec.completionContract, id: randomUUID() };
       const instrDir = join(fixture.stateDir, "instr");
       await mkdir(instrDir, { recursive: true });
       await writeFile(join(instrDir, "AGENTS.md"), "# fixture\n");
@@ -37843,6 +37993,756 @@ describe("reused plugin task lease rotation without same_provider_task", () => {
         vi.mocked(usageDeliveryModule.createNativeUsageDelivery).mockImplementation(originalCreateUsageDelivery);
         restoreSpy?.mockRestore();
         inspected.mockRestore();
+        projection.mockRestore();
+        await fixture.cleanup();
+      }
+    },
+    60_000,
+  );
+
+  it.each(["ok_retires_unretained", "fail_closed_active_goal", "fail_closed_predecessor_not_stopped"] as const)(
+    "retires unretained remoteWarmRecovery reuseProcess=false predecessor cleanly and keeps safety checks (%s)",
+    async mode => {
+      let task1Stopped = false;
+      const runnerInstanceId = randomUUID();
+      const fixture = await seedReusablePluginLeaseFixture({
+        prefix: `warm-reuse-unretained-${mode}`,
+        initialProviderLeaseId: "task-1",
+        run1Status: "running",
+        releaseResumeOnly: true,
+        workerCall: async (method, params) => {
+          if (method === "environmentAcquireLease") {
+            return { providerLeaseId: "task-2", metadata: { creationOperationId: params.creationOperationId } };
+          }
+          if (method !== "environmentTask") return undefined;
+          switch (params.operation.kind) {
+            case "status":
+              return {
+                kind: "status",
+                taskId: params.taskId,
+                phase: task1Stopped ? "completed" : "running",
+                executionStopped: task1Stopped,
+                sessionStateAvailable: false,
+              };
+            case "stop":
+              if (params.taskId === "task-1") task1Stopped = true;
+              return { kind: "accepted", taskId: params.taskId };
+            case "read_state":
+              throw environmentTaskRuntime.createUnconfirmedPluginCheckpointError({
+                executionStopped: true,
+                sessionStateAvailable: false,
+              });
+            case "describe":
+              return {
+                kind: "description",
+                taskId: params.taskId,
+                launchPreparationVersion: 1,
+                projectAuthCheckVersion: 1,
+                warmTaskVersion: 1,
+                releaseResumeVersion: 1,
+                resumeIdentityVersion: 1,
+                configuredEnvironmentVersion: 1,
+                runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+              };
+            default:
+              return { kind: "accepted", taskId: params.taskId };
+          }
+        },
+      });
+      const identity1 = {
+        runId: fixture.run1Id,
+        normalizedSessionId: fixture.normalizedSessionId,
+        runnerInstanceId,
+        environmentLeaseId: fixture.lease1.id,
+        turnId: "turn-1",
+        itemId: "item-1",
+      };
+      const nextExec = structuredClone(fixture.next);
+      nextExec.completionContract = { ...nextExec.completionContract, id: randomUUID() };
+      const instrDir = join(fixture.stateDir, "instr");
+      await mkdir(instrDir, { recursive: true });
+      await writeFile(join(instrDir, "AGENTS.md"), "# fixture\n");
+      if ("runtimeContext" in nextExec) {
+        nextExec.runtimeContext.instructions = {
+          ...nextExec.runtimeContext.instructions,
+          bundle: { ...nextExec.runtimeContext.instructions.bundle, rootPath: instrDir },
+        };
+        nextExec.runtimeContext.mcp = { ...nextExec.runtimeContext.mcp, assignmentSetId: "paperclip.live-apps.v1" };
+        nextExec.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(nextExec.runtimeContext);
+      }
+
+      const validated = validatePrpStructuredRunResult({
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "done",
+        completionClaim: {
+          contractRevision: fixture.first.completionContract.contract.revision,
+          objectiveSatisfied: true,
+          criteria: [],
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+        artifacts: [],
+        attentionRequests: [],
+      });
+      if (!validated.ok) throw new Error("Invalid completion fixture");
+
+      const { environmentService } = await import("../environments.js");
+      const envSvc = environmentService(fixture.pgDb);
+      const inspected = vi.spyOn(remoteWarmRecoveryRuntime, "inspectRemoteWarmSessionRecovery");
+      const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+      let restoreSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+      try {
+        const runnerEnv = { ANTHROPIC_API_KEY: "synthetic-fixture" };
+        const target1 = await fixture.resolveTarget(fixture.lease1);
+        let root1 = "";
+        state.execute.mockReset()
+          .mockImplementationOnce(async options => {
+            state.createTransport.mockClear();
+            state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+            root1 = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+            await fixture.writeAuthority(root1, identity1, "ready");
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: identity1.turnId,
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-1",
+              driverKind: fixture.first.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          })
+          .mockImplementationOnce(async options => {
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: "turn-2",
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-2",
+              driverKind: nextExec.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          });
+
+        await expect(executePaperclipNativeSession({
+          db: fixture.pgDb,
+          execution: fixture.first,
+          runnerInstanceId: identity1.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          managedAiCredentialIdentity: "rev-1",
+          managedAiAccountIdentity: "acct-1",
+          managedAiCredentialHome: fixture.credHome,
+          runnerEnvironment: runnerEnv,
+          runnerExecutionTarget: target1,
+        })).resolves.toMatchObject({ exitCode: 0 });
+        await closeIdleWarmNativeSessionsForRestart();
+
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          status: "succeeded",
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+        const contractId1 = randomUUID();
+        await fixture.pgDb.insert(fixture.dbModule.completionContracts).values({
+          id: contractId1,
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          revision: 1,
+          schemaVersion: "paperclip.completion-contract.v1",
+          policyVersion: "v1",
+          risk: "low",
+          completionAuthority: "agent",
+          incompleteCriteriaPolicy: "block",
+          contractJson: {},
+          canonicalSha256: "a".repeat(64),
+          createdByActorType: "user",
+          createdByActorId: "fixture",
+        });
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          completionContractId: contractId1,
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+        const [nativeResult1] = await fixture.pgDb.insert(fixture.dbModule.nativeRunResults).values({
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          runId: fixture.run1Id,
+          completionContractId: contractId1,
+          serverFingerprint: "reuse-false-unretained",
+          schemaStatus: "accepted",
+          resultJson: {},
+          canonicalSha256: "b".repeat(64),
+        }).returning();
+        await fixture.pgDb.update(fixture.dbModule.nativeRunFinalizations).set({
+          phase: "committed",
+          resultId: nativeResult1!.id,
+          leaseOwner: null,
+          controllerPid: 2_000_000_001,
+          controllerProcessStartedAt: new Date(Date.now() - 60_000),
+          controllerBootId: "boot-1",
+        }).where(fixture.eq(fixture.dbModule.nativeRunFinalizations.runId, fixture.run1Id));
+        await fixture.pgDb.update(environmentLeases).set({
+          status: "retained",
+          metadata: {
+            ...fixture.lease1.metadata,
+            runnerTaskDispatched: true,
+            runnerTaskExecutionStopped: false,
+            runnerTaskSessionRetained: false,
+            runnerTaskIdentity: {
+              runnerId: identity1.runnerInstanceId,
+              leaseId: fixture.lease1.id,
+              runId: fixture.run1Id,
+              sessionId: fixture.normalizedSessionId,
+              turnId: identity1.turnId,
+              itemId: identity1.itemId,
+            },
+          },
+        }).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+
+        if (mode === "fail_closed_predecessor_not_stopped") {
+          await envSvc.acquireLease({
+            companyId: fixture.companyId,
+            environmentId: fixture.environmentId,
+            issueId: fixture.issueId,
+            heartbeatRunId: fixture.run1Id,
+            leasePolicy: "ephemeral",
+            provider: fixture.lease1.provider,
+            providerLeaseId: "task-rival-active",
+            metadata: { ...fixture.lease1.metadata, agentId: fixture.agentId },
+          });
+        }
+
+        const [lease1Latest] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+        const lease2 = await envSvc.acquireLease({
+          companyId: fixture.companyId,
+          environmentId: fixture.environmentId,
+          issueId: fixture.issueId,
+          heartbeatRunId: fixture.run2Id,
+          leasePolicy: "reuse_by_environment",
+          replacesReusableLeaseId: fixture.lease1.id,
+          provider: fixture.lease1.provider,
+          providerLeaseId: "task-1",
+          metadata: {
+            driver: "plugin",
+            pluginId: lease1Latest!.metadata!.pluginId,
+            pluginKey: lease1Latest!.metadata!.pluginKey,
+            driverKey: "tasks",
+            runnerTaskLease: true,
+            agentId: fixture.agentId,
+            runnerTaskIdentity: lease1Latest!.metadata!.runnerTaskIdentity,
+          },
+        });
+        const run2RunnerId = randomUUID();
+        await fixture.pgDb.insert(fixture.dbModule.completionContracts).values({
+          id: nextExec.completionContract.id,
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          revision: 2,
+          schemaVersion: "paperclip.completion-contract.v1",
+          policyVersion: "v1",
+          risk: "low",
+          completionAuthority: "agent",
+          incompleteCriteriaPolicy: "block",
+          contractJson: {},
+          canonicalSha256: nextExec.completionContract.sha256,
+          createdByActorType: "user",
+          createdByActorId: "fixture",
+        });
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          runnerInstanceId: run2RunnerId,
+          completionContractId: nextExec.completionContract.id,
+          completionContractSha256: nextExec.completionContract.sha256,
+          runnerProfileJson: { nativeExecutionInput: nextExec },
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run2Id));
+        await fixture.pgDb.update(fixture.dbModule.issues).set({
+          executionRunId: fixture.run2Id,
+        }).where(fixture.eq(fixture.dbModule.issues.id, fixture.issueId));
+        const target2 = await fixture.resolveTarget(lease2);
+        await chmod(root1, 0o700);
+        await chmod(join(root1, "control-plane"), 0o700);
+        await chmod(join(root1, "runner"), 0o700);
+        const checkpointDir = join(fixture.stateDir, `cp-${randomUUID()}`);
+        await mkdir(checkpointDir, { recursive: true, mode: 0o700 });
+
+        await fixture.writeAuthority(root1, identity1, "ready");
+        await chmod(root1, 0o700);
+        await chmod(join(root1, "control-plane"), 0o700);
+        await chmod(join(root1, "runner"), 0o700);
+        const checkpointControlPlane = new DurablePrpControlPlane({
+          stateDirectory: checkpointDir,
+          identity: identity1,
+          expectedRunnerVersion: "fixture",
+          expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+        });
+        let savedCheckpoint: import("../../vendor/paperclip-runner/index.js").DurablePrpCheckpoint | undefined;
+        checkpointControlPlane.setCheckpointPersistence(async checkpoint => { savedCheckpoint = checkpoint; });
+        await checkpointControlPlane.flushCheckpoint();
+        await checkpointControlPlane.stop();
+        restoreSpy = vi.spyOn(runnerCheckpoint, "restoreNativeRunnerCheckpoint").mockImplementation(async (_db, binding, directory) => {
+          if (binding.runId !== fixture.run1Id || !savedCheckpoint) return null;
+          savedCheckpoint.restoreSessionDirectory(directory);
+          await writeFile(
+            join(directory, "control-plane", "control-plane-state.json"),
+            JSON.stringify({
+              ...durableControlPlaneState(identity1),
+              commands: [{ commandId: "cmd-1", controllerSeq: 1, type: "turn.start", status: "completed" }],
+              committedEvents: [{
+                sourceSeq: 1,
+                eventType: "run.terminal",
+                envelope: {
+                  ...identity1,
+                  payload: {
+                    schema: "paperclip.prp.event.v1",
+                    eventType: "run.terminal",
+                    sourceKind: "runner",
+                    sourceInstanceId: identity1.runnerInstanceId,
+                    runId: identity1.runId,
+                    normalizedSessionId: identity1.normalizedSessionId,
+                    payload: { reportedWorkDisposition: "done" },
+                  },
+                },
+              }],
+            }),
+          );
+          return savedCheckpoint;
+        });
+
+        const recoveredSession = {
+          snapshot: vi.fn(async () => undefined as unknown),
+          // Close simulates submitted=false / unretained close: stops task-1 without retaining.
+          close: vi.fn(async () => {
+            task1Stopped = true;
+            await rm(join(root1, "runner"), { recursive: true, force: true });
+            if (target2?.kind === "remote" && target2.transport === "sandbox") {
+              await target2.runnerTask!({ kind: "status" });
+            }
+          }),
+        };
+        inspected.mockImplementationOnce(async request => {
+          const reuseProcess = request.canReuseProcess(fixture.first);
+          expect(reuseProcess).toBe(false);
+          const checkpoint = {
+            identity: {
+              runId: fixture.run1Id,
+              sessionId: fixture.normalizedSessionId,
+              companyId: fixture.companyId,
+              issueId: fixture.issueId,
+              agentId: fixture.agentId,
+            },
+            providerSessionId: "provider-1",
+            activeTurnId: null,
+            pendingRuntimeRequests: [],
+            semanticResult: { summary: "prior" },
+            terminal: { runTerminalState: "succeeded" as const },
+            ...(mode === "fail_closed_active_goal"
+              ? {
+                  goal: {
+                    id: "goal-active",
+                    revision: 1,
+                    status: "active" as const,
+                    objective: "Must not drop active goal",
+                    criteria: [],
+                  },
+                }
+              : {}),
+          };
+          recoveredSession.snapshot.mockResolvedValue(checkpoint);
+          return {
+            identity: identity1,
+            checkpoint: checkpoint as never,
+            previousExecution: fixture.first,
+            reuseProcess,
+            releasedSource: identity1,
+            remote: { providerLeaseId: "task-1", remoteCwd: "." },
+            revalidate: async () => undefined,
+          };
+        });
+
+        const originalCreateBackend = state.createBackend.getMockImplementation()!;
+        state.createBackend.mockImplementationOnce((backendExec, backendOpts) => {
+          state.createTransport.mockClear();
+          backendOpts.codexTransportFactory!();
+          return {
+            ...originalCreateBackend(backendExec, backendOpts),
+            recoverSession: async () => ({ recovered: true, session: recoveredSession }),
+          };
+        });
+
+        const runPromise = executePaperclipNativeSession({
+          db: fixture.pgDb,
+          execution: nextExec,
+          runnerInstanceId: run2RunnerId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          managedAiCredentialIdentity: "rev-1",
+          managedAiAccountIdentity: "acct-1",
+          runnerEnvironment: runnerEnv,
+          runnerExecutionTarget: target2,
+        });
+
+        if (mode === "ok_retires_unretained") {
+          await expect(runPromise).resolves.toMatchObject({ exitCode: 0 });
+          const [updatedLease1] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+          const [updatedLease2] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, lease2.id));
+          expect(updatedLease1!.metadata).toMatchObject({ runnerTaskSessionRetained: false });
+          expect(updatedLease2!.providerLeaseId).toBe("task-2");
+          expect(state.execute.mock.calls.at(-1)?.[0]).toMatchObject({
+            replaceAfterConfirmedProviderStateLoss: true,
+          });
+        } else if (mode === "fail_closed_predecessor_not_stopped") {
+          await expect(runPromise).rejects.toThrow("Plugin Runner retained session is not authorized (reason: predecessor_not_stopped)");
+        } else {
+          await expect(runPromise).resolves.toMatchObject({ exitCode: 0 });
+          expect(state.execute.mock.calls.at(-1)?.[0]).toMatchObject({
+            existingSession: undefined,
+            replaceAfterConfirmedProviderStateLoss: false,
+            persistedSession: expect.objectContaining({
+              goal: expect.objectContaining({ id: "goal-active", status: "active" }),
+            }),
+          });
+        }
+      } finally {
+        restoreSpy?.mockRestore();
+        inspected.mockRestore();
+        projection.mockRestore();
+        await fixture.cleanup();
+      }
+    },
+    60_000,
+  );
+
+  it.each(["resumed_new_task", "resumed_replaced_task", "per_turn_resumed_new_task", "fail_closed_read_state_unconfirmed_not_stopped"] as const)(
+    "retires stale durableBinding when prior run succeeded with runnerTaskSessionRetained=false on resumed environment (%s)",
+    async mode => {
+      const runnerInstanceId = randomUUID();
+      let task2Stopped = false;
+      let nextTaskNumber = mode === "resumed_replaced_task" ? 2 : 3;
+      const fixture = await seedReusablePluginLeaseFixture({
+        prefix: `stale-unretained-${mode}`,
+        initialProviderLeaseId: "task-1",
+        run1Status: "running",
+        releaseResumeOnly: false,
+        workerCall: async (method, params) => {
+          if (method === "environmentAcquireLease") {
+            const taskId = `task-${nextTaskNumber}`;
+            nextTaskNumber += 1;
+            return { providerLeaseId: taskId, metadata: { creationOperationId: params.creationOperationId } };
+          }
+          if (method !== "environmentTask") return undefined;
+          switch (params.operation.kind) {
+            case "status":
+              if (params.taskId === "task-1") {
+                return {
+                  kind: "status",
+                  taskId: params.taskId,
+                  phase: "completed",
+                  executionStopped: mode !== "fail_closed_read_state_unconfirmed_not_stopped",
+                  sessionStateAvailable: false,
+                };
+              }
+              return {
+                kind: "status",
+                taskId: params.taskId,
+                phase: task2Stopped ? "completed" : "running",
+                executionStopped: params.taskId === "task-2" ? task2Stopped : false,
+                sessionStateAvailable: false,
+              };
+            case "stop":
+              if (params.taskId === "task-2") task2Stopped = true;
+              return { kind: "accepted", taskId: params.taskId };
+            case "read_state":
+              throw environmentTaskRuntime.createUnconfirmedPluginCheckpointError({
+                executionStopped: mode !== "fail_closed_read_state_unconfirmed_not_stopped",
+                sessionStateAvailable: false,
+              });
+            case "describe":
+              return {
+                kind: "description",
+                taskId: params.taskId,
+                launchPreparationVersion: 1,
+                projectAuthCheckVersion: 1,
+                warmTaskVersion: 1,
+                releaseResumeVersion: 1,
+                resumeIdentityVersion: 1,
+                configuredEnvironmentVersion: 1,
+                runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+              };
+            default:
+              return { kind: "accepted", taskId: params.taskId };
+          }
+        },
+      });
+      const identity1 = {
+        runId: fixture.run1Id,
+        normalizedSessionId: fixture.normalizedSessionId,
+        runnerInstanceId,
+        environmentLeaseId: fixture.lease1.id,
+        turnId: "turn-1",
+        itemId: "item-1",
+      };
+      const nextExec = structuredClone(fixture.next);
+      nextExec.completionContract = { ...nextExec.completionContract, id: randomUUID() };
+      if (mode === "per_turn_resumed_new_task") {
+        nextExec.session.lifecyclePolicy = { mode: "per_turn", idleTimeoutMs: null };
+      }
+      const instrDir = join(fixture.stateDir, "instr");
+      await mkdir(instrDir, { recursive: true });
+      await writeFile(join(instrDir, "AGENTS.md"), "# fixture\n");
+      if ("runtimeContext" in nextExec) {
+        nextExec.runtimeContext.instructions = {
+          ...nextExec.runtimeContext.instructions,
+          bundle: { ...nextExec.runtimeContext.instructions.bundle, rootPath: instrDir },
+        };
+        nextExec.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(nextExec.runtimeContext);
+      }
+
+      const validated = validatePrpStructuredRunResult({
+        schema: "paperclip.run_result.v1",
+        reportedWorkDisposition: "done",
+        summary: "done",
+        completionClaim: {
+          contractRevision: fixture.first.completionContract.contract.revision,
+          objectiveSatisfied: true,
+          criteria: [],
+          remainingWork: [],
+        },
+        evidence: [],
+        verification: [],
+        artifacts: [],
+        attentionRequests: [],
+      });
+      if (!validated.ok) throw new Error("Invalid completion fixture");
+
+      const { environmentService } = await import("../environments.js");
+      const { remoteTerminationReceipt } = await import("../remote-execution-termination.js");
+      const envSvc = environmentService(fixture.pgDb);
+      const projection = vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });
+
+      try {
+        const runnerEnv = { OPENAI_API_KEY: "synthetic-fixture" };
+        const target1 = await fixture.resolveTarget(fixture.lease1);
+        let root1 = "";
+        state.execute.mockReset()
+          .mockImplementationOnce(async options => {
+            state.createTransport.mockClear();
+            state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+            root1 = state.createTransport.mock.calls.at(-1)![0].stateDirectory!;
+            await fixture.writeAuthority(root1, identity1, "ready");
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: identity1.turnId,
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-1",
+              driverKind: fixture.first.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          })
+          .mockImplementationOnce(async options => {
+            await options.onSession?.({ close: vi.fn(async () => undefined) });
+            return {
+              result: validated.result,
+              terminal: { runTerminalState: "succeeded" },
+              turnId: "turn-2",
+              normalizedSessionId: fixture.normalizedSessionId,
+              providerSessionId: "provider-2",
+              driverKind: nextExec.session.driverKind,
+              driverVersion: "1",
+              nativeEventCount: 1,
+              highestContiguousSourceSeq: 1,
+              usage: null,
+            };
+          });
+
+        await expect(executePaperclipNativeSession({
+          db: fixture.pgDb,
+          execution: fixture.first,
+          runnerInstanceId: identity1.runnerInstanceId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          managedAiCredentialIdentity: "rev-1",
+          managedAiAccountIdentity: "acct-1",
+          managedAiCredentialHome: fixture.credHome,
+          runnerEnvironment: runnerEnv,
+          runnerExecutionTarget: target1,
+        })).resolves.toMatchObject({ exitCode: 0 });
+        await closeIdleWarmNativeSessionsForRestart();
+
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          status: "succeeded",
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+        const contractId1 = randomUUID();
+        await fixture.pgDb.insert(fixture.dbModule.completionContracts).values({
+          id: contractId1,
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          revision: 1,
+          schemaVersion: "paperclip.completion-contract.v1",
+          policyVersion: "v1",
+          risk: "low",
+          completionAuthority: "agent",
+          incompleteCriteriaPolicy: "block",
+          contractJson: {},
+          canonicalSha256: "a".repeat(64),
+          createdByActorType: "user",
+          createdByActorId: "fixture",
+        });
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          completionContractId: contractId1,
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run1Id));
+        const [nativeResult1] = await fixture.pgDb.insert(fixture.dbModule.nativeRunResults).values({
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          runId: fixture.run1Id,
+          completionContractId: contractId1,
+          serverFingerprint: "reuse-false-unretained",
+          schemaStatus: "accepted",
+          resultJson: {},
+          canonicalSha256: "b".repeat(64),
+        }).returning();
+        await fixture.pgDb.update(fixture.dbModule.nativeRunFinalizations).set({
+          phase: "committed",
+          resultId: nativeResult1!.id,
+          leaseOwner: null,
+          controllerPid: 2_000_000_001,
+          controllerProcessStartedAt: new Date(Date.now() - 60_000),
+          controllerBootId: "boot-1",
+        }).where(fixture.eq(fixture.dbModule.nativeRunFinalizations.runId, fixture.run1Id));
+        const [lease1Latest] = await fixture.pgDb.select().from(environmentLeases).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+        const termination = remoteTerminationReceipt(lease1Latest!, { providerLeaseId: "task-1", state: "stopped" });
+        await fixture.pgDb.update(environmentLeases).set({
+          status: "released",
+          releasedAt: new Date(),
+          cleanupStatus: "success",
+          metadata: {
+            ...lease1Latest!.metadata,
+            runnerTaskDispatched: false,
+            runnerTaskExecutionStopped: true,
+            runnerTaskSessionRetained: false,
+            remoteExecutionTermination: termination,
+            runnerTaskIdentity: {
+              runnerId: identity1.runnerInstanceId,
+              leaseId: fixture.lease1.id,
+              runId: fixture.run1Id,
+              sessionId: fixture.normalizedSessionId,
+              turnId: identity1.turnId,
+              itemId: identity1.itemId,
+            },
+          },
+        }).where(fixture.eq(environmentLeases.id, fixture.lease1.id));
+
+        // Reused environment acquires a fresh lease whose sandboxLeaseAcquisition outcome is "resumed".
+        const lease2 = await envSvc.acquireLease({
+          companyId: fixture.companyId,
+          environmentId: fixture.environmentId,
+          issueId: fixture.issueId,
+          heartbeatRunId: fixture.run2Id,
+          leasePolicy: "reuse_by_environment",
+          provider: fixture.lease1.provider,
+          providerLeaseId: mode === "resumed_replaced_task" ? "task-1" : "task-2",
+          metadata: {
+            driver: "plugin",
+            pluginId: lease1Latest!.metadata!.pluginId,
+            pluginKey: lease1Latest!.metadata!.pluginKey,
+            driverKey: "tasks",
+            runnerTaskLease: true,
+            agentId: fixture.agentId,
+            ...(mode === "resumed_replaced_task" ? { runnerTaskReused: true, runnerTaskPreviousLeaseId: fixture.lease1.id } : {}),
+          },
+        });
+        const run2RunnerId = randomUUID();
+        await fixture.pgDb.insert(fixture.dbModule.completionContracts).values({
+          id: nextExec.completionContract.id,
+          companyId: fixture.companyId,
+          issueId: fixture.issueId,
+          revision: 2,
+          schemaVersion: "paperclip.completion-contract.v1",
+          policyVersion: "v1",
+          risk: "low",
+          completionAuthority: "agent",
+          incompleteCriteriaPolicy: "block",
+          contractJson: {},
+          canonicalSha256: nextExec.completionContract.sha256,
+          createdByActorType: "user",
+          createdByActorId: "fixture",
+        });
+        await fixture.pgDb.update(fixture.dbModule.heartbeatRuns).set({
+          runnerInstanceId: run2RunnerId,
+          completionContractId: nextExec.completionContract.id,
+          completionContractSha256: nextExec.completionContract.sha256,
+          runnerProfileJson: { nativeExecutionInput: nextExec },
+        }).where(fixture.eq(fixture.dbModule.heartbeatRuns.id, fixture.run2Id));
+        await fixture.pgDb.update(fixture.dbModule.issues).set({
+          executionRunId: fixture.run2Id,
+        }).where(fixture.eq(fixture.dbModule.issues.id, fixture.issueId));
+        const target2 = {
+          ...(await fixture.resolveTarget(lease2)),
+          sandboxLeaseAcquisition: {
+            outcome: "resumed" as const,
+            providerLeaseId: mode === "resumed_replaced_task" ? "task-1" : "task-2",
+          },
+        };
+        await chmod(root1, 0o700);
+        await chmod(join(root1, "control-plane"), 0o700);
+        await chmod(join(root1, "runner"), 0o700);
+        await fixture.writeAuthority(root1, identity1, "ready");
+        await rm(join(root1, "runner"), { recursive: true, force: true });
+        await writeFile(
+          join(root1, "control-plane", "control-plane-state.json"),
+          JSON.stringify({
+            ...durableControlPlaneState(identity1),
+            commands: [{ commandId: "cmd-1", controllerSeq: 1, type: "turn.start", status: "completed" }],
+            committedEvents: [{
+              sourceSeq: 1,
+              eventType: "run.terminal",
+              envelope: {
+                ...identity1,
+                payload: {
+                  schema: "paperclip.prp.event.v1",
+                  eventType: "run.terminal",
+                  sourceKind: "runner",
+                  sourceInstanceId: identity1.runnerInstanceId,
+                  runId: identity1.runId,
+                  normalizedSessionId: identity1.normalizedSessionId,
+                  payload: { reportedWorkDisposition: "done" },
+                },
+              },
+            }],
+          }),
+        );
+        await chmod(root1, 0o700);
+        await chmod(join(root1, "control-plane"), 0o700);
+
+        const runPromise = executePaperclipNativeSession({
+          db: fixture.pgDb,
+          execution: nextExec,
+          runnerInstanceId: run2RunnerId,
+          useRunnerd: true,
+          runnerIngressAuthorized: true,
+          managedAiCredentialIdentity: "rev-1",
+          managedAiAccountIdentity: "acct-1",
+          managedAiCredentialHome: fixture.credHome,
+          runnerEnvironment: runnerEnv,
+          runnerExecutionTarget: target2 as never,
+        });
+
+        if (mode === "fail_closed_read_state_unconfirmed_not_stopped") {
+          await expect(runPromise).rejects.toThrow("checkpoint_status_unconfirmed");
+        } else {
+          await expect(runPromise).resolves.toMatchObject({ exitCode: 0 });
+        }
+      } finally {
         projection.mockRestore();
         await fixture.cleanup();
       }

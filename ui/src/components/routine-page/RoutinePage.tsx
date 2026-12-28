@@ -12,8 +12,10 @@ import {
   ChevronDown,
   Copy,
   GitBranch,
+  Globe,
   History,
   KeyRound,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -29,6 +31,8 @@ import { RunButton } from "@/components/AgentActionButtons";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ScheduleEditor } from "@/components/ScheduleEditor";
 import { TaskSummaryList } from "@/components/TaskSummaryList";
+import { TeamBadge } from "@/components/teams/TeamBadge";
+import type { ResourceAccessEntity } from "@/components/teams/types";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -80,6 +84,13 @@ export type RoutinePageProps = {
   responsibleUser: RoutinePerson | null;
   /** Leave undefined while areas of responsibility are switched off; the field is then hidden. */
   responsibilities?: readonly RoutineResponsibility[];
+  /** Principals (owners + explicit people, agents, teams) with access when the routine is private. */
+  accessPrincipals?: readonly ResourceAccessEntity[];
+  accessLoading?: boolean;
+  /** True when the explicit access-members request failed. */
+  accessError?: boolean;
+  /** Opens the share modal to view or edit who can access a private routine. */
+  onManageAccess?: () => void;
   /** Tasks this routine created, newest first. Pass the pages loaded so far. */
   history: readonly Issue[];
   historyLoading?: boolean;
@@ -134,6 +145,113 @@ function PersonAvatar({ person }: { person: RoutinePerson }) {
       {person.avatarUrl ? <AvatarImage src={person.avatarUrl} alt="" /> : null}
       <AvatarFallback>{deriveInitials(person.name)}</AvatarFallback>
     </Avatar>
+  );
+}
+
+const MAX_STACKED_ACCESS_AVATARS = 4;
+
+function StackedAccessAvatar({ entity }: { entity: ResourceAccessEntity }) {
+  if (entity.entityType === "team") {
+    return (
+      <span
+        title={entity.displayName}
+        className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-background ring-2 ring-background"
+      >
+        <TeamBadge size="sm" className="size-5 rounded-full [&>svg]:size-3" />
+      </span>
+    );
+  }
+  if (entity.entityType === "agent") {
+    return (
+      <span
+        title={entity.displayName}
+        className="inline-flex size-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-background ring-2 ring-background"
+      >
+        <AgentAvatar
+          agent={{
+            id: entity.entityId,
+            name: entity.displayName,
+            appearance: entity.appearance,
+          }}
+          size={20}
+        />
+      </span>
+    );
+  }
+  return (
+    <Avatar size="xs" title={entity.displayName} className="ring-2 ring-background" aria-hidden="true">
+      {entity.avatarUrl ? <AvatarImage src={entity.avatarUrl} alt="" /> : null}
+      <AvatarFallback>{deriveInitials(entity.displayName)}</AvatarFallback>
+    </Avatar>
+  );
+}
+
+function PrivateAccessSummaryRow({
+  principals,
+  loading = false,
+  error = false,
+  onManageAccess,
+}: {
+  principals: readonly ResourceAccessEntity[];
+  loading?: boolean;
+  error?: boolean;
+  onManageAccess?: () => void;
+}) {
+  const visible = principals.slice(0, MAX_STACKED_ACCESS_AVATARS);
+  const overflowCount = Math.max(0, principals.length - visible.length);
+  const summaryLabel = loading
+    ? "Loading…"
+    : error
+      ? "Couldn’t load access"
+      : principals.length === 0
+        ? "Only you"
+        : principals.length === 1
+          ? principals[0]!.displayName
+          : `${principals.length} with access`;
+
+  const content = (
+    <>
+      <Lock className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span className="shrink-0 font-medium">Private</span>
+      {!loading && !error && visible.length > 0 ? (
+        <span className="flex shrink-0 items-center -space-x-1.5 pl-1" aria-hidden="true">
+          {visible.map((entity) => (
+            <StackedAccessAvatar key={entity.id} entity={entity} />
+          ))}
+          {overflowCount > 0 ? (
+            <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-(length:--text-nano) font-medium text-muted-foreground ring-2 ring-background">
+              +{overflowCount}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      <span className={cn("ml-auto min-w-0 truncate text-xs", error ? "text-destructive" : "text-muted-foreground")}>
+        {summaryLabel}
+      </span>
+    </>
+  );
+
+  if (!onManageAccess) {
+    return (
+      <div
+        data-testid="routine-visibility-row"
+        className="flex min-w-0 items-center gap-2 py-1.5 text-sm"
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      data-testid="routine-visibility-row"
+      className={rowButtonClass}
+      aria-label={`Private routine visibility: ${summaryLabel}. Click to edit access`}
+      onClick={onManageAccess}
+    >
+      {content}
+    </button>
   );
 }
 
@@ -428,6 +546,10 @@ export function RoutinePage({
   project,
   responsibleUser,
   responsibilities,
+  accessPrincipals = [],
+  accessLoading = false,
+  accessError = false,
+  onManageAccess,
   history,
   historyLoading = false,
   historyError,
@@ -600,6 +722,17 @@ export function RoutinePage({
           )}
         </Field>
 
+        {routine.visibility === "private" ? (
+          <Field label="Visibility">
+            <PrivateAccessSummaryRow
+              principals={accessPrincipals}
+              loading={accessLoading}
+              error={accessError}
+              onManageAccess={onManageAccess}
+            />
+          </Field>
+        ) : null}
+
         {responsibilities ? (
           <Field label="Responsibility">
             {responsibilities.length === 0 ? (
@@ -744,12 +877,17 @@ export function RoutineSubpage({
 export type RoutinePageActionsProps = {
   archived?: boolean;
   runPending?: boolean;
+  visibility?: "open" | "private";
+  canManagePrivacy?: boolean;
+  privacyPending?: boolean;
   /** Start with the menu open, for review. */
   defaultMenuOpen?: boolean;
   onEdit: () => void;
   onRunNow: () => void;
   onOpenVersionHistory: () => void;
   onOpenAuditLog: () => void;
+  onMakePrivate?: () => void;
+  onRequestMakePublic?: () => void;
   onArchive: () => void;
   onRestore?: () => void;
 };
@@ -758,14 +896,21 @@ export type RoutinePageActionsProps = {
 export function RoutinePageActions({
   archived = false,
   runPending = false,
+  visibility = "open",
+  canManagePrivacy = true,
+  privacyPending = false,
   defaultMenuOpen = false,
   onEdit,
   onRunNow,
   onOpenVersionHistory,
   onOpenAuditLog,
+  onMakePrivate,
+  onRequestMakePublic,
   onArchive,
   onRestore,
 }: RoutinePageActionsProps) {
+  const isPrivate = visibility === "private";
+  const showPrivacyAction = !archived && (isPrivate ? Boolean(onRequestMakePublic) : Boolean(onMakePrivate));
   return (
     <div className="flex items-center gap-1">
       {archived ? null : (
@@ -788,6 +933,29 @@ export function RoutinePageActions({
             <ScrollText />
             Audit log
           </DropdownMenuItem>
+          {showPrivacyAction ? (
+            <>
+              <DropdownMenuSeparator />
+              {isPrivate ? (
+                <DropdownMenuItem
+                  disabled={!canManagePrivacy || privacyPending}
+                  variant="destructive"
+                  onSelect={onRequestMakePublic}
+                >
+                  <Globe />
+                  Make public
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  disabled={!canManagePrivacy || privacyPending}
+                  onSelect={onMakePrivate}
+                >
+                  <Lock />
+                  Make private
+                </DropdownMenuItem>
+              )}
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           {archived && onRestore ? (
             <DropdownMenuItem onSelect={onRestore}>Restore routine</DropdownMenuItem>

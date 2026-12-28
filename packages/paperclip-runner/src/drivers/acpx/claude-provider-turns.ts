@@ -3,6 +3,12 @@ import { randomUUID } from "node:crypto";
 import type { AcpRuntimeEvent } from "acpx/runtime";
 
 import { createAcpSessionUpdateEventConverter, type AcpSessionUpdateEventConverter } from "./acp-session-update-event.js";
+import {
+  createAcpInlineImageGuard,
+  materializeAcpInlineImage,
+  parseAcpInlineImageUpdate,
+  type AcpInlineImageGuard,
+} from "./acp-inline-images.js";
 import { ClaudeBackgroundTaskTracker, type ClaudeBackgroundTaskState } from "./claude-background-tasks.js";
 
 export const CLAUDE_PROVIDER_TURN_SILENCE_MS = 660_000;
@@ -33,6 +39,7 @@ export type ClaudeProviderCycleItem =
 export interface ClaudeProviderCycleSource {
   sessionId(): string | null;
   promptActive(): boolean;
+  cwd?: string;
   silenceMs?: number;
   mintTurnId?: () => string;
 }
@@ -109,7 +116,11 @@ export class ClaudeProviderCycles {
   #subscribed = false;
   #retired = false;
   #closed = false;
-  #current: { converter: AcpSessionUpdateEventConverter; busy: () => boolean } | null = null;
+  #current: {
+    converter: AcpSessionUpdateEventConverter;
+    inlineImages: AcpInlineImageGuard;
+    busy: () => boolean;
+  } | null = null;
   #lastEndMarker: string | null = null;
 
   constructor(source: ClaudeProviderCycleSource) {
@@ -151,13 +162,25 @@ export class ClaudeProviderCycles {
         return this.#end(failed(CLAUDE_PROVIDER_TURN_SILENT, "Claude's own turn sent nothing within the silence bound."));
       }
       if (item.type === "started") {
-        this.#current = { converter: createAcpSessionUpdateEventConverter(), busy: () => false };
+        this.#current = {
+          converter: createAcpSessionUpdateEventConverter(),
+          inlineImages: createAcpInlineImageGuard(),
+          busy: () => false,
+        };
         return { type: "started", requestId: item.requestId };
       }
       if (item.type === "message") {
         this.#queuedMessages -= 1;
         const event = this.#current ? await this.#current.converter.convert(item.message) : null;
         if (event) return { type: "event", event };
+        if (this.#current && this.#source.cwd) {
+          const update = record(record(item.message).params).update;
+          const parsedImage = parseAcpInlineImageUpdate(update);
+          if (parsedImage && this.#current.inlineImages.accept(parsedImage)) {
+            const imageEvent = await materializeAcpInlineImage(parsedImage, this.#source.cwd);
+            if (imageEvent) return { type: "event", event: imageEvent };
+          }
+        }
         continue;
       }
       if (item.type === "ended") {
