@@ -57,7 +57,7 @@ export async function agentsWaitingForPricedUsage(db: Db, policies: readonly (Pi
             and created.action in ('agent.created', 'agent.hire_created') and created.actor_type = 'agent'
             and coalesce(created.details->>'requiresApproval', 'false') <> 'true')
         and not exists (select 1 from ${costEvents} ce
-          where ce.company_id = ag.company_id and ce.agent_id = ag.id
+          where ce.company_id = ag.company_id and ce.agent_id = ag.id and ce.idempotency_key like 'heartbeat:%'
             and (ce.cost_status <> 'unpriced' or ce.billing_type = 'subscription_included'))
     )
     ${sql.join(policies.map(policy => sql`(select ${policy.id}::text as policy_id, unproven.id as agent_id from unproven

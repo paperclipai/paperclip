@@ -24,6 +24,7 @@ import { teamService } from "../services/teams.js";
 import { isBoardOwnedBudgetBlock } from "../services/budget-block-ownership.js";
 import { budgetService, deliverBudgetEnforcement, describeAgentUnpricedUsage, hasPendingBudgetEnforcement, flushBudgetEvaluationWork,
   nextBudgetReconciliationAt, reconcileAgentsBudgetHolds, reconcileDueBudgetPolicies } from "../services/budgets.ts";
+import { costService } from "../services/costs.ts";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -114,6 +115,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     projectId?: string | null;
     costCents: number;
     occurredAt?: Date;
+    idempotencyKey?: string;
   }) {
     const [event] = await db
       .insert(costEvents)
@@ -129,6 +131,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
         cachedInputTokens: 10,
         outputTokens: 20,
         costCents: input.costCents,
+        idempotencyKey: input.idempotencyKey ?? null,
         occurredAt: input.occurredAt ?? new Date(),
       })
       .returning();
@@ -668,14 +671,18 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
 
   it("holds unproven agents that agents created while unpriced usage is blocked", async () => {
     const { companyId, agentId, projectId } = await createBudgetFixture();
-    const [agentMade, approved, proven, personMade, unknown] = await Promise.all([1, 2, 3, 4, 5].map(() => insertSecondAgent(companyId)));
+    const [agentMade, approved, proven, personMade, unknown, selfReported] = await Promise.all([1, 2, 3, 4, 5, 6].map(() => insertSecondAgent(companyId)));
     const created = (entityId: string, actorType: "agent" | "user", details = {}) => ({ companyId, actorType, actorId: agentId,
       action: "agent.hire_created", entityType: "agent", entityId, details });
     await db.insert(activityLog).values([created(agentMade, "agent"), created(approved, "agent", { requiresApproval: true }),
-      created(proven, "agent"), created(personMade, "user"), created(unknown, "agent")]);
-    await db.insert(costEvents).values({ companyId, agentId: unknown, provider: "google", biller: "google", billingType: "metered_api",
+      created(proven, "agent"), created(personMade, "user"), created(unknown, "agent"), created(selfReported, "agent")]);
+    for (const billingType of ["metered_api", "subscription_included"] as const) {
+      await costService(db).createEvent(companyId, { agentId: selfReported, provider: "openai", biller: "openai", billingType,
+        model: "self-reported", costCents: 0, costStatus: "reported", occurredAt: new Date() }, { actorType: "agent", actorId: selfReported, agentId: selfReported });
+    }
+    await db.insert(costEvents).values({ companyId, agentId: unknown, idempotencyKey: `heartbeat:${randomUUID()}:final`, provider: "google", biller: "google", billingType: "metered_api",
       model: "gemini-unpriced", inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costCents: 0, costStatus: "unpriced", occurredAt: new Date() });
-    await insertCostEvent({ companyId, agentId: proven, projectId, costCents: 5 });
+    await insertCostEvent({ companyId, agentId: proven, projectId, costCents: 5, idempotencyKey: `heartbeat:${randomUUID()}:final` });
     const service = budgetService(db);
     await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
     expect(await service.getInvocationBlock(companyId, agentMade)).toBeNull();
@@ -686,6 +693,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await flushBudgetEvaluationWork(db, { companyId });
     expect((await readAgent(agentMade)).lifecycleHolds).toEqual(["budget_unpriced"]);
     expect((await readAgent(unknown)).lifecycleHolds).toEqual(["budget_unpriced"]);
+    expect((await readAgent(selfReported)).lifecycleHolds).toEqual(["budget_unpriced"]);
     expect(await describeAgentUnpricedUsage(db, companyId, agentMade)).toMatchObject({ cause: "new_agent", models: [], policies: [{ scopeType: "company" }] });
     for (const id of [approved, proven, personMade]) {
       expect(await service.getInvocationBlock(companyId, id)).toBeNull();
