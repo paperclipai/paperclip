@@ -62,6 +62,12 @@
       "measuredMs": 17018
     },
     {
+      "path": "server/src/__tests__/search-blazing-fast-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale /search and /issues search benchmark and EXPLAIN/statement-meter suite (4k issues, 12k comments, 1.5k documents; ~47s)",
+      "measuredMs": 46538
+    },
+    {
       "path": "server/src/__tests__/controller-instance-lease.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (26.8s in run 45238253588)",

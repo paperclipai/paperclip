@@ -84,7 +84,6 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
-import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
@@ -339,22 +338,10 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       ) : null}
       <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
-      <Route
-        path="records"
-        element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/item/:recordId"
-        element={<RecordsExperimentalGate><RecordDetail /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/*"
-        element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="requirements/:requirementId"
-        element={<RecordsExperimentalGate><RequirementDetail /></RecordsExperimentalGate>}
-      />
+      <Route path="records" element={<RecordDatabases />} />
+      <Route path="records/item/:recordId" element={<RecordDetail />} />
+      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />

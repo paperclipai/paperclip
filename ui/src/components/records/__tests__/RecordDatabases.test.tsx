@@ -29,7 +29,6 @@ import {
   RecordDatabases,
   RecordDetail,
   RecordPathRoute,
-  RecordsExperimentalGate,
 } from "@/pages/RecordDatabases";
 import { queryKeys } from "@/lib/queryKeys";
 import { currentBoardAccessQueryOptions } from "@/lib/issuePrivacy";
@@ -407,30 +406,6 @@ describe("Record Databases Web UI", () => {
     });
     await flushAsync();
   };
-
-  it("gates routes behind enableRecords experimental flag", async () => {
-    mockInstanceSettingsApi.getExperimental.mockResolvedValueOnce({ enableRecords: false });
-
-    await renderWithProviders(
-      <RecordsExperimentalGate>
-        <div data-testid="records-protected">Records Surface</div>
-      </RecordsExperimentalGate>,
-    );
-
-    expect(container.querySelector('[data-testid="company-home-redirect"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="records-protected"]')).toBeNull();
-
-    queryClient.clear();
-    mockInstanceSettingsApi.getExperimental.mockResolvedValueOnce({ enableRecords: true });
-
-    await renderWithProviders(
-      <RecordsExperimentalGate>
-        <div data-testid="records-protected">Records Surface</div>
-      </RecordsExperimentalGate>,
-    );
-
-    expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
-  });
 
   it("sorts databases in Records by Name (default, independent of path), Recently updated, and Recently created", async () => {
     const response: ListRecordDatabasesResponse = {
