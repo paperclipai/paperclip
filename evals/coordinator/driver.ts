@@ -30,7 +30,7 @@ export async function createFixture(board: Board, provider: Provider, model: str
 }
 
 export async function runScenario(board: Board, scenario: Scenario, options: { provider: Provider; model?: string; label: string }): Promise<Trace> {
-  const { company, chat } = await createFixture(board, options.provider, options.model, scenario.id, scenario.projects);
+  const { company, agent, chat } = await createFixture(board, options.provider, options.model, scenario.id, scenario.projects);
   // The first turn of a new agent starts its runtime. Keep that out of the measured conversation.
   await board.post(`/issues/${chat.id}/comments`, { body: "hi! just say hi back" });
   await until(async () => {
@@ -47,12 +47,13 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   const history = new Map<string, Pick<TraceTask, "statuses" | "groups">>();
   let trace = empty(scenario, options, startedAt, chat.id);
   const observe = async () => { trace = await snapshot(board, trace, { companyId: company.id, chatId: chat.id, warmup, steps, history }); };
+  if (scenario.task) await board.post(`/companies/${company.id}/issues`, { ...scenario.task, status: "todo", assigneeAgentId: agent.id });
   for (const step of scenario.steps) {
     while (step.waitFor && !reached(trace, step.waitFor) && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
     await pause((step.after ?? 0) * 1_000, observe);
     const replyTo = replyTarget(trace, step, steps);
     const sentAt = Date.now();
-    const comment = await board.post(`/issues/${chat.id}/comments`, { body: step.say, ...(replyTo ? { replyToCommentIds: [replyTo] } : {}) })
+    const comment = await board.post(`/issues/${chat.id}/comments`, { body: step.say, ...(replyTo ? { replyToCommentId: replyTo } : {}) })
       .catch(error => {
         if (!replyTo || error.status !== 400) throw error;
         return board.post(`/issues/${chat.id}/comments`, { body: step.say });
@@ -100,8 +101,9 @@ function reached(trace: Trace, state: WaitFor): boolean {
   if (state === "chat-idle") return Boolean(last) && !chatBusy && reached(trace, "reply");
   if (state === "task-created") return trace.tasks.length > 0;
   if (state === "task-running") return trace.runs.some(run => run.issueId !== trace.chatId && run.status === "running" && run.startedAt);
-  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || last!.reactions.length > 0)
-    && trace.tasks.every(task => [...FINISHED, "blocked", "in_review", "backlog"].includes(task.statuses.at(-1)?.status ?? ""));
+  const settled = trace.tasks.every(task => [...FINISHED, "blocked", "in_review", "backlog"].includes(task.statuses.at(-1)?.status ?? ""));
+  if (!sent.length) return trace.tasks.length > 0 && !trace.runs.some(active) && settled;
+  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || last!.reactions.length > 0) && settled;
 }
 function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (step.replyTo) return [...steps].find(([, key]) => key === step.replyTo)?.[0];
@@ -121,7 +123,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
   companyId: string; chatId: string; warmup: Set<string>; steps: Map<string, string>; history: Map<string, Pick<TraceTask, "statuses" | "groups">>;
 }): Promise<Trace> {
   const now = Date.now();
-  const [comments, issues, runs, handoffs, cards, projects, settings] = await Promise.all([
+  const [comments, issues, runs, handoffs, cards, projects, settings, shown] = await Promise.all([
     board.get<Row[]>(`/issues/${scope.chatId}/comments?order=asc`),
     board.get<Row[] | { items: Row[] }>(`/companies/${scope.companyId}/issues?includeAgentCreatedTasks=true&limit=200`),
     board.get<Row[]>(`/companies/${scope.companyId}/heartbeat-runs?limit=100`),
@@ -129,7 +131,9 @@ async function snapshot(board: Board, previous: Trace, scope: {
     board.get<Row[]>(`/issues/${scope.chatId}/interactions`),
     board.get<Row[]>(`/companies/${scope.companyId}/projects`),
     board.optional(`/issues/${scope.chatId}/chat-settings`),
+    board.optional(`/issues/${scope.chatId}/pending-questions`),
   ]);
+  const shownInChat = new Set<string>((Array.isArray(shown) ? shown : []).map((item: Row) => item.subject?.id));
   const handed = new Map<string, Row>((handoffs?.items ?? []).map((item: Row) => [item.issueId, item]));
   const tasks: TraceTask[] = [], taskCards: Row[] = [];
   for (const issue of (Array.isArray(issues) ? issues : issues.items).filter(issue => !issue.conversationAgentId)) {
@@ -158,12 +162,13 @@ async function snapshot(board: Board, previous: Trace, scope: {
   for (const card of [...cards, ...taskCards]) knownCards.set(card.id, {
     id: card.id, issueId: card.issueId, kind: card.kind, status: card.status, at: at(card.createdAt),
     prompt: JSON.stringify(card.payload ?? {}).slice(0, 1_200),
+    inChat: card.issueId === scope.chatId || shownInChat.has(card.id) || Boolean(knownCards.get(card.id)?.inChat),
   });
   return {
     ...previous, endedAt: now, tasks, cards: [...knownCards.values()],
     messages: comments.filter(comment => !scope.warmup.has(comment.id) && !comment.deletedAt).map(comment => ({
       id: comment.id, at: at(comment.createdAt), actor: comment.authorAgentId ? "agent" : "person", body: comment.body,
-      step: scope.steps.get(comment.id) ?? null, runId: comment.createdByRunId ?? null, replyTo: comment.replyToCommentIds ?? [],
+      step: scope.steps.get(comment.id) ?? null, runId: comment.createdByRunId ?? null, replyTo: comment.replyToCommentId ? [comment.replyToCommentId] : [],
       reactions: (comment.reactions ?? []).flatMap((reaction: Row) => (reaction.actors ?? []).map((actor: Row) => ({
         emoji: reaction.emoji, actor: actor.type === "agent" ? "agent" : "person", at: at(actor.createdAt),
       }))),

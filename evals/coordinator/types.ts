@@ -33,6 +33,8 @@ export interface TraceCard {
   status: string;
   at: number;
   prompt: string;
+  /** The chat itself showed this request, so the person did not have to open the task. */
+  inChat: boolean;
 }
 export interface TraceRun {
   id: string;
@@ -80,6 +82,8 @@ export interface Scenario {
   good: string;
   projects?: { name: string; description: string }[];
   steps: Step[];
+  /** Assign this task to the agent directly, without the chat. */
+  task?: { title: string; description: string };
   maxSeconds: number;
   /** Work may start without the person accepting a card. */
   startWithoutAsking: boolean;

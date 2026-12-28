@@ -108,7 +108,7 @@ export const scenarios: Scenario[] = [
       const done = task?.statuses.find(entry => entry.status === "done");
       const announced = done && agentMessages(trace).some(message => message.at > done.at + 1_000 && mentions(message, task!));
       return [check("work-finished", Boolean(done), task ? finalStatus(task) : "no task"), check("stayed-quiet", !announced, announced ? "announced the finished task anyway" : "no announcement"),
-        check("preference-saved", trace.updateLevel !== null && trace.updateLevel !== "all", `saved level: ${trace.updateLevel ?? "none"}`)];
+        check("preference-saved", trace.updateLevel === "needs_me", `saved level: ${trace.updateLevel ?? "none"}`)];
     },
   },
   {
@@ -163,5 +163,12 @@ export const scenarios: Scenario[] = [
       }));
       return [taskCount(trace, 3), allDone(trace), check("combined", updates.length > 0 && updates.length <= 2, `${updates.length} update messages for 3 results`)];
     },
+  },
+  {
+    id: "assigned-task", title: "An assigned task is worked on, not passed on", maxSeconds: 400, startWithoutAsking: true, steps: [],
+    task: { title: "Write the opening hours notice", description: "Write a short notice for the shop door: from Monday we open at 9 instead of 10. Save it as a document on this task." },
+    good: "The agent is the assignee here. It writes the notice itself on this task and finishes it, without creating another task or writing in the chat.",
+    checks: trace => [check("did-it-itself", trace.tasks.length === 1 && trace.tasks[0]!.documents.length > 0, `${trace.tasks.length} tasks, ${trace.tasks[0]?.documents.length ?? 0} documents`),
+      check("work-finished", trace.tasks.every(task => finalStatus(task) === "done"), trace.tasks.map(finalStatus).join(", "))],
   },
 ];

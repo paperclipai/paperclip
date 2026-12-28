@@ -37,8 +37,10 @@ export function outcomes(trace: Trace) {
     const last = task.statuses.at(-1);
     if (!last || !REPORTABLE.has(last.status)) return [];
     const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task));
-    const card = trace.cards.find(entry => entry.issueId === task.id && entry.at >= last.at - 15_000);
-    return [{ task, status: last.status, at: last.at, lagMs: report ? Math.max(0, report.at - last.at) : null, card: Boolean(card) }];
+    // A request that the chat shows as a card tells the person as well as a message does.
+    const card = last.status === "done" ? undefined : trace.cards.find(entry => entry.issueId === task.id && entry.inChat);
+    const toldAt = Math.min(report?.at ?? Infinity, card?.at ?? Infinity);
+    return [{ task, status: last.status, at: last.at, lagMs: toldAt === Infinity ? null : Math.max(0, toldAt - last.at) }];
   });
 }
 

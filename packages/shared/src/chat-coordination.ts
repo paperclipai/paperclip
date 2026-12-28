@@ -3,7 +3,7 @@ import { z } from "zod";
 export const CHAT_TASK_OUTCOMES = ["done", "blocked", "in_review", "cancelled", "stopped"] as const;
 export type ChatTaskOutcome = (typeof CHAT_TASK_OUTCOMES)[number];
 
-export const CHAT_UPDATE_LEVELS = ["all", "results", "needs_me"] as const;
+export const CHAT_UPDATE_LEVELS = ["results", "needs_me"] as const;
 export type ChatUpdateLevel = (typeof CHAT_UPDATE_LEVELS)[number];
 export const DEFAULT_CHAT_UPDATE_LEVEL: ChatUpdateLevel = "results";
 

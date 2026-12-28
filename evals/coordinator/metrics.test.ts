@@ -38,7 +38,7 @@ describe("coordinator metrics", () => {
   });
   it("flags a permission card only where the request already allowed the work", () => {
     const trace = base();
-    trace.cards.push({ id: "c", issueId: "chat", kind: "suggest_tasks", status: "pending", at: 5_000, prompt: "" });
+    trace.cards.push({ id: "c", issueId: "chat", kind: "suggest_tasks", status: "pending", at: 5_000, prompt: "", inChat: true });
     expect(measure(trace, true).needlessCards).toBe(1);
     expect(measure(trace, false).needlessCards).toBe(0);
   });

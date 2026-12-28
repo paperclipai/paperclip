@@ -346,8 +346,8 @@ import {
       expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
       expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
         .toMatchObject({ updateLevel: "needs_me", updateNote: "only if you need me", updatedByType: "agent" });
-      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "all" })).status).toBe(403);
-      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "all" })).status).toBe(404);
+      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "results" })).status).toBe(403);
+      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "results" })).status).toBe(404);
       expect((await request(owner).get(settings)).body.updateLevel).toBe("needs_me");
 
       const reply = await issueService(db).addComment(chat.id, "Then Friday.", { userId: user }, { replyToCommentId: answered.id });

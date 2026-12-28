@@ -161,6 +161,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { ComposerReplyTarget } from "@/components/task-chat/MessageThreadControls";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -3467,6 +3468,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
+          message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
           feedback={
             onVote && item.origin !== "fast_response"
@@ -4393,6 +4395,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
+                      <ComposerReplyTarget />
                       <div className="relative z-10">
                         <TaskChatComposer
                           currentIssueId={issueId}
