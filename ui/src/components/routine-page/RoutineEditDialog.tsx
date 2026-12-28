@@ -105,6 +105,18 @@ function localTimezone(): string {
   }
 }
 
+function webhookSettingsKey(webhooks: readonly RoutineTrigger[]) {
+  return JSON.stringify(webhooks.map((trigger) => [
+    trigger.id,
+    trigger.label,
+    trigger.enabled,
+    trigger.signingMode,
+    trigger.replayWindowSec,
+    trigger.secretId,
+    trigger.lastRotatedAt ? new Date(trigger.lastRotatedAt).getTime() : null,
+  ]));
+}
+
 export function RoutineEditDialog({
   open,
   onOpenChange,
@@ -142,7 +154,7 @@ export function RoutineEditDialog({
   const secretsRef = useRef<EnvironmentVariablesEditorHandle>(null);
   /** Secrets rows being typed that the secrets editor has not promoted into the draft yet. */
   const [secretsDirty, setSecretsDirty] = useState(false);
-  const [webhookIdsAtOpen, setWebhookIdsAtOpen] = useState(() => webhooks.map((trigger) => trigger.id).join(","));
+  const [webhookSettingsAtOpen, setWebhookSettingsAtOpen] = useState(() => webhookSettingsKey(webhooks));
   const titleId = useId();
 
   useEffect(() => {
@@ -151,7 +163,7 @@ export function RoutineEditDialog({
     setSecretsOpen(Object.keys(initial.env ?? {}).length > 0);
     setConfirmingDiscard(false);
     setSecretsDirty(false);
-    setWebhookIdsAtOpen(webhooks.map((trigger) => trigger.id).join(","));
+    setWebhookSettingsAtOpen(webhookSettingsKey(webhooks));
   }, [initial, open]);
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(initial), [draft, initial]) || secretsDirty;
@@ -168,7 +180,7 @@ export function RoutineEditDialog({
         (responsibility) => responsibility.id !== draft.responsibilityId && responsibility.projectIds?.includes(draft.projectId),
       ) ?? null
     : null;
-  const webhooksChanged = webhooks.map((trigger) => trigger.id).join(",") !== webhookIdsAtOpen || removedWebhooks.length > 0;
+  const webhooksChanged = webhookSettingsKey(webhooks) !== webhookSettingsAtOpen || removedWebhooks.length > 0;
   const savedAlready = mode === "edit" && !dirty && webhooksChanged && !saving;
   const canSave = draft.title.trim().length > 0 && scheduleValid && !saving && !saveConflict && (mode === "create" || dirty);
 

@@ -115,6 +115,23 @@ describe("RoutineEditDialog", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
+  it("offers Done after pausing an existing webhook", async () => {
+    const hook = { id: "webhook-1", kind: "webhook", signingMode: "app_webhook", enabled: true } as RoutineTrigger;
+    await render(initial, undefined, [hook]);
+    expect(button("Save changes")?.disabled).toBe(true);
+    await render(initial, undefined, [{ ...hook, enabled: false }]);
+    expect(button("Save changes")).toBeUndefined();
+    expect(button("Done")).toBeDefined();
+  });
+
+  it("keeps Save changes when a webhook only receives a delivery", async () => {
+    const hook = { id: "webhook-1", kind: "webhook", signingMode: "app_webhook", enabled: true, lastFiredAt: null } as RoutineTrigger;
+    await render(initial, undefined, [hook]);
+    await render(initial, undefined, [{ ...hook, lastFiredAt: new Date("2026-12-28T12:00:00Z"), lastResult: "ok" }]);
+    expect(button("Save changes")?.disabled).toBe(true);
+    expect(button("Done")).toBeUndefined();
+  });
+
   it("shows a webhook error next to Done", async () => {
     await render();
     const hook = { id: "webhook-1", kind: "webhook", signingMode: "app_webhook", enabled: true } as RoutineTrigger;
