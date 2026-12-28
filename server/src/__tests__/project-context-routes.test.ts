@@ -1305,6 +1305,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(skippedMoveActivities).toHaveLength(0);
   });
 
+  let nextBatchIssueNumber = 10_000;
+
   it("batches multi-task project assignment in constant SQL statements while preserving goals, privacy cascade, grants, and activity", async () => {
     const [batchGoal] = await db
       .insert(goals)
@@ -1373,8 +1375,12 @@ const support = await getEmbeddedPostgresTestSupport();
       makePrivateProject("Small Batched Task Project"),
       makePrivateProject("Large Batched Task Project"),
     ]);
-    const smallBatch = await seedBoardTasks(2, 1100);
-    const largeBatch = await seedBoardTasks(16, 1200);
+    const smallStart = nextBatchIssueNumber;
+    nextBatchIssueNumber += 2 * 2;
+    const largeStart = nextBatchIssueNumber;
+    nextBatchIssueNumber += 16 * 2;
+    const smallBatch = await seedBoardTasks(2, smallStart);
+    const largeBatch = await seedBoardTasks(16, largeStart);
 
     const actor = {
       type: "board" as const,
