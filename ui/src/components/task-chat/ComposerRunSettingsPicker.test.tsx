@@ -772,14 +772,12 @@ describe("ComposerRunSettingsPicker trigger views", () => {
       );
     });
 
-    // Clicking the model/effort trigger opens the model list directly.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click();
     });
     expect(document.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
 
-    // Clicking Back returns to the combined agent/model settings view.
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click();
     });
