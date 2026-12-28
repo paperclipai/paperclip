@@ -4380,8 +4380,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {tailTaskCreationItems.map(item => (
-                                <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
+                              {tailTaskCreationItems.map((item, index) => (
+                                <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind}
+                                  // Created-task lines stack as one list; anything else keeps the card gap.
+                                  className={item.kind === "task_handoff" && tailTaskCreationItems[index - 1]?.kind === "task_handoff" ? undefined : "mt-4"}>
                                   {item.kind === "task_handoff"
                                     ? <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />
                                     : item.kind === "interaction" ? renderInteraction(item) : null}
