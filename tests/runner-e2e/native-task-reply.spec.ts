@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { readBoundTaskFinalReply } from "./native-task-reply.js";
+import { readBoundTaskFinalReply, verifyRedirectAfterReload } from "./native-task-reply.js";
 
 const markdown = "I **couldn't retrieve** the pages. See [Connection outcome](/QA/issues/QA-123#document-outcome).";
 const rendered = "I <strong>couldn't retrieve</strong> the pages. See <a data-mention-kind='issue' href='/QA/issues/QA-123#document-outcome'><svg aria-hidden='true'></svg>QA-123</a>.";
@@ -98,4 +98,22 @@ test("requires two consecutive bound plan replies across a thread remount", asyn
   });
   expect(reads).toBe(4);
   expect(receipt.sourceBody).toBe(marker);
+});
+
+for (const [name, anchor, extra, passes] of [
+  ["hidden copy", "selected", "hidden", true],
+  ["unrelated visible copy", "other", "", false],
+  ["duplicate agent reply", "selected", "data-testid='task-chat-agent-bubble'", false],
+] as const) test(`redirect reload: ${name}`, async ({ page }) => {
+  const marker = "The studio is ready. Reference journey_123_test.";
+  const url = "https://fixture.test/QA/issues/QA-1";
+  await page.route(url, route => route.fulfill({ contentType: "text/html", body:
+    `<div data-testid="task-chat-thread">
+      <div data-thread-anchor="${anchor}"><div data-testid="task-chat-agent-bubble">${marker}</div></div>
+      <div ${extra}>${marker}</div>
+    </div>` }));
+  await page.goto(url);
+  const result = verifyRedirectAfterReload(page, marker, "selected", Date.now() + (passes ? 3000 : 500));
+  if (passes) await result;
+  else await expect(result).rejects.toThrow();
 });
