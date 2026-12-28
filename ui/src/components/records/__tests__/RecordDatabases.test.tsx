@@ -426,6 +426,156 @@ describe("Record Databases Web UI", () => {
     expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
   });
 
+  it("sorts databases in Records by Name (default, independent of path), Recently updated, and Recently created", async () => {
+    const response: ListRecordDatabasesResponse = {
+      databases: [
+        makeDatabase({
+          id: "db-alpha",
+          path: "z-alpha",
+          name: "Alpha",
+          createdAt: "2026-12-01T10:00:00Z",
+          updatedAt: "2026-12-02T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-beta",
+          path: "m-beta",
+          name: "Beta",
+          createdAt: "2026-12-05T10:00:00Z",
+          updatedAt: "2026-12-06T10:00:00Z",
+        }),
+        makeDatabase({
+          id: "db-gamma",
+          path: "a-gamma",
+          name: "Gamma",
+          createdAt: "2026-12-03T10:00:00Z",
+          updatedAt: "2026-12-10T10:00:00Z",
+        }),
+      ],
+      folders: [],
+    };
+    mockRecordsApi.listDatabases.mockResolvedValue(response);
+
+    await renderWithProviders(<RecordDatabases />, "/records");
+
+    const rowNames = () =>
+      Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
+        a.textContent?.trim(),
+      );
+
+    expect(rowNames()).toEqual(["Alpha", "Beta", "Gamma"]);
+
+    const openSortMenu = async () => {
+      const sortBtn = container.querySelector('button[aria-label="Sort databases"]') as HTMLButtonElement | null;
+      expect(sortBtn).not.toBeNull();
+      await act(async () => {
+        sortBtn!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+        sortBtn!.click();
+      });
+    };
+
+    await openSortMenu();
+    const recentlyUpdatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently updated"),
+    ) as HTMLElement | undefined;
+    expect(recentlyUpdatedItem).toBeDefined();
+    await act(async () => {
+      recentlyUpdatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Gamma", "Beta", "Alpha"]);
+
+    await openSortMenu();
+    const recentlyCreatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes("Recently created"),
+    ) as HTMLElement | undefined;
+    expect(recentlyCreatedItem).toBeDefined();
+    await act(async () => {
+      recentlyCreatedItem!.click();
+    });
+    expect(rowNames()).toEqual(["Beta", "Gamma", "Alpha"]);
+  });
+
+  it("sorts 250 databases across all sort modes with bounded O(n) timestamp parsing and O(n log n) comparisons", async () => {
+    const count = 250;
+    const baseMs = Date.parse("2026-01-01T00:00:00Z");
+    const databases: RecordDatabase[] = Array.from({ length: count }, (_, idx) => {
+      const padded = String(count - 1 - idx).padStart(3, "0");
+      return makeDatabase({
+        id: `db-${idx}`,
+        path: `path-${String(idx).padStart(3, "0")}`,
+        name: `Database ${padded}`,
+        createdAt: new Date(baseMs + idx * 60_000).toISOString(),
+        updatedAt: new Date(baseMs + ((idx * 37) % count) * 60_000).toISOString(),
+      });
+    });
+
+    mockRecordsApi.listDatabases.mockResolvedValue({
+      databases,
+      folders: [],
+    } satisfies ListRecordDatabasesResponse);
+
+    const localeCompareSpy = vi.spyOn(String.prototype, "localeCompare");
+    const dateParseSpy = vi.spyOn(Date, "parse");
+
+    try {
+      await renderWithProviders(<RecordDatabases />, "/records");
+
+      const rowNames = () =>
+        Array.from(container.querySelectorAll("tbody tr td:first-child a")).map((a) =>
+          a.textContent?.trim(),
+        );
+
+      const maxComparisons = count * Math.ceil(Math.log2(count)) * 3;
+      const initialNames = rowNames();
+      expect(initialNames).toHaveLength(count);
+      expect(initialNames[0]).toBe("Database 000");
+      expect(initialNames[count - 1]).toBe(`Database ${String(count - 1).padStart(3, "0")}`);
+      expect(localeCompareSpy.mock.calls.length).toBeGreaterThan(0);
+      expect(localeCompareSpy.mock.calls.length).toBeLessThanOrEqual(maxComparisons);
+
+      const openSortMenu = async () => {
+        const sortBtn = container.querySelector('button[aria-label="Sort databases"]') as HTMLButtonElement;
+        await act(async () => {
+          sortBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+          sortBtn.click();
+        });
+      };
+
+      dateParseSpy.mockClear();
+      localeCompareSpy.mockClear();
+      await openSortMenu();
+      const updatedItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+        el.textContent?.includes("Recently updated"),
+      ) as HTMLElement;
+      await act(async () => {
+        updatedItem.click();
+      });
+      const dateParseCountForUpdated = dateParseSpy.mock.calls.length;
+      expect(dateParseCountForUpdated).toBeGreaterThanOrEqual(count);
+      expect(dateParseCountForUpdated).toBeLessThanOrEqual(count * 2);
+      const updatedNames = rowNames();
+      const expectedMostRecentlyUpdated = databases
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]!.name;
+      expect(updatedNames[0]).toBe(expectedMostRecentlyUpdated);
+
+      dateParseSpy.mockClear();
+      await openSortMenu();
+      const createdItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find((el) =>
+        el.textContent?.includes("Recently created"),
+      ) as HTMLElement;
+      await act(async () => {
+        createdItem.click();
+      });
+      expect(dateParseSpy.mock.calls.length).toBeLessThanOrEqual(count * 2);
+      const createdNames = rowNames();
+      expect(createdNames[0]).toBe("Database 000");
+      expect(createdNames[count - 1]).toBe(`Database ${String(count - 1).padStart(3, "0")}`);
+    } finally {
+      localeCompareSpy.mockRestore();
+      dateParseSpy.mockRestore();
+    }
+  });
+
   it("derives lazy folder navigation, filters by folder subtree and search, and renames folders", async () => {
     const response: ListRecordDatabasesResponse = {
       databases: [
@@ -2066,5 +2216,166 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(onCommit).toHaveBeenCalledTimes(1);
     const committedIso = onCommit.mock.calls[0]?.[2] as string;
     expect(committedIso).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/);
+  });
+
+  it("keeps identical box geometry between resting and editing states on RecordPropertyCell (no outline pixel shifts)", async () => {
+    const onCommit = vi.fn();
+    const textCol: RecordColumn = {
+      id: "col-dim",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "dimensions",
+      name: "Dimensions",
+      description: null,
+      kind: "text",
+      config: {},
+      required: false,
+      position: 0,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const rec: CompanyRecord = {
+      ...buildSampleFilesRecord([]),
+      properties: { dimensions: "1920x1080 (16:9) · 30s" },
+      rawValues: { "col-dim": "1920x1080 (16:9) · 30s" },
+    };
+
+    await act(async () => {
+      root.render(
+        <RecordPropertyCell
+          record={rec}
+          column={textCol}
+          showEmptyPlaceholder
+          onCommit={onCommit}
+        />,
+      );
+    });
+
+    const restingBtn = container.querySelector(
+      'button[aria-label="Edit Dimensions for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(restingBtn).not.toBeNull();
+    const restingClasses = restingBtn.className.split(/\s+/);
+    expect(restingClasses).toContain("min-h-7");
+    expect(restingClasses).toContain("border");
+    expect(restingClasses).toContain("border-transparent");
+    expect(restingClasses).toContain("px-1.5");
+    expect(restingClasses).toContain("py-0.5");
+
+    await act(async () => {
+      restingBtn.click();
+    });
+
+    const editInput = container.querySelector(
+      'input[aria-label="Edit Dimensions for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(editInput).not.toBeNull();
+    const editClasses = editInput.className.split(/\s+/);
+    expect(editClasses).toContain("h-7");
+    expect(editClasses).toContain("border");
+    expect(editClasses).toContain("px-1.5");
+    expect(editClasses).toContain("py-0.5");
+  });
+
+  it("keeps identical box geometry for right-aligned number and URL cells when entering edit mode", async () => {
+    const onCommit = vi.fn();
+    const numCol: RecordColumn = {
+      id: "col-dur",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "duration",
+      name: "Duration (s)",
+      description: null,
+      kind: "number",
+      config: {},
+      required: false,
+      position: 1,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const urlCol: RecordColumn = {
+      id: "col-url",
+      companyId: "c1",
+      databaseId: "db-1",
+      key: "source_url",
+      name: "Source URL",
+      description: null,
+      kind: "url",
+      config: {},
+      required: false,
+      position: 2,
+      relationTargetDatabaseId: null,
+      pairedColumnId: null,
+      isCanonicalEdgeOwner: false,
+      archivedAt: null,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    };
+    const rec: CompanyRecord = {
+      ...buildSampleFilesRecord([]),
+      properties: { duration: 30, source_url: "https://example.com" },
+      rawValues: { "col-dur": 30, "col-url": "https://example.com" },
+    };
+
+    await act(async () => {
+      root.render(
+        <div>
+          <RecordPropertyCell record={rec} column={numCol} onCommit={onCommit} />
+          <RecordPropertyCell record={rec} column={urlCol} onCommit={onCommit} />
+        </div>,
+      );
+    });
+
+    const numBtn = container.querySelector(
+      'button[aria-label="Edit Duration (s) for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(numBtn.className.split(/\s+/)).toContain("text-right");
+    await act(async () => {
+      numBtn.click();
+    });
+    const numInput = container.querySelector(
+      'input[aria-label="Edit Duration (s) for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(numInput.className.split(/\s+/)).toContain("text-right");
+    expect(numInput.className.split(/\s+/)).toContain("h-7");
+    expect(numInput.className.split(/\s+/)).toContain("px-1.5");
+
+    const urlLink = container.querySelector('a[href^="https://example.com"]') as HTMLAnchorElement;
+    expect(urlLink).not.toBeNull();
+    const urlRow = urlLink.parentElement as HTMLDivElement;
+    const urlRowClasses = urlRow.className.split(/\s+/);
+    expect(urlRowClasses).toContain("h-7");
+    expect(urlRowClasses).toContain("border");
+    expect(urlRowClasses).toContain("border-transparent");
+    expect(urlRowClasses).toContain("px-1.5");
+    expect(urlRowClasses).toContain("py-0.5");
+
+    const urlEditBtn = container.querySelector(
+      'button[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLButtonElement;
+    expect(urlEditBtn).not.toBeNull();
+    expect(urlEditBtn.className.split(/\s+/)).toContain("size-5");
+
+    await act(async () => {
+      urlEditBtn.click();
+    });
+
+    const urlInput = container.querySelector(
+      'input[aria-label="Edit Source URL for Autonomous Control Plane"]',
+    ) as HTMLInputElement;
+    expect(urlInput).not.toBeNull();
+    const urlInputClasses = urlInput.className.split(/\s+/);
+    expect(urlInputClasses).toContain("h-7");
+    expect(urlInputClasses).toContain("border");
+    expect(urlInputClasses).toContain("px-1.5");
+    expect(urlInputClasses).toContain("py-0.5");
   });
 });

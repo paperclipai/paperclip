@@ -57,6 +57,7 @@ import {
 import {
   appendRetainedNativeCleanupEvent,
   createRunnerdBackend,
+  matchesRemoteWarmExecution,
   nativeControllerMigrationDescriptor,
   nativeSessionFailureDisposition,
   nativeSessionFailureSourceCode,
@@ -3928,5 +3929,69 @@ describe("buildNativeExecutionInput wake projection", () => {
       "Paperclip task context:\n- Issue: DOT-146",
     );
     expect(input.task.prompt).not.toContain("Use the child result.");
+  });
+
+  it.each([
+    ["a Codex chat message", {}, true],
+    ["a Claude chat message", { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" }, true],
+    ["a task comment", { conversationMode: false }, false],
+    ["another chat wake", { wakePayload: { reason: "issue_children_completed" } }, false],
+    ["a chat plan turn", { issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "planning" }, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0, markdown: "", sha256: `sha256:${"b".repeat(64)}`, reviewContext: {} } }, false],
+    ["another provider", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, false],
+  ] as const)("allows a direct reply without a report for %s only when it is safe", (_name, overrides, expected) => {
+    const input = buildNativeExecutionInput({
+      companyId,
+      runId: currentRunId,
+      issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "standard" },
+      taskPrompt: "Paperclip task context:\n- Issue: DOT-146",
+      wakePayload: { reason: "issue_commented" },
+      resumedSession: true,
+      conversationMode: true,
+      agentId,
+      workspace: { id: currentRunId, cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId,
+      provider: "codex",
+      model: "gpt-5.4",
+      completionContract: {
+        id: "70000000-0000-4000-8000-000000000007",
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: { revision: "1", objective: "Reply", criteria: [{ id: "objective", requirement: "Reply" }] },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+      ...overrides,
+    });
+    expect("directReply" in input).toBe(expected);
+    const persisted = JSON.parse(JSON.stringify(input));
+    expect("directReply" in parseNativeExecutionInput(persisted)).toBe(expected);
+    expect(() => parseNativeExecutionInput({ ...persisted, directReply: "yes" })).toThrow("input.directReply must be true");
+  });
+
+  it("resumes a session saved without the direct reply permission and keeps an in-flight run on its saved input", () => {
+    const saved = execution(previousRunId);
+    expect("directReply" in saved).toBe(false);
+    const recordedFingerprint = previousRun().runnerProfileJson.nativeToolContractFingerprint;
+    const restarted = parseNativeExecutionInput(JSON.parse(JSON.stringify(saved)));
+    expect(restarted).toEqual(saved);
+    expect(nativeControllerMigrationDescriptor(restarted, recordedFingerprint))
+      .toEqual(nativeControllerMigrationDescriptor(saved, recordedFingerprint));
+
+    const resume = (previous: typeof saved, currentHasPermission: boolean) => buildNativeExecutionWithCheckpoint({
+      previousRun: previousRun({ nativeExecutionInput: JSON.parse(JSON.stringify(previous)) }),
+      normalizedSessionId,
+      buildExecution: () => ({
+        ...execution(currentRunId), ...(currentHasPermission ? { directReply: true as const } : {}),
+      }) as typeof saved,
+    });
+    const withPermission = { ...saved, directReply: true as const } as typeof saved;
+    for (const [previous, currentHasPermission] of [[saved, true], [withPermission, false], [withPermission, true]] as const) {
+      const resumed = resume(previous, currentHasPermission);
+      expect(resumed.normalizedSessionId).toBe(normalizedSessionId);
+      expect(resumed.checkpoint).toMatchObject({
+        sessionId: "provider-thread-123", identity: { runId: currentRunId },
+      });
+      expect("directReply" in resumed.execution).toBe(currentHasPermission);
+      expect(matchesRemoteWarmExecution(previous, resumed.execution, { codeModeEnabled: false })).toBe(true);
+    }
   });
 });

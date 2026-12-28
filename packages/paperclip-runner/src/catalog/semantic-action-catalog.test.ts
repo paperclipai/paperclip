@@ -124,10 +124,11 @@ describe("semantic action catalog", () => {
       (action) => action.operationId,
     );
 
-    expect(operationIds).toHaveLength(68);
+    expect(operationIds).toHaveLength(69);
     expect(operationIds).toContain("search_routine_templates");
     expect(operationIds).toContain("get_routine_template");
     expect(operationIds).toContain("recommend_routine_template");
+    expect(operationIds).toContain("create_routine_template");
     expect(operationIds).toContain("set_task_monitor");
     expect(operationIds).toContain("send_chat_message");
     expect(new Set(operationIds).size).toBe(operationIds.length);

@@ -38,7 +38,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyContextUsage, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -286,6 +286,7 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
             usage: payload.usage,
           }),
           ...openCodeProxyUpstreamUsage(payload.usage),
+          ...openCodeProxyContextUsage(payload.usage),
         };
         send({
           method: "thread/tokenUsage/updated",
@@ -446,6 +447,19 @@ async function handle(message: RpcMessage): Promise<void> {
         announceTurnStarted(session!, turn.turnId);
       });
       result = { turn: { id: turn.turnId, status: "inProgress" } };
+      break;
+    }
+    case "turn/steer": {
+      if (!session?.steer) throw new Error("OpenCode steering is unavailable");
+      const messageText = (Array.isArray(params.input) ? params.input.map(record) : [])
+        .map((entry) => text(entry.text))
+        .filter(Boolean)
+        .join("\n");
+      await session.steer({
+        turnId: text(params.expectedTurnId),
+        message: { role: "user", text: messageText },
+      });
+      result = { turnId: params.expectedTurnId };
       break;
     }
     case "turn/interrupt":

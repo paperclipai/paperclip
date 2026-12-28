@@ -79,3 +79,23 @@ for (const [sourceHref, renderedHref, passes] of [
   if (passes) expect((await result).pageUrl).toBe(url);
   else await expect(result).rejects.toThrow();
 });
+
+test("requires two consecutive bound plan replies across a thread remount", async ({ page }) => {
+  const marker = "PAPERCLIP_E2E_PLAN_DONE_journey_123_abc";
+  const url = "https://fixture.test/QA/issues/QA-1";
+  await page.route(url, route => route.fulfill({ contentType: "text/html", body:
+    `<div data-testid="task-chat-thread"><div data-thread-anchor="selected"><div data-testid="task-chat-agent-bubble">${marker}</div></div></div>` }));
+  await page.goto(url);
+  let reads = 0;
+  const receipt = await readBoundTaskFinalReply({
+    page, runId: run.id, agentId: run.agentId, expectedText: marker,
+    knownCompanyPrefixes: ["QA"], deadlineAt: Date.now() + 5000,
+    load: async () => {
+      reads++;
+      await page.getByTestId("task-chat-thread").evaluate((thread, hidden) => { thread.toggleAttribute("hidden", hidden); }, reads === 2);
+      return { run, comments: [{ ...comment, body: marker }], events: [] };
+    },
+  });
+  expect(reads).toBe(4);
+  expect(receipt.sourceBody).toBe(marker);
+});

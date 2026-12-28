@@ -161,7 +161,8 @@
         "update_routine",
         "search_routine_templates",
         "get_routine_template",
-        "recommend_routine_template"
+        "recommend_routine_template",
+        "create_routine_template"
       ]
     },
     {
@@ -538,6 +539,7 @@
         "search_routine_templates",
         "get_routine_template",
         "recommend_routine_template",
+        "create_routine_template",
         "create_skill",
         "update_skill",
         "update_skill_details",

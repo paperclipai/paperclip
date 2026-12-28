@@ -1,6 +1,7 @@
 import { uiRefresh } from "@/lib/ui-refresh";
 import { Badge } from "@/components/ui/badge";
 import { InboxLimitCards, InboxProviderLimit } from "./InboxProviderLimit";
+import { DecisionInboxColumns } from "./DecisionInboxColumns";
 import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
@@ -18,12 +19,13 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useAttentionPrioritization } from "@/hooks/useAttentionPrioritization";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
-import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
+import { attentionDetailLine, buildPriorityShelves, isInlineResolvable, sortAttentionItems } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
 import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
@@ -41,6 +43,7 @@ import { useSidePanelTabs } from "@/components/side-panel";
 import { EmptyState } from "@/components/EmptyState";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { CoordinatorNeedsYouFiltersPopover } from "./CoordinatorNeedsYouFiltersPopover";
+import { CoordinatorNeedsYouSortPopover } from "./CoordinatorNeedsYouSortPopover";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -124,7 +127,7 @@ const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   all: "No open cards for anyone.",
 };
 
-export function CoordinatorNeedsYou() {
+export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boolean } = {}) {
   const { selectedCompanyId } = useCompany();
   const { userId } = useCoordinatorWorkspaceEnabled();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -433,10 +436,17 @@ export function CoordinatorNeedsYou() {
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, archivedView, restoredItems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
-  const filtered = useMemo(() => pendingItems.filter((item) => {
-    if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
-    return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
-  }).sort((a, b) => Date.parse(b.activityAt) - Date.parse(a.activityAt)), [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap]);
+  const { prioritizationActive, sortOrder, updateSortOrder, resetPrioritization, resettingPrioritization } = useAttentionPrioritization({ companyId: selectedCompanyId, view, meta: waitingOpen ? undefined : feed.data?.prioritization });
+  const feedNow = useMemo(() => (feed.data?.generatedAt ? new Date(feed.data.generatedAt).getTime() : Date.now()), [feed.data?.generatedAt]);
+  const filtered = useMemo(() => {
+    const matched = pendingItems.filter((item) => {
+      if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
+      return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
+    });
+    return sortOrder === "priority" && prioritizationActive
+      ? buildPriorityShelves(matched, feedNow).flatMap((shelf) => shelf.items)
+      : sortAttentionItems(matched, sortOrder);
+  }, [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap, sortOrder, prioritizationActive, feedNow]);
   // Stale cards go to the collapsed group at the bottom of each view (Rule 10).
   // The Archived view keeps stale cards in place with their chip, and puts
   // snoozed cards in their own group (plan §3).
@@ -448,15 +458,21 @@ export function CoordinatorNeedsYou() {
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
   const groups = useMemo(() => {
+    const visible = currentItems.slice(0, renderLimit);
+    if (groupBy === "none" && sortOrder === "priority" && prioritizationActive) {
+      return buildPriorityShelves(visible, feedNow).map((shelf) => [shelf.label, shelf.items] as [string, AttentionItem[]]);
+    }
     const result = new Map<string, AttentionItem[]>();
-    for (const item of currentItems.slice(0, renderLimit)) {
+    for (const item of visible) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
         : groupBy === "agent" ? item.originAgentName ?? "Other agents" : groupBy === "project" ? item.project?.name ?? "No project" : "";
-      result.set(label, [...(result.get(label) ?? []), item]);
+      const group = result.get(label);
+      if (group) group.push(item);
+      else result.set(label, [item]);
     }
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
-  }, [currentItems, groupBy, renderLimit]);
+  }, [currentItems, groupBy, renderLimit, sortOrder, prioritizationActive, feedNow]);
   const keyboardItems = useMemo(() => {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
@@ -643,6 +659,10 @@ export function CoordinatorNeedsYou() {
     if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
     const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
     if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
+    if (threeColumn && index >= 0 && currentItems[index].id !== selectedCardId) {
+      setSelectedCardId(currentItems[index].id);
+      return;
+    }
     const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
     if (!card) return;
     const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
@@ -650,7 +670,7 @@ export function CoordinatorNeedsYou() {
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
     setSearchParams(current => { const next = new URLSearchParams(current); next.delete("decisionId"); return next; }, { replace: true });
-  }, [deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
+  }, [threeColumn, selectedCardId, deepLinkDecisionId, selectedCompanyId, pendingItems, currentItems, staleItems, feedWaiting, feed.isPlaceholderData, everyone, view, query, toolbar.agentId, projectFilter, forUserId, setView, clearToolbarFilters, renderLimit, reducedMotion, setSearchParams, setSelectedCardId]);
   const duration = typeof document === "undefined" ? 0 : parseCssTimeMs(getComputedStyle(document.documentElement).getPropertyValue("--motion-duration-base")) / 1_000;
   const cardMotionTravel = motionNumber("--decision-card-motion-travel");
   const cardMotionEnterScale = motionNumber("--decision-card-motion-enter-scale");
@@ -825,6 +845,9 @@ export function CoordinatorNeedsYou() {
     ? needsYouTabArtifact(mobileActiveItem, mobileActiveTab.payload)
     : null;
 
+  const showMore = currentItems.length > renderLimit
+    ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button>
+    : null;
   return <LayoutGroup id="coordinator-decisions"><section ref={sectionRef} className="coordinator-needs-you w-full space-y-6" aria-label="Inbox"
     data-shortcut-hints={cmdHeld ? "cmd" : undefined}
     data-shortcut-platform={isMac ? "mac" : "other"}>
@@ -832,6 +855,8 @@ export function CoordinatorNeedsYou() {
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
       <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
+        <CoordinatorNeedsYouSortPopover sortOrder={sortOrder} onSortOrderChange={updateSortOrder} prioritizationActive={prioritizationActive}
+          onResetPrioritization={resetPrioritization} resettingPrioritization={resettingPrioritization} />
         <div className="design-toolbar-filter">
           <CoordinatorNeedsYouFiltersPopover
             agentFilter={agentFilter}
@@ -874,11 +899,26 @@ export function CoordinatorNeedsYou() {
         ? <p className="py-8 text-center text-sm text-muted-foreground">{staleItems.length ? "No current cards. Stale cards are below." : "No archived cards. Snoozed cards are below."}</p>
         : <EmptyState placement="upper" message={pendingItems.length ? "No open decisions match these filters." : waitingOpen ? "Nothing is waiting." : view === "mine" && feed.data?.waitingCount ? `You’re caught up. ${feed.data.waitingCount} ${feed.data.waitingCount === 1 ? "item is" : "items are"} waiting.` : EMPTY_VIEW_TEXT[view]} />
     )}
+    {threeColumn ? (
+      <DecisionInboxColumns
+        key={viewScopeKey}
+        groups={groups.map(([label, items]) => ({
+          label: groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : label,
+          items,
+        }))}
+        selectedId={selectedCardId}
+        select={setSelectedCardId}
+        renderCard={renderCard}
+        settlingIds={settlingIds}
+        more={showMore}
+      />
+    ) : <>
     {groups.map(([label, items], index) => <div key={label} className="space-y-3" role={groupBy === "type" ? "group" : undefined} aria-label={groupBy === "type" ? NEEDS_YOU_SECTIONS[label as NeedsYouSection].title : undefined}>
       {groupBy === "type" ? index > 0 ? sectionHeading(label as NeedsYouSection) : null : label ? <h2 className="text-sm font-medium text-muted-foreground">{label}</h2> : null}
       <InboxLimitCards items={items} renderCard={renderCard} />
     </div>)}
-    {currentItems.length > renderLimit ? <Button variant="outline" onClick={() => setRenderLimit((value) => value + 40)}>Show more decisions</Button> : null}
+    {showMore}
+    </>}
     <AttentionStaleGroup items={staleItems} open={staleOpen} onToggle={() => setStaleOpen(open => !open)} onWithdrawAll={closeActions.withdrawAll}
       busy={closeActions.bulkPending} currentUserId={userId} userLabelMap={userLabelMap} titleOf={coordinatorCardTitle}>
       <InboxLimitCards items={staleItems} renderCard={renderCard} />

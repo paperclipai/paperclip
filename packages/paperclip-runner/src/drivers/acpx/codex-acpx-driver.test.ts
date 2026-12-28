@@ -291,6 +291,39 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "controls verified" });
   });
 
+  it("records each user message that Claude reads as a userMessage item", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const direct = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, direct] as never });
+    const session = await fixture.driver.openSession({ runId: "run-reads", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const reads = events.filter(event => event.eventType === "item.started" && event.payload.kind === "userMessage");
+    expect(reads).toHaveLength(2);
+    expect(new Set(reads.map(event => event.itemId)).size).toBe(2);
+    for (const event of reads) expect(validatePrpEvent(event).ok).toBe(true);
+    await session.close({ reason: "input reads verified" });
+  });
+
+  it("starts a new assistant message for the answer to each live message", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const fixture = driverFixture({ agent: "antigravity", model: "explicit-test-model" }, { runtimeEvents: [
+      read, say("Waiting."), read, say("Got it."), read, say("Understood."), read,
+    ] as never });
+    const session = await fixture.driver.openSession({ runId: "run-answers", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const completed = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    expect(completed.map(event => [event.payload.channel, event.payload.text])).toEqual([
+      ["progress", "Waiting."], ["progress", "Got it."], ["final", "Understood."],
+    ]);
+    expect(new Set(completed.map(event => event.itemId)).size).toBe(3);
+    await session.close({ reason: "answers verified" });
+  });
+
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-controls", normalizedSessionId: "session-1", workingDirectory: "/workspace" });

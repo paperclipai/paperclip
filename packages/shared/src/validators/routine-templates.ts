@@ -60,7 +60,15 @@ export const routineTemplateSetupFieldOptionSchema = z
 
 export const routineTemplateSetupFieldSchema = z
   .object({
-    key: z.string().trim().min(1).max(120),
+    key: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .regex(
+        /^[A-Za-z0-9_.-]+$/,
+        "Setup field key may only contain letters, numbers, underscores, dots, and hyphens",
+      ),
     label: z.string().trim().min(1).max(200),
     type: z.enum(["text", "select"]).optional(),
     placeholder: z.string().max(400).optional(),
@@ -77,6 +85,32 @@ const routineTemplateSetupValuesSchema = z.record(
   z.string().trim().min(1).max(120),
   z.string().max(4000),
 );
+
+export const createRoutineTemplateSchema = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    slug: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "Slug must be lowercase letters, numbers, and hyphens")
+      .optional(),
+    tagline: z.string().trim().min(1).max(500),
+    instructions: z.string().trim().min(1).max(50_000),
+    category: routineTemplateCategorySchema.optional().default("chief-of-staff"),
+    icon: routineTemplateIconSchema.optional().default("repeat"),
+    tags: z.array(z.string().trim().min(1).max(60)).max(20).optional().default([]),
+    recommendedRole: z.string().trim().min(1).max(100).nullable().optional(),
+    defaultSchedule: routineTemplateScheduleSchema,
+    requiredConnections: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    optionalConnections: z.array(z.string().trim().min(1).max(120)).max(20).optional().default([]),
+    recommendedSkills: z.array(z.string().trim().min(1).max(200)).max(20).optional().default([]),
+    setupFields: z.array(routineTemplateSetupFieldSchema).max(20).optional().default([]),
+  })
+  .strict();
+
+export type CreateRoutineTemplateInput = z.infer<typeof createRoutineTemplateSchema>;
 
 export const installRoutineTemplateSchema = z
   .object({

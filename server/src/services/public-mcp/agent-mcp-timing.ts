@@ -5,6 +5,7 @@ import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, ty
 type Phase = "authenticate" | "resolve" | "call";
 const toolFamilies = new Set([
   "ack_wake", "inbox", "read", "accept", "tool", "finish", "operation_status",
+  "get_task", "search_tasks", "list_agents", "list_people", "list_projects", "read_document", "create_task", "comment_task", "update_task",
   "request_turn", "request_work", "progress", "control_ack", "capabilities",
 ]);
 

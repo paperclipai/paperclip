@@ -25,6 +25,8 @@ import {
   type CompanyArtifactGroup,
   type CompanyArtifactGroupBy,
   type CompanyArtifactMediaKind,
+  type CompanyArtifactPickerItem,
+  type CompanyArtifactsPickerResponse,
   type CompanyArtifactsQuery,
   type CompanyArtifactsResponse,
 } from "@paperclipai/shared";
@@ -219,7 +221,10 @@ async function readTextAttachmentPreview(
   return loadPromise.catch(() => null);
 }
 
-function sortArtifacts(artifacts: CompanyArtifact[], sortDates = new Map<string, string>()) {
+function sortArtifacts<T extends { id: string; updatedAt: string }>(
+  artifacts: T[],
+  sortDates = new Map<string, string>(),
+) {
   return artifacts.sort((a, b) => {
     const dateDiff = Date.parse(sortDates.get(b.id) ?? b.updatedAt)
       - Date.parse(sortDates.get(a.id) ?? a.updatedAt);
@@ -1189,6 +1194,227 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         textAttachmentMetaById,
       );
       return { artifacts: [], groups: page, nextCursor };
+    },
+
+    listPicker: async (
+      companyId: string,
+      rawQuery: Partial<CompanyArtifactsQuery> = {},
+      options: {
+        issueConditions?: SQL[];
+        readCondition?: SQL;
+        excludeArtifactReviewDocuments?: boolean;
+        resolveDocumentSearchCondition?: DocumentArtifactSearchResolver;
+      } = {},
+    ): Promise<CompanyArtifactsPickerResponse> => {
+      const query = companyArtifactsQuerySchema.parse(rawQuery);
+      const cursor = decodeCursor(query.cursor);
+
+      const companyQuery = db
+        .select({ id: companies.id, issuePrefix: companies.issuePrefix })
+        .from(companies)
+        .where(eq(companies.id, companyId))
+        .then((rows) => rows[0] ?? null);
+
+      const fetchLimit = Math.min(query.limit + 1, COMPANY_ARTIFACTS_MAX_LIMIT + 1);
+      const q = query.q ? `%${escapeLikePattern(query.q)}%` : null;
+      const issueConditions: SQL[] = [
+        isNull(issues.hiddenAt),
+        isNull(issues.harnessKind),
+        ...(options.issueConditions ?? []),
+        ...(options.readCondition ? [options.readCondition] : []),
+      ];
+
+      const includeDocuments = query.kind === "all" || query.kind === "document";
+      const includeNonDocuments = query.kind !== "document";
+      const resolveDocumentSearchCondition = q
+        ? (options.resolveDocumentSearchCondition
+          ?? createDocumentArtifactSearchResolver(db, companyId, q, { agentAuthoredOnly: true }))
+        : undefined;
+
+      const [company, documentSearchCondition] = await Promise.all([
+        companyQuery,
+        resolveDocumentSearchCondition && includeDocuments ? resolveDocumentSearchCondition() : Promise.resolve(undefined),
+      ]);
+      if (!company) throw notFound("Company not found");
+
+      const { documentRows, workProductRows, attachmentRows } = await runWithArtifactSearchPlanCost(
+        db,
+        Boolean(q),
+        async (execDb) => {
+          const docPromise = includeDocuments
+            ? (() => {
+                const documentArtifactId = sql<string>`concat('document:', ${documents.id})`;
+                const documentConditions: SQL[] = [
+                  eq(documents.companyId, companyId),
+                  ...issueConditions,
+                  or(isNotNull(documents.createdByAgentId), isNotNull(documents.updatedByAgentId))!,
+                  notInArray(issueDocuments.key, [...SYSTEM_ISSUE_DOCUMENT_KEYS]),
+                  ...(options.excludeArtifactReviewDocuments
+                    ? [sql`${issueDocuments.key} not like ${`${ARTIFACT_REVIEW_DOCUMENT_KEY_PREFIX}%`}`]
+                    : []),
+                ];
+                const documentCursor = cursorCondition(sql<Date>`${documents.updatedAt}`, documentArtifactId, cursor);
+                if (documentCursor) documentConditions.push(documentCursor);
+                if (query.projectId) documentConditions.push(eq(issues.projectId, query.projectId));
+                if (documentSearchCondition) documentConditions.push(documentSearchCondition);
+                return execDb
+                  .select({
+                    artifactId: documentArtifactId,
+                    issueId: issues.id,
+                    issueIdentifier: issues.identifier,
+                    issueTitle: issues.title,
+                    key: issueDocuments.key,
+                    title: documents.title,
+                    updatedAt: documents.updatedAt,
+                  })
+                  .from(issueDocuments)
+                  .innerJoin(documents, and(eq(issueDocuments.documentId, documents.id), eq(documents.companyId, issueDocuments.companyId)))
+                  .innerJoin(issues, and(eq(issueDocuments.issueId, issues.id), eq(issues.companyId, issueDocuments.companyId)))
+                  .where(and(...documentConditions))
+                  .orderBy(desc(documents.updatedAt), desc(documents.id))
+                  .limit(sqlPositiveIntLiteral(fetchLimit) as unknown as number);
+              })()
+            : Promise.resolve([]);
+
+          const wpPromise = includeNonDocuments
+            ? (() => {
+                const workProductArtifactId = sql<string>`concat('work_product:', ${issueWorkProducts.id})`;
+                const workProductContentType = sql<string>`coalesce(${issueWorkProducts.metadata}->>'contentType', '')`;
+                const workProductConditions: SQL[] = [
+                  eq(issueWorkProducts.companyId, companyId),
+                  eq(issueWorkProducts.type, "artifact"),
+                  eq(issueWorkProducts.provider, "paperclip"),
+                  ...issueConditions,
+                ];
+                const workProductCursor = cursorCondition(sql<Date>`${issueWorkProducts.updatedAt}`, workProductArtifactId, cursor);
+                const workProductKind = contentTypeKindCondition(workProductContentType, query.kind);
+                if (workProductCursor) workProductConditions.push(workProductCursor);
+                if (workProductKind) workProductConditions.push(workProductKind);
+                if (query.projectId) workProductConditions.push(eq(issues.projectId, query.projectId));
+                if (q) workProductConditions.push(workProductArtifactSearchCondition(companyId, q));
+                return execDb
+                  .select({
+                    artifactId: workProductArtifactId,
+                    workProductId: issueWorkProducts.id,
+                    issueId: issues.id,
+                    issueIdentifier: issues.identifier,
+                    issueTitle: issues.title,
+                    title: issueWorkProducts.title,
+                    metadata: issueWorkProducts.metadata,
+                    updatedAt: issueWorkProducts.updatedAt,
+                  })
+                  .from(issueWorkProducts)
+                  .innerJoin(issues, and(eq(issueWorkProducts.issueId, issues.id), eq(issues.companyId, issueWorkProducts.companyId)))
+                  .where(and(...workProductConditions))
+                  .orderBy(desc(issueWorkProducts.updatedAt), desc(issueWorkProducts.id))
+                  .limit(sqlPositiveIntLiteral(fetchLimit) as unknown as number);
+              })()
+            : Promise.resolve([]);
+
+          const attPromise = includeNonDocuments
+            ? (() => {
+                const attachmentArtifactId = sql<string>`concat('attachment:', ${issueAttachments.id})`;
+                const dedupeWpKind = contentTypeKindCondition(
+                  sql<string>`coalesce("dedupe_work_product"."metadata"->>'contentType', '')`,
+                  query.kind,
+                );
+                const attachmentConditions: SQL[] = [
+                  eq(issueAttachments.companyId, companyId),
+                  isNull(issueAttachments.issueCommentId),
+                  isNotNull(assets.createdByAgentId),
+                  ...issueConditions,
+                  dedupeWorkProductNotExistsCondition({ kindCondition: dedupeWpKind, pattern: q ?? undefined }),
+                ];
+                const attachmentCursor = cursorCondition(sql<Date>`${issueAttachments.updatedAt}`, attachmentArtifactId, cursor);
+                const attachmentKind = contentTypeKindCondition(sql<string>`${assets.contentType}`, query.kind);
+                if (attachmentCursor) attachmentConditions.push(attachmentCursor);
+                if (attachmentKind) attachmentConditions.push(attachmentKind);
+                if (query.projectId) attachmentConditions.push(eq(issues.projectId, query.projectId));
+                if (q) attachmentConditions.push(attachmentArtifactSearchCondition(companyId, q));
+                return execDb
+                  .select({
+                    artifactId: attachmentArtifactId,
+                    attachmentId: issueAttachments.id,
+                    issueId: issues.id,
+                    issueIdentifier: issues.identifier,
+                    issueTitle: issues.title,
+                    contentType: assets.contentType,
+                    originalFilename: assets.originalFilename,
+                    updatedAt: issueAttachments.updatedAt,
+                  })
+                  .from(issueAttachments)
+                  .innerJoin(assets, and(eq(issueAttachments.assetId, assets.id), eq(assets.companyId, issueAttachments.companyId)))
+                  .innerJoin(issues, and(eq(issueAttachments.issueId, issues.id), eq(issues.companyId, issueAttachments.companyId)))
+                  .where(and(...attachmentConditions))
+                  .orderBy(desc(issueAttachments.updatedAt), desc(issueAttachments.id))
+                  .limit(sqlPositiveIntLiteral(fetchLimit) as unknown as number);
+              })()
+            : Promise.resolve([]);
+
+          const [docs, wps, atts] = await Promise.all([docPromise, wpPromise, attPromise]);
+          return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
+        },
+      );
+
+      const pickerItems: CompanyArtifactPickerItem[] = [];
+      const workProductAttachmentIds = new Set<string>();
+
+      for (const row of documentRows) {
+        const identifier = row.issueIdentifier ?? row.issueId;
+        pickerItems.push({
+          id: row.artifactId,
+          source: "document",
+          mediaKind: "document",
+          title: row.title ?? row.key,
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `document-${row.key}`),
+        });
+      }
+
+      for (const row of workProductRows) {
+        const metadata = attachmentArtifactWorkProductMetadataSchema.safeParse(row.metadata);
+        const attachmentMetadata = metadata.success ? metadata.data : null;
+        if (attachmentMetadata) {
+          workProductAttachmentIds.add(attachmentMetadata.attachmentId);
+        }
+        const contentType = attachmentMetadata?.contentType ?? null;
+        const identifier = row.issueIdentifier ?? row.issueId;
+        pickerItems.push({
+          id: row.artifactId,
+          source: "work_product",
+          mediaKind: classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
+          title: row.title,
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `work-product-${row.workProductId}`),
+        });
+      }
+
+      for (const row of attachmentRows) {
+        if (workProductAttachmentIds.has(row.attachmentId)) continue;
+        const identifier = row.issueIdentifier ?? row.issueId;
+        pickerItems.push({
+          id: row.artifactId,
+          source: "attachment",
+          mediaKind: classifyMediaKind(row.contentType),
+          title: row.originalFilename ?? "Attachment",
+          issue: { id: row.issueId, identifier, title: row.issueTitle },
+          updatedAt: row.updatedAt.toISOString(),
+          href: buildIssueHref(company.issuePrefix, identifier, `attachment-${row.attachmentId}`),
+        });
+      }
+
+      const sorted = sortArtifacts(pickerItems);
+      const page = sorted.slice(0, query.limit);
+      const last = page[page.length - 1];
+      const nextCursor = sorted.length > query.limit
+        ? encodeCursor({
+            id: last?.id ?? "",
+            updatedAt: last ? last.updatedAt : new Date(0).toISOString(),
+          })
+        : null;
+      return { items: page, nextCursor };
     },
   };
 }

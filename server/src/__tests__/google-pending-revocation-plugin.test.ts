@@ -36,8 +36,6 @@ import { revokeGoogleAccessForRemovedInstanceDetailed } from "../services/tool-a
 
 const { secretService } = secretsModule;
 
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => true }));
-
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
@@ -234,6 +232,13 @@ describeEmbeddedPostgres("OAuth broker plugin confirmed-removal Google cleanup",
         oauth: { strategy: "paperclip_cloud_connector", brokerId: pluginOAuthBrokerId(managedPluginKey) },
       },
     }).where(eq(connectionGrants.id, fixturePlugin.grant.id));
+
+    await db.update(connectionGrants).set({
+      providerTenant: {
+        externalId: fixtureOtherCompany.userId,
+        oauth: { strategy: "paperclip_cloud_connector", brokerId: pluginOAuthBrokerId(managedPluginKey) },
+      },
+    }).where(eq(connectionGrants.id, fixtureOtherCompany.grant.id));
 
     await db.update(connectionGrants).set({
       providerTenant: {

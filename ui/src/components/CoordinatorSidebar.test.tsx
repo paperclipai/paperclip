@@ -151,8 +151,8 @@ const mockProjects: Project[] = [
     status: "in_progress",
     leadAgentId: null,
     targetDate: null,
-    color: null,
-    icon: null,
+    color: "var(--chart-1)",
+    icon: "rocket",
     env: null,
     pauseReason: null,
     pausedAt: null,
@@ -174,6 +174,41 @@ const mockProjects: Project[] = [
     createdAt: new Date(1_000),
     updatedAt: new Date(4_500),
   },
+  {
+    id: "proj-beta",
+    companyId: COMPANY_ID,
+    urlKey: "beta",
+    goalId: null,
+    goalIds: [],
+    goals: [],
+    name: "Beta Project",
+    description: null,
+    status: "in_progress",
+    leadAgentId: null,
+    targetDate: null,
+    color: null,
+    icon: null,
+    env: null,
+    pauseReason: null,
+    pausedAt: null,
+    executionWorkspacePolicy: null,
+    codebase: {
+      workspaceId: null,
+      repoUrl: null,
+      repoRef: null,
+      defaultRef: null,
+      repoName: null,
+      localFolder: null,
+      managedFolder: "",
+      effectiveLocalFolder: "",
+      origin: "managed_checkout",
+    },
+    workspaces: [],
+    primaryWorkspace: null,
+    archivedAt: null,
+    createdAt: new Date(1_000),
+    updatedAt: new Date(4_000),
+  },
 ];
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -192,8 +227,11 @@ vi.mock("@/api/sidebarPreferences", () => ({
   },
 }));
 
+const mockOpenNewIssue = vi.fn();
+const mockOpenNewProject = vi.fn();
+
 vi.mock("@/context/DialogContext", () => ({
-  useDialogActions: () => ({ openNewIssue: vi.fn() }),
+  useDialogActions: () => ({ openNewIssue: mockOpenNewIssue, openNewProject: mockOpenNewProject }),
 }));
 
 vi.mock("@/context/SidebarContext", () => ({
@@ -537,6 +575,84 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(moreContent.querySelectorAll("a")).toHaveLength(1);
     expect(moreContent.querySelector('a[href="/PAP/settings"]')).toBeTruthy();
     expect(moreContent.querySelectorAll('[role="separator"]')).toHaveLength(0);
+  });
+
+  it("renders pinned and recent projects as direct links to their tasks page with a backgroundless project-colored icon", () => {
+    seedPins([
+      `project:${COMPANY_ID}:proj-alpha`,
+      `project:${COMPANY_ID}:proj-beta`,
+    ]);
+
+    renderSidebar("/PAP/issues");
+
+    const alphaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(alphaLink).toBeTruthy();
+    expect(alphaLink?.textContent).toContain("Alpha Project");
+    expect(
+      Array.from(container.querySelectorAll("button")).find((button) =>
+        button.textContent?.includes("Alpha Project") || button.textContent?.includes("Beta Project"),
+      ),
+    ).toBeUndefined();
+
+    const alphaIconSlot = alphaLink!.querySelector<HTMLElement>('[data-slot="sidebar-nav-icon"]');
+    const alphaSvg = alphaIconSlot?.querySelector<SVGSVGElement>("svg.lucide-rocket");
+    expect(alphaSvg).toBeTruthy();
+    expect(alphaSvg?.parentElement).toBe(alphaIconSlot);
+    expect(alphaSvg?.style.color).toBe("var(--chart-1)");
+    expect(alphaSvg?.style.backgroundColor).toBe("");
+    expect(alphaIconSlot?.style.backgroundColor).toBe("");
+
+    const betaLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/beta/issues"]');
+    expect(betaLink).toBeTruthy();
+    expect(betaLink?.textContent).toContain("Beta Project");
+    const betaSvg = betaLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-folder');
+    expect(betaSvg).toBeTruthy();
+    expect(betaSvg?.style.color).toBe("");
+    expect(betaSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("renders unpinned recent projects as direct links to their tasks page without expanding tasks in the sidebar", () => {
+    renderSidebar("/PAP/projects/alpha");
+
+    const recentsRegion = container.querySelector('[role="region"][aria-label="Recents"]')!;
+    const recentProjectLink = recentsRegion.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]');
+    expect(recentProjectLink).toBeTruthy();
+    expect(recentProjectLink?.textContent).toContain("Alpha Project");
+    expect(recentsRegion.querySelector('button[aria-expanded]')).toBeNull();
+
+    const recentSvg = recentProjectLink!.querySelector<SVGSVGElement>('[data-slot="sidebar-nav-icon"] > svg.lucide-rocket');
+    expect(recentSvg).toBeTruthy();
+    expect(recentSvg?.style.color).toBe("var(--chart-1)");
+    expect(recentSvg?.style.backgroundColor).toBe("");
+  });
+
+  it("shows a New project plus button on a pinned Projects destination that opens the new project dialog", () => {
+    seedPins(["/projects", "/routines", `project:${COMPANY_ID}:proj-alpha`]);
+
+    renderSidebar("/PAP/issues");
+
+    const projectsLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects"]');
+    expect(projectsLink).toBeTruthy();
+
+    const projectsRow = projectsLink!.closest(".design-sidebar-pinned-row");
+    expect(projectsRow).toBeTruthy();
+    expect(projectsRow?.getAttribute("data-has-quick-action")).toBe("true");
+
+    const newProjectButton = projectsRow!.querySelector<HTMLButtonElement>('button[aria-label="New project"]');
+    expect(newProjectButton).toBeTruthy();
+    expect(newProjectButton?.querySelector("svg.lucide-plus")).toBeTruthy();
+
+    act(() => {
+      newProjectButton!.click();
+    });
+    expect(mockOpenNewProject).toHaveBeenCalledTimes(1);
+
+    const routinesRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/routines"]')?.closest(".design-sidebar-pinned-row");
+    expect(routinesRow?.querySelector('button[aria-label="New project"]')).toBeNull();
+    expect(routinesRow?.getAttribute("data-has-quick-action")).toBeNull();
+
+    const alphaProjectRow = container.querySelector<HTMLAnchorElement>('a[href="/PAP/projects/alpha/issues"]')?.closest(".design-sidebar-pinned-row");
+    expect(alphaProjectRow?.querySelector('button[aria-label="New project"]')).toBeNull();
   });
 
   it("defers useRecentTasks until session settles to avoid duplicate __local_board__ fetches", () => {

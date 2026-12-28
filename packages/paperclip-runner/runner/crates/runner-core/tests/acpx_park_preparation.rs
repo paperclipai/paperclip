@@ -399,6 +399,57 @@ fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     harness.executor.shutdown().unwrap();
 }
 
+#[test]
+fn an_idle_warm_runner_prepares_a_fresh_provider_and_the_next_run_adopts_it() {
+    let mut harness = Harness::new();
+    harness.fixture.background("quiet");
+    let first_pid = harness.opened["processId"].clone();
+    harness.complete_turn("first");
+    harness.executor.prepare_next_turn().unwrap();
+    assert!(alive(&first_pid), "a quiet turn keeps its provider");
+
+    assert!(harness
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    let prepared_pid = harness.fixture.process_starts().last().unwrap()["processStart"].clone();
+    assert_ne!(prepared_pid, first_pid);
+    assert!(!alive(&first_pid));
+    assert!(harness
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(harness.fixture.process_starts().len(), 2);
+
+    harness.quiesce();
+    harness.attach("run-2", |_| {});
+    harness.execute("session.open", json!({}));
+    harness.complete_turn("second");
+    assert_eq!(harness.fixture.process_starts().len(), 2);
+    assert!(alive(&prepared_pid));
+    harness.executor.shutdown().unwrap();
+}
+
+#[test]
+fn an_unused_provider_or_a_per_turn_runner_is_not_prepared() {
+    let mut scoped = Harness::configured(|config| config.turn_scoped = true);
+    scoped.complete_turn("first");
+    assert!(scoped
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(scoped.fixture.process_starts().len(), 1);
+    scoped.executor.shutdown().unwrap();
+
+    let mut unused = Harness::new();
+    assert!(unused
+        .executor
+        .prepare_idle_provider(park_deadline())
+        .unwrap());
+    assert_eq!(unused.fixture.process_starts().len(), 1);
+    unused.executor.shutdown().unwrap();
+}
+
 fn assert_park_preparation_rebinds_and_cold_falls_back(agent: &str) {
     let mut harness = Harness::configured_for_agent(agent, |_| {});
     let prepared_pid = prepared_park(&mut harness);
