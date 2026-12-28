@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountSessionQuery } from "@/api/companies-query";
 import { directChatsApi } from "@/api/directChats";
 import { olderDirectChatsCursor } from "@/lib/direct-chat-pages";
@@ -64,12 +64,22 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
   // The first page holds the most recent conversations. Older ones are read a
   // page at a time, on request, so a long history stays reachable.
   const firstCursor = chatsQuery.data ? olderDirectChatsCursor(chatsQuery.data) : null;
+  // The older pages start where the first page ends, so they are keyed by that
+  // boundary. When a new conversation moves it, the pages are read again from
+  // the new boundary: a conversation pushed out of the first page is then in
+  // them. They are read only once the viewer has asked for older conversations.
+  const olderKey = useMemo(() => [...queryKeys.directChats.list(companyId ?? ""), "older"], [companyId]);
+  const queryClient = useQueryClient();
+  const olderWanted = queryClient.getQueriesData({ queryKey: olderKey }).some(([, data]) => data !== undefined);
   const olderQuery = useInfiniteQuery({
-    queryKey: [...queryKeys.directChats.list(companyId ?? ""), "older"],
+    queryKey: [...olderKey, firstCursor],
     queryFn: ({ pageParam }) => directChatsApi.list(companyId!, pageParam),
     initialPageParam: firstCursor ?? "",
     getNextPageParam: (page) => olderDirectChatsCursor(page) ?? undefined,
-    enabled: false,
+    enabled: enabled && firstCursor !== null && olderWanted,
+    // The pages read from the previous boundary stay listed until the new ones arrive.
+    placeholderData: (previous) => previous,
+    staleTime: 30_000,
   });
   const directory = directoryQuery.data;
   const olderPages = olderQuery.data?.pages;
@@ -157,7 +167,9 @@ export function DirectChatPeopleNav({
   const { enabled, people, failure, older } = useDirectChatPeople(companyId, search);
   const [shown, setShown] = useState(batchSize);
 
-  if (!enabled || (people.length === 0 && !failure)) return null;
+  // The section stays while older conversations can be read: a search that
+  // matches nobody listed may match someone in them.
+  if (!enabled || (people.length === 0 && !failure && !older)) return null;
   const visible = people.slice(0, shown);
   const hidden = people.length - visible.length;
   return (
