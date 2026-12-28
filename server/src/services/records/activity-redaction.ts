@@ -10,6 +10,7 @@ import {
   type RecordDatabaseNamespacePermissionRow,
   type RecordDatabasePermissionRow,
 } from "@paperclipai/db";
+import { inUuidArray } from "../../database-id-filter.js";
 import { authorizationService } from "../authorization.js";
 import {
   evaluateEffectivePermissions,
@@ -218,7 +219,7 @@ export async function redactUnauthorizedRecordActivityRows<
               .where(
                 and(
                   eq(recordDatabaseNamespacePermissions.companyId, companyId),
-                  inArray(recordDatabaseNamespacePermissions.namespaceId, matchingNsIds),
+                  inUuidArray(recordDatabaseNamespacePermissions.namespaceId, matchingNsIds),
                 ),
               )
           : Promise.resolve<RecordDatabaseNamespacePermissionRow[]>([]),
@@ -229,7 +230,7 @@ export async function redactUnauthorizedRecordActivityRows<
               .where(
                 and(
                   eq(recordDatabasePermissions.companyId, companyId),
-                  inArray(
+                  inUuidArray(
                     recordDatabasePermissions.databaseId,
                     matchingSubtreeDbs.map((d) => d.id),
                   ),

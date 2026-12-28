@@ -51,11 +51,13 @@ import {
 } from "./columns.js";
 
 import { hydrateDatabaseSummariesInTx, listDatabases } from "./databases-list.js";
+import { findNearestNamespacePolicyInTx } from "./namespaces.js";
 import {
-  findNearestNamespacePolicyInTx,
+  assertFolderRenameNamespacePermissionsInTx,
   renameNamespacePoliciesInTx,
+  resolveNearestNamespacePolicyIdByDatabaseId,
   tightenMovedDatabasesToDestinationNamespacesInTx,
-} from "./namespaces.js";
+} from "./namespace-moves.js";
 
 export { listDatabases };
 
@@ -803,6 +805,18 @@ export async function renameFolder(
       await assertDatabasePermission(tx, dbRow, actor, "manage_schema");
     }
 
+    const existingNamespaces = await assertFolderRenameNamespacePermissionsInTx(
+      tx,
+      companyId,
+      input.fromPrefix,
+      input.toPrefix,
+      actor,
+    );
+    const sourcePolicyIdByDbId = resolveNearestNamespacePolicyIdByDatabaseId(
+      moving,
+      existingNamespaces,
+    );
+
     const movingIds = new Set(moving.map((d) => d.id));
     const staticPaths = allActive.filter((d) => !movingIds.has(d.id)).map((d) => d.path);
 
@@ -848,11 +862,19 @@ export async function renameFolder(
       updatedRows.push(updated!);
     }
 
-    await renameNamespacePoliciesInTx(tx, companyId, input.fromPrefix, input.toPrefix, now);
+    await renameNamespacePoliciesInTx(
+      tx,
+      companyId,
+      input.fromPrefix,
+      input.toPrefix,
+      now,
+      existingNamespaces,
+    );
     const tightenedRows = await tightenMovedDatabasesToDestinationNamespacesInTx(
       tx,
       companyId,
       updatedRows,
+      sourcePolicyIdByDbId,
       actor,
       now,
     );

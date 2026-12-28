@@ -2306,11 +2306,18 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
     expect(f500AfterOverride.body.managedDatabaseCount).toBe(4);
     expect(f500AfterOverride.body.customDatabaseCount).toBe(1);
 
-    // 7. Folder rename preserves namespace policy on new prefix
+    // 7. Folder rename preserves namespace policy on new prefix AND preserves per-DB company_open overrides
     await request(app)
       .post(`/api/companies/${companyId}/record-databases/folders/rename`)
       .set("x-test-user-id", ownerUserId)
       .send({ fromPrefix: "f500", toPrefix: "enterprise" })
+      .expect(200);
+
+    // contactsDbId was explicitly overridden to company_open inside f500; renaming f500 -> enterprise
+    // moves the same policy with the folder and must preserve that company_open override.
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${contactsDbId}`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
       .expect(200);
 
     const renamedNewDb = await request(app)
@@ -2382,6 +2389,13 @@ describeEmbeddedPostgres("Record Databases service, REST API, and Runner catalog
       .send({ path: "public_import/items", name: "Public Items" })
       .expect(201);
     expect(openFolderDbRes.body.accessMode).toBe("company_open");
+
+    // Non-privileged actor without manage_schema on future_secret cannot rename an open folder into it
+    await request(app)
+      .post(`/api/companies/${companyId}/record-databases/folders/rename`)
+      .set("authorization", `Bearer ${qaAgentToken}`)
+      .send({ fromPrefix: "public_import", toPrefix: "future_secret/unauthorized" })
+      .expect(403);
 
     await request(app)
       .post(`/api/companies/${companyId}/record-databases/folders/rename`)

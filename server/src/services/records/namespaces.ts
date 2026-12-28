@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import {
   agents,
   recordDatabaseNamespacePermissions,
@@ -21,6 +21,7 @@ import type {
   RecordDatabaseNamespacePermission,
   RecordPermissionAction,
 } from "@paperclipai/shared";
+import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { teamService } from "../teams.js";
 import {
@@ -36,9 +37,9 @@ import {
 import { areAgentsPositivelyLowTrust } from "../low-trust-privacy.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
 
-const PERMISSION_INSERT_BATCH_SIZE = 500;
+export const PERMISSION_INSERT_BATCH_SIZE = 500;
 
-function isPrivilegedCompanyActor(actor?: RecordServiceActor): boolean {
+export function isPrivilegedCompanyActor(actor?: RecordServiceActor): boolean {
   return (
     !actor ||
     (actor.actorType === "user" &&
@@ -101,7 +102,7 @@ export async function findNearestNamespacePolicyInTx(
     .where(
       and(
         eq(recordDatabaseNamespaces.companyId, companyId),
-        inArray(recordDatabaseNamespaces.path, ancestorPrefixes),
+        inTextArray(recordDatabaseNamespaces.path, ancestorPrefixes),
       ),
     );
   if (matchingNamespaces.length === 0) return null;
@@ -132,247 +133,6 @@ export async function findNearestNamespacePolicyInTx(
     );
 
   return { namespace: nearest, permissions };
-}
-
-export async function renameNamespacePoliciesInTx(
-  tx: DbOrTx,
-  companyId: string,
-  fromPrefix: string,
-  toPrefix: string,
-  now: Date,
-): Promise<void> {
-  const allNamespaces = await tx
-    .select()
-    .from(recordDatabaseNamespaces)
-    .where(eq(recordDatabaseNamespaces.companyId, companyId));
-
-  const fromSlash = `${fromPrefix}/`;
-  const moving = allNamespaces.filter(
-    (ns) => ns.path === fromPrefix || ns.path.startsWith(fromSlash),
-  );
-  if (moving.length === 0) return;
-
-  const movingIds = new Set(moving.map((ns) => ns.id));
-  const staticPaths = new Set(
-    allNamespaces.filter((ns) => !movingIds.has(ns.id)).map((ns) => ns.path),
-  );
-
-  const toDeleteIds: string[] = [];
-  const toRename: Array<{ id: string; nextPath: string }> = [];
-  for (const ns of moving) {
-    const suffix = ns.path.slice(fromPrefix.length);
-    const nextPath = `${toPrefix}${suffix}`;
-    if (staticPaths.has(nextPath)) {
-      // Destination folder already has its own explicit namespace policy; drop the moved duplicate.
-      toDeleteIds.push(ns.id);
-      continue;
-    }
-    toRename.push({ id: ns.id, nextPath });
-    staticPaths.add(nextPath);
-  }
-
-  if (toDeleteIds.length > 0) {
-    await tx
-      .delete(recordDatabaseNamespaces)
-      .where(
-        and(
-          eq(recordDatabaseNamespaces.companyId, companyId),
-          inArray(recordDatabaseNamespaces.id, toDeleteIds),
-        ),
-      );
-  }
-
-  if (toRename.length > 0) {
-    const renameIds = toRename.map((item) => item.id);
-    // Two-phase batched update avoids unique (company_id, path) collisions when
-    // moving a namespace tree into a descendant prefix (e.g. `a` + `a/b` -> `a/b` + `a/b/b`).
-    await tx
-      .update(recordDatabaseNamespaces)
-      .set({
-        path: sql`'z-tmp-rename-' || ${recordDatabaseNamespaces.id}::text`,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(recordDatabaseNamespaces.companyId, companyId),
-          inArray(recordDatabaseNamespaces.id, renameIds),
-        ),
-      );
-
-    const caseWhenClauses = toRename.map(
-      (item) =>
-        sql`WHEN ${recordDatabaseNamespaces.id} = ${item.id}::uuid THEN ${item.nextPath}::text`,
-    );
-    await tx
-      .update(recordDatabaseNamespaces)
-      .set({
-        path: sql`CASE ${sql.join(caseWhenClauses, sql` `)} ELSE ${recordDatabaseNamespaces.path} END`,
-        updatedAt: now,
-      })
-      .where(
-        and(
-          eq(recordDatabaseNamespaces.companyId, companyId),
-          inArray(recordDatabaseNamespaces.id, renameIds),
-        ),
-      );
-  }
-}
-
-/**
- * After renaming a folder prefix and moving any source namespace policies,
- * tightens moved `company_open` databases whose nearest ancestor namespace
- * policy at the destination is `restricted`.
- */
-export async function tightenMovedDatabasesToDestinationNamespacesInTx(
-  tx: DbOrTx,
-  companyId: string,
-  movedRows: RecordDatabaseRow[],
-  actor: RecordServiceActor | undefined,
-  now: Date,
-): Promise<RecordDatabaseRow[]> {
-  const openMoved = movedRows.filter((row) => row.accessMode === "company_open");
-  if (openMoved.length === 0) return movedRows;
-
-  const allAncestorPrefixes = new Set<string>();
-  for (const row of openMoved) {
-    for (const prefix of getAncestorFolderPrefixes(row.path)) {
-      allAncestorPrefixes.add(prefix);
-    }
-  }
-  if (allAncestorPrefixes.size === 0) return movedRows;
-
-  const matchingNamespaces = await tx
-    .select()
-    .from(recordDatabaseNamespaces)
-    .where(
-      and(
-        eq(recordDatabaseNamespaces.companyId, companyId),
-        inArray(recordDatabaseNamespaces.path, [...allAncestorPrefixes]),
-      ),
-    );
-  if (matchingNamespaces.length === 0) return movedRows;
-
-  const nsByPath = new Map(matchingNamespaces.map((ns) => [ns.path, ns]));
-  const tightenByDbId = new Map<string, RecordDatabaseNamespaceRow>();
-  const neededNsIds = new Set<string>();
-  for (const row of openMoved) {
-    for (const prefix of getAncestorFolderPrefixes(row.path)) {
-      const found = nsByPath.get(prefix);
-      if (found) {
-        if (found.accessMode === "restricted") {
-          tightenByDbId.set(row.id, found);
-          neededNsIds.add(found.id);
-        }
-        break;
-      }
-    }
-  }
-  if (tightenByDbId.size === 0) return movedRows;
-
-  const tightenDbIds = [...tightenByDbId.keys()];
-  const nsPermRows = await tx
-    .select()
-    .from(recordDatabaseNamespacePermissions)
-    .where(
-      and(
-        eq(recordDatabaseNamespacePermissions.companyId, companyId),
-        inArray(recordDatabaseNamespacePermissions.namespaceId, [...neededNsIds]),
-      ),
-    );
-  const permsByNsId = new Map<string, RecordDatabaseNamespacePermissionRow[]>();
-  for (const perm of nsPermRows) {
-    const list = permsByNsId.get(perm.namespaceId);
-    if (list) list.push(perm);
-    else permsByNsId.set(perm.namespaceId, [perm]);
-  }
-
-  await tx
-    .update(recordDatabases)
-    .set({ accessMode: "restricted", updatedAt: now })
-    .where(
-      and(
-        eq(recordDatabases.companyId, companyId),
-        inArray(recordDatabases.id, tightenDbIds),
-      ),
-    );
-
-  await tx
-    .delete(recordDatabasePermissions)
-    .where(
-      and(
-        eq(recordDatabasePermissions.companyId, companyId),
-        inArray(recordDatabasePermissions.databaseId, tightenDbIds),
-      ),
-    );
-
-  const dbGrantRows: Array<typeof recordDatabasePermissions.$inferInsert> = [];
-  for (const [databaseId, nsRow] of tightenByDbId.entries()) {
-    const grants = permsByNsId.get(nsRow.id) ?? [];
-    const seen = new Set<string>();
-    for (const grant of grants) {
-      seen.add(`${grant.principalType}:${grant.principalId}`);
-      dbGrantRows.push({
-        companyId,
-        databaseId,
-        principalType: grant.principalType,
-        principalId: grant.principalId,
-        canRead: grant.canRead,
-        canCreate: grant.canCreate,
-        canUpdate: grant.canUpdate,
-        canDelete: grant.canDelete,
-        canManageSchema: grant.canManageSchema,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-    if (actor?.actorType === "agent" && actor.agentId && !seen.has(`agent:${actor.agentId}`)) {
-      dbGrantRows.push({
-        companyId,
-        databaseId,
-        principalType: "agent",
-        principalId: actor.agentId,
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: true,
-        createdAt: now,
-        updatedAt: now,
-      });
-    } else if (
-      actor?.actorType === "user" &&
-      actor.userId &&
-      !isPrivilegedCompanyActor(actor) &&
-      !seen.has(`user:${actor.userId}`)
-    ) {
-      dbGrantRows.push({
-        companyId,
-        databaseId,
-        principalType: "user",
-        principalId: actor.userId,
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: true,
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-  }
-
-  for (let i = 0; i < dbGrantRows.length; i += PERMISSION_INSERT_BATCH_SIZE) {
-    await tx
-      .insert(recordDatabasePermissions)
-      .values(dbGrantRows.slice(i, i + PERMISSION_INSERT_BATCH_SIZE))
-      .onConflictDoNothing();
-  }
-
-  return movedRows.map((row) =>
-    tightenByDbId.has(row.id)
-      ? { ...row, accessMode: "restricted" as const, updatedAt: now }
-      : row,
-  );
 }
 
 function findManagedDatabasesForNamespace(
@@ -488,7 +248,7 @@ async function aggregateLowTrustWriteLockWarning(
     tx
       .select({ id: agents.id, name: agents.name })
       .from(agents)
-      .where(and(eq(agents.companyId, companyId), inArray(agents.id, affectedLowTrustAgentIds))),
+      .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, affectedLowTrustAgentIds))),
     computeHasStandardTrustReadersByDatabaseId(tx, companyId, affectedDbs, permsByDbId),
   ]);
 
@@ -702,7 +462,7 @@ export async function putFolderPermissions(
         .where(
           and(
             eq(teams.companyId, companyId),
-            inArray(teams.id, teamGrantIds),
+            inUuidArray(teams.id, teamGrantIds),
             isNull(teams.archivedAt),
           ),
         );
@@ -908,7 +668,7 @@ export async function putFolderPermissions(
         .where(
           and(
             eq(recordDatabases.companyId, companyId),
-            inArray(recordDatabases.id, managedDbIds),
+            inUuidArray(recordDatabases.id, managedDbIds),
           ),
         );
 
@@ -917,7 +677,7 @@ export async function putFolderPermissions(
         .where(
           and(
             eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, managedDbIds),
+            inUuidArray(recordDatabasePermissions.databaseId, managedDbIds),
           ),
         );
 
