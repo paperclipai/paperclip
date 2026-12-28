@@ -7,6 +7,8 @@ import {
   approvals,
   chatShareRecipients,
   chatShares,
+  directChatMessages,
+  directChats,
   companyMemberships,
   createDb,
   heartbeatRuns,
@@ -719,6 +721,14 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       itemKey: `share:${shareIds.dismissed}`,
       dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
     });
+    // One conversation with an unread text message, and one whose only unread message is a share.
+    const chatWith = async (peer: string, message: { body?: string; chatShareId?: string }) => {
+      const [low, high] = [userId, peer].sort();
+      const [chat] = await ctx.db.insert(directChats).values({ companyId, userLowId: low!, userHighId: high! }).returning();
+      await ctx.db.insert(directChatMessages).values({ companyId, chatId: chat!.id, authorUserId: peer, createdAt: t0, ...message });
+    };
+    await chatWith("writer", { body: "Lunch?" });
+    await chatWith("sharer", { chatShareId: shareIds.unread });
 
     const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
     const url = `/api/companies/${companyId}/sidebar-badges`;
@@ -733,13 +743,13 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     } finally {
       restoreOff();
     }
-    expect(offQueries.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"instance_settings"'))).toHaveLength(0);
+    expect(offQueries.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"direct_chats"') || q.includes('"instance_settings"'))).toHaveLength(0);
 
     const settings = instanceSettingsService(ctx.db);
     await settings.updateExperimental({ enableChatSharing: true });
     try {
       const warm = await request(app).get(url).expect(200);
-      expect(warm.body).toEqual({ inbox: 1, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, unreadIssueIds: [] });
+      expect(warm.body).toEqual({ inbox: 2, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 1, directChats: 1, unreadIssueIds: [] });
 
       const onQueries: string[] = [];
       const concurrency = { active: 0, max: 0 };
@@ -753,7 +763,8 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
       expect(concurrency.max).toBeLessThanOrEqual(3);
       expect(onQueries.filter((q) => q.includes('"chat_share_recipients"'))).toHaveLength(1);
       expect(onQueries.filter((q) => q.includes('"instance_settings"'))).toHaveLength(0);
-      expect(onQueries.length).toBe(offQueries.length + 1);
+      expect(onQueries.filter((q) => q.includes('"direct_chats"'))).toHaveLength(1);
+      expect(onQueries.length).toBe(offQueries.length + 2);
 
       const joins = await request(app).get(`${url}?scope=joins`).expect(200);
       expect(joins.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });

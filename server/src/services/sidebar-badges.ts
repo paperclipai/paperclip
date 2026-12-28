@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, chatShareRecipients, heartbeatRuns } from "@paperclipai/db";
+import { agents, approvals, chatShareRecipients, directChatMessages, directChats, heartbeatRuns } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -70,6 +70,47 @@ export function countUndismissedSidebarChatShares(
   return rows.filter(
     (row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `share:${row.shareId}`, row.createdAt),
   ).length;
+}
+
+export type SidebarUnreadDirectChat = { userId: string; latestAt: Date | string };
+
+const UNREAD_DIRECT_CHAT_LIMIT = 100;
+
+/**
+ * The people whose conversation with this user holds a text message the user
+ * has not read, with the time of the newest one. Shares in a conversation are
+ * not counted here: each has its own Inbox row.
+ */
+export function loadUnreadSidebarDirectChats(
+  db: Db,
+  companyId: string,
+  userId: string,
+): Promise<SidebarUnreadDirectChat[]> {
+  return db
+    .select({
+      userId: sql<string>`case when ${directChats.userLowId} = ${userId} then ${directChats.userHighId} else ${directChats.userLowId} end`,
+      latestAt: sql<Date | string>`max(${directChatMessages.createdAt})`,
+    })
+    .from(directChats)
+    .innerJoin(directChatMessages, eq(directChatMessages.chatId, directChats.id))
+    .where(
+      and(
+        eq(directChats.companyId, companyId),
+        or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
+        sql`${directChatMessages.authorUserId} <> ${userId}`,
+        sql`${directChatMessages.body} is not null`,
+        sql`${directChatMessages.createdAt} > coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`,
+      ),
+    )
+    .groupBy(directChats.id)
+    .limit(UNREAD_DIRECT_CHAT_LIMIT);
+}
+
+export function countUndismissedSidebarDirectChats(
+  rows: ReadonlyArray<SidebarUnreadDirectChat>,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): number {
+  return rows.filter((row) => !isSidebarBadgeItemDismissed(dismissedAtByKey, `dm:${row.userId}`, row.latestAt)).length;
 }
 
 async function loadFailureCandidates(
@@ -156,6 +197,7 @@ export function sidebarBadgeService(db: Db) {
         unreadTouchedIssues?: number;
         /** Unread received shares; leave undefined when Chat sharing is off. */
         unreadChatShares?: ReadonlyArray<SidebarUnreadChatShare>;
+        unreadDirectChats?: ReadonlyArray<SidebarUnreadDirectChat>;
         approvalReadCondition?: SQL<boolean>;
         actor?: AuthorizationActor;
         verifiedCompanyScopeReadId?: string;
@@ -225,12 +267,17 @@ export function sidebarBadgeService(db: Db) {
         ? countUndismissedSidebarChatShares(extra.unreadChatShares, dismissals)
         : undefined;
 
+      const directChatCount = extra?.unreadDirectChats
+        ? countUndismissedSidebarDirectChats(extra.unreadDirectChats, dismissals)
+        : undefined;
+
       return {
-        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues + (chatShares ?? 0),
+        inbox: actionableApprovals + failedRuns + joinRequests + unreadTouchedIssues + (chatShares ?? 0) + (directChatCount ?? 0),
         approvals: actionableApprovals,
         failedRuns,
         joinRequests,
         ...(chatShares === undefined ? {} : { chatShares }),
+        ...(directChatCount === undefined ? {} : { directChats: directChatCount }),
       };
     },
   };

@@ -12,6 +12,8 @@ import {
   chatShareRecipients,
   chatShares,
   companies,
+  directChatMessages,
+  directChats,
   companyMemberships,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -34,6 +36,7 @@ import {
 import {
   countUndismissedSidebarJoinRequests,
   loadUnreadSidebarChatShares,
+  loadUnreadSidebarDirectChats,
   sidebarBadgeService,
 } from "../services/sidebar-badges.js";
 import { accessService } from "../services/access.js";
@@ -84,6 +87,7 @@ type SidebarBadgePayload = {
   joinRequests: number;
   /** Present only while Chat sharing is on, so the payload is unchanged when it is off. */
   chatShares?: number;
+  directChats?: number;
   unreadIssueIds: string[];
 };
 
@@ -108,6 +112,8 @@ const SIDEBAR_BADGE_WATCHED_TABLES = new Set<unknown>([
   chatShareRecipients,
   chatShares,
   companies,
+  directChatMessages,
+  directChats,
   companyMemberships,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -436,13 +442,18 @@ export function sidebarBadgeRoutes(db: Db) {
       const unreadChatSharesPromise = chatSharingEnabled && shareUserId
         ? dismissedAtByKeyPromise.then(() => loadUnreadSidebarChatShares(db, companyId, shareUserId))
         : Promise.resolve(undefined);
+      // After the shares statement, for the same reason.
+      const unreadDirectChatsPromise = chatSharingEnabled && shareUserId
+        ? unreadChatSharesPromise.then(() => loadUnreadSidebarDirectChats(db, companyId, shareUserId))
+        : Promise.resolve(undefined);
 
-      const [visibleJoinRequests, dismissedAtByKey, unreadChatShares, readConditions] = await Promise.all([
+      const [visibleJoinRequests, dismissedAtByKey, unreadChatShares, unreadDirectChats, readConditions] = await Promise.all([
         canActorApproveJoins(req, companyId).then((canApproveJoins) =>
           canApproveJoins ? loadVisibleJoinRequests(companyId) : [],
         ),
         dismissedAtByKeyPromise,
         unreadChatSharesPromise,
+        unreadDirectChatsPromise,
         (async () => {
           const issueReadCondition = await issueReadSqlCondition(db, req.actor);
           const approvalReadCondition = await approvalReadSqlCondition(db, req.actor);
@@ -465,6 +476,7 @@ export function sidebarBadgeRoutes(db: Db) {
           dismissals: dismissedAtByKey,
           joinRequests: visibleJoinRequests,
           unreadChatShares,
+          unreadDirectChats,
           approvalReadCondition: readConditions.approvalReadCondition,
           promises: {
             unreadTouchedIssues: unreadIssueIdsPromise.then((ids) => ids.length),

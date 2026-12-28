@@ -93,7 +93,13 @@ export function directChatService(db: Db) {
           .where(inArray(directChatMessages.chatId, chatIds))
           .orderBy(directChatMessages.chatId, desc(directChatMessages.createdAt)),
         db
-          .select({ chatId: directChatMessages.chatId, count: sql<number>`count(*)::int` })
+          .select({
+            chatId: directChatMessages.chatId,
+            count: sql<number>`count(*)::int`,
+            textCount: sql<number>`count(${directChatMessages.body})::int`,
+            latestTextAt: sql<Date | string | null>`max(${directChatMessages.createdAt}) filter (where ${directChatMessages.body} is not null)`,
+            latestText: sql<string | null>`(array_agg(${directChatMessages.body} order by ${directChatMessages.createdAt} desc) filter (where ${directChatMessages.body} is not null))[1]`,
+          })
           .from(directChatMessages)
           .innerJoin(directChats, eq(directChats.id, directChatMessages.chatId))
           .where(
@@ -106,9 +112,10 @@ export function directChatService(db: Db) {
           .groupBy(directChatMessages.chatId),
       ]);
       const lastByChat = new Map(lastRows.map((row) => [row.chatId, row]));
-      const unreadByChat = new Map(unreadRows.map((row) => [row.chatId, row.count]));
+      const unreadByChat = new Map(unreadRows.map((row) => [row.chatId, row]));
       return chats.map((chat) => {
         const last = lastByChat.get(chat.id);
+        const unread = unreadByChat.get(chat.id);
         return {
           id: chat.id,
           companyId: chat.companyId,
@@ -117,7 +124,10 @@ export function directChatService(db: Db) {
           lastMessage: last
             ? { authorUserId: last.authorUserId, body: last.body, shareId: last.shareId, createdAt: last.createdAt.toISOString() }
             : null,
-          unreadCount: unreadByChat.get(chat.id) ?? 0,
+          unreadCount: unread?.count ?? 0,
+          unreadText: unread?.textCount && unread.latestText != null && unread.latestTextAt
+            ? { count: unread.textCount, latestBody: unread.latestText, latestAt: new Date(unread.latestTextAt).toISOString() }
+            : null,
         };
       });
     },

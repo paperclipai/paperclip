@@ -16,6 +16,9 @@ import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSha
 import { approvalsApi } from "../api/approvals";
 import { chatSharesApi } from "../api/chatShares";
 import { ChatShareInboxRow, receivedChatSharePath } from "../components/inbox/ChatShareInboxRow";
+import { DirectChatInboxRow } from "../components/inbox/DirectChatInboxRow";
+import { directChatsApi } from "../api/directChats";
+import { directChatPath } from "../lib/direct-chat-path";
 import { useChatSharingEnabled } from "../hooks/useChatSharingEnabled";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -157,7 +160,7 @@ import {
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { PageTabBar } from "../components/PageTabBar";
-import type { Approval, HeartbeatRun, Issue, JoinRequest, ReceivedChatShare, ReceivedChatShareSummary, ReceivedChatSharesPage } from "@paperclipai/shared";
+import type { Approval, DirectChatSummary, HeartbeatRun, Issue, JoinRequest, ReceivedChatShare, ReceivedChatShareSummary, ReceivedChatSharesPage } from "@paperclipai/shared";
 import {
   ACTIONABLE_APPROVAL_STATUSES,
   DEFAULT_INBOX_ISSUE_COLUMNS,
@@ -168,6 +171,7 @@ import {
   getInboxWorkItemKey,
   getApprovalsForTab,
   getChatSharesForTab,
+  getUnreadDirectChatsForTab,
   isChatShareUnread,
   matchesChatShareSearch,
   getArchivedInboxSearchIssues,
@@ -236,6 +240,7 @@ const INBOX_HOT_PATH_STALE_MS = 30_000;
 const NO_ISSUES: Issue[] = [];
 const NO_JOIN_REQUESTS: JoinRequest[] = [];
 const NO_CHAT_SHARES: ReceivedChatShareSummary[] = [];
+const NO_DIRECT_CHATS: DirectChatSummary[] = [];
 /** Bounds an optional read that can hold task rows hidden; a timeout reveals rows and retries in the background. */
 const INBOX_OPTIONAL_READ_TIMEOUT_MS = 10_000;
 const INBOX_COLLECTION_KEY = "inbox";
@@ -1096,6 +1101,29 @@ function StreamlinedInbox({
     },
   });
   const markChatShareUnread = markChatShareUnreadMutation.mutate;
+  // Conversations with people: the ones with an unread text message get a row.
+  const {
+    data: directChatList,
+    error: directChatsError,
+    refetch: refetchDirectChats,
+  } = useQuery({
+    queryKey: queryKeys.directChats.list(selectedCompanyId ?? "__disabled__"),
+    queryFn: () => directChatsApi.list(selectedCompanyId!),
+    enabled: !!selectedCompanyId && chatSharingEnabled,
+    staleTime: 30_000,
+  });
+  const directChats = chatSharingEnabled && !isDismissalsLoading ? directChatList ?? NO_DIRECT_CHATS : NO_DIRECT_CHATS;
+  // Reading a conversation from its row reads it on the server, shares in it included.
+  const markDirectChatReadMutation = useMutation({
+    mutationFn: (otherUserId: string) => directChatsApi.markRead(selectedCompanyId!, otherUserId),
+    onSettled: () => {
+      if (!selectedCompanyId) return;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(selectedCompanyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(selectedCompanyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(selectedCompanyId) });
+    },
+  });
+  const markDirectChatRead = markDirectChatReadMutation.mutate;
 
   // Saved values stand in while a read is pending or after a transient failure;
   // a refusal (403/404) or a server answer replaces them.
@@ -1648,6 +1676,11 @@ function StreamlinedInbox({
     return getChatSharesForTab(chatShares, tab, dismissedAtByKey);
   }, [chatShares, tab, showSharedMessagesCategory, dismissedAtByKey]);
 
+  const directChatsForTab = useMemo(() => {
+    if (tab === "all" && !showSharedMessagesCategory) return [];
+    return getUnreadDirectChatsForTab(directChats, tab, dismissedAtByKey);
+  }, [directChats, tab, showSharedMessagesCategory, dismissedAtByKey]);
+
   const workItemsToRender = useMemo(
     () =>
       getInboxWorkItems({
@@ -1656,9 +1689,10 @@ function StreamlinedInbox({
         failedRuns: failedRunsForTab,
         joinRequests: joinRequestsForTab,
         chatShares: chatSharesForTab,
+        directChats: directChatsForTab,
       }),
     [approvalsToRender, issuesToRender, showApprovalsCategory, showTouchedCategory, tab, failedRunsForTab, joinRequestsForTab,
-      chatSharesForTab],
+      chatSharesForTab, directChatsForTab],
   );
 
   const matchingWorkItems = useFilteredInboxWorkItems(
@@ -1708,6 +1742,10 @@ function StreamlinedInbox({
       if (item.kind === "chat_share") {
         if (companyUserLabelMap.get(item.share.createdByUserId)?.toLowerCase().includes(q)) return true;
         return matchesChatShareSearch(item.share, q);
+      }
+      if (item.kind === "direct_chat") {
+        if (companyUserLabelMap.get(item.chat.userId)?.toLowerCase().includes(q)) return true;
+        return item.chat.unreadText.latestBody.toLowerCase().includes(q);
       }
       return false;
     });
@@ -2357,6 +2395,7 @@ function StreamlinedInbox({
     setFadingNonIssueItems((prev) => new Set(prev).add(key));
     // The server holds a share's read state; other rows keep theirs in this browser.
     if (key.startsWith("share:")) markChatShareRead(key.slice("share:".length));
+    else if (key.startsWith("dm:")) markDirectChatRead(key.slice("dm:".length));
     else markItemRead(key);
     setTimeout(() => {
       setFadingNonIssueItems((prev) => {
@@ -2365,12 +2404,13 @@ function StreamlinedInbox({
         return next;
       });
     }, 300);
-  }, [markItemRead, markChatShareRead]);
+  }, [markItemRead, markChatShareRead, markDirectChatRead]);
 
   // A share's read state lives on the server; the other kinds keep theirs in this browser.
   const handleMarkNonIssueUnread = useCallback((key: string) => {
     if (key.startsWith("share:")) markChatShareUnread(key.slice("share:".length));
-    else markItemUnread(key);
+    // A conversation row exists only while it is unread; there is nothing to mark.
+    else if (!key.startsWith("dm:")) markItemUnread(key);
   }, [markItemUnread, markChatShareUnread]);
 
   const handleArchiveNonIssue = useCallback((key: string) => {
@@ -2663,7 +2703,7 @@ function StreamlinedInbox({
               if (item.issue.isUnreadForMe && !st.fadingOutIssues.has(item.issue.id)) act.markRead(item.issue.id);
             } else {
               const key = getInboxWorkItemKey(item);
-              if (item.kind === "chat_share" ? isChatShareUnread(item.share) : !st.readItems.has(key)) {
+              if (item.kind === "chat_share" ? isChatShareUnread(item.share) : item.kind === "direct_chat" || !st.readItems.has(key)) {
                 act.markNonIssueRead(key);
               }
             }
@@ -2695,6 +2735,8 @@ function StreamlinedInbox({
               act.navigate(`/agents/${item.run.agentId}/runs/${item.run.id}`);
             } else if (item.kind === "chat_share") {
               act.navigate(receivedChatSharePath(item.share));
+            } else if (item.kind === "direct_chat") {
+              act.navigate(directChatPath(item.chat.userId));
             }
           }
           break;
@@ -3187,6 +3229,12 @@ function StreamlinedInbox({
         <div role="alert" data-testid="inbox-chat-shares-error" className="flex items-center gap-2 text-sm text-destructive">
           <p>Unable to load shared messages: {describeError(chatSharesError).body}</p>
           <Button variant="outline" size="sm" onClick={() => void refetchChatShares()}>Retry</Button>
+        </div>
+      )}
+      {chatSharingEnabled && directChatsError && (
+        <div role="alert" data-testid="inbox-direct-chats-error" className="flex items-center gap-2 text-sm text-destructive">
+          <p>Unable to load messages from people: {describeError(directChatsError).body}</p>
+          <Button variant="outline" size="sm" onClick={() => void refetchDirectChats()}>Retry</Button>
         </div>
       )}
       {actionError && <p className="text-sm text-destructive">{actionError}</p>}
@@ -3707,6 +3755,39 @@ function StreamlinedInbox({
                           selected={isSelected}
                           disabled={isArchiving}
                           onArchive={() => handleArchiveNonIssue(shareKey)}
+                        >
+                          {row}
+                        </SwipeToArchive>
+                      ) : <InboxRowSurface selected={isSelected}>{row}</InboxRowSurface>));
+                      continue;
+                    }
+
+                    if (item.kind === "direct_chat") {
+                      const chatKey = `dm:${item.chat.userId}`;
+                      const isArchiving = archivingNonIssueIds.has(chatKey);
+                      const row = (
+                        <DirectChatInboxRow
+                          key={chatKey}
+                          chat={item.chat}
+                          selected={isSelected}
+                          senderName={companyUserLabelMap.get(item.chat.userId) ?? "Someone"}
+                          unreadState={canArchiveFromTab ? (fadingNonIssueItems.has(chatKey) ? "fading" : "visible") : null}
+                          onMarkRead={() => handleMarkNonIssueRead(chatKey)}
+                          onArchive={canArchiveFromTab ? () => handleArchiveNonIssue(chatKey) : undefined}
+                          archiveDisabled={isArchiving}
+                          className={
+                            isArchiving
+                              ? "pointer-events-none -translate-x-4 scale-(--s-0_98) opacity-0 transition-all duration-200 ease-out"
+                              : "transition-all duration-200 ease-out"
+                          }
+                        />
+                      );
+                      elements.push(wrapItem(chatKey, isSelected, canArchiveFromTab ? (
+                        <SwipeToArchive
+                          key={chatKey}
+                          selected={isSelected}
+                          disabled={isArchiving}
+                          onArchive={() => handleArchiveNonIssue(chatKey)}
                         >
                           {row}
                         </SwipeToArchive>

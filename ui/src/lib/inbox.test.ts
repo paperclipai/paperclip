@@ -407,6 +407,7 @@ describe("inbox helpers", () => {
         if (item.kind === "approval") return `approval:${item.approval.id}`;
         if (item.kind === "join_request") return `join:${item.joinRequest.id}`;
         if (item.kind === "chat_share") return `share:${item.share.id}`;
+        if (item.kind === "direct_chat") return `dm:${item.chat.userId}`;
         return `run:${item.run.id}`;
       }),
     ).toEqual([
@@ -451,6 +452,7 @@ describe("inbox helpers", () => {
         if (item.kind === "approval") return `approval:${item.approval.id}`;
         if (item.kind === "join_request") return `join:${item.joinRequest.id}`;
         if (item.kind === "chat_share") return `share:${item.share.id}`;
+        if (item.kind === "direct_chat") return `dm:${item.chat.userId}`;
         return `run:${item.run.id}`;
       }),
     ).toEqual([

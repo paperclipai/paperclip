@@ -32,6 +32,7 @@ export function filterInboxWorkItems(
     const activityAt = item.kind === "approval" ? item.approval.updatedAt
       : item.kind === "join_request" ? item.joinRequest.updatedAt ?? item.joinRequest.createdAt
         : item.kind === "chat_share" ? item.share.createdAt
+          : item.kind === "direct_chat" ? item.chat.unreadText.latestAt
           : item.run.createdAt;
     return !isInboxEntityDismissed(dismissedAtByKey, getInboxWorkItemKey(item), activityAt);
   });

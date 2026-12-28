@@ -316,6 +316,17 @@ describe("authenticated activity notifications", () => {
       await bystanderMessage;
       expect(bystanderMessages).toHaveLength(1);
       expect(bystanderMessages[0]!.payload).toEqual({ action: "chat_share.created", entityType: "chat_share", entityId: "share-2" });
+
+      // A message between two people names its author and carries no text or details.
+      const messageForBob = once(recipient, "message");
+      publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "direct_chat.message_created", entityType: "direct_chat", entityId: "chat-1",
+        actorType: "user", actorId: "alice", details: { messageId: "m1", recipientUserIds: ["bob"] },
+      } });
+      expect(JSON.parse((await messageForBob)[0].toString()).payload).toEqual({
+        action: "direct_chat.message_created", entityType: "direct_chat", entityId: "chat-1", actorType: "user", actorId: "alice",
+      });
+      expect(bystanderMessages).toHaveLength(1);
     } finally {
       sender.terminate(); recipient.terminate(); bystander.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));

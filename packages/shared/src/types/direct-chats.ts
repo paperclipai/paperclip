@@ -37,6 +37,11 @@ export interface DirectChatSummary {
   lastMessage: DirectChatLastMessage | null;
   /** Messages from the other person that arrived after the caller last read the conversation. */
   unreadCount: number;
+  /**
+   * The unread text messages among them, for the Inbox: how many, and the
+   * newest. Null when none is unread. A share has its own Inbox row.
+   */
+  unreadText: { count: number; latestBody: string; latestAt: string } | null;
 }
 
 /**

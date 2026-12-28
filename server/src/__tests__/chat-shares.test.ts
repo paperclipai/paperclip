@@ -24,6 +24,7 @@ import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { loadUnreadSidebarDirectChats } from "../services/sidebar-badges.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -423,7 +424,12 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
     expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
-    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({
+      userId: ctx.recipient, unreadCount: 1, unreadText: { count: 1, latestBody: "Yes" },
+    });
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 0, unreadText: null });
+    expect(await loadUnreadSidebarDirectChats(db, ctx.companyId, ctx.sender)).toMatchObject([{ userId: ctx.recipient }]);
+    expect(await loadUnreadSidebarDirectChats(db, ctx.companyId, ctx.recipient)).toEqual([]);
     expect(await db.select().from(directChats)).toHaveLength(1);
 
     // One message at a time reaches the oldest and repeats none.
@@ -445,6 +451,8 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
       .post(`/api/companies/${ctx.companyId}/chat-shares`)
       .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
     expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    // The share is unread for its recipient, but it is not a text message: its own Inbox row announces it.
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 1, unreadText: null });
 
     expect((await ctx.as(third).get(chats)).body).toEqual([]);
     expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);

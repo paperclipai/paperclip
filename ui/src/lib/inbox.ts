@@ -4,6 +4,7 @@ import type {
   InboxDismissal,
   Issue,
   JoinRequest,
+  DirectChatSummary,
   ReceivedChatShareSummary,
 } from "@paperclipai/shared";
 import {
@@ -102,7 +103,15 @@ export type InboxWorkItem =
       kind: "chat_share";
       timestamp: number;
       share: ReceivedChatShareSummary;
+    }
+  | {
+      kind: "direct_chat";
+      timestamp: number;
+      chat: UnreadDirectChat;
     };
+
+/** A conversation with a person that holds a text message the viewer has not read. */
+export type UnreadDirectChat = DirectChatSummary & { unreadText: NonNullable<DirectChatSummary["unreadText"]> };
 
 export interface InboxWorkItemGroup {
   key: string;
@@ -770,12 +779,14 @@ export function getInboxWorkItems({
   failedRuns = [],
   joinRequests = [],
   chatShares = [],
+  directChats = [],
 }: {
   issues: Issue[];
   approvals: Approval[];
   failedRuns?: HeartbeatRun[];
   joinRequests?: JoinRequest[];
   chatShares?: ReceivedChatShareSummary[];
+  directChats?: UnreadDirectChat[];
 }): InboxWorkItem[] {
   return [
     ...issues.map((issue) => ({
@@ -803,6 +814,11 @@ export function getInboxWorkItems({
       timestamp: normalizeTimestamp(share.createdAt),
       share,
     })),
+    ...directChats.map((chat) => ({
+      kind: "direct_chat" as const,
+      timestamp: normalizeTimestamp(chat.unreadText.latestAt),
+      chat,
+    })),
   ].sort((a, b) => {
     const timestampDiff = b.timestamp - a.timestamp;
     if (timestampDiff !== 0) return timestampDiff;
@@ -824,6 +840,7 @@ const inboxWorkItemKindOrder: InboxWorkItem["kind"][] = [
   "failed_run",
   "join_request",
   "chat_share",
+  "direct_chat",
 ];
 
 const inboxWorkItemKindLabels: Record<InboxWorkItem["kind"], string> = {
@@ -832,6 +849,7 @@ const inboxWorkItemKindLabels: Record<InboxWorkItem["kind"], string> = {
   failed_run: "Failed runs",
   join_request: "Join requests",
   chat_share: "Shared messages",
+  direct_chat: "Messages",
 };
 
 function resolveIssueAssigneeGroup(
@@ -1146,6 +1164,7 @@ export function getInboxWorkItemKey(item: InboxWorkItem): string {
   if (item.kind === "approval") return `approval:${item.approval.id}`;
   if (item.kind === "failed_run") return `run:${item.run.id}`;
   if (item.kind === "chat_share") return `share:${item.share.id}`;
+  if (item.kind === "direct_chat") return `dm:${item.chat.userId}`;
   return `join:${item.joinRequest.id}`;
 }
 
@@ -1194,6 +1213,24 @@ export function getChatSharesForTab(
     return shares.filter((share) => !isInboxEntityDismissed(dismissedAtByKey, `share:${share.id}`, share.createdAt));
   }
   return [...shares];
+}
+
+/**
+ * The conversations a tab shows: those with an unread text message. A row
+ * leaves the Inbox when the conversation is read; Mine also hides the ones
+ * archived since their newest message. Blocked never lists them.
+ */
+export function getUnreadDirectChatsForTab(
+  chats: ReadonlyArray<DirectChatSummary>,
+  tab: InboxTab,
+  dismissedAtByKey: ReadonlyMap<string, number>,
+): UnreadDirectChat[] {
+  if (tab === "blocked") return [];
+  const unread = chats.filter((chat): chat is UnreadDirectChat => chat.unreadText !== null);
+  if (tab === "mine") {
+    return unread.filter((chat) => !isInboxEntityDismissed(dismissedAtByKey, `dm:${chat.userId}`, chat.unreadText.latestAt));
+  }
+  return unread;
 }
 
 export function buildInboxKeyboardNavEntries(
