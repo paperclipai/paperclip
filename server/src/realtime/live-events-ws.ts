@@ -454,6 +454,7 @@ export function setupLiveEventsWebSocketServer(
           ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
+      let privateChatEvent: LiveEvent | null = null;
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("chat_share.")) {
         // A share is between its sender and the people it names: only their
         // connections receive it, with no details, so their Inbox refetches.
@@ -463,9 +464,13 @@ export function setupLiveEventsWebSocketServer(
         const recipientUserIds = Array.isArray(details.recipientUserIds) ? details.recipientUserIds : [];
         const isSender = event.payload.actorType === "user" && event.payload.actorId === viewerId;
         if (!viewerId || (!isSender && !recipientUserIds.includes(viewerId))) return null;
-        return { ...event, payload: {
+        privateChatEvent = { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
         } };
+        // The local operator has no membership to lose. Every other
+        // connection passes the active-member check below first, so a person
+        // removed from the company while connected receives nothing more.
+        if (context!.actor.source === "local_implicit") return privateChatEvent;
       }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
@@ -543,6 +548,7 @@ export function setupLiveEventsWebSocketServer(
         return context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
       });
       if (!principalActive) return null;
+      if (privateChatEvent) return privateChatEvent;
       const payload = event.payload;
       const detailsRecord =
         payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)

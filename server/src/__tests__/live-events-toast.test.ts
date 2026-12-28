@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 import { once } from "node:events";
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
@@ -277,6 +278,52 @@ describe("authenticated activity notifications", () => {
       expect(bobMessages[0]).toMatchObject({ payload: { action: "recent_tasks.removed", clientMutationId: "mut-bob-01" } });
     } finally {
       alice.terminate(); bob.terminate();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("stops delivering chat share events to a person whose membership ended while connected", async () => {
+    const db = database();
+    const select = db.select;
+    let removed = false;
+    db.select = (fields = {}) => {
+      const query = select(fields);
+      const limit = query.limit;
+      let table = "";
+      const from = query.from;
+      query.from = (value) => { table = getTableName(value); return from(value); };
+      // After removal the membership read finds nothing, as for a removed or suspended member.
+      query.limit = async () => (removed && table === "company_memberships" && !fields.name ? [] : limit());
+      return query;
+    };
+    const server = createServer();
+    setupLiveEventsWebSocketServer(server, db as never, {
+      deploymentMode: "authenticated",
+      resolveCloudActor: async (req) => ({ userId: String(req.headers["x-test-viewer"]), companyIds: ["company"] }),
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as { port: number }).port}/api/companies/company/events/ws`;
+    const recipient = new WebSocket(url, { headers: { "x-test-viewer": "bob" } });
+    try {
+      await once(recipient, "open");
+      const received: Array<{ payload: Record<string, unknown> }> = [];
+      recipient.on("message", (data) => received.push(JSON.parse(data.toString())));
+      const share = (entityId: string) => publishLiveEvent({ companyId: "company", type: "activity.logged", payload: {
+        action: "chat_share.read", entityType: "chat_share", entityId,
+        actorType: "user", actorId: "alice", details: { recipientUserIds: ["alice", "bob"] },
+      } });
+      share("share-1");
+      await vi.waitFor(() => expect(received).toHaveLength(1));
+
+      // Removing a member clears the cached membership, as the service does.
+      removed = true;
+      clearMembershipReadCacheForDb(db);
+      share("share-2");
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      expect(received.map((message) => message.payload.entityId)).toEqual(["share-1"]);
+    } finally {
+      recipient.terminate();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
