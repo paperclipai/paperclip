@@ -87,7 +87,7 @@ import {
   GOOGLE_WORKSPACE_DEFAULT_SELECTION,
   isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { ONE_CLICK_PARAM, SIGN_IN_GUIDANCE_SLUGS, availableToolConnectionMethods, canUseAutomaticOAuthFastPath, hasOneClickPopup, releaseOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 import { useCompany } from "@/context/CompanyContext";
@@ -1241,12 +1241,15 @@ function StandardConnectionSetupFlow({
     ),
     [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
   );
-  const cloudInstance = useCloudInstance();
+  const deploymentHealth = useDeploymentHealth();
+  const oauthBrokerAvailable =
+    deploymentHealth?.features?.managedOAuthBroker === true ||
+    Boolean(galleryQuery.data?.apps.some((app) => app.methods.some(connectionMethodUsesManagedConnector)));
   const bundledRequestedDefinition = requestedAppKey
     ? getConnectableAppDefinition(requestedAppKey)
     : null;
   const fullRequestedDefinition = bundledRequestedDefinition
-    ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
+    ? appDefinitionForDeployment(bundledRequestedDefinition, { oauthBrokerAvailable })
     : null;
   const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
   const fallbackNonManagedMethods = useMemo(() => {
@@ -3081,7 +3084,7 @@ function StandardConnectionSetupFlow({
           companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
-          selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
+          selfHostedGoogleApp={!oauthBrokerAvailable && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
           authorizationUrl={oauthPhase === "error" ? authorizationFallbackUrl : null}
           onOpenAuthorization={openAuthorizationTab}

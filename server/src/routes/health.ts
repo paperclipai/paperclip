@@ -129,26 +129,108 @@ function redactedDatabaseBackupHealth(databaseBackup: DatabaseBackupHealthStatus
   };
 }
 
-function getCloudHealthStatus(env: CloudInstanceEnv) {
+function resolveSafeHttpUrl(base: string | null | undefined, path: string): string | null {
+  const trimmed = base?.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(path, trimmed);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolveSafeSignOutUrl(value: string | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/")) {
+    if (trimmed.startsWith("//") || /[\\\x00-\x20]/.test(trimmed)) return null;
+    return trimmed;
+  }
+  return resolveSafeHttpUrl(trimmed, trimmed);
+}
+
+function getHostHealthContracts(env: CloudInstanceEnv) {
   const context = getCloudStackContext(env);
-  if (!context) return undefined;
-  const runtimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
+  const rawRuntimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
+  const runtimeIdentity = rawRuntimeIdentity
+    ? {
+        canonicalOrigin: rawRuntimeIdentity.canonicalOrigin,
+        stackSlug: rawRuntimeIdentity.stackSlug,
+      }
+    : undefined;
   const availableHarnesses = getAvailableHarnesses(env);
   const nativeConnectorYieldOverrides = getNativeConnectorYieldOverrides(env);
 
+  const cloud = context
+    ? {
+        managed: true as const,
+        managedBy: "paperclip-cloud" as const,
+        stackSlug: context.stackSlug,
+        cloudBaseUrl: context.cloudOrigin,
+        ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
+        ...(nativeConnectorYieldOverrides !== undefined ? { nativeConnectorYieldOverrides } : {}),
+        ...(runtimeIdentity ? { runtimeIdentity } : {}),
+      }
+    : undefined;
+
+  const configuredSignOutUrl = resolveSafeSignOutUrl(env.PAPERCLIP_EXTERNAL_SIGN_OUT_URL);
+  const auth = context
+    ? {
+        externalSignInUrl: context.stackSlug
+          ? resolveSafeHttpUrl(
+              context.cloudOrigin,
+              `/v1/stacks/${encodeURIComponent(context.stackSlug)}/entry-redirect`,
+            )
+          : null,
+        externalSignOutUrl: configuredSignOutUrl ?? "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      }
+    : configuredSignOutUrl
+      ? { externalSignOutUrl: configuredSignOutUrl }
+      : undefined;
+
+  const createStackUrl = context ? resolveSafeHttpUrl(context.cloudOrigin, "/stacks/new") : null;
+  const organizationPortfolioUrl = context ? resolveSafeHttpUrl(context.cloudOrigin, "/orgs?manage=1") : null;
+  const hostFeatures = context
+    ? {
+        companyCreation: createStackUrl
+          ? { mode: "external" as const, externalUrl: createStackUrl }
+          : {
+              mode: "unavailable" as const,
+              externalUrl: null,
+              unavailableMessage:
+                "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
+            },
+        organizationPortfolioUrl,
+        companyRenameRenumbersPrefix: true,
+        managedByLabel: "Paperclip Cloud",
+        managedRuntime: true,
+        managedOAuthBroker: true,
+        trialInferenceAvailable: true,
+      }
+    : undefined;
+
+  const connectorPolicy = context
+    ? {
+        yieldCustomerOAuthToAggregators: true,
+        ...(nativeConnectorYieldOverrides !== undefined ? { yieldOverrides: nativeConnectorYieldOverrides } : {}),
+      }
+    : nativeConnectorYieldOverrides !== undefined
+      ? {
+          yieldCustomerOAuthToAggregators: false,
+          yieldOverrides: nativeConnectorYieldOverrides,
+        }
+      : undefined;
+
   return {
-    managed: true as const,
-    managedBy: "paperclip-cloud" as const,
-    stackSlug: context.stackSlug,
-    cloudBaseUrl: context.cloudOrigin,
-    ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
-    ...(nativeConnectorYieldOverrides !== undefined ? { nativeConnectorYieldOverrides } : {}),
-    ...(runtimeIdentity ? {
-      runtimeIdentity: {
-        canonicalOrigin: runtimeIdentity.canonicalOrigin,
-        stackSlug: runtimeIdentity.stackSlug,
-      },
-    } : {}),
+    availableHarnesses,
+    runtimeIdentity,
+    auth,
+    hostFeatures,
+    connectorPolicy,
+    cloud,
   };
 }
 
@@ -275,7 +357,21 @@ export function healthRoutes(
     const startupRecovery = getStartupRecoveryState();
     const healthStatus =
       startupRecovery.phase === "ready" ? "ok" : "starting";
-    const cloud = getCloudHealthStatus(runtimeEnv);
+    const {
+      availableHarnesses,
+      runtimeIdentity,
+      auth,
+      hostFeatures,
+      connectorPolicy,
+      cloud,
+    } = getHostHealthContracts(runtimeEnv);
+    const sharedHostContracts = {
+      ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
+      ...(runtimeIdentity ? { runtimeIdentity } : {}),
+      ...(auth ? { auth } : {}),
+      ...(connectorPolicy ? { connectorPolicy } : {}),
+      ...(cloud ? { cloud } : {}),
+    };
     const preferredOnboardingModels = onboardingModels(runtimeEnv);
     // Operator-hidden settings ride every response (like `cloud`): the list
     // holds UI surface names only, and the settings nav needs it before any
@@ -329,7 +425,8 @@ export function healthRoutes(
               commit,
               serverInfo,
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
-              ...(cloud ? { cloud } : {}),
+              ...(hostFeatures ? { features: hostFeatures } : {}),
+              ...sharedHostContracts,
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
               ...processIdentity,
               ...operatorSignIn,
@@ -338,7 +435,8 @@ export function healthRoutes(
               status: healthStatus,
               deploymentMode: opts.deploymentMode,
               commit,
-              ...(cloud ? { cloud } : {}),
+              ...(hostFeatures ? { features: hostFeatures } : {}),
+              ...sharedHostContracts,
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
               ...operatorSignIn,
             },
@@ -357,7 +455,8 @@ export function healthRoutes(
         deploymentExposure: opts.deploymentExposure,
         commit,
         warmStandby: true,
-        ...(cloud ? { cloud } : {}),
+        ...(hostFeatures ? { features: hostFeatures } : {}),
+        ...sharedHostContracts,
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
         ...operatorSignIn,
       });
@@ -468,6 +567,7 @@ export function healthRoutes(
         error: "database_unreachable",
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
+        ...(runtimeIdentity ? { runtimeIdentity } : {}),
         ...(cloud ? { cloud } : {}),
         ...processIdentity,
       });
@@ -519,7 +619,8 @@ export function healthRoutes(
         // plane needs readiness without a board session, and nothing else about
         // this instance becomes visible.
         ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
-        ...(cloud ? { cloud } : {}),
+        ...(hostFeatures ? { features: hostFeatures } : {}),
+        ...sharedHostContracts,
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
         ...operatorSignIn,
       });
@@ -542,6 +643,7 @@ export function healthRoutes(
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
         interactiveDecisionViewsEnabled: true,
+        ...hostFeatures,
       },
       serverInfo,
       startupRecovery,
@@ -550,7 +652,7 @@ export function healthRoutes(
       ...(warnings ? { warnings } : {}),
       ...(devServer ? { devServer } : {}),
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
-      ...(cloud ? { cloud } : {}),
+      ...sharedHostContracts,
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
       ...processIdentity,
       ...operatorSignIn,

@@ -208,8 +208,8 @@ vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
   useArtifactsV1Enabled: () => ({ enabled: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({

@@ -135,6 +135,53 @@ describe("GET /health", () => {
       stackSlug: "acme",
       cloudBaseUrl: "https://app.paperclip.app",
     });
+    expect(res.body.auth).toEqual({
+      externalSignInUrl: "https://app.paperclip.app/v1/stacks/acme/entry-redirect",
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    });
+    expect(res.body.features).toEqual({
+      companyCreation: {
+        mode: "external",
+        externalUrl: "https://app.paperclip.app/stacks/new",
+      },
+      organizationPortfolioUrl: "https://app.paperclip.app/orgs?manage=1",
+      companyRenameRenumbersPrefix: true,
+      managedByLabel: "Paperclip Cloud",
+      managedRuntime: true,
+      managedOAuthBroker: true,
+      trialInferenceAvailable: true,
+    });
+    expect(res.body.connectorPolicy).toEqual({
+      yieldCustomerOAuthToAggregators: true,
+    });
+  });
+
+  it("exposes top-level availableHarnesses on both self-hosted and managed deployments", async () => {
+    const selfHostedEnv: Record<string, string | undefined> = {
+      PAPERCLIP_AVAILABLE_HARNESSES: '["codex_local","claude_local"]',
+    };
+    const selfHostedApp = createApp(undefined, testServerInfo, undefined, selfHostedEnv);
+    const selfHostedRes = await request(selfHostedApp).get("/health");
+    expect(selfHostedRes.body.availableHarnesses).toEqual(["codex_local", "claude_local"]);
+    expect(selfHostedRes.body.cloud).toBeUndefined();
+  });
+
+  it("marks companyCreation unavailable and externalSignInUrl null when managed host lacks origin metadata", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+    });
+    const res = await request(app).get("/health");
+    expect(res.body.auth).toEqual({
+      externalSignInUrl: null,
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    });
+    expect(res.body.features?.companyCreation).toMatchObject({
+      mode: "unavailable",
+      externalUrl: null,
+    });
+    expect(res.body.features?.organizationPortfolioUrl).toBeNull();
   });
 
   it("publishes deployment harness policy and reflects configuration updates", async () => {
@@ -144,11 +191,17 @@ describe("GET /health", () => {
       PAPERCLIP_AVAILABLE_HARNESSES: '["gemini_local","plugin:example"]',
     };
     const app = createApp(undefined, testServerInfo, undefined, env);
-    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual(["gemini_local", "plugin:example"]);
+    const first = await request(app).get("/health");
+    expect(first.body.availableHarnesses).toEqual(["gemini_local", "plugin:example"]);
+    expect(first.body.cloud.availableHarnesses).toEqual(["gemini_local", "plugin:example"]);
     env.PAPERCLIP_AVAILABLE_HARNESSES = "[]";
-    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
+    const second = await request(app).get("/health");
+    expect(second.body.availableHarnesses).toEqual([]);
+    expect(second.body.cloud.availableHarnesses).toEqual([]);
     env.PAPERCLIP_AVAILABLE_HARNESSES = "invalid";
-    expect((await request(app).get("/health")).body.cloud.availableHarnesses).toEqual([]);
+    const third = await request(app).get("/health");
+    expect(third.body.availableHarnesses).toEqual([]);
+    expect(third.body.cloud.availableHarnesses).toEqual([]);
   });
 
   it("publishes deployment native connector yield overrides when configured", async () => {
@@ -158,14 +211,23 @@ describe("GET /health", () => {
       PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES: '{"box":"native","slack":"yield"}',
     };
     const app = createApp(undefined, testServerInfo, undefined, env);
-    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toEqual({
+    const configured = await request(app).get("/health");
+    expect(configured.body.connectorPolicy).toEqual({
+      yieldCustomerOAuthToAggregators: true,
+      yieldOverrides: { box: "native", slack: "yield" },
+    });
+    expect(configured.body.cloud.nativeConnectorYieldOverrides).toEqual({
       box: "native",
       slack: "yield",
     });
     delete env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES;
-    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
+    const cleared = await request(app).get("/health");
+    expect(cleared.body.connectorPolicy).toEqual({ yieldCustomerOAuthToAggregators: true });
+    expect(cleared.body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
     env.PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES = "invalid";
-    expect((await request(app).get("/health")).body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
+    const invalid = await request(app).get("/health");
+    expect(invalid.body.connectorPolicy).toEqual({ yieldCustomerOAuthToAggregators: true });
+    expect(invalid.body.cloud.nativeConnectorYieldOverrides).toBeUndefined();
   });
 
   it("lists operator-hidden settings and drops unknown keys", async () => {

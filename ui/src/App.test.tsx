@@ -107,8 +107,15 @@ describe("CloudAccessGate", () => {
     vi.clearAllMocks();
   });
 
-  it("renews a missing Cloud instance session without opening local auth", async () => {
-    mockHealthApi.get.mockResolvedValue({ deploymentMode: "authenticated", cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://my-staging.paperclip.app", stackSlug: "team" } });
+  it("renews a missing externally authenticated session without opening local auth", async () => {
+    mockHealthApi.get.mockResolvedValue({
+      deploymentMode: "authenticated",
+      auth: {
+        externalSignInUrl: "https://my-staging.paperclip.app/v1/stacks/team/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
     mockAuthApi.getSession.mockResolvedValue(null);
     beginCloudSignInMock.mockReturnValue(true);
     const root = renderGate(container);
@@ -130,9 +137,16 @@ describe("CloudAccessGate", () => {
     unmountRoot(root);
   });
 
-  it.each([undefined, { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://my.paperclip.app", stackSlug: "team" }])(
-    "does not require a session in local trusted mode, including with Cloud metadata %j", async (cloud) => {
-    mockHealthApi.get.mockResolvedValue({ deploymentMode: "local_trusted", cloud });
+  it.each([
+    undefined,
+    {
+      externalSignInUrl: "https://my.paperclip.app/v1/stacks/team/entry-redirect",
+      externalSignOutUrl: "/cloud/logout",
+      providerLabel: "Paperclip Cloud",
+    },
+  ])(
+    "does not require a session in local trusted mode, including with external auth metadata %j", async (auth) => {
+    mockHealthApi.get.mockResolvedValue({ deploymentMode: "local_trusted", auth });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await client.fetchQuery({
       queryKey: queryKeys.auth.session,
