@@ -545,6 +545,20 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
   });
 
+  it("does not move a conversation's times back when a send lands after a newer write", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "First" });
+    // A newer write already stored later times than this request's own clock.
+    const later = new Date(Date.now() + 60_000);
+    await db.update(directChats).set({ lastMessageAt: later, userLowLastReadAt: later, userHighLastReadAt: later });
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Second" });
+    const [chat] = await db.select().from(directChats);
+    expect(chat!.lastMessageAt.getTime()).toBe(later.getTime());
+    expect(chat!.userLowLastReadAt!.getTime()).toBe(later.getTime());
+    expect(chat!.userHighLastReadAt!.getTime()).toBe(later.getTime());
+  });
+
   it("pages through the caller's conversations, so an older one stays reachable", async () => {
     const ctx = await seed();
     const chats = `/api/companies/${ctx.companyId}/direct-chats`;
