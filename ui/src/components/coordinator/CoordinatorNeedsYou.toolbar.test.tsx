@@ -755,6 +755,9 @@ describe("Needs You keeps its toolbar between visits", () => {
     const valuesSpy = vi.spyOn(Map.prototype, "values").mockImplementation(function (this: Map<unknown, unknown>) {
       if (this.size === agentCount && this.has("agent-0")) {
         agentMapScans += 1;
+        if (agentMapScans > 4) {
+          throw new Error("Exceeded agent map scan budget (4)");
+        }
       }
       return originalValues.call(this);
     });
