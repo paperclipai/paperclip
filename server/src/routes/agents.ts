@@ -2488,7 +2488,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!resolved.agent) {
       throw notFound("Agent not found");
     }
-    const scope = await svc.getScopeById(resolved.agent.id);
+    const scope = typeof svc.getScopeById === "function" ? await svc.getScopeById(resolved.agent.id) : null;
     if (scope) {
       resolvedAgentScopeByRequest.set(req, scope);
     }
