@@ -45,6 +45,7 @@ import {
   type Ref,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Link, useLocation } from "@/lib/router";
 import type {
   Agent,
@@ -239,6 +240,11 @@ import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import { agentUrl, cn, formatDateTime, formatShortDate } from "../lib/utils";
 import { liveBlueBadge } from "../lib/status-colors";
 import {
+  buildQuotedBody,
+  normalizeQuotedSelection,
+  type SelectionQuote,
+} from "./chat/selection-quote";
+import {
   nextWorkMode,
   workModeMetaFor,
 } from "../lib/work-mode-meta";
@@ -267,6 +273,7 @@ import {
   MoreHorizontal,
   Paperclip,
   PauseCircle,
+  Quote,
   Search,
   Square,
   ThumbsDown,
@@ -569,6 +576,10 @@ interface IssueChatComposerProps {
   issueStatus?: string;
   issueWorkMode?: IssueWorkMode;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;
+  /** Compact quoted selection attached above the reply (ATL-3681). */
+  quote?: SelectionQuote | null;
+  /** Clears the attached quote after a successful send or user dismissal. */
+  onClearQuote?: () => void;
 }
 
 interface IssueChatThreadProps {
@@ -4618,6 +4629,8 @@ const IssueChatMessageRow = memo(function IssueChatMessageRow({
     message,
     interruptingQueuedRunId,
   );
+  const authorLabel = fallbackAuthorLabel(message);
+  const rowAuthorAttr = authorLabel === "You" ? null : authorLabel;
   const renderedMessage = deletedAt ? (
     <IssueChatDeletedComment message={message} deletedAt={deletedAt} />
   ) : message.role === "user" ? (
@@ -4641,6 +4654,8 @@ const IssueChatMessageRow = memo(function IssueChatMessageRow({
       data-testid="issue-chat-message-row"
       data-message-role={message.role}
       data-message-kind={kind}
+      data-message-id={message.id}
+      data-message-author={rowAuthorAttr}
     >
       {renderedMessage}
     </div>
@@ -4711,6 +4726,8 @@ const IssueChatComposer = forwardRef<
     issueStatus,
     issueWorkMode,
     onWorkModeChange,
+    quote = null,
+    onClearQuote,
   },
   forwardedRef,
 ) {
@@ -5111,7 +5128,7 @@ const IssueChatComposer = forwardRef<
       ? true
       : undefined;
     const submittedBody = [
-      trimmed,
+      quote ? buildQuotedBody(quote, trimmed) : trimmed,
       ...attachedFiles.map(
         (item) =>
           `[${item.name.replace(/[[\]]/g, "\\$&")}](${item.contentPath})`,
@@ -5183,6 +5200,7 @@ const IssueChatComposer = forwardRef<
             attachmentIds.length ? attachmentIds : undefined, attemptId);
       queueViewportRestore(viewportSnapshot);
       await sendPromise;
+      onClearQuote?.();
       // Settle the captured task even if the user navigated away. The exact
       // attempt guard preserves any newer submission in this or another tab.
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
@@ -5555,6 +5573,33 @@ const IssueChatComposer = forwardRef<
             setUncertainSubmission(null);
           }}
         />
+      ) : null}
+      {quote ? (
+        <div
+          data-testid="issue-chat-composer-quote"
+          className="mb-2 flex items-start gap-2 rounded-md border border-border/60 bg-muted/30 px-2.5 py-1.5"
+        >
+          <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <div className="min-w-0 flex-1">
+            {quote.author ? (
+              <div className="text-xs font-medium text-foreground">
+                {quote.author}
+              </div>
+            ) : null}
+            <p className="line-clamp-2 whitespace-pre-line text-xs leading-5 text-muted-foreground">
+              {quote.text}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="issue-chat-composer-quote-dismiss"
+            aria-label="Remove quoted selection"
+            className="mt-0.5 rounded-sm p-0.5 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+            onClick={onClearQuote}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       ) : null}
       <MarkdownEditor
         ref={editorRef}
@@ -5962,6 +6007,73 @@ export function IssueChatThread({
   const spacerInitialReserveRef = useRef(0);
   const latestSettleTimeoutsRef = useRef<number[]>([]);
   const latestSettleCleanupRef = useRef<(() => void) | null>(null);
+  const threadViewportRef = useRef<HTMLDivElement | null>(null);
+  const [composerQuote, setComposerQuote] = useState<SelectionQuote | null>(null);
+  const [selectionQuoteTarget, setSelectionQuoteTarget] = useState<{
+    top: number;
+    left: number;
+    quote: SelectionQuote;
+  } | null>(null);
+  const clearComposerQuote = useCallback(() => setComposerQuote(null), []);
+  // Compact quote-reply (ATL-3681): while a text selection is held inside the
+  // transcript, surface a small "Quote" action anchored just above it.
+  useEffect(() => {
+    let frame: number | null = null;
+    const readSelection = () => {
+      frame = null;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+        setSelectionQuoteTarget(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const text = normalizeQuotedSelection(sel.toString());
+      const viewport = threadViewportRef.current;
+      const anchorEl =
+        sel.anchorNode instanceof Element
+          ? sel.anchorNode
+          : sel.anchorNode?.parentElement ?? null;
+      const row = anchorEl?.closest('[data-testid="issue-chat-message-row"]') ?? null;
+      if (!text || !viewport || !row || !viewport.contains(row)) {
+        setSelectionQuoteTarget(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        setSelectionQuoteTarget(null);
+        return;
+      }
+      setSelectionQuoteTarget({
+        top: Math.max(8, rect.top - 40),
+        left: Math.min(
+          Math.max(8, rect.left),
+          Math.max(8, window.innerWidth - 150),
+        ),
+        quote: {
+          text,
+          author: row.getAttribute("data-message-author"),
+          messageId: row.getAttribute("data-message-id"),
+        },
+      });
+    };
+    const scheduleRead = () => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(readSelection);
+    };
+    const onViewportMove = () => {
+      // Keep the affordance glued to the selection while the transcript scrolls.
+      scheduleRead();
+    };
+    document.addEventListener("selectionchange", scheduleRead);
+    window.addEventListener("scroll", onViewportMove, true);
+    window.addEventListener("resize", onViewportMove);
+    return () => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      document.removeEventListener("selectionchange", scheduleRead);
+      window.removeEventListener("scroll", onViewportMove, true);
+      window.removeEventListener("resize", onViewportMove);
+    };
+  }, []);
   const [bottomSpacerHeight, setBottomSpacerHeight] = useState(0);
   const displayLiveRuns = useMemo(() => {
     const deduped = new Map<string, LiveRunForIssue>();
@@ -6713,6 +6825,7 @@ export function IssueChatThread({
           >
             <div data-testid="thread-root">
               <div
+                ref={threadViewportRef}
                 data-testid="thread-viewport"
                 className={variant === "embedded" ? "space-y-3" : "space-y-4"}
               >
@@ -6877,6 +6990,33 @@ export function IssueChatThread({
             </div>
           </IssueChatErrorBoundary>
 
+          {selectionQuoteTarget && showComposer && !composerPause
+            ? createPortal(
+                <button
+                  type="button"
+                  data-testid="issue-chat-selection-quote-button"
+                  className="fixed z-50 inline-flex items-center gap-1.5 rounded-md border border-border/70 bg-background/95 px-2 py-1 text-xs font-medium text-foreground shadow-(--shadow-extract-4) backdrop-blur transition-colors hover:bg-muted/60"
+                  style={{
+                    top: selectionQuoteTarget.top,
+                    left: selectionQuoteTarget.left,
+                  }}
+                  onMouseDown={(evt) => evt.preventDefault()}
+                  onClick={() => {
+                    setComposerQuote(selectionQuoteTarget.quote);
+                    setSelectionQuoteTarget(null);
+                    window.getSelection()?.removeAllRanges();
+                    if (composerRef && typeof composerRef === "object") {
+                      composerRef.current?.focus();
+                    }
+                  }}
+                >
+                  <Quote className="h-3.5 w-3.5" />
+                  Quote
+                </button>,
+                document.body,
+              )
+            : null}
+
           {showComposer && composerAccessory ? (
             <div data-testid="issue-chat-composer-accessory" className="mb-2">
               {composerAccessory}
@@ -6892,6 +7032,8 @@ export function IssueChatThread({
               <IssueChatComposer
                 ref={composerRef}
                 onSend={sendComposerComment}
+                quote={composerQuote}
+                onClearQuote={clearComposerQuote}
                 onImageUpload={imageUploadHandler}
                 onAttachImage={onAttachImage}
                 draftKey={draftKey}
