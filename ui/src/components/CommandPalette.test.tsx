@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act } from "react";
+import { act, type MouseEvent, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -68,6 +68,29 @@ vi.mock("@/hooks/useTeamsEnabled", () => ({
   useTeamsEnabled: () => ({ enabled: mocks.teamsEnabled, loaded: true, error: null, retry: vi.fn() }),
 }));
 vi.mock("@/lib/router", () => ({
+  Link: ({
+    to,
+    onClick,
+    children,
+    ...props
+  }: {
+    to: string;
+    onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
+    children?: ReactNode;
+    [key: string]: unknown;
+  }) => (
+    <a
+      href={to}
+      onClick={(event) => {
+        event.preventDefault();
+        onClick?.(event);
+        mocks.navigate(to);
+      }}
+      {...props}
+    >
+      {children}
+    </a>
+  ),
   useNavigate: () => mocks.navigate,
   useLocation: () => ({ pathname: "/ACME/issues", search: "", hash: "" }),
 }));
@@ -157,7 +180,9 @@ describe("CommandPalette", () => {
     expect(listAfterSearch?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
   });
 
-  it("exposes all key workspace and settings pages and navigates to them", async () => {
+  it("exposes all key workspace and settings pages as real links and navigates to them", async () => {
+    client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
+
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -204,14 +229,18 @@ describe("CommandPalette", () => {
       await openPalette();
       const item = findItemByExactLabel(label);
       expect(item, `expected Cmd+K page item "${label}"`).toBeDefined();
+      const link = item!.querySelector<HTMLAnchorElement>("a[href]");
+      expect(link, `expected anchor link inside "${label}"`).not.toBeNull();
+      expect(link!.getAttribute("href")).toBe(expectedPath);
       await act(async () => {
-        item!.click();
+        link!.click();
       });
       expect(mocks.navigate).toHaveBeenCalledWith(expectedPath);
     }
   });
 
   it("respects feature flags for Teams, Databases, Workspaces, Conference Room, Responsibilities, and combined Inbox", async () => {
+    client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
     mocks.teamsEnabled = true;
     mocks.responsibilitiesEnabled = true;
     mocks.combinedInboxTasksEnabled = true;
@@ -249,11 +278,46 @@ describe("CommandPalette", () => {
       await openPalette();
       const item = findItemByExactLabel(label);
       expect(item, `expected feature-gated Cmd+K item "${label}"`).toBeDefined();
+      const link = item!.querySelector<HTMLAnchorElement>("a[href]");
+      expect(link?.getAttribute("href")).toBe(expectedPath);
       await act(async () => {
-        item!.click();
+        link!.click();
       });
       expect(mocks.navigate).toHaveBeenCalledWith(expectedPath);
     }
+  });
+
+  it("withholds hideable settings until the health cache loads", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+
+    expect(findItemByExactLabel("Settings")).toBeDefined();
+    expect(findItemByExactLabel("Connections")).toBeDefined();
+    expect(findItemByExactLabel("Profile")).toBeUndefined();
+    expect(findItemByExactLabel("Members")).toBeUndefined();
+    expect(findItemByExactLabel("Secrets")).toBeUndefined();
+    expect(findItemByExactLabel("System plugins")).toBeUndefined();
+    expect(findItemByExactLabel("Adapters")).toBeUndefined();
+
+    await act(async () => {
+      client.setQueryData(queryKeys.health, {
+        status: "ok",
+        hiddenSettings: ["company.secrets", "instance.plugins", "instance.adapters"],
+      });
+    });
+
+    expect(findItemByExactLabel("Profile")).toBeDefined();
+    expect(findItemByExactLabel("Members")).toBeDefined();
+    expect(findItemByExactLabel("Secrets")).toBeUndefined();
+    expect(findItemByExactLabel("System plugins")).toBeUndefined();
+    expect(findItemByExactLabel("Adapters")).toBeUndefined();
   });
 
   it("hides feature-gated pages when disabled and omits operator-hidden settings pages", async () => {
@@ -298,7 +362,6 @@ describe("CommandPalette", () => {
     const routinesItem = findItemByExactLabel("Routines");
     expect(routinesItem).toBeDefined();
 
-    // Move selection from "Search all for routines" down to "Routines" and press Enter.
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
     });
@@ -307,14 +370,23 @@ describe("CommandPalette", () => {
     });
 
     expect(mocks.navigate).toHaveBeenCalledWith("/routines");
+  });
 
-    // When no pages/items match, Enter still triggers full search via the Search all item.
-    mocks.navigate.mockClear();
+  it("opens full search via Enter when no pages or items match", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
     await openPalette();
     const emptyInput = await typeQuery("zzzznonexistentquery");
     await act(async () => {
       emptyInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     });
+
     expect(mocks.navigate).toHaveBeenCalledWith("/search?q=zzzznonexistentquery");
   });
 

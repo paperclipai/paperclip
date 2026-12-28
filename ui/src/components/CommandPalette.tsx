@@ -5,7 +5,7 @@ import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
 import { useState, useEffect, useMemo } from "react";
-import { useLocation, useNavigate } from "@/lib/router";
+import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -159,7 +159,7 @@ export function CommandPalette({
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
   const { enabled: teamsEnabled } = useTeamsEnabled();
-  const { hidden: hiddenSettings } = useHiddenSettings();
+  const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
   const recordsEnabled = experimentalSettings?.enableRecords === true;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
@@ -383,7 +383,7 @@ export function CommandPalette({
   ]);
 
   const settingsItems = useMemo<CommandPageItem[]>(() => {
-    const showPage = (pageKey: string) => !hiddenSettings.has(pageKey);
+    const showPage = (pageKey: string) => hiddenSettingsLoaded && !hiddenSettings.has(pageKey);
     const items: CommandPageItem[] = [
       { label: "Settings", path: "/company/settings", icon: Settings, keywords: ["company settings", "general", "preferences", "organization"] },
     ];
@@ -422,7 +422,7 @@ export function CommandPalette({
       items.push({ label: "Adapters", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, icon: Cpu, keywords: ["agent adapters", "models", "providers", "harnesses"] });
     }
     return items;
-  }, [hiddenSettings, teamsEnabled]);
+  }, [hiddenSettings, hiddenSettingsLoaded, teamsEnabled]);
 
   const showSearchAll = searchQuery.length > 0;
   const showPromotedProjects = showSearchAll && matchedProjects.length > 0;
@@ -561,9 +561,33 @@ export function CommandPalette({
 
         <CommandGroup heading="Pages">
           {pageItems.map(({ label, path, icon: Icon, keywords }) => (
-            <CommandItem key={path} keywords={keywords} onSelect={() => go(path)}>
-              <Icon className="mr-2 h-4 w-4" />
-              {label}
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (
+                    event.button === 0 &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.shiftKey &&
+                    !event.altKey
+                  ) {
+                    setOpen(false);
+                  }
+                }}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
           ))}
         </CommandGroup>
@@ -572,9 +596,33 @@ export function CommandPalette({
 
         <CommandGroup heading="Settings">
           {settingsItems.map(({ label, path, icon: Icon, keywords }) => (
-            <CommandItem key={path} keywords={keywords} onSelect={() => go(path)}>
-              <Icon className="mr-2 h-4 w-4" />
-              {label}
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (
+                    event.button === 0 &&
+                    !event.metaKey &&
+                    !event.ctrlKey &&
+                    !event.shiftKey &&
+                    !event.altKey
+                  ) {
+                    setOpen(false);
+                  }
+                }}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
           ))}
         </CommandGroup>
