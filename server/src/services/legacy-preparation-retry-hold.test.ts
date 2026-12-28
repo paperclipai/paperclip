@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import express from "express";
 import request from "supertest";
 import { agents, agentWakeupRequests, companies, companyMemberships, createDb, environmentLeases, executionWorkspaces,
-  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+  heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
@@ -102,6 +102,30 @@ describe("Retry of a legacy preparation that automatic recovery stopped", () => 
     expect(wake).toMatchObject({ status: "coalesced", runId: expect.any(String) });
     const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.runId!));
     expect(successor).toMatchObject({ status: "queued", contextSnapshot: { previousRunId: f.source.id } });
+  });
+
+  it("keeps a saved Retry out of recovery scans until its blocker is done", async () => {
+    const f = await seed();
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.actorId,
+      observedRunId: f.source.id, idempotencyKey: randomUUID(), actorSource: "local_implicit" });
+    expect(receipt.accepted).toBe(true);
+    const blockerId = randomUUID();
+    await db.insert(issues).values({ id: blockerId, companyId: f.companyId, title: "Check first", status: "todo" });
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blockerId, relatedIssueId: f.issueId, type: "blocks" });
+    const heartbeat = heartbeatService(db);
+    const scan = () => heartbeat.resumeExecutionWaitComments({ companyId: f.companyId });
+    const requests = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+    const before = await requests();
+    await scan();
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, blockerId));
+    await scan();
+    expect(await requests()).toEqual(before);
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, blockerId));
+    await scan();
+    await scan();
+    const wakes = await requests();
+    expect(wakes.find(wake => wake.id === receipt.requestId)).toMatchObject({ status: "coalesced", runId: expect.any(String) });
+    expect(wakes.filter(wake => wake.idempotencyKey === `task-retry-dispatch:${receipt.requestId}`)).toHaveLength(1);
   });
 
   it("starts the person's Retry once the stopped preparation's sandbox is destroyed", async () => {
