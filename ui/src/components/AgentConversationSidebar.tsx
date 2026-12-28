@@ -5,7 +5,7 @@ import { ChevronsUpDown, CircleCheck, MoreVertical, PanelLeftOpen, Plus, Search,
 import { SortablePinnedList, SortablePinnedRow } from "./PinnedNavigationList";
 import { Badge } from "./ui/badge";
 import type { Agent } from "@paperclipai/shared";
-import { AgentChatPicker } from "@/components/AgentChatPicker";
+import { AgentChatPicker, type AgentChatPickerProps } from "@/components/AgentChatPicker";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { AgentCharacter } from "@/components/AgentCharacter";
 import { Button } from "@/components/ui/button";
@@ -52,7 +52,11 @@ export interface AgentConversationSidebarProps {
   pinError?: string | null;
   onReorderPins?: (ids: string[]) => void;
   /** Rows for people, drawn above the agents; given the current search text. */
-  renderPeople?: (search: string, closePicker?: () => void) => ReactNode;
+  renderPeople?: (search: string) => ReactNode;
+  /** The same people for the chat picker, where they are keyboard entries. */
+  pickerPeople?: AgentChatPickerProps["people"];
+  pickerPeopleFailure?: AgentChatPickerProps["peopleFailure"];
+  onSelectPerson?: (personId: string) => void;
   /** The person whose conversation is open, named on the switcher in place of an agent. */
   activePersonName?: string | null;
 }
@@ -61,7 +65,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, renderPeople, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, pickerPeopleFailure, onSelectPerson, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -190,7 +194,9 @@ export function AgentConversationSidebar({ agents, renderPeople, activePersonNam
   const picker = <AgentChatPicker agents={pickerAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
-    renderPeople={renderPeople ? (query, close) => renderPeople(query, close) : undefined}
+    people={pickerPeople}
+    peopleFailure={pickerPeopleFailure}
+    onSelectPerson={onSelectPerson}
     existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {
