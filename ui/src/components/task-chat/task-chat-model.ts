@@ -12,6 +12,7 @@
  * inventory for the mapping. No timing/motion values live here — those are
  * CSS motion tokens in ui/src/index.css.
  */
+import type { TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
@@ -134,7 +135,7 @@ export interface TaskChatReplyTarget {
 }
 
 export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" | "identifier" | "title" | "group" | "groupReason">
-  & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
+  & Partial<TaskStatusPresentationInput> & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
 
 export interface TaskChatMessageItem {
   startedTasks?: readonly TaskChatLinkedTask[];

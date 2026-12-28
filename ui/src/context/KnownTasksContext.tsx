@@ -1,21 +1,18 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
-import type { IssueStatus } from "@paperclipai/shared";
+import { taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 
-interface KnownTask {
-  issueId?: string | null;
-  identifier?: string | null;
-  status?: IssueStatus | null;
-}
+type KnownTask = Partial<TaskStatusPresentationInput> & { issueId?: string | null; identifier?: string | null };
 
-const KnownTasksContext = createContext<ReadonlyMap<string, IssueStatus> | null>(null);
+const KnownTasksContext = createContext<ReadonlyMap<string, TaskStatusPresentationInput> | null>(null);
 
 export function KnownTasksProvider({ tasks, children }: { tasks: readonly KnownTask[]; children: ReactNode }) {
   const statuses = useMemo(() => {
-    const byRef = new Map<string, IssueStatus>();
-    for (const { issueId, identifier, status } of tasks) {
-      if (!status) continue;
-      if (issueId) byRef.set(issueId, status);
-      if (identifier) byRef.set(identifier, status);
+    const byRef = new Map<string, TaskStatusPresentationInput>();
+    for (const task of tasks) {
+      if (!task.status) continue;
+      const presentation = taskStatusIconProps({ ...task, status: task.status });
+      if (task.issueId) byRef.set(task.issueId, presentation);
+      if (task.identifier) byRef.set(task.identifier, presentation);
     }
     return byRef;
   }, [tasks]);
@@ -23,5 +20,5 @@ export function KnownTasksProvider({ tasks, children }: { tasks: readonly KnownT
 }
 
 export function useKnownTaskStatus(ref: string) {
-  return useContext(KnownTasksContext)?.get(ref);
+  return useContext(KnownTasksContext)?.get(ref) ?? null;
 }

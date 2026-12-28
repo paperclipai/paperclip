@@ -5,7 +5,9 @@ export function reportedTasksByComment(handoffs: readonly ConversationTaskHandof
   const byComment = new Map<string, TaskChatLinkedTask[]>();
   for (const handoff of handoffs) {
     for (const commentId of handoff.reportCommentIds ?? []) {
-      byComment.set(commentId, [...byComment.get(commentId) ?? [], handoff]);
+      const tasks = byComment.get(commentId);
+      if (tasks) tasks.push(handoff);
+      else byComment.set(commentId, [handoff]);
     }
   }
   return byComment;

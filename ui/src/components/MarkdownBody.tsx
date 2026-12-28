@@ -297,7 +297,7 @@ function MarkdownIssueLink({
   // Same presentation inputs as every task view, so a covered blocked task is
   // the blue in-queue glyph here too, not the red blocked one (BUG-07).
   const statusIconProps = data && status ? taskStatusIconProps({ ...data, status })
-    : knownStatus ? taskStatusIconProps({ status: knownStatus }) : null;
+    : knownStatus;
   const issueLabel = title !== identifier ? `Issue ${identifier}: ${title}` : `Issue ${identifier}`;
 
   // Until the fetch settles we don't yet know whether this viewer can read the

@@ -157,7 +157,7 @@ import {
 import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
 import { KnownTasksProvider } from "@/context/KnownTasksContext";
 import { FromTaskLines, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
-import { useChatSourceTasks } from "@/components/task-chat/useChatSourceTasks";
+import { useChatTaskSummaries } from "@/components/task-chat/useChatTaskSummaries";
 import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
@@ -898,9 +898,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const conversationWindowStart = props.scrollingHistory?.hasMore && comments.length
     ? Math.min(...comments.map(comment => toMs(comment.createdAt))) : -Infinity;
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
-  const reportedTasks = useMemo(() => reportedTasksByComment(taskHandoffs.handoffs), [taskHandoffs.handoffs]);
-  const sourceTasks = useChatSourceTasks(companyId, comments);
-  const knownTasks = useMemo(() => [...taskHandoffs.handoffs, ...sourceTasks.values()], [taskHandoffs.handoffs, sourceTasks]);
+  const { tasks: sourceTasks, handoffs: linkedHandoffs } = useChatTaskSummaries(companyId, comments, taskHandoffs.handoffs);
+  const reportedTasks = useMemo(() => reportedTasksByComment(linkedHandoffs), [linkedHandoffs]);
+  const knownTasks = useMemo(() => [...sourceTasks.values(), ...linkedHandoffs], [linkedHandoffs, sourceTasks]);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
@@ -2006,7 +2006,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       entriesWithFailures.push({ id: `decision-receipt:${receipt.id}`, ms: toMs(receipt.resolvedAt), order: 4,
         item: { id: `decision-receipt:${receipt.id}`, kind: "decision_receipt", receipt } });
     }
-    for (const handoff of standaloneChatHandoffs(taskHandoffs.handoffs, interactions ?? [])) {
+    for (const handoff of standaloneChatHandoffs(linkedHandoffs, interactions ?? [])) {
       if (toMs(handoff.createdAt) < conversationWindowStart) continue;
       entriesWithFailures.push({ id: handoff.id, ms: toMs(handoff.createdAt), order: 4,
         item: { id: handoff.id, kind: "task_handoff", handoff, animateEntry: liveHandoffIds.has(handoff.id) } });
@@ -2807,7 +2807,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
-    taskHandoffs.handoffs,
+    linkedHandoffs,
     liveHandoffIds,
     props.interruption,
     statusRelevance,
@@ -2941,8 +2941,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
     item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
   const reportingTasks = useMemo(
-    () => tailRunId ? taskHandoffs.handoffs.filter((handoff) => handoff.reportingRunId === tailRunId) : [],
-    [taskHandoffs.handoffs, tailRunId],
+    () => tailRunId ? linkedHandoffs.filter((handoff) => handoff.reportingRunId === tailRunId) : [],
+    [linkedHandoffs, tailRunId],
   );
   const tailStreaming = Boolean(liveRun);
   const tailRunSource = tailRunId

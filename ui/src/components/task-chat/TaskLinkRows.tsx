@@ -43,7 +43,7 @@ function RunningDots() {
 }
 
 function TaskStatus({ task }: { task: TaskChatLinkedTask }) {
-  return task.status ? <StatusIcon {...taskStatusIconProps({ status: task.status })} size="md" className="shrink-0" /> : null;
+  return task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="md" className="shrink-0" /> : null;
 }
 
 function taskPath(task: TaskChatLinkedTask) {
