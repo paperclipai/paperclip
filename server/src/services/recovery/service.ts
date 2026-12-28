@@ -1,4 +1,4 @@
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../heartbeat/run-lifecycle.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";

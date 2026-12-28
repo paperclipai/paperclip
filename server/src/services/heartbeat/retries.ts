@@ -110,7 +110,7 @@ import {
 } from "../native-runtime/native-staged-attachment-diagnostics.js";
 import type { createHeartbeatRunState } from "./run-state.js";
 import type { createHeartbeatRunPreparation } from "./run-preparation.js";
-import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "./run-lifecycle.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import type { createRunDispatch, PostCommitEffect } from "../../modules/run-dispatch/index.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;

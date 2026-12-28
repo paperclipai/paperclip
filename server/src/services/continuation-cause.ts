@@ -1,6 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "./antigravity-swarm-refusal.js";
+import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "./chat-control-recovery-stop.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -36,6 +38,40 @@ import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
 } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+
+export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
+  "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
+  "low_trust_isolation_unavailable",
+  "low_trust_requires_isolated_workspace",
+  "low_trust_boundary_mismatch",
+  "low_trust_requires_sandbox_environment",
+  "low_trust_runtime_services_denied",
+  "binding_not_allowed",
+  "binding_missing",
+  "secret_inactive",
+  "version_inactive",
+  "secret_deleted",
+  "version_missing",
+  "secret_team_access_denied",
+  "secret_system_only",
+  "secret_connection_oauth",
+  "secret_scope_invalid",
+  "responsible_user_missing",
+  "user_secret_missing",
+  ...TRUST_PRESET_DENY_REASONS,
+  "chat_failed_run_retry_not_authorized",
+  CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
+  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
+  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
+  ANTIGRAVITY_SWARM_UNAVAILABLE,
+]);
 
 export const PERSON_OWNED_FAILURE_CODES = [
   // A person stopped or paused the work.

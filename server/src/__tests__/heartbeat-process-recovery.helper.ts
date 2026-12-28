@@ -12896,6 +12896,43 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     expect(newAgentRuns[0]?.retryOfRunId).not.toBe(runId);
   });
 
+  it("recovers an in_progress transient preparation failure via scheduled retry instead of blocking", async () => {
+    const { agentId, issueId, runId } = await seedStrandedIssueFixture({
+      status: "in_progress",
+      runStatus: "failed",
+      runErrorCode: "workspace_storage_pending",
+      runError: "Workspace storage is still settling",
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({
+        runtimeMode: "legacy",
+        nativeSessionId: null,
+        runnerInstanceId: null,
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        },
+      })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(result.escalated).toBe(0);
+    expect(result.continuationRequeued).toBe(1);
+    expect(result.issueIds).toEqual([issueId]);
+
+    const issue = await selectRecoveryIssueById(issueId);
+    expect(issue?.status).toBe("in_progress");
+    const runs = await selectRecoveryRunsByAgent(agentId);
+    expect(runs).toHaveLength(2);
+    expect(runs.find((r) => r.retryOfRunId === runId)).toMatchObject({
+      retryOfRunId: runId,
+      status: "scheduled_retry",
+      scheduledRetryReason: "transient_failure",
+    });
+  });
+
   it("assigns open unassigned blockers back to their creator agent", async () => {
     const companyId = randomUUID();
     const creatorAgentId = randomUUID();
