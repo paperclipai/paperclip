@@ -17,7 +17,7 @@ function formatDayLabel(dateStr: string): string {
 }
 
 function emptyRunDay(date: string): DashboardRunActivityDay {
-  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, total: 0, failedByErrorCode: {} };
+  return { date, succeeded: 0, failed: 0, recovered: 0, other: 0, total: 0, failedByErrorCode: {}, pending: 0 };
 }
 
 const runSegmentColors = {
@@ -107,6 +107,9 @@ function aggregateRuns(runs: readonly HeartbeatRun[] = []): DashboardRunActivity
       entry.failedByErrorCode[code] = (entry.failedByErrorCode[code] ?? 0) + 1;
     } else {
       entry.other++;
+      if (run.status === "queued" || run.status === "scheduled_retry" || run.status === "running") {
+        entry.pending = (entry.pending ?? 0) + 1;
+      }
     }
     entry.total++;
   }
@@ -310,11 +313,12 @@ export function SuccessRateChart(props: RunChartProps) {
           // Recovered runs ultimately succeeded, so they count toward the rate
           // rather than dragging it down as failures.
           const effectiveSucceeded = entry.succeeded + entry.recovered;
-          const rate = entry.total > 0 ? effectiveSucceeded / entry.total : 0;
-          const color = entry.total === 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
+          const finished = entry.total - (entry.pending ?? 0);
+          const rate = finished > 0 ? effectiveSucceeded / finished : 0;
+          const color = finished === 0 ? undefined : rate >= 0.8 ? "var(--status-task-icon-done)" : rate >= 0.5 ? "var(--hex-eab308)" : "var(--status-task-icon-blocked)";
           return (
-            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={`${day}: ${entry.total > 0 ? Math.round(rate * 100) : 0}% (${effectiveSucceeded}/${entry.total})`}>
-              {entry.total > 0 ? (
+            <div key={day} className="flex-1 h-full flex flex-col justify-end" title={finished > 0 ? `${day}: ${Math.round(rate * 100)}% (${effectiveSucceeded}/${finished})` : `${day}: no finished runs`}>
+              {finished > 0 ? (
                 <div style={{ height: `${rate * 100}%`, minHeight: 2, backgroundColor: color }} />
               ) : (
                 <div className="bg-muted/30 rounded-sm" style={{ height: 2 }} />
