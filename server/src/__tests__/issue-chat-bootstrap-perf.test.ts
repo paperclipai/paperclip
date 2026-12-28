@@ -189,7 +189,7 @@ describe("chat-bootstrap comment enrichment and attribution waves", () => {
     );
 
     expect(leftJoinedTables).toContain("user");
-    expect(queriedTables).toEqual(["issue_comments"]);
+    expect(queriedTables).toEqual(["issue_comments", "issue_comment_reactions"]);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments).toHaveLength(1);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]?.body).toBe("Hello from human");
   });
@@ -224,7 +224,7 @@ describe("chat-bootstrap comment enrichment and attribution waves", () => {
       },
     );
 
-    expect(queriedTables).toEqual(["issue_comments", "heartbeat_runs"]);
+    expect([...queriedTables].sort()).toEqual(["heartbeat_runs", "issue_comment_reactions", "issue_comments"]);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]).toMatchObject({
       id: COMMENT_A,
       derivedAuthorAgentId: AGENT_A,
@@ -263,7 +263,7 @@ describe("chat-bootstrap comment enrichment and attribution waves", () => {
       },
     );
 
-    expect(queriedTables).toEqual(["issue_comments", "heartbeat_runs"]);
+    expect([...queriedTables].sort()).toEqual(["heartbeat_runs", "issue_comment_reactions", "issue_comments"]);
     expect(result.commentWindowsByIssue.get(ISSUE_A)?.comments[0]).toMatchObject({
       id: COMMENT_B,
       derivedAuthorAgentId: AGENT_B,

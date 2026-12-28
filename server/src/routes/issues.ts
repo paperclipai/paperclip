@@ -19951,7 +19951,8 @@ export function issueRoutes(
     const hasSwarmCandidate = window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [swarmMarkers, redactForIssue] = await Promise.all([
+    const [withReactions, swarmMarkers, redactForIssue] = await Promise.all([
+      withCommentReactions(db, issue.companyId, window.comments),
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),
@@ -19960,7 +19961,7 @@ export function issueRoutes(
         window.comments.length > 0 ? [issue.id] : [],
       ),
     ]);
-    const comments = applyAntigravitySwarmMarkers(window.comments, swarmMarkers);
+    const comments = applyAntigravitySwarmMarkers(withReactions, swarmMarkers);
     const payload = window.conversation
       ? {
           comments,

@@ -182,7 +182,7 @@ function ReplyTargetBar({ draft }: { draft: MessageThreadControl["draft"] }) {
   const target = useSyncExternalStore(draft.subscribe, draft.get);
   if (!target) return null;
   return (
-    <div className="mb-1 flex min-w-0 items-center gap-2 px-3 text-xs text-muted-foreground" data-testid="composer-reply-target">
+    <div className="mb-1 flex min-w-0 items-center gap-2 rounded-lg border border-border bg-background px-3 text-xs text-muted-foreground" data-testid="composer-reply-target">
       <CornerUpLeft className="size-3 shrink-0" aria-hidden />
       <span className="shrink-0">Replying to {target.authorName}</span>
       <span className={cn("min-w-0 flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>

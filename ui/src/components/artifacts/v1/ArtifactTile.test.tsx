@@ -45,7 +45,7 @@ describe("ArtifactStackTile", () => {
         <ArtifactStackTile identifier="PAP-7966" title="Hourly Sentry triage and repair" count={3} updatedAt="2026-12-08T09:00:00" front={image} to="?groupIssueId=i1" now={now} />
       </ArtifactTileGrid>,
     );
-    expect(html).toContain('aria-label="Open PAP-7966 Hourly Sentry triage and repair, 3 Artifacts"');
+    expect(html).toContain('aria-label="Open PAP-7966 Hourly Sentry triage and repair, 3 items"');
     expect(html).toContain(">Hourly Sentry triage and repair</p>");
     expect(html).toContain('href="/issues/PAP-7966" data-quicklook="top-center"');
   });
