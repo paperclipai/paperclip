@@ -725,4 +725,62 @@ describe("Needs You keeps its toolbar between visits", () => {
     await vi.waitFor(() => expect(container.querySelector("[data-inbox-folder-dropdown]")?.textContent).toContain("Archived"));
     expect(container.querySelector("h1")).toBeNull();
   });
+
+  it("indexes agents by name once for originAgentName sender fallback and clamps saved list width to preserve the reading pane", async () => {
+    window.localStorage.setItem("paperclip:decision-inbox:list-width:v1", "640");
+    const agentCount = 120;
+    fixture.agents = Array.from({ length: agentCount }, (_, i) => ({
+      id: `agent-${i}`,
+      name: `Worker ${i}`,
+      icon: "code",
+    })) as Agent[];
+    fixture.byView = {
+      mine: Array.from({ length: 80 }, (_, i) => ({
+        ...card(`row-${i}`, i),
+        requester: null,
+        originAgentName: `Worker ${i % agentCount}`,
+      })),
+    };
+
+    const originalClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).hasAttribute("data-decision-columns") ? 800 : 0;
+      },
+    });
+
+    const originalValues = Map.prototype.values;
+    let agentMapScans = 0;
+    const valuesSpy = vi.spyOn(Map.prototype, "values").mockImplementation(function (this: Map<unknown, unknown>) {
+      if (this.size === agentCount && this.has("agent-0")) {
+        agentMapScans += 1;
+      }
+      return originalValues.call(this);
+    });
+
+    try {
+      await visit("/decisions", true);
+      await vi.waitFor(() =>
+        expect(container.querySelectorAll("[data-decision-row]")).toHaveLength(40),
+      );
+
+      // Sender resolution uses a memoized name index instead of scanning agentMap per row.
+      expect(agentMapScans).toBeLessThanOrEqual(4);
+      expect(container.querySelector("[data-decision-row]")?.textContent).toContain("Worker 0");
+
+      // Saved 640px list width clamps to containerWidth (800) - MIN_DETAIL_WIDTH (380) = 420px.
+      const columns = container.querySelector<HTMLElement>("[data-decision-columns]");
+      const resizer = container.querySelector<HTMLElement>("[data-decision-columns-resizer]");
+      expect(columns?.style.getPropertyValue("--inbox-list-width")).toBe("420px");
+      expect(resizer?.getAttribute("aria-valuenow")).toBe("420");
+    } finally {
+      valuesSpy.mockRestore();
+      if (originalClientWidth) {
+        Object.defineProperty(HTMLElement.prototype, "clientWidth", originalClientWidth);
+      } else {
+        delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+      }
+    }
+  });
 });

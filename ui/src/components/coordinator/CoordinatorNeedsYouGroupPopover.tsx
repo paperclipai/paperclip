@@ -40,7 +40,7 @@ export function CoordinatorNeedsYouGroupPopover({
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" collisionPadding={8} aria-label="Group by" className="w-48 p-2">
-        <div className="space-y-0.5">
+        <div className="space-y-0.5" data-group-options="three-column">
           {GROUP_OPTIONS.map(({ value, label }) => {
             const isSelected = groupBy === value;
             return (

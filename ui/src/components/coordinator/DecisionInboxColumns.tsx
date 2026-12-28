@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import type { Agent, AttentionItem } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -41,13 +41,17 @@ function writeStoredListWidth(width: number) {
   }
 }
 
-function resolveRowSender(item: AttentionItem, agentMap?: ReadonlyMap<string, Agent>) {
+function resolveRowSender(
+  item: AttentionItem,
+  agentMap?: ReadonlyMap<string, Agent>,
+  agentByName?: ReadonlyMap<string, Agent>,
+) {
   const requester = item.requester;
   const agent =
     requester?.kind === "agent"
       ? agentMap?.get(requester.id)
-      : item.originAgentName && agentMap
-        ? [...agentMap.values()].find((entry) => entry.name === item.originAgentName)
+      : item.originAgentName
+        ? agentByName?.get(item.originAgentName)
         : undefined;
   const agentName =
     requester?.kind === "agent"
@@ -88,9 +92,35 @@ export function DecisionInboxColumns({
   const [edited, setEdited] = useState(() => new Set<string>());
   const [collapsedGroups, setCollapsedGroups] = useState(() => new Set<string>());
   const [listWidth, setListWidth] = useState<number>(readStoredListWidth);
+  const [containerWidth, setContainerWidth] = useState<number | undefined>(undefined);
   const [resizing, setResizing] = useState(false);
   const dragState = useRef<{ startX: number; startWidth: number; latestWidth: number } | null>(null);
   const handleListScroll = useScrollbarWhileScrolling<HTMLElement>();
+
+  const agentByName = useMemo(() => {
+    const map = new Map<string, Agent>();
+    if (!agentMap) return map;
+    for (const agent of agentMap.values()) {
+      if (agent.name && !map.has(agent.name)) map.set(agent.name, agent);
+    }
+    return map;
+  }, [agentMap]);
+
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+    const syncWidth = () => {
+      const next = node.clientWidth;
+      if (next > 0) setContainerWidth((prev) => (prev === next ? prev : next));
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(syncWidth);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [current !== undefined]);
+
+  const effectiveListWidth = clampListWidth(listWidth, containerWidth);
 
   function keepDraft(id: string) {
     if (!edited.has(id)) setEdited(prev => new Set(prev).add(id));
@@ -106,19 +136,19 @@ export function DecisionInboxColumns({
   }
 
   const updateWidth = useCallback((nextWidth: number, persist = false) => {
-    const clamped = clampListWidth(nextWidth, containerRef.current?.clientWidth);
+    const clamped = clampListWidth(nextWidth, containerRef.current?.clientWidth || containerWidth);
     setListWidth(clamped);
     if (persist) writeStoredListWidth(clamped);
     return clamped;
-  }, []);
+  }, [containerWidth]);
 
   const handleResizePointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    dragState.current = { startX: event.clientX, startWidth: listWidth, latestWidth: listWidth };
+    dragState.current = { startX: event.clientX, startWidth: effectiveListWidth, latestWidth: effectiveListWidth };
     setResizing(true);
-  }, [listWidth]);
+  }, [effectiveListWidth]);
 
   const handleResizePointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!dragState.current) return;
@@ -148,7 +178,7 @@ export function DecisionInboxColumns({
     <div
       ref={containerRef}
       data-decision-columns
-      style={{ "--inbox-list-width": `${listWidth}px` } as CSSProperties}
+      style={{ "--inbox-list-width": `${effectiveListWidth}px` } as CSSProperties}
       className={cn(
         "@container flex h-full min-h-0 w-full flex-1 flex-col border-t border-border/60",
         resizing && "select-none",
@@ -191,7 +221,7 @@ export function DecisionInboxColumns({
                   ) : null}
                   {!collapsed ? rows.map((item) => {
                     const selected = item === current;
-                    const sender = resolveRowSender(item, agentMap);
+                    const sender = resolveRowSender(item, agentMap, agentByName);
                     return (
                       <button
                         type="button"
@@ -237,7 +267,7 @@ export function DecisionInboxColumns({
             aria-label="Resize decision list"
             aria-valuemin={MIN_LIST_WIDTH}
             aria-valuemax={MAX_LIST_WIDTH}
-            aria-valuenow={listWidth}
+            aria-valuenow={effectiveListWidth}
             tabIndex={0}
             data-decision-columns-resizer=""
             onPointerDown={handleResizePointerDown}
@@ -248,10 +278,10 @@ export function DecisionInboxColumns({
             onKeyDown={(event) => {
               if (event.key === "ArrowLeft") {
                 event.preventDefault();
-                updateWidth(listWidth - 16, true);
+                updateWidth(effectiveListWidth - 16, true);
               } else if (event.key === "ArrowRight") {
                 event.preventDefault();
-                updateWidth(listWidth + 16, true);
+                updateWidth(effectiveListWidth + 16, true);
               } else if (event.key === "Home") {
                 event.preventDefault();
                 updateWidth(DEFAULT_LIST_WIDTH, true);
