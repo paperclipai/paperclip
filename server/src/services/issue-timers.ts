@@ -644,6 +644,7 @@ export function issueTimerService(db: Db) {
         .where(
           and(
             eq(issueTimers.id, timerId),
+            eq(issueTimers.companyId, companyId),
             eq(issueTimers.status, "scheduled"),
             or(isNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
           ),
@@ -758,6 +759,14 @@ export function issueTimerService(db: Db) {
     if (claimedRows.length === 0) {
       return { checked: dueRows.length, triggered: 0, failed: 0 };
     }
+
+    // Preserve deterministic deadline order because UPDATE ... RETURNING does not guarantee row order.
+    claimedRows.sort(
+      (a, b) =>
+        a.fireAt.getTime() - b.fireAt.getTime() ||
+        a.createdAt.getTime() - b.createdAt.getTime() ||
+        a.id.localeCompare(b.id),
+    );
 
     // 2. Batch-check durable wake receipts so crashes between wake commit and
     //    timer finalization never deliver a one-shot timer twice.
@@ -909,7 +918,7 @@ export function issueTimerService(db: Db) {
             });
 
           if (activityInputs.length > 0) {
-            await logActivitiesBatch(tx, activityInputs, postCommitPublications);
+            await logActivitiesBatch(tx as unknown as Db, activityInputs, postCommitPublications);
           }
         }
 

@@ -165,7 +165,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
-import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { captureRunIdentityWithRetry } from "../run-identity.js";
 import {
   findExistingNativeRunnerFileHandoff,
@@ -4182,7 +4182,7 @@ export class PaperclipRunnerToolAuthority {
     targetTaskId: string | undefined,
     opts: {
       mode: "read" | "write";
-      run: typeof heartbeatRuns.$inferSelect;
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
       agent: typeof agents.$inferSelect;
     },
   ): Promise<typeof issues.$inferSelect> {
@@ -4304,7 +4304,10 @@ export class PaperclipRunnerToolAuthority {
 
   async #listTaskTimers(
     rawInput: Record<string, unknown>,
-    context: { run: typeof heartbeatRuns.$inferSelect; actor: typeof agents.$inferSelect },
+    context: {
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
+      actor: typeof agents.$inferSelect;
+    },
   ): Promise<unknown> {
     const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
     const includeCompleted = rawInput.includeCompleted === true;

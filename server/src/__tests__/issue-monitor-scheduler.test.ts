@@ -1388,30 +1388,96 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(dedupeTick.triggered).toBe(1);
     expect(dupWakeups).toHaveLength(0);
 
-    // 5. Batch dispatch fires multiple due timers in a single tick pass.
-    const batchFireAt = "2026-04-11T12:00:00.000Z";
-    for (let i = 0; i < 4; i += 1) {
-      await timersSvc.schedule(
+    // 5. Batch dispatch fires multiple due timers in deterministic deadline order
+    //    with constant O(1) PostgreSQL statements and waits regardless of batch size.
+    const url = external ?? tempDb!.connectionString;
+    const meteredDb = createDb(url);
+    const meter = meterDatabaseStatements(meteredDb, url);
+    const meteredTimersSvc = issueTimerService(meteredDb);
+    try {
+      await meteredDb.execute(sql`select 1`);
+
+      const singleFireAt = "2026-04-11T12:00:00.000Z";
+      const singleScheduled = await timersSvc.schedule(
         fixture.companyId,
         fixture.issueId,
         {
-          fireAt: batchFireAt,
-          label: `Batch timer ${i + 1}`,
-          prompt: `Run batch action ${i + 1}.`,
+          fireAt: singleFireAt,
+          label: "Single metered timer",
+          prompt: "Run single metered action.",
         },
         { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
         baseNow,
       );
+      const singleWakeups: Array<{ payload: Record<string, unknown> }> = [];
+      const singleBefore = meter.read();
+      const singleTick = await meteredTimersSvc.tickDueTimers(
+        async (_agentId, opts) => {
+          singleWakeups.push(opts);
+          return { id: randomUUID() };
+        },
+        new Date("2026-04-11T12:01:00.000Z"),
+      );
+      const singleAfter = meter.read();
+      expect(singleTick.triggered).toBe(1);
+      expect(singleWakeups.map((w) => w.payload.timerId)).toEqual([singleScheduled.timer.id]);
+
+      const batchFireAtA = "2026-04-11T13:00:00.000Z";
+      const batchFireAtB = "2026-04-11T13:01:00.000Z";
+      const scheduledBatch = [];
+      for (const [fireAt, label] of [
+        [batchFireAtB, "Batch timer 3"],
+        [batchFireAtA, "Batch timer 1"],
+        [batchFireAtB, "Batch timer 4"],
+        [batchFireAtA, "Batch timer 2"],
+      ] as const) {
+        scheduledBatch.push(
+          (
+            await timersSvc.schedule(
+              fixture.companyId,
+              fixture.issueId,
+              {
+                fireAt,
+                label,
+                prompt: `Run ${label}.`,
+              },
+              { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+              baseNow,
+            )
+          ).timer,
+        );
+      }
+      const expectedOrderedIds = [...scheduledBatch]
+        .sort(
+          (a, b) =>
+            Date.parse(a.fireAt) - Date.parse(b.fireAt) ||
+            Date.parse(a.createdAt) - Date.parse(b.createdAt) ||
+            a.id.localeCompare(b.id),
+        )
+        .map((t) => t.id);
+
+      const batchWakeups: Array<{ payload: Record<string, unknown> }> = [];
+      const batchBefore = meter.read();
+      const batchTick = await meteredTimersSvc.tickDueTimers(
+        async (_agentId, opts) => {
+          batchWakeups.push(opts);
+          return { id: randomUUID() };
+        },
+        new Date("2026-04-11T13:05:00.000Z"),
+      );
+      const batchAfter = meter.read();
+      expect(batchTick.triggered).toBe(4);
+      expect(batchWakeups.map((w) => w.payload.timerId)).toEqual(expectedOrderedIds);
+      expect({
+        statements: batchAfter.statements - batchBefore.statements,
+        waits: batchAfter.waits - batchBefore.waits,
+      }).toEqual({
+        statements: singleAfter.statements - singleBefore.statements,
+        waits: singleAfter.waits - singleBefore.waits,
+      });
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
     }
-    const batchWakeups: unknown[] = [];
-    const batchTick = await timersSvc.tickDueTimers(
-      async (_agentId, opts) => {
-        batchWakeups.push(opts);
-        return { id: randomUUID() };
-      },
-      new Date("2026-04-11T12:01:00.000Z"),
-    );
-    expect(batchTick.triggered).toBe(4);
-    expect(batchWakeups).toHaveLength(4);
   });
 });
