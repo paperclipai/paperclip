@@ -25,6 +25,7 @@ import {
 } from "../services/workspace-provider-failure.js";
 import {
   buildNoRunningExecutionNoticeSeed,
+  buildNonRetryableContinuationNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
 } from "../services/recovery/stranded-notice.js";
 
@@ -321,6 +322,27 @@ describe("workspace provider call failures", () => {
     });
     expect(JSON.stringify(providerNotice.metadata.sections)).toContain("Git credential");
     expect(JSON.stringify(providerNotice.metadata.sections)).not.toContain("This attempt could not be finished.");
+
+    const nonRetryableSeed = buildNonRetryableContinuationNoticeSeed(saved);
+    expect(nonRetryableSeed.title).toBe("Workspace preparation failed");
+    expect(nonRetryableSeed.body).toContain("Git credential");
+    expect(nonRetryableSeed.nextAction).toContain("Git credential");
+
+    const nonRetryableNotice = buildStrandedRecoveryEscalationNotice({
+      seed: nonRetryableSeed,
+      recoveryActionId: id(24),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(25),
+        status: "failed",
+        errorCode: "workspace_provider_failed",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(nonRetryableNotice.body).toContain("Git credential");
+    expect(JSON.stringify(nonRetryableNotice.metadata.sections)).toContain("Git credential");
+    expect(JSON.stringify(nonRetryableNotice.metadata.sections)).not.toContain("This attempt could not be finished.");
+    expect(nonRetryableNotice.metadata.recoveryResponsibility).toBe("user");
 
     const accessNotice = buildStrandedRecoveryEscalationNotice({
       recoveryActionId: id(22),

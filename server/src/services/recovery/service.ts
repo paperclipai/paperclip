@@ -212,6 +212,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  buildNonRetryableContinuationNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -1278,14 +1279,12 @@ function isOperatorCancelledRun(
   );
 }
 
-function nonRetryableContinuationNotice() {
-  return {
-    body:
-      "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
-      "Fix the reason shown in the details, then press Retry.",
-    title: "Continuation failed",
-    tone: "danger" as const,
-  };
+function nonRetryableContinuationNotice(latestRun?: LatestIssueRun) {
+  return buildNonRetryableContinuationNoticeSeed(
+    latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+      ? readWorkspaceProviderFailure(latestRun.resultJson)
+      : null,
+  );
 }
 
 function isUnsuccessfulTerminalIssueRun(latestRun: LatestIssueRun) {
@@ -6330,7 +6329,7 @@ export function recoveryService(
                 issue,
                 previousStatus: "todo",
                 latestRun,
-                notice: nonRetryableContinuationNotice(),
+                notice: nonRetryableContinuationNotice(latestRun),
               });
               if (updated) {
                 result.escalated += 1;
@@ -6399,7 +6398,7 @@ export function recoveryService(
             previousStatus: "todo",
             latestRun,
             notice: dispatchOutcome.continuationRefused
-              ? nonRetryableContinuationNotice()
+              ? nonRetryableContinuationNotice(latestRun)
               : buildNoRunningExecutionNoticeSeed({
                   status: "todo",
                   workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
@@ -6802,7 +6801,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_progress",
             latestRun,
-            notice: nonRetryableContinuationNotice(),
+            notice: nonRetryableContinuationNotice(latestRun),
           });
           if (updated) {
             result.escalated += 1;
@@ -6898,7 +6897,7 @@ export function recoveryService(
                 workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
               })
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
-            : nonRetryableContinuationNotice(),
+            : nonRetryableContinuationNotice(latestRun),
         });
         if (updated) {
           result.escalated += 1;

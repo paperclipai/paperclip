@@ -167,6 +167,28 @@ export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   return buildNoRunningExecutionNoticeSeed(input);
 }
 
+export function buildNonRetryableContinuationNoticeSeed(
+  workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput,
+): StrandedRecoveryNoticeSeed {
+  const resolvedReason = workspaceProviderFailureMessage(workspaceProviderFailure);
+  if (resolvedReason) {
+    const formattedReason = `${resolvedReason.replace(/[.!?]+$/, "")}.`;
+    return {
+      body: `The workspace could not be prepared, so Paperclip did not retry it. ${formattedReason}`,
+      nextAction: formattedReason,
+      title: "Workspace preparation failed",
+      tone: "danger",
+    };
+  }
+  return {
+    body:
+      "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
+      "Fix the reason shown in the details, then press Retry.",
+    title: "Continuation failed",
+    tone: "danger",
+  };
+}
+
 export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
   return {
     body:
