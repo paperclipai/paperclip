@@ -1547,14 +1547,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
     const hostCommandGrant = grants.find((grant) => grant.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY
       && (!grant.scope || Object.keys(grant.scope).length === 0));
-    const canConfigureAgentHostCommands = hostCommandGrant?.grantedByUserId
-      ? await hostCommandGrantInstanceAdminCheck(db, (userId) => access.isInstanceAdmin(userId))(hostCommandGrant.grantedByUserId)
-      : false;
     const retryGrant = grants.find((grant) => grant.permissionKey === "tasks:retry"
       && (!grant.scope || Object.keys(grant.scope).length === 0));
-    const retryGrantor = retryGrant?.grantedByUserId
-      ? await access.getMembership(agent.companyId, "user", retryGrant.grantedByUserId)
-      : null;
+    const [canConfigureAgentHostCommands, retryGrantor] = await Promise.all([
+      hostCommandGrant?.grantedByUserId
+        ? hostCommandGrantInstanceAdminCheck(db, (userId) => access.isInstanceAdmin(userId))(hostCommandGrant.grantedByUserId)
+        : false,
+      retryGrant?.grantedByUserId
+        ? access.getMembership(agent.companyId, "user", retryGrant.grantedByUserId)
+        : null,
+    ]);
     const canRetryTasks = retryGrantor?.status === "active";
 
     if (agent.role === "ceo") {
