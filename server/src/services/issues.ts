@@ -13619,7 +13619,6 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
         companyGuard?: string;
-        /** Match on the initial read, row lock, and write. A stale candidate returns null. */
         updateGuard?: SQL;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;

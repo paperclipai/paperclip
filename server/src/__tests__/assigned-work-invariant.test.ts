@@ -77,6 +77,42 @@ describePostgres("assigned-work invariant sweep", () => {
     return { companyId, agentId, issue, run };
   }
 
+  it("preserves a board assignment committed while orphan recovery waits for the row lock", async () => {
+    const { companyId, agentId, issue } = await seedCompany();
+    const blocked = await issue({ status: "blocked" });
+    const blocker = await issue({ status: "todo", assigneeAgentId: null, createdByAgentId: agentId });
+    await db.insert(issueRelations).values({ companyId, issueId: blocker, relatedIssueId: blocked, type: "blocks" });
+    const queue = wakeQueue();
+    const recovery = recoveryService(db, { enqueueWakeup: queue.enqueueWakeup });
+    let sweep!: ReturnType<typeof recovery.reconcileUnassignedBlockingIssues>;
+    try {
+      await db.transaction(async (tx) => {
+        await tx.update(issues).set({ assigneeUserId: "board-user" }).where(eq(issues.id, blocker));
+        const [{ pid }] = await tx.execute<{ pid: number }>(sqlTag`select pg_backend_pid() as pid`);
+        sweep = recovery.reconcileUnassignedBlockingIssues({ companyId });
+        await Promise.race([
+          sweep.then(() => { throw new Error("Recovery finished before the assignment committed"); }),
+          vi.waitFor(async () => {
+            const [row] = await db.execute(sqlTag`select exists (
+              select 1 from pg_stat_activity
+              where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+            ) as blocked`);
+            expect(row.blocked).toBe(true);
+          }, { timeout: 5_000, interval: 20 }),
+        ]);
+      });
+    } finally {
+      await sweep;
+    }
+
+    expect(await sweep).toEqual({ assigned: 0, skipped: 1, issueIds: [] });
+    const [row] = await db.select().from(issues).where(eq(issues.id, blocker));
+    expect(row).toMatchObject({ assigneeUserId: "board-user", assigneeAgentId: null });
+    expect(queue.calls).toHaveLength(0);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, blocker))).toHaveLength(0);
+    expect(await db.select().from(activityLog).where(eq(activityLog.entityId, blocker))).toHaveLength(0);
+  });
+
   it.each(["agent", "user", "checkout", "execution", "done"] as const)(
     "skips a stale orphan blocker after a concurrent %s change",
     async (change) => {
@@ -94,7 +130,6 @@ describePostgres("assigned-work invariant sweep", () => {
       const recovery = recoveryService(db, {
         enqueueWakeup: async (target, opts) => {
           const wake = await queue.enqueueWakeup(target, opts);
-          // Both rows were selected. Change the remaining row before the sweep visits it.
           if (queue.calls.length === 1) {
             staleId = blockers.find((id) => id !== queue.calls[0].issueId)!;
             if (change === "agent") {

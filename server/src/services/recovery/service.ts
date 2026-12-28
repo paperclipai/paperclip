@@ -2872,7 +2872,6 @@ export function recoveryService(
       const blockingLinks = formatIssueLinksForComment(relations.blocks);
       const updated = await issuesSvc.update(candidate.id, {
         companyGuard: candidate.companyId,
-        // A board assignment or checkout can win while we resolve the creator and links.
         updateGuard: and(unassignedAndIdle, eq(issues.createdByAgentId, creatorAgent.id)),
         assigneeAgentId: creatorAgent.id,
         assigneeUserId: null,
