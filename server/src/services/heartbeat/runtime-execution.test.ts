@@ -1354,4 +1354,40 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
       });
     },
   );
+
+  it("keeps a clean result when the execution control deadline write fails", async () => {
+    const { input } = await fixture();
+    await db.execute(sql`
+      create or replace function fail_deadline_write() returns trigger as $$
+      begin raise exception 'statement timeout'; end; $$ language plpgsql;
+      drop trigger if exists fail_deadline_write on heartbeat_runs;
+      create trigger fail_deadline_write
+        before update of execution_control_deadline_at on heartbeat_runs
+        for each row execute function fail_deadline_write();
+    `);
+    try {
+      await expect(executeHeartbeatRuntime(db, input)).resolves.toMatchObject({ dispatched: true });
+    } finally {
+      await db.execute(sql`drop trigger if exists fail_deadline_write on heartbeat_runs`);
+    }
+  });
+
+  it("preserves the adapter error when the execution control deadline write fails", async () => {
+    const { input, adapter } = await fixture();
+    const error = new Error("provider failed");
+    adapter.execute.mockRejectedValueOnce(error);
+    await db.execute(sql`
+      create or replace function fail_deadline_write() returns trigger as $$
+      begin raise exception 'statement timeout'; end; $$ language plpgsql;
+      drop trigger if exists fail_deadline_write on heartbeat_runs;
+      create trigger fail_deadline_write
+        before update of execution_control_deadline_at on heartbeat_runs
+        for each row execute function fail_deadline_write();
+    `);
+    try {
+      await expect(executeHeartbeatRuntime(db, input)).rejects.toBe(error);
+    } finally {
+      await db.execute(sql`drop trigger if exists fail_deadline_write on heartbeat_runs`);
+    }
+  });
 });
