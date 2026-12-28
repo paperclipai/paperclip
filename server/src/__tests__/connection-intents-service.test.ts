@@ -25,6 +25,7 @@ import {
   heartbeatRuns,
   issueThreadInteractions,
   issues,
+  plugins,
   toolApplications,
   toolCatalogEntries,
   connectionIntentDeliveries,
@@ -36,6 +37,12 @@ import {
   toolProfileEntries,
   userSecretDefinitions,
 } from "@paperclipai/db";
+import {
+  pluginAppSlug,
+  pluginManifestV1Schema,
+  setPluginAppDefinitions,
+  type PaperclipPluginManifestV1,
+} from "@paperclipai/shared";
 import { createRuntimeToolsToken, type RuntimeToolsTokenClaims } from "../runtime-tools-token.js";
 import { runtimeConnectionIntentRoutes, wakeConnectionIntentAfterResolution } from "../routes/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
@@ -1037,6 +1044,165 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     await expect(service.request({ ...claims, company_id: randomUUID() }, id)).rejects.toThrow();
     await db.update(toolConnections).set({ enabled: false }).where(eq(toolConnections.id, connection!.id));
     expect((await service.search(claims, "heliotrope")).results[0]).toMatchObject({ state: "unavailable" });
+  });
+
+  it("discovers ready plugin connections, reports ready when installed, and hides disabled plugins", async () => {
+    const pluginKey = `example.mailbox-${randomUUID().slice(0, 8)}`;
+    const slug = pluginAppSlug(pluginKey, "default");
+    const manifest = pluginManifestV1Schema.parse({
+      id: pluginKey,
+      apiVersion: 1,
+      version: "1.0.0",
+      displayName: "Mailbox Bridge",
+      description: "Read company mailbox messages",
+      author: "Tests",
+      categories: ["connector"],
+      capabilities: ["agent.tools.register"],
+      entrypoints: { worker: "worker.js" },
+      tools: [
+        {
+          name: "mailbox_list",
+          displayName: "List Mailboxes",
+          description: "List connected mailbox accounts for cobalt inquiries",
+          parametersSchema: { type: "object" },
+        },
+      ],
+    }) as PaperclipPluginManifestV1;
+
+    const [plugin] = await db.insert(plugins).values({
+      pluginKey,
+      packageName: `@test/${pluginKey}`,
+      version: "1.0.0",
+      manifestJson: manifest,
+      status: "ready",
+    }).returning();
+    const [application] = await db.insert(toolApplications).values({
+      companyId: claims.company_id,
+      applicationKey: `app-gallery:${slug}:${randomUUID()}`,
+      name: "Mailbox Bridge",
+      description: "Read company mailbox messages",
+      type: "paperclip_plugin",
+      status: "active",
+      metadata: { galleryKey: slug, sourceTemplateKey: slug },
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: claims.company_id,
+      applicationId: application!.id,
+      uid: `plugin:${randomUUID()}`,
+      name: "Mailbox Bridge",
+      transport: "plugin",
+      connectionKind: "managed",
+      ownership: "customer",
+      authKind: "none",
+      enabled: true,
+      status: "active",
+      healthStatus: "ok",
+      config: { sourceTemplateKey: slug, connectionMethodKey: "default", legacyPluginTools: true },
+      transportConfig: { sourceTemplateKey: slug, connectionMethodKey: "default", legacyPluginTools: true },
+    }).returning();
+    const [grant] = await db.insert(connectionGrants).values({
+      companyId: claims.company_id,
+      connectionId: connection!.id,
+      kind: "organization",
+      status: "active",
+      isDefault: true,
+    }).returning();
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: claims.company_id,
+      connectionId: connection!.id,
+      toolName: "mailbox_list",
+      name: "List Mailboxes",
+      description: "List connected mailbox accounts for cobalt inquiries",
+      versionHash: "fixture-v1",
+      status: "active",
+      entryKind: "tool",
+    }).returning();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: claims.company_id,
+      name: "Mailbox reads",
+      profileKey: `mailbox-reads-${randomUUID().slice(0, 8)}`,
+      defaultAction: "deny",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: claims.company_id,
+      profileId: profile!.id,
+      selectorType: "catalog_entry",
+      effect: "include",
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      catalogEntryId: catalogEntry!.id,
+    });
+    await db.insert(toolProfileBindings).values({
+      companyId: claims.company_id,
+      profileId: profile!.id,
+      targetType: "agent",
+      targetId: claims.sub,
+    });
+    const [install] = await db.insert(toolConnectionInstalls).values({
+      companyId: claims.company_id,
+      connectionId: connection!.id,
+      targetType: "agent",
+      targetId: claims.sub,
+    }).returning();
+
+    const service = connectionIntentService(db);
+    try {
+      const byTool = await service.search(claims, "cobalt");
+      expect(byTool.results).toEqual([
+        expect.objectContaining({
+          service: slug,
+          name: "Mailbox Bridge",
+          state: "ready",
+          connectionId: connection!.id,
+        }),
+      ]);
+      const byDesc = await service.search(claims, "mailbox");
+      expect(byDesc.results).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          service: slug,
+          state: "ready",
+          connectionId: connection!.id,
+        }),
+      ]));
+
+      await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.id, install!.id));
+      const uninstalled = await service.search(claims, "cobalt");
+      expect(uninstalled.results).toEqual([
+        expect.objectContaining({
+          service: slug,
+          state: "needs_user_action",
+          connectionId: null,
+        }),
+      ]);
+
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, plugin!.id));
+      const disabled = await service.search(claims, "cobalt");
+      expect(disabled.results.some((item) => item.service === slug)).toBe(false);
+
+      await db.delete(toolConnections).where(eq(toolConnections.id, connection!.id));
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, plugin!.id));
+      const unconnected = await service.search(claims, "mailbox");
+      expect(unconnected.results).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          service: slug,
+          source: "catalog",
+          state: "available",
+          connectionId: null,
+        }),
+      ]));
+    } finally {
+      setPluginAppDefinitions([]);
+      await db.delete(toolProfileBindings).where(eq(toolProfileBindings.profileId, profile!.id));
+      await db.delete(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile!.id));
+      await db.delete(toolProfiles).where(eq(toolProfiles.id, profile!.id));
+      await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, connection!.id));
+      await db.delete(connectionGrants).where(eq(connectionGrants.id, grant!.id));
+      await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connection!.id));
+      await db.delete(toolConnections).where(eq(toolConnections.id, connection!.id));
+      await db.delete(toolApplications).where(eq(toolApplications.id, application!.id));
+      await db.delete(plugins).where(eq(plugins.id, plugin!.id));
+    }
   });
 
   it("returns only selection metadata for an agent-authorized custom connection", async () => {
