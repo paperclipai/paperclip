@@ -9,7 +9,7 @@ import {
 } from "@paperclipai/plugin-sdk";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 import { QUALIFIED_ACPX_PROFILES, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
-import { readPluginTaskError } from "../plugin-task-error.js";
+import { buildPluginTaskOperationError, readPluginTaskError } from "../plugin-task-error.js";
 import {
   createPluginRunnerTaskOwner,
   verifyPluginRunnerTaskReattachment,
@@ -3564,6 +3564,11 @@ describe("plugin runner task error cause preservation", () => {
         "unclassified plain error",
         new Error("unexpected plain auth failure"),
         /unexpected plain auth failure/,
+      ],
+      [
+        "wrapped unclassified plugin task error without retryable flag",
+        buildPluginTaskOperationError("check_project_auth", new Error("malformed reply")),
+        /Plugin-provided Runner execution operation unavailable/,
       ],
     ])("fails closed without retrying on %s", async (_label, failureError, expectedMessage) => {
       const { task } = provider();

@@ -317,7 +317,7 @@ export function createPluginRunnerTaskOwner(input: {
       } catch (error) {
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
         const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
-        if (!pluginTaskError || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_PROJECT_AUTH_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_PROJECT_AUTH_ATTEMPTS || Date.now() + backoffMs >= deadline) {
           throw error;
         }
         await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
