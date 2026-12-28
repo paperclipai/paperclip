@@ -975,6 +975,8 @@ export interface Issue {
   conversationUserId?: string | null;
   /** Server-owned Slack lifecycle projection; not writable through task updates. */
   externalConversationState?: "active" | "waiting" | null;
+  /** External chat provider when this task originated from a chat channel (e.g. slack, telegram, github). */
+  externalChannelProvider?: import("./chat-channels.js").ChatProvider | null;
   conversationState?: "active" | "waiting" | null;
   conversationSessionGeneration?: number;
   conversationBoundaryCommentId?: string | null;
@@ -1112,6 +1114,7 @@ export type CompactIssue = Pick<
   Issue,
   | "listProjection"
   | "externalConversationState"
+  | "externalChannelProvider"
   | "id"
   | "companyId"
   | "projectId"

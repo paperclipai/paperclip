@@ -49,7 +49,11 @@ import {
   type SelectedChatContext,
 } from "./ProjectContextPickers";
 import { ProjectGitConnectionChoice } from "./ProjectGitConnectionChoice";
-import { repositoryOptionsKey, useProjectRepositoryOptions } from "./ProjectRepositoryInput";
+import {
+  repositoryOptionsKey,
+  useProjectRepositoryOptions,
+  useRefreshProjectRepositoryOptions,
+} from "./ProjectRepositoryInput";
 import { QueryErrorState, QueryPlaceholder, useQueryView } from "./QueryView";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -261,6 +265,7 @@ export function ProjectContextSection({
   const repoQuery = useProjectRepositoryOptions(project.companyId, {
     enabled: includeRepositories && canEdit && (repoPopoverOpen || currentRepos.length === 0),
   });
+  const repoRefresh = useRefreshProjectRepositoryOptions(project.companyId);
   const repoView = useQueryView(repoQuery);
   const availableRepos = useMemo(
     () => repoView.data?.repositories ?? [],
@@ -781,10 +786,8 @@ export function ProjectContextSection({
                   setRepoPopoverOpen(false);
                   setConnectingGitHub(true);
                 }}
-                onRefresh={() => {
-                  void repoView.retry();
-                }}
-                refreshing={repoView.isFetching}
+                onRefresh={repoRefresh.refresh}
+                refreshing={repoView.isFetching || repoRefresh.isRefreshing}
                 onRetry={() => {
                   void repoView.retry();
                 }}

@@ -3269,6 +3269,9 @@ function toCompactIssue(
 ): CompactIssue {
   return {
     externalConversationState: issue.externalConversationState ?? null,
+    ...(issue.externalChannelProvider !== undefined
+      ? { externalChannelProvider: issue.externalChannelProvider }
+      : {}),
     id: issue.id,
     companyId: issue.companyId,
     projectId: issue.projectId,
