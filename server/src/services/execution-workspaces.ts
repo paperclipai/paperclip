@@ -4516,6 +4516,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // it while an earlier inspection kept the workspace and nothing that
         // could change that answer has changed.
         const pendingCompactionAt = compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt ? compactionDueAt : null;
+        // A primary local checkout without a base or a matching PR cannot
+        // establish delivery by inspecting Git. Keep it until a workspace or
+        // issue change supplies evidence, without suppressing compaction.
+        if (workspace.providerType === "local_fs" && workspace.strategyType === "project_primary"
+          && workspace.metadata?.createdByRuntime === false && !remoteWorkspace && !reopenPending
+          && workspace.metadata[TERMINAL_WORKSPACE_RETRY_KEY] === undefined
+          && workspace.metadata[TERMINAL_WORKSPACE_HOLD_KEY] === undefined
+          && !workspace.baseRef && !workspace.branchName
+          && (!workspace.repoUrl || (await listDeliveryPullRequestReferences(workspace)).length === 0)) {
+          setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
+          result.skippedUndelivered += 1;
+          continue;
+        }
         const holdGeneration = readExecutionWorkspaceLifecycleGeneration(workspace.metadata);
         const holdFingerprint = workspace.providerType === "plugin" && !reopenPending
           && !workspace.metadata?.workspaceProviderRemoval && !workspace.metadata?.workspaceProviderRestoration

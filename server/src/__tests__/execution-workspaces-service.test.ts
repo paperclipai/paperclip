@@ -614,6 +614,47 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     }
   });
 
+  it.each(["shared_workspace", "isolated_workspace"] as const)(
+    "avoids terminal Git scans without delivery evidence for a primary %s and revisits new evidence",
+    async (mode) => {
+      const companyId = randomUUID();
+      const projectId = randomUUID();
+      const issueId = randomUUID();
+      const workspaceId = randomUUID();
+      const completedAt = new Date("2020-01-01T00:00:00Z");
+      await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+      await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Complete", status: "done", completedAt });
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId, companyId, projectId, sourceIssueId: issueId, mode, strategyType: "project_primary",
+        providerType: "local_fs", name: "Primary", status: "active", metadata: { createdByRuntime: false },
+        repoUrl: "https://github.com/paperclipai/paperclip.git", updatedAt: completedAt,
+      });
+      const inspect = vi.fn(async () => ({ git: null, warnings: [], statusInspectionSucceeded: true }));
+      const service = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0, workspaceCompactionDelayMs: 60_000, terminalWorkspaceInspectionBackoffMs: 300_000,
+        now: () => new Date(completedAt.getTime() + 1_000), inspectGitCloseReadiness: inspect,
+      });
+      expect(await service.sweepTerminalWorkspaces()).toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      expect(inspect).not.toHaveBeenCalled();
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(completedAt.getTime() + 60_000);
+      expect(await service.getById(workspaceId)).toMatchObject({ status: "active" });
+
+      if (mode === "shared_workspace") {
+        await db.update(executionWorkspaces).set({ baseRef: "main" }).where(eq(executionWorkspaces.id, workspaceId));
+      } else {
+        await db.insert(issueWorkProducts).values({
+          companyId, issueId, executionWorkspaceId: workspaceId, type: "pull_request", provider: "github",
+          title: "Delivery", url: "https://github.com/paperclipai/paperclip/pull/10623", status: "open",
+        });
+      }
+      service.terminalWorkspaceWorkSettled(new Set([`issue:${issueId}`]));
+      expect(await service.sweepTerminalWorkspaces(50, undefined, { targets: { workspaceIds: [], issueIds: [issueId] } }))
+        .toMatchObject({ archived: 0, skippedUndelivered: 1 });
+      expect(inspect).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
     let clock = Date.now();
