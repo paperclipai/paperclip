@@ -27,6 +27,7 @@ import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useDialogActions } from "@/context/DialogContext";
 import { useTaskListCollection } from "@/hooks/useTaskListCollection";
+import { useShowAgentCreatedTasks } from "@/hooks/useShowAgentCreatedTasks";
 import { useTaskArchiveAction } from "@/hooks/useTaskArchiveAction";
 import { useIssueRowDetails } from "@/hooks/useIssueRowDetails";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
@@ -58,6 +59,7 @@ import {
   projectWorkspaceIssuesQueryOptions,
 } from "@/pages/project-detail/project-issues-query";
 import {
+  saveTaskCollectionPreferences,
   taskCollectionPreferencesStorageKey,
   TASK_COLLECTION_PREFERENCES_VERSION,
 } from "@/lib/task-collection-preferences";
@@ -65,6 +67,56 @@ import type { Issue } from "@paperclipai/shared";
 
 const pageSize = 200;
 const LEGACY_PROJECT_VIEW_STATE_KEY = "paperclip:project-issues-view";
+const LEGACY_PROJECT_COLLECTION_KEY = "project-issues";
+
+function persistShowAgentCreatedTasks(
+  companyId: string | null,
+  preferenceKey: string,
+  showAgentCreatedTasks: boolean,
+): void {
+  const scopedCompanyId = companyId ?? "__unscoped__";
+  const legacyViewStorageKey = companyId ? `${preferenceKey}:${companyId}` : preferenceKey;
+  let existingViewState: Record<string, unknown> = {};
+  let existingColumns: string[] = [];
+  try {
+    const raw = localStorage.getItem(
+      taskCollectionPreferencesStorageKey({ companyId: scopedCompanyId, collectionKey: preferenceKey }),
+    );
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        version?: number;
+        viewState?: Record<string, unknown>;
+        columns?: string[];
+      };
+      if (parsed.version === TASK_COLLECTION_PREFERENCES_VERSION) {
+        if (parsed.viewState && typeof parsed.viewState === "object") {
+          existingViewState = parsed.viewState;
+        }
+        if (Array.isArray(parsed.columns)) {
+          existingColumns = parsed.columns;
+        }
+      }
+    } else {
+      const legacyRaw = localStorage.getItem(legacyViewStorageKey);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") existingViewState = parsed;
+      }
+    }
+  } catch {}
+
+  saveTaskCollectionPreferences(
+    {
+      companyId: scopedCompanyId,
+      collectionKey: preferenceKey,
+      legacyViewStorageKey,
+    },
+    {
+      viewState: { ...existingViewState, showAgentCreatedTasks },
+      columns: existingColumns,
+    },
+  );
+}
 
 export function canonicalProjectTasksDefaultQueryKey(
   companyId: string,
@@ -133,13 +185,28 @@ export function prefetchCanonicalProjectTasks(
 
 type TaskLayout = "list" | "board";
 
-function loadTaskLayout(key: string | null, companyId: string | null, isProjectScoped: boolean): TaskLayout {
+function loadTaskLayout(
+  key: string | null,
+  companyId: string | null,
+  userId: string | null | undefined,
+  isProjectScoped: boolean,
+): TaskLayout {
   try {
     if (key) {
       const stored = localStorage.getItem(key);
       if (stored === "board" || stored === "list") return stored;
     }
     if (isProjectScoped) {
+      if (companyId) {
+        const taskCollectionKey = JSON.stringify([
+          "paperclip:task-collection-layout:v1",
+          LEGACY_PROJECT_COLLECTION_KEY,
+          companyId,
+          userId ?? "anon",
+        ]);
+        const migrated = localStorage.getItem(taskCollectionKey);
+        if (migrated === "board" || migrated === "list") return migrated;
+      }
       const envelopeKey = taskCollectionPreferencesStorageKey({
         companyId: companyId ?? "__unscoped__",
         collectionKey: LEGACY_PROJECT_VIEW_STATE_KEY,
@@ -204,17 +271,18 @@ export function CanonicalTasksView({
   const location = useLocation();
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
+  const persistedShowAgentCreatedTasks = useShowAgentCreatedTasks(companyId, LEGACY_PROJECT_VIEW_STATE_KEY);
   const layoutScope = isProjectScoped ? "paperclip:project-task-layout:v1" : "paperclip:coordinator-task-layout:v1";
   const layoutKey = companyId && userId
     ? JSON.stringify([layoutScope, companyId, userId])
     : null;
   const [layoutPreference, setLayoutPreference] = useState(() => ({
     key: layoutKey,
-    layout: loadTaskLayout(layoutKey, companyId, isProjectScoped),
+    layout: loadTaskLayout(layoutKey, companyId, userId, isProjectScoped),
   }));
   const layout = layoutPreference.key === layoutKey
     ? layoutPreference.layout
-    : loadTaskLayout(layoutKey, companyId, isProjectScoped);
+    : loadTaskLayout(layoutKey, companyId, userId, isProjectScoped);
   const setLayout = (nextLayout: TaskLayout) => {
     setLayoutPreference({ key: layoutKey, layout: nextLayout });
     try {
@@ -489,6 +557,7 @@ export function CanonicalTasksView({
     directoryUsers: directory.data?.users,
     unreadIds,
   });
+  const liveIssueIds = collectLiveIssueIds(liveRuns.data, records);
   const collection = useTaskListCollection({
     items,
     companyId,
@@ -499,17 +568,25 @@ export function CanonicalTasksView({
     layout,
     onLayoutChange: setLayout,
     searchMode: "server",
-    liveIssueIds: collectLiveIssueIds(liveRuns.data, records),
+    liveIssueIds,
     viewStorageKey,
+    enableAgentCreatedVisibilityFilter: isProjectScoped,
     initialFilters: {
       labels: params.getAll("label").filter(Boolean),
       assignees: params.getAll("assignee"),
       participantAgentId: participantAgentId ?? null,
       statuses: initialStatuses,
       routineTasksOnly,
+      ...(isProjectScoped ? { showAgentCreatedTasks: persistedShowAgentCreatedTasks } : {}),
       ...urlUpdatedFilter,
     },
   });
+  useEffect(() => {
+    if (!isProjectScoped) return;
+    if (collection.filters.showAgentCreatedTasks !== persistedShowAgentCreatedTasks) {
+      collection.updateFilters({ showAgentCreatedTasks: persistedShowAgentCreatedTasks });
+    }
+  }, [isProjectScoped, persistedShowAgentCreatedTasks, collection.filters.showAgentCreatedTasks, collection.updateFilters]);
   const filteredAgent = resolveFilteredTaskAgent(agents.data, collection.filters.participantAgentId, collection.filters.assignees);
   const pageTitle = filteredAgent ? `${filteredAgent.name}'s Tasks` : "Tasks";
   const filteredAgentLeadingKey = filteredAgent
@@ -558,6 +635,9 @@ export function CanonicalTasksView({
   }, [urlAssignee, participantAgentId, urlView, urlStatuses, urlLabels, urlUpdated, initialStatuses, routineTasksOnly, collection.updateFilters]);
   const updateFilters = (patch: Partial<IssueFilterState>) => {
     collection.updateFilters(patch);
+    if (isProjectScoped && patch.showAgentCreatedTasks !== undefined) {
+      persistShowAgentCreatedTasks(companyId, LEGACY_PROJECT_VIEW_STATE_KEY, patch.showAgentCreatedTasks);
+    }
     const updatedChanged = patch.updatedWithin !== undefined || patch.updatedFrom !== undefined || patch.updatedTo !== undefined;
     if (
       patch.assignees === undefined
@@ -595,6 +675,9 @@ export function CanonicalTasksView({
   };
   const clearFilters = () => {
     collection.updateFilters(defaultIssueFilterState);
+    if (isProjectScoped && collection.filters.showAgentCreatedTasks) {
+      persistShowAgentCreatedTasks(companyId, LEGACY_PROJECT_VIEW_STATE_KEY, false);
+    }
     const next = new URLSearchParams(params);
     for (const key of ["q", "assignee", "participantAgentId", "status", "label", "originKind", "updated", "updatedFrom", "updatedTo"]) next.delete(key);
     if (!needsAttention && !archivedView) next.set("view", "all");
@@ -702,6 +785,7 @@ export function CanonicalTasksView({
             onNewTask={handleNewTask}
             filters={{
               enableRoutineTasksFilter: true,
+              enableAgentCreatedVisibilityFilter: isProjectScoped,
               hideProjectFilter: isProjectScoped,
               state: collection.filters,
               onChange: updateFilters,
@@ -735,7 +819,7 @@ export function CanonicalTasksView({
                     key={isProjectScoped ? `${companyId}:${projectId}` : companyId}
                     items={(needsAttention ? collection.matchingItems : collection.visibleItems).map(enrichItem)}
                     allItems={collection.companyItems.map(enrichItem)}
-                    preferenceLocation={userId ? { companyId, collectionKey: isProjectScoped ? `project-tasks:${userId}` : `coordinator-tasks:${userId}` } : undefined}
+                    preferenceLocation={userId ? { companyId, collectionKey: isProjectScoped ? `${LEGACY_PROJECT_COLLECTION_KEY}:${userId}` : `coordinator-tasks:${userId}` } : undefined}
                     collectionKey={JSON.stringify([companyId, projectId ?? null, userId, needsAttention, deferredQuery, participantAgentId, workspaceIds, collection.view, archivedView, collection.filters])}
                     sort={sort}
                     onSortChange={setSort}
@@ -753,6 +837,7 @@ export function CanonicalTasksView({
                     showOverflowFades
                     issues={collection.matchingItems.map((item) => enrichIssueRow(item.issue))}
                     agents={agents.data}
+                    liveIssueIds={liveIssueIds}
                     onUpdateIssue={(id, data) => update.mutate({ id, data })}
                   />
                 ) : empty

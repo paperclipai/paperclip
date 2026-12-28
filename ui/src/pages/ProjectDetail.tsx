@@ -297,12 +297,17 @@ export function ProjectDetail() {
       location.pathname.endsWith("/settings") ||
       location.pathname.endsWith("/context");
     if (routeProjectRef === canonicalProjectRef && !isAliasRoute) return;
+    const suffix = `${location.search}${location.hash}`;
     if (activeView === "tasks" && filter) {
-      navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
+      navigate(`/projects/${canonicalProjectRef}/issues/${filter}${suffix}`, { replace: true });
       return;
     }
-    navigate(projectDetailHref(canonicalProjectRef, activeView), { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname]);
+    const target = projectDetailHref(canonicalProjectRef, activeView);
+    const nextUrl = target.includes("?") && location.search
+      ? `${target}${location.hash}`
+      : `${target}${suffix}`;
+    navigate(nextUrl, { replace: true });
+  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname, location.search, location.hash]);
 
   useEffect(() => {
     closePanel();

@@ -293,4 +293,46 @@ describe("CanonicalTasksView", () => {
     });
     expect(openNewIssueMock).toHaveBeenCalledWith({ projectId: PROJECT_ID });
   });
+
+  it("migrates saved TaskCollection board layout and preserves Show agent-created tasks filtering in project mode", async () => {
+    localStorage.setItem(
+      JSON.stringify(["paperclip:task-collection-layout:v1", "project-issues", COMPANY_ID, USER_ID]),
+      "board",
+    );
+    mockIssues = [
+      makeIssue({ id: "issue-human", identifier: "PAP-10", title: "Human project task", createdByUserId: USER_ID, createdByAgentId: null, projectId: PROJECT_ID }),
+      makeIssue({ id: "issue-agent", identifier: "PAP-11", title: "Agent automation task", createdByUserId: null, createdByAgentId: "agent-1", projectId: PROJECT_ID }),
+    ];
+
+    await renderView("/ACME/projects/platform-core/issues", {
+      projectId: PROJECT_ID,
+      projectName: "Platform Core",
+    });
+
+    // Restores Board layout from prior TaskCollection key
+    const boardButton = container.querySelector<HTMLButtonElement>('button[aria-label="Board view"]');
+    expect(boardButton?.getAttribute("aria-pressed")).toBe("true");
+
+    // Agent-created task is hidden by default until Show agent-created tasks is enabled
+    expect(container.textContent).toContain("Human project task");
+    expect(container.textContent).not.toContain("Agent automation task");
+
+    const filterButton = container.querySelector<HTMLButtonElement>('button[title="Filter"]');
+    expect(filterButton).toBeTruthy();
+    await act(async () => {
+      filterButton!.click();
+    });
+    await flush();
+
+    const agentCreatedLabel = [...document.body.querySelectorAll("label, button, [role='checkbox']")].find((el) =>
+      el.textContent?.includes("Show agent-created tasks"),
+    );
+    expect(agentCreatedLabel).toBeTruthy();
+    await act(async () => {
+      (agentCreatedLabel as HTMLElement).click();
+    });
+    await flush();
+
+    expect(container.textContent).toContain("Agent automation task");
+  });
 });
