@@ -58,7 +58,9 @@ import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
-import { currentControllerProcess } from "./controller-process-identity.js";
+import { currentControllerProcess, readControllerProcess } from "./controller-process-identity.js";
+import { proveOwnerGone, type LocalOwnerStamp } from "./owner-proof.js";
+import { settleEnvironmentTeardownClaim } from "./environment-teardown-claim-settlement.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
 import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -3947,13 +3949,59 @@ function renewCleanupClaim(
   return renewal;
 }
 
-const IN_FLIGHT_CLEANUP_WAIT_BUDGET_MS = 5_000;
+const IN_FLIGHT_CLEANUP_WAIT_BUDGET_MS = 30_000;
+const WORKER_READY_CLEANUP_WAIT_BUDGET_MS = 10_000;
 const IN_FLIGHT_CLEANUP_POLL_MS = 50;
 
 function hasActivePendingCleanupClaim(metadata: Record<string, unknown> | null | undefined, nowMs: number): boolean {
   if (metadata?.pendingCleanupInFlight !== true) return false;
   const expiresAt = metadata.pendingCleanupLeaseExpiresAtMs;
   return typeof expiresAt === "number" && expiresAt > nowMs;
+}
+
+async function tryReclaimDeadPendingCleanupClaim(
+  db: Db,
+  current: typeof environmentLeases.$inferSelect,
+): Promise<boolean> {
+  const meta = current.metadata as Record<string, unknown> | null | undefined;
+  const activeAttemptId = typeof meta?.pendingCleanupAttemptId === "string" ? meta.pendingCleanupAttemptId : null;
+  const rawCtrl = meta?.pendingCleanupController as Record<string, unknown> | undefined;
+  const ctrl = readControllerProcess(rawCtrl);
+  if (!activeAttemptId || !ctrl || rawCtrl?.attemptId !== activeAttemptId) {
+    return false;
+  }
+  const stamp: LocalOwnerStamp = {
+    kind: "local",
+    scope: "environment_teardown_claim",
+    generation: null,
+    host: null,
+    processSpace: ctrl.hostHash,
+    bootId: ctrl.bootId,
+    pid: ctrl.pid,
+    processStartedAt: ctrl.processStartedAt,
+    processGroupId: null,
+    ...(ctrl.deployment ? {
+      worker: ctrl.deployment.worker,
+      exclusiveVolume: ctrl.deployment.exclusiveVolume,
+      volumeId: ctrl.deployment.volumeId,
+    } : {}),
+    touchedAt: current.updatedAt?.toISOString() ?? null,
+  };
+  try {
+    const proof = await proveOwnerGone(stamp);
+    if (proof.verdict !== "gone") return false;
+    const result = await settleEnvironmentTeardownClaim(db, {
+      recordId: current.id,
+      companyId: current.companyId,
+      runId: current.heartbeatRunId,
+      issueId: current.issueId,
+      owner: { kind: "process", stamp },
+      updatedAt: current.updatedAt,
+    }, { now: new Date(), proof });
+    return result.settled;
+  } catch {
+    return false;
+  }
 }
 
 async function settlePendingCleanupLease(input: {
@@ -3978,9 +4026,21 @@ async function settlePendingCleanupLease(input: {
   ));
   if (!initial) return { settled: true };
 
-  const initialSnapshot = toEnvironmentLeaseSnapshot(initial);
-  if (input.isWorkerReady && !await input.isWorkerReady(initialSnapshot)) {
-    return { settled: false, error: new Error("Pending cleanup plugin worker is unavailable.") };
+  const waitBudget = input.inFlightWaitBudgetMs ?? IN_FLIGHT_CLEANUP_WAIT_BUDGET_MS;
+  let currentInitial = initial;
+  if (input.isWorkerReady) {
+    const workerReadyDeadline = Date.now() + Math.min(waitBudget, WORKER_READY_CLEANUP_WAIT_BUDGET_MS);
+    while (!await input.isWorkerReady(toEnvironmentLeaseSnapshot(currentInitial))) {
+      if (Date.now() >= workerReadyDeadline) {
+        return { settled: false, error: new Error("Pending cleanup plugin worker is unavailable.") };
+      }
+      await new Promise((resolve) => setTimeout(resolve, IN_FLIGHT_CLEANUP_POLL_MS));
+      const [refreshed] = await input.db.select().from(environmentLeases).where(scopeWhere);
+      if (!refreshed || refreshed.status !== "pending_cleanup") {
+        return { settled: true };
+      }
+      currentInitial = refreshed;
+    }
   }
 
   const attemptId = randomUUID();
@@ -4004,19 +4064,20 @@ async function settlePendingCleanupLease(input: {
           then (${environmentLeases.metadata}->>'pendingCleanupLeaseExpiresAtMs')::numeric <= ${nowMs}
           else true end`,
       ),
-    )).returning(), { companyId: input.companyId, runId: initial.heartbeatRunId ?? undefined });
+    )).returning(), { companyId: input.companyId, runId: currentInitial.heartbeatRunId ?? undefined });
     return claimed;
   };
 
   let claimed = await tryClaim();
   if (!claimed) {
-    const waitDeadline = Date.now() + (input.inFlightWaitBudgetMs ?? IN_FLIGHT_CLEANUP_WAIT_BUDGET_MS);
+    const waitDeadline = Date.now() + waitBudget;
     while (true) {
       const [current] = await input.db.select().from(environmentLeases).where(scopeWhere);
       if (!current || current.status !== "pending_cleanup") {
         return { settled: true };
       }
-      if (!hasActivePendingCleanupClaim(current.metadata, Date.now())) {
+      if (!hasActivePendingCleanupClaim(current.metadata, Date.now()) ||
+          await tryReclaimDeadPendingCleanupClaim(input.db, current)) {
         claimed = await tryClaim();
         break;
       }

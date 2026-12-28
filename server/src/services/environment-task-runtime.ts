@@ -273,8 +273,71 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   const portableCheckpoint = operation.kind === "read_state" && !resumeFrom && !savedIdentity &&
     metadata.portableTaskPredecessor !== undefined
     ? (await readyPortableTaskSource(db, input.companyId, lease.id, operation.identity))?.taskId : undefined;
+  const matchesReusedLeaseCheckpoint = async (): Promise<boolean> => {
+    if (
+      operation.kind !== "read_state" ||
+      resumeFrom ||
+      !checkpointIdentity ||
+      lease.leasePolicy !== "reuse_by_environment" ||
+      metadata.runnerTaskReused !== true
+    ) {
+      return false;
+    }
+    if (
+      lease.status === "active" &&
+      !lease.releasedAt &&
+      run?.status === "running" &&
+      savedIdentity &&
+      typeof savedIdentity.runId === "string" &&
+      savedIdentity.runId !== run.id &&
+      checkpointIdentity.runId === run.id &&
+      checkpointIdentity.normalizedSessionId === savedIdentity.sessionId &&
+      (checkpointIdentity.environmentLeaseId === lease.id ||
+        checkpointIdentity.environmentLeaseId === savedIdentity.leaseId)
+    ) {
+      return true;
+    }
+    let prevId = typeof metadata.runnerTaskPreviousLeaseId === "string"
+      ? metadata.runnerTaskPreviousLeaseId
+      : null;
+    const visited = new Set<string>([lease.id]);
+    const leaseAgentId = typeof metadata.agentId === "string" ? metadata.agentId : null;
+    for (let depth = 0; depth < 32 && prevId && !visited.has(prevId); depth += 1) {
+      visited.add(prevId);
+      const [prev] = await db
+        .select()
+        .from(environmentLeases)
+        .where(and(eq(environmentLeases.id, prevId), eq(environmentLeases.companyId, input.companyId)));
+      if (
+        !prev ||
+        prev.companyId !== lease.companyId ||
+        prev.provider !== lease.provider ||
+        prev.providerLeaseId !== lease.providerLeaseId ||
+        prev.environmentId !== lease.environmentId ||
+        prev.leasePolicy !== "reuse_by_environment" ||
+        (prev.issueId ?? null) !== (lease.issueId ?? null) ||
+        (prev.executionWorkspaceId ?? null) !== (lease.executionWorkspaceId ?? null)
+      ) {
+        break;
+      }
+      const prevMeta = (prev.metadata ?? {}) as Record<string, unknown>;
+      const prevAgentId = typeof prevMeta.agentId === "string" ? prevMeta.agentId : null;
+      if (prevAgentId !== leaseAgentId) {
+        break;
+      }
+      const prevSavedIdentity = prevMeta.runnerTaskIdentity as Record<string, unknown> | undefined;
+      const prevPriorSaved = prevMeta.runnerTaskPriorIdentity as Record<string, unknown> | undefined;
+      if (matches(checkpointIdentity, prevSavedIdentity) || matches(checkpointIdentity, prevPriorSaved)) {
+        return true;
+      }
+      prevId = typeof prevMeta.runnerTaskPreviousLeaseId === "string"
+        ? prevMeta.runnerTaskPreviousLeaseId
+        : null;
+    }
+    return false;
+  };
   const ownCheckpoint = checkpointIdentity && !resumeFrom &&
-    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved));
+    (portableCheckpoint || matches(checkpointIdentity,savedIdentity) || !fileOperation && matches(checkpointIdentity,priorSaved) || await matchesReusedLeaseCheckpoint());
   if (checkpointIdentity && !resumeFrom && !ownCheckpoint) throw new Error("Plugin Runner state identity mismatch");
   if (externalState && (!matches(checkpointIdentity ?? undefined, savedIdentity) || activeProbe ||
     checkpointIdentity?.runId !== run?.id || checkpointIdentity?.environmentLeaseId !== lease.id ||
@@ -410,7 +473,16 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
   }
   const worker = workers.getWorker(plugin.id);
   if (ownership && !worker && driver.sessionHandoffVersion === 1) throw new PluginTaskOwnershipPendingError();
-  if (!worker?.supportedMethods.includes("environmentTask")) {
+  if (!worker) {
+    throw Object.assign(
+      buildPluginTaskOperationError(
+        operation.kind,
+        new PluginTaskHostError("worker_unavailable", "Plugin-provided Runner execution provider unavailable"),
+      ),
+      { message: "Plugin-provided Runner execution provider unavailable" },
+    );
+  }
+  if (!worker.supportedMethods.includes("environmentTask")) {
     throw new Error("Plugin-provided Runner execution provider unavailable");
   }
   if (operation.kind === "resume" && operation.handoffCredential && driver.sessionHandoffVersion !== 1) {
@@ -773,7 +845,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
       : executionContext ? Math.max(1, context!.deadlineAtMs - Date.now())
       : driver.sessionHandoffVersion === 1 && (ownership || operation.kind === "describe") ? 90_000
-      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000 : 15_000;
+      : operation.kind === "prepare" || operation.kind === "check_project_auth" ? 60_000
+      : operation.kind === "stop" ? 30_000 : 15_000;
     const dispatch = async () => {
       if (operation.kind === "prepare" && operation.requirements.runtimeContext && run
           && (driver.runtimeSkillPackagesVersion || run.contextSnapshot?.deferredPluginSkills === true)) {
