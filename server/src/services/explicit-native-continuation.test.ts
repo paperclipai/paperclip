@@ -3494,23 +3494,19 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
   });
 
-  it("does not treat a plugin-workspace run with a succeeded workspace_finalize as an unreconciled export hold", async () => {
+  it("does not treat a non-plugin workspace run without sync references as a plugin export hold", async () => {
     const f = await seed();
     const projectId = randomUUID(), workspaceId = randomUUID(), actionId = randomUUID();
-    await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "Finalized plugin project", status: "in_progress" });
+    await db.insert(projects).values({ id: projectId, companyId: f.companyId, name: "Local project", status: "in_progress" });
     await db.insert(executionWorkspaces).values({
-      id: workspaceId, companyId: f.companyId, projectId, name: "Finalized plugin workspace",
-      providerType: "plugin", providerRef: "provider:plugin-ws-ok", mode: "isolated_workspace",
+      id: workspaceId, companyId: f.companyId, projectId, name: "Local workspace",
+      providerType: "local_fs", cwd: "/tmp/local-ws", mode: "isolated_workspace",
       strategyType: "git_worktree", branchName: "task-branch",
     });
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
     await db.update(heartbeatRuns).set({
       runnerProfileJson: { nativeExecutionInput: { binding: { executionWorkspaceId: workspaceId } } },
     }).where(eq(heartbeatRuns.id, f.sourceRunId));
-    await db.insert(workspaceOperations).values({
-      companyId: f.companyId, executionWorkspaceId: workspaceId, heartbeatRunId: f.sourceRunId, issueId: f.issueId,
-      phase: "workspace_finalize", status: "succeeded", metadata: {},
-    });
     await db.insert(issueRecoveryActions).values({
       id: actionId, companyId: f.companyId, sourceIssueId: f.issueId,
       kind: "active_run_watchdog", cause: "native_workspace_sync_out_retry_exhausted",

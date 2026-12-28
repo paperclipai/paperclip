@@ -3,7 +3,7 @@ import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifi
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { and, eq, gt, inArray, ne, notInArray, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, assets, environmentLeases, executionWorkspaces, heartbeatRuns, issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, assets, environmentLeases, executionWorkspaces, heartbeatRuns, issueAttachments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { reconstructWorkspaceSchema, type ExecutionReconciliation } from "@paperclipai/shared";
 import type { z } from "zod";
 import { conflict } from "../../errors.js";
@@ -47,19 +47,7 @@ export function unreconciledNativeExportPredicate() {
           and exists (select 1 from ${executionWorkspaces} ew
             where ew.company_id = ${heartbeatRuns.companyId}
               and ew.provider_type = 'plugin'
-              and (ew.id = ${canonicalExecutionUuid(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'binding'->>'executionWorkspaceId'`)}
-                or exists (select 1 from ${workspaceOperations} op
-                  where op.company_id = ${heartbeatRuns.companyId}
-                    and op.heartbeat_run_id = ${heartbeatRuns.id}
-                    and op.issue_id = ${issueRecoveryActions.sourceIssueId}
-                    and op.execution_workspace_id = ew.id
-                    and op.phase = 'workspace_finalize')))
-          and not exists (select 1 from ${workspaceOperations} op
-            where op.company_id = ${heartbeatRuns.companyId}
-              and op.heartbeat_run_id = ${heartbeatRuns.id}
-              and op.issue_id = ${issueRecoveryActions.sourceIssueId}
-              and op.phase = 'workspace_finalize'
-              and op.status = 'succeeded'))))`,
+              and ew.id = ${canonicalExecutionUuid(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'binding'->>'executionWorkspaceId'`)}))))`,
   );
 }
 
