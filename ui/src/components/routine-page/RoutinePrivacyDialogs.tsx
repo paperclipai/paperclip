@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -67,6 +68,7 @@ export function RoutineShareDialog({
   candidates,
   canManage,
   disabled = false,
+  error,
   onAddEntity,
   onRemoveEntity,
   onRequestMakePublic,
@@ -80,6 +82,7 @@ export function RoutineShareDialog({
   candidates: ResourceAccessCandidate[];
   canManage: boolean;
   disabled?: boolean;
+  error?: ReactNode;
   onAddEntity: (entity: { entityType: ResourceEntityType; entityId: string }) => void;
   onRemoveEntity: (entity: ResourceAccessEntity) => void;
   onRequestMakePublic: () => void;
@@ -123,6 +126,7 @@ export function RoutineShareDialog({
       open={open}
       onOpenChange={onOpenChange}
       resourceName={routineTitle}
+      headerContent={error}
       candidates={candidates}
       value={currentValue}
       onChange={handleChange}

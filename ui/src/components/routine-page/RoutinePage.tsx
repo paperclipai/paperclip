@@ -87,6 +87,8 @@ export type RoutinePageProps = {
   /** Principals (owners + explicit people, agents, teams) with access when the routine is private. */
   accessPrincipals?: readonly ResourceAccessEntity[];
   accessLoading?: boolean;
+  /** True when the explicit access-members request failed. */
+  accessError?: boolean;
   /** Opens the share modal to view or edit who can access a private routine. */
   onManageAccess?: () => void;
   /** Tasks this routine created, newest first. Pass the pages loaded so far. */
@@ -187,27 +189,31 @@ function StackedAccessAvatar({ entity }: { entity: ResourceAccessEntity }) {
 function PrivateAccessSummaryRow({
   principals,
   loading = false,
+  error = false,
   onManageAccess,
 }: {
   principals: readonly ResourceAccessEntity[];
   loading?: boolean;
+  error?: boolean;
   onManageAccess?: () => void;
 }) {
   const visible = principals.slice(0, MAX_STACKED_ACCESS_AVATARS);
   const overflowCount = Math.max(0, principals.length - visible.length);
   const summaryLabel = loading
     ? "Loading…"
-    : principals.length === 0
-      ? "Only you"
-      : principals.length === 1
-        ? principals[0]!.displayName
-        : `${principals.length} with access`;
+    : error
+      ? "Couldn’t load access"
+      : principals.length === 0
+        ? "Only you"
+        : principals.length === 1
+          ? principals[0]!.displayName
+          : `${principals.length} with access`;
 
   const content = (
     <>
       <Lock className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
       <span className="shrink-0 font-medium">Private</span>
-      {!loading && visible.length > 0 ? (
+      {!loading && !error && visible.length > 0 ? (
         <span className="flex shrink-0 items-center -space-x-1.5 pl-1" aria-hidden="true">
           {visible.map((entity) => (
             <StackedAccessAvatar key={entity.id} entity={entity} />
@@ -219,7 +225,9 @@ function PrivateAccessSummaryRow({
           ) : null}
         </span>
       ) : null}
-      <span className="ml-auto min-w-0 truncate text-xs text-muted-foreground">{summaryLabel}</span>
+      <span className={cn("ml-auto min-w-0 truncate text-xs", error ? "text-destructive" : "text-muted-foreground")}>
+        {summaryLabel}
+      </span>
     </>
   );
 
@@ -540,6 +548,7 @@ export function RoutinePage({
   responsibilities,
   accessPrincipals = [],
   accessLoading = false,
+  accessError = false,
   onManageAccess,
   history,
   historyLoading = false,
@@ -718,6 +727,7 @@ export function RoutinePage({
             <PrivateAccessSummaryRow
               principals={accessPrincipals}
               loading={accessLoading}
+              error={accessError}
               onManageAccess={onManageAccess}
             />
           </Field>

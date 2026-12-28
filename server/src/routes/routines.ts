@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { z } from "zod";
 import { triggerUpdateActivityAction } from "../services/routine-trigger-update-plan.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -294,20 +295,20 @@ export function routineRoutes(
     const [agentRows, userRows, teamRows, teamCountRows] = await Promise.all([
       agentIds.length === 0
         ? Promise.resolve([])
-        : db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds)),
+        : db.select({ id: agents.id, name: agents.name }).from(agents).where(inUuidArray(agents.id, agentIds)),
       userIds.length === 0
         ? Promise.resolve([])
         : db.select({ id: authUsers.id, name: authUsers.name, email: authUsers.email, image: authUsers.image })
             .from(authUsers)
-            .where(inArray(authUsers.id, userIds)),
+            .where(inTextArray(authUsers.id, userIds)),
       teamIds.length === 0
         ? Promise.resolve([])
-        : db.select({ id: teams.id, name: teams.name }).from(teams).where(inArray(teams.id, teamIds)),
+        : db.select({ id: teams.id, name: teams.name }).from(teams).where(inUuidArray(teams.id, teamIds)),
       teamIds.length === 0
         ? Promise.resolve([])
         : db.select({ teamId: teamMembers.teamId, count: sql<number>`count(*)::int` })
             .from(teamMembers)
-            .where(inArray(teamMembers.teamId, teamIds))
+            .where(inUuidArray(teamMembers.teamId, teamIds))
             .groupBy(teamMembers.teamId),
     ]);
     const agentsById = new Map(agentRows.map((row) => [row.id, row]));
@@ -749,13 +750,32 @@ export function routineRoutes(
     const visibilityWillChange =
       req.body.visibility !== undefined &&
       req.body.visibility !== routine.visibility;
-    if (visibilityWillChange) {
-      assertBoard(req);
-      if (!(await assertCanManageRoutinePrivacy(req, res, routine))) return;
-    }
+    const ownerTeamWillChange =
+      req.body.ownerTeamId !== undefined &&
+      req.body.ownerTeamId !== routine.ownerTeamId;
+    const responsibleUserWillChange =
+      req.body.responsibleUserId !== undefined &&
+      req.body.responsibleUserId !== routine.responsibleUserId;
     const assigneeWillChange =
       req.body.assigneeAgentId !== undefined &&
       req.body.assigneeAgentId !== routine.assigneeAgentId;
+    const isOrWillBePrivate =
+      routine.visibility === "private" || req.body.visibility === "private";
+    if (
+      visibilityWillChange ||
+      (isOrWillBePrivate && (ownerTeamWillChange || responsibleUserWillChange || assigneeWillChange))
+    ) {
+      assertBoard(req);
+      if (!(await assertCanManageRoutinePrivacy(req, res, routine))) return;
+    }
+    if (ownerTeamWillChange && req.body.ownerTeamId) {
+      await teamService(db).assertTeamGrantAllowed({
+        companyId: routine.companyId,
+        teamId: req.body.ownerTeamId,
+        actor: req.actor,
+        target: { resourceType: "routine", resourceId: routine.id },
+      });
+    }
     if (req.body.responsibleUserId !== undefined) {
       if (req.actor.type !== "board") {
         throw forbidden("Only people can change routine responsibility");

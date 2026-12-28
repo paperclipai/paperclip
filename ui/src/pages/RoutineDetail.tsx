@@ -182,10 +182,6 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
     [boardAccessQuery.data, companyId],
   );
-  const canManagePrivacy = useMemo(
-    () => canManageRoutinePrivacy(routine, userId ?? null, boardAccessQuery.data),
-    [boardAccessQuery.data, routine, userId],
-  );
   const isPrivateRoutine = routine?.visibility === "private";
   const accessMembersKey = queryKeys.routines.accessMembers(routineId);
   const accessMembersQuery = useQuery({
@@ -197,8 +193,17 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   });
   const teamsQuery = useQuery({
     ...teamsListQueryOptions(companyId),
-    enabled: shareOpen && teamsEnabled,
+    enabled: teamsEnabled && (shareOpen || Boolean(routine?.ownerTeamId)),
   });
+  const isOwnerTeamLead = useMemo(() => {
+    if (!routine?.ownerTeamId) return false;
+    const ownerTeam = teamsQuery.data?.teams.find((team) => team.id === routine.ownerTeamId);
+    return ownerTeam?.currentActorRole === "lead";
+  }, [routine?.ownerTeamId, teamsQuery.data?.teams]);
+  const canManagePrivacy = useMemo(
+    () => canManageRoutinePrivacy(routine, userId ?? null, boardAccessQuery.data, { isOwnerTeamLead }),
+    [boardAccessQuery.data, isOwnerTeamLead, routine, userId],
+  );
   const linksQuery = useQuery({
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
@@ -612,8 +617,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     const seen = new Set<string>();
     const agentsById = new Map(options.allAgents.map((candidate) => [candidate.id, candidate]));
     const peopleById = new Map(options.people.map((person) => [person.id, person]));
+    const teamsById = new Map((teamsQuery.data?.teams ?? []).map((team) => [team.id, team]));
 
-    const addOwnerUser = (ownerId: string | null | undefined) => {
+    const addOwnerUser = (ownerId: string | null | undefined, ownerLabel: string) => {
       if (!ownerId || seen.has(`user:${ownerId}`)) return;
       seen.add(`user:${ownerId}`);
       const person = peopleById.get(ownerId);
@@ -624,13 +630,49 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         displayName: person?.name ?? "Routine owner",
         avatarUrl: person?.avatarUrl ?? null,
         isOwner: true,
+        ownerLabel,
         accessLevel: "manage",
       });
     };
 
+    const addInheritedAgent = (agentId: string | null | undefined, ownerLabel: string) => {
+      if (!agentId || seen.has(`agent:${agentId}`)) return;
+      seen.add(`agent:${agentId}`);
+      const matchedAgent = agentsById.get(agentId);
+      const fallbackName =
+        routine?.assignee?.id === agentId ? routine.assignee.name : "Agent";
+      items.push({
+        id: `inherited:agent:${agentId}`,
+        entityType: "agent",
+        entityId: agentId,
+        displayName: matchedAgent?.name ?? fallbackName,
+        appearance: matchedAgent?.appearance ?? null,
+        isOwner: true,
+        ownerLabel,
+        accessLevel: "edit",
+      });
+    };
+
     if (routine) {
-      addOwnerUser(routine.responsibleUserId);
-      addOwnerUser(routine.createdByUserId);
+      addOwnerUser(routine.responsibleUserId, "Owner");
+      addOwnerUser(routine.createdByUserId, "Creator");
+      if (routine.ownerTeamId && !seen.has(`team:${routine.ownerTeamId}`)) {
+        seen.add(`team:${routine.ownerTeamId}`);
+        const ownerTeam = teamsById.get(routine.ownerTeamId);
+        items.push({
+          id: `inherited:team:${routine.ownerTeamId}`,
+          entityType: "team",
+          entityId: routine.ownerTeamId,
+          displayName: ownerTeam?.name ?? "Owner team",
+          memberCount: ownerTeam ? ownerTeam.humanCount + ownerTeam.agentCount : undefined,
+          isLowTrustPod: ownerTeam?.isLowTrustPod,
+          isOwner: true,
+          ownerLabel: "Owner team",
+          accessLevel: "manage",
+        });
+      }
+      addInheritedAgent(routine.assigneeAgentId, "Assigned agent");
+      addInheritedAgent(routine.createdByAgentId, "Creator");
     }
 
     for (const member of accessMembersQuery.data ?? []) {
@@ -653,7 +695,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     }
 
     return items;
-  }, [accessMembersQuery.data, options.allAgents, options.people, routine]);
+  }, [accessMembersQuery.data, options.allAgents, options.people, routine, teamsQuery.data?.teams]);
 
   const accessCandidates = useMemo<ResourceAccessCandidate[]>(() => {
     const peopleCandidates: ResourceAccessCandidate[] = options.people.map((person) => ({
@@ -722,6 +764,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
       : []),
+    ...(isPrivateRoutine && accessMembersQuery.isError
+      ? [{ action: "load who has access to this routine", error: accessMembersQuery.error, retry: () => void accessMembersQuery.refetch(), retrying: accessMembersQuery.isFetching }]
+      : []),
     // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
     ...(editRequest.pending && responsibilitiesFlag.error
       ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
@@ -744,6 +789,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         responsibilities={pageResponsibilities}
         accessPrincipals={accessEntities}
         accessLoading={accessMembersQuery.isLoading}
+        accessError={isPrivateRoutine && accessMembersQuery.isError}
         onManageAccess={() => setShareOpen(true)}
         history={history}
         historyLoading={historyView.kind === "loading" || historyView.kind === "reconnecting"}
@@ -909,6 +955,17 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         candidates={accessCandidates}
         canManage={canManagePrivacy}
         disabled={setVisibility.isPending || addAccessMember.isPending || removeAccessMember.isPending}
+        error={
+          isPrivateRoutine && accessMembersQuery.isError ? (
+            <QueryErrorState
+              size="inline"
+              error={accessMembersQuery.error}
+              action="load who has access to this routine"
+              onRetry={() => void accessMembersQuery.refetch()}
+              retrying={accessMembersQuery.isFetching}
+            />
+          ) : null
+        }
         onAddEntity={({ entityType, entityId }) =>
           addAccessMember.mutate({ subjectType: entityType, subjectId: entityId })
         }

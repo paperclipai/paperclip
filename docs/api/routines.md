@@ -474,3 +474,67 @@ POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline
 ```
 
 Board-only (agents receive `403 Forbidden`). Reopens a `rejected` offer back to `pending` (clearing `result` and resolution metadata) and returns `200 OK` with the updated interaction. Returns `409` (`interaction_cannot_undo_decline`) if the offer is already accepted or otherwise not declined.
+
+## Private Visibility & Access Members
+
+Routines have a `visibility` field (`"open"` by default, or `"private"`). Private routines are hidden from company members who do not have access (returning `404 Not Found` on detail, run, revision, trigger, and access-member endpoints, and omitted from list responses).
+
+### Inherited vs. Explicit Access
+
+When a routine is `private`, access is granted to:
+
+- **Inherited principals**: the routine's `responsibleUserId`, `createdByUserId`, `assigneeAgentId`, `createdByAgentId`, and active members of `ownerTeamId` (when set).
+- **Explicit access members**: people (`user`), agents (`agent`), and teams (`team`) added to `routine_access_members` via the access-member endpoints below.
+- **Company admins / instance admins**: board callers with company `owner` or `admin` role (or `instance_admin` / `local_implicit`).
+
+Changing `visibility` via `PATCH /api/routines/{routineId}` — or changing `ownerTeamId`, `responsibleUserId`, or `assigneeAgentId` on a private routine — requires a board caller who can manage routine privacy (routine `responsibleUserId`, `createdByUserId`, company `owner`/`admin`, instance admin, or a `lead` of `ownerTeamId`). Changing `ownerTeamId` to a team also enforces team grant policy.
+
+### List Routine Access Members
+
+```
+GET /api/routines/{routineId}/access-members
+```
+
+- **Permissions**: Any caller who can read the routine (board user or agent). Returns `404 Not Found` if the routine does not exist or is unreadable.
+- **Response (`200 OK`)**: Array of enriched explicit access-member entries:
+
+```json
+[
+  {
+    "id": "uuid",
+    "companyId": "uuid",
+    "routineId": "uuid",
+    "subjectType": "user",
+    "subjectId": "user-id",
+    "displayName": "Ada Lovelace",
+    "avatarUrl": "https://...",
+    "memberCount": null,
+    "isLowTrustPod": false,
+    "createdAt": "2026-12-28T15:00:00.000Z"
+  }
+]
+```
+
+### Add Routine Access Member
+
+```
+POST /api/routines/{routineId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "<user-id | agent-uuid | team-uuid>"
+}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise). Team grants also validate team grant policy.
+- **Validation**: `subjectId` must reference an active member, agent, or non-archived team in the routine's company (`422 Unprocessable Entity` otherwise). Duplicate grants are idempotent.
+- **Response (`201 Created`)**: The enriched access-member object.
+
+### Remove Routine Access Member
+
+```
+DELETE /api/routines/{routineId}/access-members/{memberId}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise).
+- **Behavior**: Removes the explicit membership row by `memberId`. Does not remove inherited access from `responsibleUserId`, `createdByUserId`, `ownerTeamId`, `assigneeAgentId`, or `createdByAgentId`.
+- **Response (`200 OK`)**: `{ "ok": true }`.

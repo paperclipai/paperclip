@@ -73,8 +73,10 @@ export function canManageRoutinePrivacy(
   routine: { companyId: string; responsibleUserId?: string | null; createdByUserId?: string | null } | undefined,
   userId: string | null,
   access: CurrentBoardAccess | undefined,
+  options?: { isOwnerTeamLead?: boolean },
 ): boolean {
   if (!routine) return false;
+  if (options?.isOwnerTeamLead) return true;
   return canManageIssuePrivacy(
     {
       companyId: routine.companyId,

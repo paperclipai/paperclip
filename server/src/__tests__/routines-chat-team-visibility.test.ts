@@ -600,7 +600,7 @@ describeEmbeddedPostgres("Phase 3 routines & chat endpoints team visibility", ()
     const outsiderListGranted = await request(outsiderApp).get(`/api/companies/${fx.company.id}/routines`);
     expect(outsiderListGranted.body.map((r: any) => r.id)).toContain(routineId);
 
-    // Non-owner operator cannot modify access or flip visibility
+    // Non-owner operator cannot modify access, flip visibility, or change access-granting ownership/assignee fields
     const nonOwnerAdd = await request(outsiderApp)
       .post(`/api/routines/${routineId}/access-members`)
       .send({ subjectType: "user", subjectId: fx.projectMemberUserId });
@@ -609,6 +609,18 @@ describeEmbeddedPostgres("Phase 3 routines & chat endpoints team visibility", ()
       .patch(`/api/routines/${routineId}`)
       .send({ visibility: "open" });
     expect(nonOwnerPublic.status).toBe(403);
+    const nonOwnerTeam = await request(outsiderApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ ownerTeamId: fx.team.id });
+    expect(nonOwnerTeam.status).toBe(403);
+    const nonOwnerResponsible = await request(outsiderApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ responsibleUserId: fx.projectMemberUserId });
+    expect(nonOwnerResponsible.status).toBe(403);
+    const nonOwnerAssignee = await request(outsiderApp)
+      .patch(`/api/routines/${routineId}`)
+      .send({ assigneeAgentId: fx.outsiderAgent.id });
+    expect(nonOwnerAssignee.status).toBe(403);
 
     // Removing outsiderUserId revokes their access immediately
     const removeUserRes = await request(ownerApp).delete(`/api/routines/${routineId}/access-members/${userMemberId}`);
