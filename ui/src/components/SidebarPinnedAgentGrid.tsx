@@ -30,6 +30,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 
 export const PIN_PICKER_PAGE_SIZE = 24;
+export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
 
 export interface SidebarPinnedAgentItem {
   key: string;
@@ -480,9 +481,16 @@ export function SidebarPinnedAgentGrid({
   const handleNavigate = useCallback(() => {
     if (isMobile) setSidebarOpen(false);
   }, [isMobile, setSidebarOpen]);
+  const [visibleCount, setVisibleCount] = useState(PINNED_AGENT_GRID_PAGE_SIZE);
+  const visibleItems = useMemo(() => items.slice(0, visibleCount), [items, visibleCount]);
+  const remainingItemCount = Math.max(0, items.length - visibleItems.length);
   const pinnedKeys = useMemo(
     () => items.filter((item) => item.isPinned).map((item) => item.key),
     [items],
+  );
+  const visiblePinnedKeys = useMemo(
+    () => visibleItems.filter((item) => item.isPinned).map((item) => item.key),
+    [visibleItems],
   );
 
   function handleDragEnd({ active, over }: DragEndEvent) {
@@ -527,9 +535,9 @@ export function SidebarPinnedAgentGrid({
         className="max-h-60 overflow-y-auto scrollbar-while-scrolling"
       >
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-          <SortableContext items={pinnedKeys} strategy={rectSortingStrategy}>
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(68px,1fr))] gap-1">
-              {items.map((item) => (
+          <SortableContext items={visiblePinnedKeys} strategy={rectSortingStrategy}>
+            <div className="grid grid-cols-(--sidebar-pinned-agent-grid-cols) gap-1">
+              {visibleItems.map((item) => (
                 <SortableAgentGridTile
                   key={item.key}
                   item={item}
@@ -565,6 +573,16 @@ export function SidebarPinnedAgentGrid({
             </div>
           </SortableContext>
         </DndContext>
+        {remainingItemCount > 0 && (
+          <button
+            type="button"
+            data-slot="pinned-agent-grid-show-more"
+            onClick={() => setVisibleCount((count) => count + PINNED_AGENT_GRID_PAGE_SIZE)}
+            className="mt-1 flex w-full items-center justify-center rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Show more ({remainingItemCount} remaining)
+          </button>
+        )}
       </div>
     </section>
   );

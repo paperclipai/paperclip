@@ -28,6 +28,7 @@ const ROSTER_SPECS = [
   { id: "agent-rex", name: "Rex", title: "Security", palette: "deep-tide", status: "idle" as const, unread: 0 },
   { id: "agent-lyra", name: "Lyra", title: "Docs Writer", palette: "flamingo-jade", status: "idle" as const, unread: 0 },
   { id: "agent-koda", name: "Koda", title: "Support", palette: "ultraviolet-tide", status: "idle" as const, unread: 0 },
+  { id: "agent-sage", name: "Sage", title: "Release Ops", palette: "arctic-blue", status: "idle" as const, unread: 0 },
 ] as const;
 
 const STORY_AGENTS: Agent[] = ROSTER_SPECS.map((spec, index) => ({

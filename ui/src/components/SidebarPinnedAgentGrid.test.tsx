@@ -10,6 +10,7 @@ import * as AgentChatPinModule from "./AgentChatPin";
 import { agentChatPinKey } from "./AgentChatPin";
 import {
   PIN_PICKER_PAGE_SIZE,
+  PINNED_AGENT_GRID_PAGE_SIZE,
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
@@ -441,5 +442,53 @@ describe("SidebarPinnedAgentGrid", () => {
 
     expect(document.body.querySelectorAll('[data-slot="pin-agent-option"]')).toHaveLength(PIN_PICKER_PAGE_SIZE * 2);
     expect(pinKeyCalls).toBeLessThanOrEqual(maxPinKeyCalls);
+  });
+
+  it("caps initial grid tile mounts when many unread agents auto-surface and loads more on demand", () => {
+    const totalAgents = 60;
+    const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) =>
+      makeAgent(`agent-${String(index).padStart(3, "0")}`, `Agent ${String(index).padStart(3, "0")}`),
+    );
+    const unreadChats = largeRoster.map((agent, index) => ({
+      conversationAgentId: agent.id,
+      isUnreadForMe: true,
+      unreadMessageCount: 1,
+      updatedAt: new Date(100_000 - index * 1000),
+    })) as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount" | "updatedAt">[];
+
+    const items = buildPinnedAgentGridItems([], largeRoster, unreadChats);
+    expect(items).toHaveLength(totalAgents);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE);
+    const showMore = container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]');
+    expect(showMore).not.toBeNull();
+    expect(showMore?.textContent).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE} remaining`);
+
+    act(() => {
+      showMore!.click();
+    });
+
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(PINNED_AGENT_GRID_PAGE_SIZE * 2);
+    expect(
+      container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]')?.textContent,
+    ).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE * 2} remaining`);
   });
 });
