@@ -220,6 +220,11 @@ export interface AiManagedConnectionSummary {
   unavailableReason?: string;
   usageProbeSupported?: boolean;
   usePaidCredits?: boolean;
+  /** Present when a shared grant is restricted to a subset of company members or teams. */
+  restrictedAudience?: {
+    userCount: number;
+    teamCount: number;
+  };
 }
 /** Safe provider account details for one authorized saved credential. */
 export interface AiConnectionAccountIdentity {

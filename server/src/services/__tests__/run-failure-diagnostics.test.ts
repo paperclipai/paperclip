@@ -870,3 +870,45 @@ it("does not project transfer fields into an unrelated restore step", () => {
   expect(result.execution).not.toHaveProperty("workspaceRestoreTransferFailureKind");
   expect(result.execution).not.toHaveProperty("workspaceRestoreRpcCode");
 });
+
+it("revalidates persisted acpx stalled-tool diagnostics and strips untrusted fields", () => {
+  const result = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "other",
+        silentSeconds: 1800,
+        rawText: "private-untrusted-text",
+      },
+    },
+  }), {});
+  expect(result.provider).toMatchObject({
+    provider: "acpx",
+    category: "stalled_tool",
+    agent: "grok",
+    toolKind: "other",
+    silentSeconds: 1800,
+  });
+  expect(JSON.stringify(result)).not.toContain("private-untrusted-text");
+
+  const invalid = collectRunFailureDiagnostics(run({
+    resultJson: {
+      nativeProviderFailure: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "bad agent/path",
+        toolKind: "secret-kind",
+        silentSeconds: -5,
+      },
+    },
+  }), {});
+  expect(invalid.provider).toMatchObject({
+    provider: "acpx",
+    category: "stalled_tool",
+  });
+  expect(invalid.provider).not.toHaveProperty("agent");
+  expect(invalid.provider).not.toHaveProperty("toolKind");
+  expect(invalid.provider).not.toHaveProperty("silentSeconds");
+});

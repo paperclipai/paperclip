@@ -63,6 +63,8 @@ import { boundedText, record, text, userInput } from "./codex-driver-values.js";
 /** TurnStartParams.summary: provider-written reasoning summaries for every turn. */
 export const CODEX_REASONING_SUMMARY = "auto";
 
+const CODEX_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call or wait, write one short message to the user that says what you understood or changed. Do this also when the message only repeats or confirms something, and when an earlier message already got such an answer. Then continue.</system-reminder>";
+
 /** Bounded backoff for transient Codex history flush lag when reconciling a persisted active turn. */
 const MISSING_TURN_RECONCILE_RETRY_DELAYS_MS = [100, 250, 500] as const;
 
@@ -425,7 +427,11 @@ export class CodexHarnessSession
     try {
       await this.transport.request("turn/steer", {
         threadId: this.opened.threadId,
-        input: [userInput(input.message)],
+        input: [
+          userInput(input.message),
+          ...(this.driverKind === "codex_app_server" && input.mode !== "follow_up"
+            ? [userInput({ role: "user", text: CODEX_STEERING_REMINDER })] : []),
+        ],
         expectedTurnId: input.turnId,
         correlationId: input.correlationId,
         ...(input.mode === undefined ? {} : { mode: input.mode }),

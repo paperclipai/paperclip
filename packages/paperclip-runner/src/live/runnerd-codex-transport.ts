@@ -9733,7 +9733,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event.eventType === "session.capabilities.updated" && this.options.provider === "acpx") {
         const capabilities = record(record(event.envelope.payload).payload);
         if (capabilities.turnControls !== undefined) {
-          this.#turnControls = parseAcpxTurnControlCapabilities(capabilities.turnControls, this.#evidence.acpxAgent);
+          this.#turnControls = parseAcpxTurnControlCapabilities(capabilities.turnControls, this.options.acpxAgent ?? "codex");
         }
       }
       if (event.eventType === "harness.diagnostic") {

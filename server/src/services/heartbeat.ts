@@ -437,6 +437,7 @@ import {
   clearPrefetchedPluginTaskDescriptionForRun,
   dispatchNativeSessionResumptions,
   prefetchLiveAppsForRun,
+  hasIdleWarmPluginTaskSession,
   prefetchPluginTaskDescriptionForRun,
   prepareIdleWarmNativeSessionsForSleep,
   NativeCancellationPendingRecoveryError,
@@ -3557,9 +3558,10 @@ export function heartbeatService(
         executionTarget?.kind === "remote" &&
         executionTarget.transport === "sandbox" &&
         executionTarget.runnerTask &&
-        executionTarget.sandboxLeaseAcquisition?.outcome === "created" &&
-        typeof executionTarget.sandboxLeaseAcquisition.providerLeaseId === "string" &&
+        typeof executionTarget.sandboxLeaseAcquisition?.providerLeaseId === "string" &&
         executionTarget.sandboxLeaseAcquisition.providerLeaseId.length > 0 &&
+        (executionTarget.sandboxLeaseAcquisition.outcome === "created" ||
+          hasIdleWarmPluginTaskSession(executionTarget.sandboxLeaseAcquisition.providerLeaseId)) &&
         !activeEnvironmentLease?.pluginTaskDescription &&
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&

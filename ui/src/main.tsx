@@ -2,9 +2,9 @@ import "./csp-bootstrap";
 import { VoiceCallProvider } from "./components/voice/VoiceCallProvider";
 import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
-import { StrictMode, useEffect } from "react";
+import { StrictMode, useEffect, useRef } from "react";
 import * as ReactDOM from "react-dom";
-import { BrowserRouter } from "@/lib/router";
+import { BrowserRouter, useLocation } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
@@ -38,7 +38,7 @@ import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
 import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
-import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
+import { hasPendingWrites, notifyPageNavigation, subscribePageNavigation, subscribePendingWrites } from "./lib/reload-safety";
 import {
   captureLocalOperatorToken,
   installLocalOperatorFetch,
@@ -126,8 +126,20 @@ window.addEventListener("load", () => {
       const cleanups = [connectivity.subscribe(listener), queryClient.getMutationCache().subscribe(listener), subscribePendingWrites(listener)];
       return () => { for (const cleanup of cleanups) cleanup(); };
     },
+    subscribeNavigation: subscribePageNavigation,
   });
 });
+
+function PageNavigationSignal() {
+  const { pathname } = useLocation();
+  const shown = useRef(pathname);
+  useEffect(() => {
+    if (shown.current === pathname) return;
+    shown.current = pathname;
+    notifyPageNavigation();
+  }, [pathname]);
+  return null;
+}
 
 function CompanyAwareBreadcrumbProvider({ children }: { children: React.ReactNode }) {
   const { selectedCompany } = useCompany();
@@ -155,6 +167,7 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
       <QueryClientProvider client={queryClient}>
         <ThemeProvider>
           <BrowserRouter>
+            <PageNavigationSignal />
             <CompanyProvider>
               <EditorAutocompleteProvider>
                 <ToastProvider>

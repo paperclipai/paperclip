@@ -51,7 +51,7 @@ import { acpxOpaqueToolItemId, createClaudeSubagentLineageTracker } from "../cla
 import { createAntigravitySubagentLineageTracker } from "../drivers/acpx/antigravity-subagent-lineage.js";
 import { createGrokSubagentLineageTracker } from "../grok-subagent-lineage.js";
 import { createCursorTaskSubagentTracker } from "../drivers/acpx/cursor-extensions.js";
-import { claudeHookCanonicalEvent } from "../governance-events.js";
+import { claudeHookCanonicalEvent, claudeUserInputRead } from "../governance-events.js";
 import { createPiMessageProjection, type PiProjectedMessageEvent } from "../drivers/acpx/pi-message-projection.js";
 import { createKimiMessageProjection, type KimiProjectedMessageEvent } from "../drivers/acpx/kimi-message-boundary.js";
 import { parseNativeRuntimeContext } from "../contracts/runtime-context.js";
@@ -1693,6 +1693,7 @@ function sanitizeRuntimeEvent(event: PiProjectedMessageEvent<AcpRuntimeEvent> & 
       size: safeNonNegativeNumber(event.size),
       ...safeUsage(event.cost, event.breakdown),
       ...safeRateLimit(event),
+      ...(claudeUserInputRead(event) ? { userInputRead: true } : {}),
     });
   }
   if (event.type === "tool_call") {
