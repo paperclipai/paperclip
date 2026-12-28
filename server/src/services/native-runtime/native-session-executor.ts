@@ -14322,7 +14322,7 @@ export async function executePaperclipNativeSession(input: {
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   bindAttachmentSession?: (session: NativeSession | null) => void;
   prepareAttachmentPrompt?: () => Promise<string>;
-  prepareSteeredAttachmentPrompt?: (commentId: string) => Promise<string>;
+  prepareSteeredAttachmentPrompts?: (commentIds: string[]) => Promise<Map<string, Promise<string>>>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -14539,11 +14539,15 @@ export async function executePaperclipNativeSession(input: {
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      const stageAttachmentPrompt = async (steeredCommentId?: string) => {
+      const steeredStaging = new AbortController();
+      const stageAttachmentPrompt = async (steered?: { commentId: string; attachmentIds: string[] }) => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
-          steeredCommentId,
+          ...steered && {
+            steeredCommentId: steered.commentId,
+            signal: AbortSignal.any([steeredStaging.signal, AbortSignal.timeout(120_000)]),
+          },
           stageRemoteAttachment,
           downloadRemoteAttachment,
           binding: {
@@ -14557,29 +14561,37 @@ export async function executePaperclipNativeSession(input: {
         });
         wakeStages.push(wakeStage);
         const { attachments } = await wakeStage;
-        if (steeredCommentId && attachments.some((attachment) => attachment.unavailableReason !== null)) {
+        if (steered && (attachments.some((attachment) => attachment.unavailableReason !== null)
+          || attachments.map(({ id }) => id).join() !== steered.attachmentIds.join())) {
           throw new Error("paperclip_runner_attachment_staging_failed");
         }
         return renderNativeRunnerStagedAttachmentPrompt(attachments);
       };
       const prepareAttachmentPrompt = () => stageAttachmentPrompt();
       const steeredPrompts = new Map<string, Promise<string>>();
-      const prepareSteeredAttachmentPrompt = (commentId: string) => {
-        let prompt = steeredPrompts.get(commentId);
-        if (!prompt) {
-          prompt = steeredCommentAttachmentIds(input.db, {
-            companyId: input.execution.binding.companyId,
-            issueId: input.execution.binding.issueId,
-            commentId,
-          }).then((ids) => ids.length > 0 ? stageAttachmentPrompt(commentId) : "");
-          steeredPrompts.set(commentId, prompt);
-          void prompt.catch(() => steeredPrompts.delete(commentId));
-        }
-        return prompt;
+      const prepareSteeredAttachmentPrompts = async (commentIds: string[]) => {
+        const idsByComment = await steeredCommentAttachmentIds(input.db, {
+          companyId: input.execution.binding.companyId,
+          issueId: input.execution.binding.issueId,
+          commentIds,
+        });
+        return new Map([...idsByComment].map(([commentId, attachmentIds]) => {
+          const key = [commentId, ...attachmentIds].join();
+          let prompt = steeredPrompts.get(key);
+          if (!prompt) {
+            prompt = stageAttachmentPrompt({ commentId, attachmentIds });
+            steeredPrompts.set(key, prompt);
+            void prompt.catch(() => steeredPrompts.delete(key));
+          }
+          return [commentId, prompt] as const;
+        }));
       };
+      const prepareSteeredAttachmentPrompt = async (commentId: string) =>
+        (await prepareSteeredAttachmentPrompts([commentId])).get(commentId) ?? "";
       steeredAttachmentPrompts.set(runId, prepareSteeredAttachmentPrompt);
       cleanupStagedAttachments = async () => {
         closed = true;
+        steeredStaging.abort();
         if (steeredAttachmentPrompts.get(runId) === prepareSteeredAttachmentPrompt) steeredAttachmentPrompts.delete(runId);
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
@@ -14590,7 +14602,7 @@ export async function executePaperclipNativeSession(input: {
           throw new Error("paperclip_runner_attachment_staging_cleanup_failed");
         }
       };
-      preparedInput = { ...input, chatAttachmentReadScope, prepareSteeredAttachmentPrompt };
+      preparedInput = { ...input, chatAttachmentReadScope, prepareSteeredAttachmentPrompts };
       if (downloadRemoteAttachment) {
         return {
           ...preparedInput,
@@ -18151,9 +18163,11 @@ async function executePaperclipNativeSessionAttempt(
                 runId: input.execution.binding.runId,
                 issueId: input.execution.binding.issueId,
               });
+              if (messages.length === 0) return messages;
+              const prompts = await input.prepareSteeredAttachmentPrompts?.(messages.map(({ id }) => id));
               return Promise.all(messages.map(async (message) => {
-                const attachments = await input.prepareSteeredAttachmentPrompt?.(message.id)
-                  .catch(() => "The files attached to this message could not be opened after a restart. Say so instead of guessing their contents.");
+                const attachments = await prompts?.get(message.id)
+                  ?.catch(() => "The files attached to this message could not be opened after a restart. Say so instead of guessing their contents.");
                 return attachments ? { ...message, text: `${message.text}\n\n${attachments}` } : message;
               }));
             },

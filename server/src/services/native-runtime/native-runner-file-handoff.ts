@@ -675,6 +675,19 @@ async function scrubNativeRunnerStagingResidue(
   return reusablePaths;
 }
 
+async function openStorageObject(input: {
+  readonly storage: StorageService;
+  readonly companyId: string;
+  readonly objectKey: string;
+  readonly signal?: AbortSignal;
+}) {
+  const { storage, companyId, objectKey, signal } = input;
+  if (!signal) return storage.getObject(companyId, objectKey);
+  const object = await storage.getObject(companyId, objectKey, { signal });
+  addAbortSignal(signal, object.stream);
+  return object;
+}
+
 export async function readBoundedStorageObject(input: {
   readonly storage: StorageService;
   readonly companyId: string;
@@ -690,10 +703,7 @@ export async function readBoundedStorageObject(input: {
   ) {
     throw new Error("paperclip_runner_attachment_staging_size_denied");
   }
-  const object = input.signal
-    ? await input.storage.getObject(input.companyId, input.objectKey, { signal: input.signal })
-    : await input.storage.getObject(input.companyId, input.objectKey);
-  if (input.signal) addAbortSignal(input.signal, object.stream);
+  const object = await openStorageObject(input);
   const chunks: Buffer[] = [];
   let byteSize = 0;
   for await (const chunk of object.stream) {
@@ -740,6 +750,7 @@ async function streamStagedAttachment(input: {
   readonly maxBytes: number;
   readonly workspaceRoot: string;
   readonly destination: string;
+  readonly signal?: AbortSignal;
 }): Promise<{ readonly relativePath: string; cleanup(): Promise<void> }> {
   if (input.expectedByteSize < 1 || input.expectedByteSize > input.maxBytes) {
     throw new Error("paperclip_runner_attachment_staging_size_denied");
@@ -749,7 +760,7 @@ async function streamStagedAttachment(input: {
     destination: input.destination,
     expectedByteSize: input.expectedByteSize,
     writeToHandle: async (handle) => {
-      const object = await input.storage.getObject(input.companyId, input.objectKey);
+      const object = await openStorageObject(input);
       const hash = createHash("sha256");
       let offset = 0;
       try {
@@ -943,11 +954,13 @@ export async function stageNativeRunnerAttachmentBytes(input: {
 
 export async function steeredCommentAttachmentIds(
   db: Db,
-  input: { companyId: string; issueId: string; commentId: string },
-): Promise<string[]> {
-  if (!/^[0-9a-f-]{36}$/iu.test(input.commentId)) return [];
+  input: { companyId: string; issueId: string; commentIds: readonly string[] },
+): Promise<Map<string, string[]>> {
+  const idsByComment = new Map<string, string[]>();
+  const commentIds = input.commentIds.filter((id) => /^[0-9a-f-]{36}$/iu.test(id));
+  if (commentIds.length === 0) return idsByComment;
   const rows = await db
-    .select({ id: issueAttachments.id })
+    .select({ id: issueAttachments.id, commentId: issueComments.id })
     .from(issueAttachments)
     .innerJoin(
       issueComments,
@@ -961,14 +974,19 @@ export async function steeredCommentAttachmentIds(
       and(
         eq(issueAttachments.companyId, input.companyId),
         eq(issueAttachments.issueId, input.issueId),
-        eq(issueAttachments.issueCommentId, input.commentId),
+        inArray(issueAttachments.issueCommentId, commentIds),
         isNotNull(issueComments.authorUserId),
         isNull(issueComments.authorAgentId),
         isNull(issueComments.deletedAt),
       ),
     )
     .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id));
-  return rows.map((row) => row.id);
+  for (const row of rows) {
+    const ids = idsByComment.get(row.commentId);
+    if (ids) ids.push(row.id);
+    else idsByComment.set(row.commentId, [row.id]);
+  }
+  return idsByComment;
 }
 
 export async function resolveNativeRunnerWakeAttachmentSelections(input: {
@@ -1036,7 +1054,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   }
   const { steeredCommentId } = input;
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> = steeredCommentId
-    ? (await steeredCommentAttachmentIds(input.db, { ...input.binding, commentId: steeredCommentId }))
+    ? ((await steeredCommentAttachmentIds(input.db, { ...input.binding, commentIds: [steeredCommentId] })).get(steeredCommentId) ?? [])
       .map((id) => ({ id, commentId: steeredCommentId }))
     : wakeAttachmentSelections(run.contextSnapshot);
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {
@@ -1106,6 +1124,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
   readonly stageRemoteAttachment?: NativeRunnerAttachmentStager;
   readonly downloadRemoteAttachment?: NativeRunnerAttachmentDownload;
   readonly steeredCommentId?: string;
+  readonly signal?: AbortSignal;
 }): Promise<NativeRunnerAttachmentStage> {
   const selections = await resolveNativeRunnerWakeAttachmentSelections({
     ...input,
@@ -1239,6 +1258,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
         continue;
       }
       try {
+        input.signal?.throwIfAborted();
         const runnerLocalPath = await input.downloadRemoteAttachment?.({
           kind: input.steeredCommentId ? "steered" : "wake",
           attachmentId: row.id,
@@ -1270,10 +1290,13 @@ export async function stageNativeRunnerWakeAttachments(input: {
               maxBytes: streamCap,
               workspaceRoot,
               destination: stagingDestinations[selectionIndex]!,
+              signal: input.signal,
             })
           : !workspaceRoot && row.byteSize > MAX_BUFFERED_ATTACHMENT_BYTES && input.stageRemoteAttachment?.stageStream
             ? await (async () => {
-                const object = await storage.getObject(input.binding.companyId, row.objectKey);
+                const object = await openStorageObject({
+                  storage, companyId: input.binding.companyId, objectKey: row.objectKey, signal: input.signal,
+                });
                 try {
                   const stage = await input.stageRemoteAttachment!.stageStream!({
                     stream: object.stream,
@@ -1293,6 +1316,7 @@ export async function stageNativeRunnerWakeAttachments(input: {
                   objectKey: row.objectKey,
                   expectedByteSize: row.byteSize,
                   expectedSha256: row.sha256,
+                  signal: input.signal,
                 });
                 return workspaceRoot
                   ? writeStagedAttachment({ workspaceRoot, destination: stagingDestinations[selectionIndex]!, body })

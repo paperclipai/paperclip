@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,6 +18,7 @@ import { issueService } from "../issues.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
+  steeredCommentAttachmentIds,
   type NativeRunnerAttachmentSource,
 } from "./native-runner-file-handoff.js";
 import {
@@ -349,6 +351,27 @@ describe("native task-description attachment staging", () => {
       await local.cleanup();
     }
     expect((await stage({ steeredCommentId: agentComment.id })).attachments).toEqual([]);
+    const idsByComment = await steeredCommentAttachmentIds(db, {
+      companyId, issueId, commentIds: [steered.id, agentComment.id, "not-a-comment"],
+    });
+    expect([...idsByComment]).toEqual([[steered.id, [file.id]]]);
+
+    const stalled = new AbortController();
+    const stalledStage = stage({
+      steeredCommentId: steered.id,
+      signal: stalled.signal,
+      storage: {
+        ...storage,
+        getObject: async () => {
+          queueMicrotask(() => stalled.abort());
+          return { stream: new Readable({ read() {} }), contentLength: body.length };
+        },
+      },
+    });
+    expect((await stalledStage).attachments).toEqual([
+      expect.objectContaining({ id: file.id, unavailableReason: "attachment_staging_failed" }),
+    ]);
+    await (await stalledStage).cleanup();
 
     let source!: NativeRunnerAttachmentSource;
     await (await stage({
