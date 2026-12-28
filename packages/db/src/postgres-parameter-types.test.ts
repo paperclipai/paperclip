@@ -12,11 +12,13 @@ import {
 const support = await getEmbeddedPostgresTestSupport();
 const cjsPostgres = createRequire(import.meta.url)("postgres") as typeof esmPostgres;
 
-/** Records the types of the messages up to each Flush, Sync or simple Query, where the client waits for a reply. */
+/** Records the types of the messages up to each Flush, Sync or simple Query, and when the client gets a reply. */
 async function startRecordingProxy(databasePort: number) {
-  const flights: string[] = [];
+  const exchange: string[] = [];
+  const isFlight = (entry: string) => entry !== "reply";
   const sockets = new Set<net.Socket>();
   let held: Array<() => void> | undefined;
+  let waiting: { count: number; resolve: () => void } | undefined;
   const server = net.createServer(client => {
     const upstream = net.connect(databasePort, "127.0.0.1");
     let started = false;
@@ -30,8 +32,12 @@ async function startRecordingProxy(databasePort: number) {
     client.on("close", () => upstream.destroy());
     upstream.on("close", () => client.destroy());
     upstream.on("data", chunk => {
-      if (held) held.push(() => client.write(chunk));
-      else client.write(chunk);
+      const deliver = () => {
+        if (exchange.at(-1) !== "reply") exchange.push("reply");
+        client.write(chunk);
+      };
+      if (held) held.push(deliver);
+      else deliver();
     });
     client.on("data", chunk => {
       pending = Buffer.concat([pending, chunk]);
@@ -45,8 +51,9 @@ async function startRecordingProxy(databasePort: number) {
         pending = pending.subarray(end);
         if (type !== "p") types += type;
         if (["H", "S", "Q"].includes(type)) {
-          flights.push(types);
+          exchange.push(types);
           types = "";
+          if (waiting && exchange.filter(isFlight).length >= waiting.count) waiting.resolve();
         }
       }
       upstream.write(chunk);
@@ -55,7 +62,12 @@ async function startRecordingProxy(databasePort: number) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   return {
     port: (server.address() as net.AddressInfo).port,
-    take: () => flights.splice(0),
+    take: () => exchange.splice(0).filter(isFlight),
+    takeExchange: () => exchange.splice(0),
+    flightsArrived: (count: number) => new Promise<void>(resolve => {
+      waiting = { count, resolve };
+      if (exchange.filter(isFlight).length >= count) resolve();
+    }),
     holdReplies: () => { held = []; },
     releaseReplies: () => {
       const replies = held ?? [];
@@ -150,20 +162,29 @@ describe.skipIf(!support.supported)("postgres parameter types", () => {
       expect([...await read()]).toEqual([{ id: 1 }]);
     });
 
-    it.each([[true, 3], [false, 1]] as const)("sends parallel known statements together only in a transaction (%s)", async (transaction, expected) => {
-      const client = connect(postgres, { max: 1 });
-      const readAll = async (sql: Pick<typeof client, "unsafe">) => {
-        await sql.unsafe("select $1::int as value", [0]);
+    it("sends parallel known statements of a transaction together", async () => {
+      const client = connect(postgres);
+      const values = await client.begin(async tx => {
+        const read = (value: number) => tx.unsafe("select $1::int as value", [value]);
+        await read(0);
         proxy.take();
         proxy.holdReplies();
-        const reads = Promise.all([1, 2, 3].map(value => sql.unsafe("select $1::int as value", [value])));
-        await new Promise(resolve => setTimeout(resolve, 200));
-        const flights = proxy.take();
+        const reads = Promise.all([1, 2, 3].map(read));
+        await proxy.flightsArrived(3);
+        expect(proxy.takeExchange()).toEqual(["PDBES", "PDBES", "PDBES"]);
         proxy.releaseReplies();
-        return { flights, values: (await reads).map(rows => rows[0]!.value) };
-      };
-      const result = transaction ? await client.begin(readAll) : await readAll(client);
-      expect(result).toEqual({ flights: Array(expected).fill("PDBES"), values: [1, 2, 3] });
+        return (await reads).map(rows => rows[0]!.value);
+      });
+      expect(values).toEqual([1, 2, 3]);
+    });
+
+    it("sends parallel known statements of a pool connection one at a time", async () => {
+      const client = connect(postgres, { max: 1 });
+      const read = (value: number) => client.unsafe("select $1::int as value", [value]);
+      await read(0);
+      proxy.take();
+      expect((await Promise.all([1, 2, 3].map(read))).map(rows => rows[0]!.value)).toEqual([1, 2, 3]);
+      expect(proxy.takeExchange()).toEqual(["PDBES", "reply", "PDBES", "reply", "PDBES", "reply"]);
     });
 
     it("keeps statement order in a transaction, and rolls back when a known statement fails", async () => {
