@@ -2465,16 +2465,22 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       )));
   }
 
-  async function listDeliveryPullRequestReferences(
-    workspace: ExecutionWorkspaceRow,
-  ) {
-    const sourceIssueId = workspace.sourceIssueId;
-    if (!sourceIssueId) return [];
-
-    // A read-only lookup: rebuild it after a transient pooled disconnect.
+  async function readPageDeliveryPullRequests(workspaces: ExecutionWorkspaceRow[]) {
+    const sources = new Map<string, { companyId: string; issueId: string }>();
+    for (const { companyId, sourceIssueId, repoUrl } of workspaces) {
+      if (sourceIssueId && parseGitHubRepository(repoUrl)) {
+        sources.set(`${companyId}:${sourceIssueId}`, { companyId, issueId: sourceIssueId });
+      }
+    }
+    const byIssue = new Map<string, GitHubPullRequestReference[]>();
+    const referencesFor = (workspace: ExecutionWorkspaceRow) =>
+      (byIssue.get(`${workspace.companyId}:${workspace.sourceIssueId}`) ?? [])
+        .filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
+    if (!sources.size) return referencesFor;
     const products = await retryIdempotentDatabaseOperation(() => db
       .select({
-        id: issueWorkProducts.id,
+        companyId: issueWorkProducts.companyId,
+        issueId: issueWorkProducts.issueId,
         url: issueWorkProducts.url,
         externalId: issueWorkProducts.externalId,
         title: issueWorkProducts.title,
@@ -2482,17 +2488,30 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         metadata: issueWorkProducts.metadata,
       })
       .from(issueWorkProducts)
-      .where(and(
-        eq(issueWorkProducts.companyId, workspace.companyId),
-        eq(issueWorkProducts.type, "pull_request"),
-        eq(issueWorkProducts.issueId, sourceIssueId),
-      ))
-      .orderBy(desc(issueWorkProducts.updatedAt))
-      .limit(100));
-    return products.flatMap(product => extractGitHubPullRequestReferences([
-      product.url, product.externalId, product.title, product.summary,
-      product.metadata ? JSON.stringify(product.metadata) : null,
-    ])).filter(reference => pullRequestMatchesWorkspaceRepository(reference, workspace));
+      .where(sql`${issueWorkProducts.id} IN (
+        SELECT recent.id
+        FROM jsonb_to_recordset(${JSON.stringify([...sources.values()])}::jsonb) AS source("companyId" uuid, "issueId" uuid)
+        CROSS JOIN LATERAL (
+          SELECT p.id FROM ${issueWorkProducts} p
+          WHERE p.company_id = source."companyId" AND p.issue_id = source."issueId" AND p.type = 'pull_request'
+          ORDER BY p.updated_at DESC, p.id DESC LIMIT 100
+        ) recent
+      )`)
+      .orderBy(desc(issueWorkProducts.updatedAt), desc(issueWorkProducts.id)));
+    for (const product of products) {
+      const key = `${product.companyId}:${product.issueId}`;
+      const references = byIssue.get(key) ?? [];
+      references.push(...extractGitHubPullRequestReferences([
+        product.url, product.externalId, product.title, product.summary,
+        product.metadata ? JSON.stringify(product.metadata) : null,
+      ]));
+      byIssue.set(key, references);
+    }
+    return referencesFor;
+  }
+
+  async function listDeliveryPullRequestReferences(workspace: ExecutionWorkspaceRow) {
+    return (await readPageDeliveryPullRequests([workspace]))(workspace);
   }
 
   async function cachedDeliveryPullRequestDetails(workspace: ExecutionWorkspaceRow, reference: GitHubPullRequestReference) {
@@ -2540,6 +2559,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     git: ExecutionWorkspaceCloseGitReadiness | null,
     precomputedIssueTree?: Awaited<ReturnType<typeof listWorkspaceIssueTree>>,
     deliveryProof?: Extract<GitHubWorkspaceDeliveryResult, { status: "delivered" }>,
+    precomputedPullRequests?: GitHubPullRequestReference[],
   ) {
     const issueTree = precomputedIssueTree ?? await listWorkspaceIssueTree(workspace);
     const sourceIssue = issueTree.find((issue) => issue.id === workspace.sourceIssueId) ?? null;
@@ -2570,7 +2590,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       const expectedHeadRef = workspace.providerType === "plugin" && workspace.metadata?.workspaceProviderBranchMode !== "existing"
         ? (git?.branchName ?? workspace.branchName)
         : workspace.branchName;
-      for (const reference of await listDeliveryPullRequestReferences(workspace)) {
+      for (const reference of precomputedPullRequests ?? await listDeliveryPullRequestReferences(workspace)) {
         const details = await cachedDeliveryPullRequestDetails(workspace, reference);
         if (
           details.state === "merged"
@@ -4169,8 +4189,9 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (targets) for (const id of [...targets.workspaceIds, ...candidates.map(candidate => candidate.workspace.id)]) terminalWorkspaceDeadlines.delete(id);
       const readinessByWorkingTree = new Map<string, ReturnType<typeof inspectWorkspace>>();
       const pageWorkspaces = candidates.map(candidate => candidate.workspace);
-      const [pageIssueTrees, pageActiveRunWorkspaces, pageLinkedIssueIds] = await Promise.all([
+      const [pageIssueTrees, pageActiveRunWorkspaces, pagePullRequests, pageLinkedIssueIds] = await Promise.all([
         readPageIssueTrees(pageWorkspaces), readPageActiveRunWorkspaces(pageWorkspaces),
+        readPageDeliveryPullRequests(pageWorkspaces),
         readPageLinkedIssueIds(pageWorkspaces.filter(workspace => workspace.metadata?.[TERMINAL_WORKSPACE_HOLD_KEY] !== undefined))]);
       // Clear a persisted hold that a hint or a malformed record has ended, so
       // the reset survives this process and the hint entry can be pruned.
@@ -4516,15 +4537,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // it while an earlier inspection kept the workspace and nothing that
         // could change that answer has changed.
         const pendingCompactionAt = compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt ? compactionDueAt : null;
-        // A primary local checkout without a base or a matching PR cannot
-        // establish delivery by inspecting Git. Keep it until a workspace or
-        // issue change supplies evidence, without suppressing compaction.
+        const pullRequests = pagePullRequests(workspace);
         if (workspace.providerType === "local_fs" && workspace.strategyType === "project_primary"
           && workspace.metadata?.createdByRuntime === false && !remoteWorkspace && !reopenPending
           && workspace.metadata[TERMINAL_WORKSPACE_RETRY_KEY] === undefined
           && workspace.metadata[TERMINAL_WORKSPACE_HOLD_KEY] === undefined
           && !workspace.baseRef && !workspace.branchName
-          && (!workspace.repoUrl || (await listDeliveryPullRequestReferences(workspace)).length === 0)) {
+          && pullRequests.length === 0) {
           setTerminalWorkspaceDeadline(workspace.id, null, pendingCompactionAt);
           result.skippedUndelivered += 1;
           continue;
@@ -4565,7 +4584,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           try {
             const proof = await resolveWorkspaceDelivery({ companyId: workspace.companyId, repoUrl: workspace.repoUrl,
               headSha: deliveryCandidate.headSha, destinationRef: deliveryCandidate.destinationRef, projectSource: deliveryCandidate.projectSource,
-              pullRequests: await listDeliveryPullRequestReferences(workspace) });
+              pullRequests });
             if (proof.status !== "delivered" || proof.headSha !== deliveryCandidate.headSha) {
               result.skippedUndelivered += 1;
               if (proof.status === "unknown" && ["unsupported_source_or_destination", "unsupported_destination_ref"].includes(proof.reason)) {
@@ -4637,7 +4656,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedUndelivered += 1;
           continue;
         }
-        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof);
+        const assessment = await assessDelivery(workspace, git, issueTree, deliveryProof, pullRequests);
         if (!assessment.sourceIssueTerminal || !assessment.subtreeTerminal) {
           if (reopenPending) {
             // The source issue left the terminal state, so the reopen transition

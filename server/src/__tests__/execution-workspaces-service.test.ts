@@ -53,6 +53,7 @@ import {
   stopRuntimeServicesForExecutionWorkspace,
 } from "../services/workspace-runtime.ts";
 import { workspaceGitOperationScheduler } from "../services/workspace-git-operation-scheduler.ts";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -654,6 +655,64 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       expect(inspect).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("loads the latest 100 PR products per issue in one wave and matches each workspace repository", async () => {
+    const companyId = randomUUID();
+    const projectId = randomUUID();
+    const first = randomUUID();
+    const second = randomUUID();
+    const updatedAt = new Date("2020-01-01T00:00:00Z");
+    const repoUrl = "https://github.com/paperclipai/paperclip";
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: "PAP" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Primary project", status: "in_progress" });
+    await db.insert(issues).values([first, second].map(id => ({
+      id, companyId, projectId, title: "Complete", status: "done", completedAt: updatedAt,
+    })));
+    const primary = {
+      companyId, projectId, mode: "shared_workspace", strategyType: "project_primary", providerType: "local_fs",
+      metadata: { createdByRuntime: false }, updatedAt, repoUrl,
+    };
+    await db.insert(executionWorkspaces).values([
+      { ...primary, name: "Outside limit", sourceIssueId: first },
+      { ...primary, name: "Matching", sourceIssueId: second },
+      { ...primary, name: "Different repository", sourceIssueId: second, repoUrl: "https://github.com/example/other" },
+    ]);
+    const pr = { companyId, type: "pull_request", provider: "github", title: "Delivery", status: "open" };
+    await db.insert(issueWorkProducts).values([
+      { ...pr, issueId: first, url: repoUrl + "/pull/1", updatedAt },
+      { ...pr, issueId: second, metadata: { url: repoUrl + "/pull/2" }, updatedAt },
+      ...Array.from({ length: 100 }, (_, index) => ({
+        ...pr, issueId: first, url: "https://github.com/example/other/pull/" + (index + 1),
+      })),
+    ]);
+
+    const url = externalUrl ?? tempDb!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      const inspect = vi.fn(async () => ({ git: null, warnings: [], statusInspectionSucceeded: true }));
+      const resolve = vi.fn(async () => ({ state: "open" as const, headRef: null, headSha: null }));
+      const service = executionWorkspaceService(client, {
+        workspaceReaperCooldownDays: 0, workspaceCompactionDelayMs: null,
+        inspectGitCloseReadiness: inspect, resolvePullRequestDetails: resolve,
+      });
+      meter.startLog();
+      const before = meter.read();
+      const result = await service.sweepTerminalWorkspaces(50, undefined, { compact: false });
+      const after = meter.read();
+      const reads = meter.stopLog().filter(entry => entry.sql.includes("issue_work_products"));
+      expect(reads).toHaveLength(1);
+      expect(reads[0]!.rows).toBe(101);
+      expect(after.statements - before.statements).toBe(4);
+      expect(after.waits - before.waits).toBe(2);
+      expect(result).toMatchObject({ checked: 3, archived: 0, skippedUndelivered: 3 });
+      expect(inspect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "Matching" }));
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(companyId, expect.objectContaining({ number: 2 }));
+    } finally {
+      meter.uninstall();
+      await client.$client.end({ timeout: 1 });
+    }
+  });
 
   it("backs off unchanged terminal candidates while unrelated commits wake the worker", async () => {
     await seedTerminalWorkspace();
