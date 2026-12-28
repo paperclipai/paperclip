@@ -1929,6 +1929,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function getAccessibleAgent(req: Request, res: Response, id: string) {
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return null;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return null;
+    }
     if (req.actor.type === "board") {
       await assertBoardCanManageAgentsForCompany(req, agent.companyId);
     }
@@ -2457,7 +2461,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return null;
   }
 
-  const resolvedAgentScopeByRequest = new WeakMap<Request, { id: string; companyId: string }>();
+  const resolvedAgentScopeByRequest = new WeakMap<
+    Request,
+    {
+      id: string;
+      companyId: string;
+      visibility?: string | null;
+      privacyOwnerUserId?: string | null;
+      ownerTeamId?: string | null;
+    }
+  >();
 
   async function normalizeAgentReference(req: Request, rawId: string): Promise<string> {
     const raw = rawId.trim();
@@ -2478,6 +2491,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     resolvedAgentScopeByRequest.set(req, {
       id: resolved.agent.id,
       companyId: resolved.agent.companyId,
+      visibility: resolved.agent.visibility,
+      privacyOwnerUserId: resolved.agent.privacyOwnerUserId,
+      ownerTeamId: resolved.agent.ownerTeamId,
     });
     return resolved.agent.id;
   }
@@ -4964,6 +4980,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
         : svc.getById(id);
     const agent = await getAccessibleResource(req, res, scopePromise, "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
 
     const parsedQuery = agentActivitySummaryQuerySchema.safeParse({
       since: req.query.since,
@@ -5181,6 +5201,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getRuntimeScopeById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const state = await heartbeat.getRuntimeState(id, { preloadedAgent: agent });
@@ -5192,6 +5216,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const sessions = (await heartbeat.listTaskSessions(id)).map((session) => withoutSavedRunTextForSupportSession(req.actor, session));
@@ -5208,6 +5236,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
 
     const taskKey: string | null = req.body.taskKey ?? null;
@@ -6355,14 +6387,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/instructions-bundle/candidates", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     res.json(await instructionWorkingCopies.list(existing.companyId, existing.id, req.actor));
   });
 
   router.post("/agents/:id/instructions-bundle/candidates/:runId/resolve", validate(resolveAgentInstructionCandidateSchema), async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     const runId = req.params.runId as string;
     if (!isUuidLike(runId)) throw unprocessable("Invalid instruction candidate run id");
@@ -6373,7 +6405,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
   router.get("/agents/:id/instructions-bundle/history", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     const entryFile = typeof req.query.path === "string" ? req.query.path : deriveBundleState(existing).entryFile;
     const cursor = typeof req.query.cursor === "string" ? req.query.cursor : undefined;
@@ -6382,7 +6414,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
   router.get("/agents/:id/instructions-bundle/revision/:revisionId", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     const revisionId = req.params.revisionId as string;
     if (!isInstructionRevisionId(revisionId)) throw unprocessable("Invalid instruction revision id");
@@ -6391,7 +6423,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
   router.get("/agents/:id/instructions-bundle/diff", async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     const fromRevisionId = typeof req.query.from === "string" ? req.query.from : "";
     const toRevisionId = typeof req.query.to === "string" ? req.query.to : "";
@@ -6401,7 +6433,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
   });
   router.post("/agents/:id/instructions-bundle/restore", validate(restoreAgentInstructionSchema), async (req, res) => {
     const existing = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Agent not found");
-    if (!existing) return;
+    if (!existing || !(await assertAgentReadAllowed(req, res, existing))) return;
     assertExternalInstructionsAdmin(req, existing);
     const receipt = await instructionRevisions.restore({ companyId: existing.companyId, agentId: existing.id,
       entryFile: req.body.path, baseRevisionId: req.body.baseRevisionId, revisionId: req.body.revisionId }, req.actor);
@@ -7342,6 +7374,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
 
     if (req.actor.type === "agent") {
       if (req.actor.agentId !== id) {
@@ -7622,6 +7658,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
     await assertBoardCanWakeAgent(req, agent);
 
     const parsedBody = prewarmAgentSchema.safeParse(req.body ?? {});
@@ -7729,6 +7769,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
 
     if (req.actor.type === "agent") {
       if (req.actor.agentId !== id) {
@@ -7838,6 +7882,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!agent) return;
+    if (agent.visibility === "private" && !(await canActorReadPrivateAgent(db, req.actor, agent))) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
     await assertBoardCanManageAgentsForCompany(req, agent.companyId);
     if (agent.adapterType !== "claude_local") {
       res.status(400).json({ error: "Login is only supported for claude_local agents" });

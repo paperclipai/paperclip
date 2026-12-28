@@ -537,18 +537,59 @@ export function agentRecordQueries(db: Db) {
       .then((rows) => (rows[0] as T | undefined) ?? null);
   }
 
-  function getScopeById(id: string): Promise<{ id: string; companyId: string } | null> {
-    return selectAgentProjectionById<{ id: string; companyId: string }>(
-      { id: agents.id, companyId: agents.companyId },
+  function getScopeById(
+    id: string,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
       id,
     );
   }
 
   function getRuntimeScopeById(
     id: string,
-  ): Promise<{ id: string; companyId: string; adapterType: string } | null> {
-    return selectAgentProjectionById<{ id: string; companyId: string; adapterType: string }>(
-      { id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType },
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
+    return selectAgentProjectionById<{
+      id: string;
+      companyId: string;
+      adapterType: string;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
+    }>(
+      {
+        id: agents.id,
+        companyId: agents.companyId,
+        adapterType: agents.adapterType,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      },
       id,
     );
   }

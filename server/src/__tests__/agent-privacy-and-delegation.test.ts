@@ -348,6 +348,16 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
     const outsiderList = await request(outsiderBoardApp).get(`/api/companies/${f.companyId}/agents`);
     expect(outsiderList.status).toBe(200);
     expect((outsiderList.body as Array<{ id: string }>).some((a) => a.id === f.subordinateAgent.id)).toBe(false);
+    expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/runtime-state`)).status).toBe(404);
+    expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/task-sessions`)).status).toBe(404);
+    expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/keys`)).status).toBe(404);
+    expect(
+      (
+        await request(outsiderBoardApp)
+          .get(`/api/agents/${f.subordinateAgent.id}/activity-summary`)
+          .query({ since: new Date(Date.now() - 60_000).toISOString() })
+      ).status,
+    ).toBe(404);
     const outsiderOrg = await request(outsiderBoardApp).get(`/api/companies/${f.companyId}/org`);
     expect(outsiderOrg.status).toBe(200);
     const flattenOrgIds = (nodes: Array<{ id: string; reports?: Array<{ id: string; reports?: unknown[] }> }>): string[] =>
