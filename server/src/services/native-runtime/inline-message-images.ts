@@ -161,31 +161,31 @@ export function createInlineMessageImageMaterializer(
   input: InlineMessageImageMaterializerInput,
 ): (text: string) => Promise<string> {
   const uploadedByPath = new Map<string, Promise<string | null>>();
-  let existingByShaPromise: Promise<Map<string, string>> | null = null;
 
-  const getExistingAttachmentsBySha = (): Promise<Map<string, string>> => {
-    if (existingByShaPromise) return existingByShaPromise;
-    existingByShaPromise = (async () => {
-      const byKey = new Map<string, string>();
-      if (!input.issueId) return byKey;
-      const service = issueService(input.db);
-      if (typeof service.listAttachments !== "function") return byKey;
-      try {
-        const rows = (await service.listAttachments(input.issueId, input.companyId)) ?? [];
-        for (const row of rows) {
-          if (typeof row.sha256 === "string" && typeof row.contentType === "string" && typeof row.id === "string") {
-            const key = `${row.sha256.toLowerCase()}:${row.contentType.toLowerCase()}`;
-            if (!byKey.has(key)) {
-              byKey.set(key, `/api/attachments/${encodeURIComponent(row.id)}/content`);
-            }
-          }
+  const findExistingAttachmentUrl = async (
+    computedSha: string,
+    contentType: string,
+  ): Promise<string | null> => {
+    if (!input.issueId) return null;
+    const service = issueService(input.db);
+    if (typeof service.listAttachments !== "function") return null;
+    try {
+      const rows = (await service.listAttachments(input.issueId, input.companyId)) ?? [];
+      for (const row of rows) {
+        if (
+          typeof row.sha256 === "string" &&
+          typeof row.contentType === "string" &&
+          typeof row.id === "string" &&
+          row.sha256.toLowerCase() === computedSha &&
+          row.contentType.toLowerCase() === contentType
+        ) {
+          return `/api/attachments/${encodeURIComponent(row.id)}/content`;
         }
-      } catch {
-        // Best-effort dedup lookup; fall back to uploading if listing fails.
       }
-      return byKey;
-    })();
-    return existingByShaPromise;
+    } catch {
+      // Best-effort dedup lookup; fall back to uploading if listing fails.
+    }
+    return null;
   };
 
   const uploadOnce = (relPath: string, ext: string): Promise<string | null> => {
@@ -208,9 +208,7 @@ export function createInlineMessageImageMaterializer(
       }
 
       const computedSha = createHash("sha256").update(bytes).digest("hex");
-      const existingBySha = await getExistingAttachmentsBySha();
-      const existingKey = `${computedSha}:${contentType}`;
-      const existingUrl = existingBySha.get(existingKey);
+      const existingUrl = await findExistingAttachmentUrl(computedSha, contentType);
       if (existingUrl) {
         return existingUrl;
       }
@@ -241,9 +239,7 @@ export function createInlineMessageImageMaterializer(
         createdByRunId: input.runId,
       });
 
-      const url = `/api/attachments/${encodeURIComponent(attachment.id)}/content`;
-      existingBySha.set(existingKey, url);
-      return url;
+      return `/api/attachments/${encodeURIComponent(attachment.id)}/content`;
     })().catch(() => null);
 
     uploadedByPath.set(relPath, task);

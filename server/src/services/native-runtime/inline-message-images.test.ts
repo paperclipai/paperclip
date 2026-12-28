@@ -202,4 +202,52 @@ describe("createInlineMessageImageMaterializer", () => {
     expect(putFile).not.toHaveBeenCalled();
     expect(createAttachmentMock).not.toHaveBeenCalled();
   });
+
+  it("queries live issue attachments instead of caching a stale list when a prior attachment is deleted", async () => {
+    const cwd = await makeWorkspace();
+    const sha1 = createHash("sha256").update(RED_PNG).digest("hex");
+    const sha2 = createHash("sha256").update(BLUE_PNG).digest("hex");
+    const hash1 = sha1.slice(0, 32);
+    const hash2 = sha2.slice(0, 32);
+    await writeFile(join(cwd, `.paperclip/inline-images/${hash1}.png`), RED_PNG);
+    await writeFile(join(cwd, `.paperclip/inline-images/${hash2}.png`), BLUE_PNG);
+
+    // First lookup sees both attachments; before second image is materialized,
+    // the user deletes the second attachment so the second lookup no longer returns it.
+    listAttachmentsMock
+      .mockResolvedValueOnce([
+        { id: "att-1", sha256: sha1, contentType: "image/png" },
+        { id: "att-2-deleted", sha256: sha2, contentType: "image/png" },
+      ])
+      .mockResolvedValueOnce([{ id: "att-1", sha256: sha1, contentType: "image/png" }]);
+
+    const putFile = vi.fn(async (input: { body: Buffer; originalFilename: string; contentType: string }) => ({
+      provider: "local_disk" as const,
+      objectKey: `obj/${input.originalFilename}`,
+      contentType: input.contentType,
+      byteSize: input.body.length,
+      sha256: createHash("sha256").update(input.body).digest("hex"),
+      originalFilename: input.originalFilename,
+    }));
+    createAttachmentMock.mockResolvedValueOnce({ id: "att-2-fresh" });
+
+    const materialize = createInlineMessageImageMaterializer({
+      db: {} as Db,
+      companyId: "co-1",
+      issueId: "iss-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      workspaceRoot: cwd,
+      storage: { putFile } as never,
+    });
+
+    expect(await materialize(`![a](.paperclip/inline-images/${hash1}.png)`)).toBe(
+      "![a](/api/attachments/att-1/content)",
+    );
+    expect(await materialize(`![b](.paperclip/inline-images/${hash2}.png)`)).toBe(
+      "![b](/api/attachments/att-2-fresh/content)",
+    );
+    expect(putFile).toHaveBeenCalledTimes(1);
+    expect(createAttachmentMock).toHaveBeenCalledTimes(1);
+  });
 });
