@@ -2993,11 +2993,13 @@ export function heartbeatService(
               : null);
           const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
             workspacePolicyContext?.hasWorkspace
-              ? effectiveProjectWorkspacePolicy(
-                  db,
-                  agent.companyId,
-                  workspacePolicyContext.executionWorkspacePolicy,
-                  workspacePolicyContext.hasGitSource,
+              ? retryIdempotentDatabaseOperation(() =>
+                  effectiveProjectWorkspacePolicy(
+                    db,
+                    agent.companyId,
+                    workspacePolicyContext.executionWorkspacePolicy,
+                    workspacePolicyContext.hasGitSource,
+                  ),
                 )
               : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
             timePreparation("trust_preset", () =>

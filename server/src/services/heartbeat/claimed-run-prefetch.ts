@@ -386,21 +386,29 @@ export function loadPostCheckoutWorkspaceReads<TBoundWorkspace, TProjectContext>
   return Promise.all([
     issueId && !externalProvider
       ? timeWorkspaceContext(() =>
-          db
-            .select({ intent: issues.workspaceSelection })
-            .from(issues)
-            .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))),
+          retryIdempotentDatabaseOperation(() =>
+            db
+              .select({ intent: issues.workspaceSelection })
+              .from(issues)
+              .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))),
+          ),
         )
       : Promise.resolve([]),
     !externalProvider && scope.executionWorkspaceId
-      ? timeWorkspaceContext(() => getStoredExecutionWorkspace(companyId, scope.executionWorkspaceId!))
+      ? timeWorkspaceContext(() =>
+          retryIdempotentDatabaseOperation(() =>
+            getStoredExecutionWorkspace(companyId, scope.executionWorkspaceId!),
+          ),
+        )
       : Promise.resolve(null as TBoundWorkspace | null),
     !externalProvider && !scope.executionWorkspaceId && scope.projectWorkspaceId
       ? timeWorkspaceContext(() =>
-          db
-            .select({ projectId: projectWorkspaces.projectId })
-            .from(projectWorkspaces)
-            .where(and(eq(projectWorkspaces.id, scope.projectWorkspaceId!), eq(projectWorkspaces.companyId, companyId))),
+          retryIdempotentDatabaseOperation(() =>
+            db
+              .select({ projectId: projectWorkspaces.projectId })
+              .from(projectWorkspaces)
+              .where(and(eq(projectWorkspaces.id, scope.projectWorkspaceId!), eq(projectWorkspaces.companyId, companyId))),
+          ),
         )
       : Promise.resolve([]),
     loadProjectContext(scope.taskProjectId),

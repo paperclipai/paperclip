@@ -4,6 +4,7 @@ import {
   createClaimedRunPrefetchCache,
   executePostCheckoutPreparationWave,
   loadInitialRunAttempt,
+  loadPostCheckoutWorkspaceReads,
   needsChatCompletionPreparation,
   settleWorkspaceAndContextWave,
   type ClaimedAgentRow,
@@ -344,5 +345,79 @@ describe("claimed-run-prefetch", () => {
     });
     expect(workspaceCalls).toBe(1);
     expect(issueCalls).toBe(2);
+  });
+
+  it("replays transient EPIPE and pooler-login 08P01 reads in loadPostCheckoutWorkspaceReads", async () => {
+    const epipe = new Error("Failed query: select workspace", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+    const pooler08p01 = Object.assign(new Error("server login has been failing, try again later"), {
+      code: "08P01",
+    });
+
+    let issueSelectCalls = 0;
+    let projectWsSelectCalls = 0;
+    let storedWorkspaceCalls = 0;
+
+    // Track which table each db.select().from(table).where() targets using its SQL table name or sequence:
+    // branch 1 queries issues, branch 3 queries projectWorkspaces.
+    const db = {
+      select: (fields: Record<string, unknown>) => ({
+        from: () => ({
+          where: async () => {
+            if ("intent" in fields) {
+              issueSelectCalls += 1;
+              if (issueSelectCalls === 1) throw epipe;
+              return [{ intent: { selection: { kind: "project_workspace" } } }];
+            }
+            projectWsSelectCalls += 1;
+            if (projectWsSelectCalls === 1) throw epipe;
+            return [{ projectId: "project-from-workspace" }];
+          },
+        }),
+      }),
+    };
+
+    const first = await loadPostCheckoutWorkspaceReads({
+      db: db as never,
+      companyId: "company-1",
+      issueId: "issue-1",
+      externalProvider: null,
+      scope: {
+        taskProjectId: "project-1",
+        executionWorkspaceId: null,
+        projectWorkspaceId: "pw-1",
+      },
+      timeWorkspaceContext: (work) => work(),
+      getStoredExecutionWorkspace: async () => null,
+      loadProjectContext: async () => ({ id: "project-1", hasWorkspace: true }),
+    });
+
+    expect(issueSelectCalls).toBe(2);
+    expect(projectWsSelectCalls).toBe(2);
+    expect(first[0]).toEqual([{ intent: { selection: { kind: "project_workspace" } } }]);
+    expect(first[2]).toEqual([{ projectId: "project-from-workspace" }]);
+
+    const second = await loadPostCheckoutWorkspaceReads({
+      db: db as never,
+      companyId: "company-1",
+      issueId: null,
+      externalProvider: null,
+      scope: {
+        taskProjectId: "project-1",
+        executionWorkspaceId: "ew-1",
+        projectWorkspaceId: null,
+      },
+      timeWorkspaceContext: (work) => work(),
+      getStoredExecutionWorkspace: async () => {
+        storedWorkspaceCalls += 1;
+        if (storedWorkspaceCalls === 1) throw pooler08p01;
+        return { id: "ew-1", projectId: "project-1" };
+      },
+      loadProjectContext: async () => ({ id: "project-1", hasWorkspace: true }),
+    });
+
+    expect(storedWorkspaceCalls).toBe(2);
+    expect(second[1]).toEqual({ id: "ew-1", projectId: "project-1" });
   });
 });

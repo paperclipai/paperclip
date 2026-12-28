@@ -607,14 +607,14 @@ async function prepareHeartbeatExecutionConfigurationInner(
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
     }))),
     effectiveWarmEligible && warmCacheKey
-      ? retryIdempotentDatabaseOperation(() => readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
           ...warmCacheKey,
           selectedEnvironmentId,
           wakeCommentIds,
           allowSyntheticPrewarmIssue: Boolean(input.task.prewarmSyntheticIssue),
           prewarmOriginKind: input.task.prewarmSyntheticIssue?.originKind,
           prewarmProjectId: input.task.prewarmSyntheticIssue ? (taskProjectContext?.id ?? null) : null,
-        }))
+        })
       : Promise.resolve(null),
   ]);
   const observabilitySnapshot: ResolvedAgentObservability = observabilityResult.status === "fulfilled"

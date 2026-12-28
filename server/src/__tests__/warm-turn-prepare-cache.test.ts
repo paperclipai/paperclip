@@ -499,6 +499,19 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     });
   });
 
+  it("retries transient EPIPE errors inside readWarmTurnPrepareRevisionFingerprintDetailed before catching sql_error", async () => {
+    const f = await seedFixture();
+    const transientErr = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const executeSpy = vi.spyOn(db, "execute").mockRejectedValueOnce(transientErr);
+    const result = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+    expect(executeSpy).toHaveBeenCalledTimes(2);
+    expect(result.ok).toBe(true);
+  });
+
   it("stays warm across environment updatedAt-only touches and invalidates when environment envVars change", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
