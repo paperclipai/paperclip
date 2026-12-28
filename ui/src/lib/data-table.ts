@@ -5,6 +5,7 @@ export interface DataTableColumnSpec<T> {
   header: string;
   value: (row: T) => DataTableValue;
   exportValue?: (row: T) => DataTableValue;
+  searchValue?: (row: T) => DataTableValue;
   sortable?: boolean;
   filterable?: boolean;
   defaultWidth?: number;
@@ -66,6 +67,19 @@ export function sortDataTableRows<T>(rows: readonly T[], columns: readonly DataT
     .map((entry) => entry.row);
 }
 
+function dataTableSearchText<T>(column: DataTableColumnSpec<T>, row: T): string {
+  return dataTableText((column.searchValue ?? column.value)(row)).toLocaleLowerCase();
+}
+
+export const DATA_TABLE_MIN_COLUMN_WIDTH = 96;
+
+export function dataTableMinWidth<T>(columns: readonly DataTableColumnSpec<T>[], widths: Record<string, number>): number {
+  return columns.reduce((total, column) => total + Math.max(
+    widths[column.id] ?? column.defaultWidth ?? 0,
+    column.minWidth ?? DATA_TABLE_MIN_COLUMN_WIDTH,
+  ), 0);
+}
+
 export function filterDataTableRows<T>(
   rows: readonly T[],
   columns: readonly DataTableColumnSpec<T>[],
@@ -78,10 +92,10 @@ export function filterDataTableRows<T>(
   const needle = search.trim().toLocaleLowerCase();
   return rows.filter((row) => {
     for (const { column, needle: filter } of active) {
-      if (!dataTableText(column.value(row)).toLocaleLowerCase().includes(filter)) return false;
+      if (!dataTableSearchText(column, row).includes(filter)) return false;
     }
     if (!needle) return true;
-    return columns.some((column) => dataTableText(column.value(row)).toLocaleLowerCase().includes(needle));
+    return columns.some((column) => dataTableSearchText(column, row).includes(needle));
   });
 }
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   clampDataTableWidth,
+  DATA_TABLE_MIN_COLUMN_WIDTH,
+  dataTableMinWidth,
   dataTableFileName,
   dataTableToCsv,
   defaultDataTableState,
@@ -83,5 +85,25 @@ describe("data table", () => {
     }), fallback)).toEqual({ sort: { columnId: "runs", direction: "desc" }, filters: { name: "a" }, search: "x", widths: { name: 960 }, pageSize: 50 });
     expect(parseDataTableState(JSON.stringify({ sort: { columnId: "runs", direction: "up" }, pageSize: 7 }), fallback))
       .toMatchObject({ sort: null, pageSize: 25 });
+  });
+
+  it("searches and filters by the text people see when a column provides it", () => {
+    const priced = [{ cents: 150 }, { cents: 20 }];
+    const cost: DataTableColumnSpec<{ cents: number }>[] = [
+      { id: "cost", header: "Cost", value: (row) => row.cents, searchValue: (row) => `$${(row.cents / 100).toFixed(2)}` },
+    ];
+    expect(filterDataTableRows(priced, cost, { cost: "1.50" }, "")).toEqual([{ cents: 150 }]);
+    expect(filterDataTableRows(priced, cost, {}, "$0.20")).toEqual([{ cents: 20 }]);
+    expect(sortDataTableRows(priced, cost, { columnId: "cost", direction: "asc" })).toEqual([{ cents: 20 }, { cents: 150 }]);
+  });
+
+  it("gives the table a minimum width from its columns", () => {
+    const cols: DataTableColumnSpec<object>[] = [
+      { id: "a", header: "A", value: () => "", defaultWidth: 220 },
+      { id: "b", header: "B", value: () => "" },
+      { id: "c", header: "C", value: () => "", minWidth: 140 },
+    ];
+    expect(dataTableMinWidth(cols, {})).toBe(220 + DATA_TABLE_MIN_COLUMN_WIDTH + 140);
+    expect(dataTableMinWidth(cols, { b: 300 })).toBe(220 + 300 + 140);
   });
 });
