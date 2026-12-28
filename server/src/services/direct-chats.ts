@@ -1,4 +1,5 @@
-import { and, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import { chatShareRecipients, companyMemberships, directChatMessages, directChats } from "@paperclipai/db";
 import type {
@@ -96,7 +97,7 @@ export function directChatService(db: Db) {
             and(
               eq(directChats.companyId, companyId),
               or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
-              notInArray(directChats.id, chats.map((chat) => chat.id)),
+              sql`${directChats.id} <> all(${sql.param(chats.map((chat) => chat.id))}::uuid[])`,
               sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.body} is not null and ${directChatMessages.createdAt} > ${myLastReadAt})`,
             ),
           )
@@ -114,7 +115,7 @@ export function directChatService(db: Db) {
             createdAt: directChatMessages.createdAt,
           })
           .from(directChatMessages)
-          .where(inArray(directChatMessages.chatId, chatIds))
+          .where(inUuidArray(directChatMessages.chatId, chatIds))
           .orderBy(directChatMessages.chatId, desc(directChatMessages.createdAt)),
         db
           .select({
@@ -128,7 +129,7 @@ export function directChatService(db: Db) {
           .innerJoin(directChats, eq(directChats.id, directChatMessages.chatId))
           .where(
             and(
-              inArray(directChatMessages.chatId, chatIds),
+              inUuidArray(directChatMessages.chatId, chatIds),
               sql`${directChatMessages.authorUserId} <> ${userId}`,
               sql`${directChatMessages.createdAt} > coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`,
             ),
@@ -145,7 +146,7 @@ export function directChatService(db: Db) {
               createdAt: directChatMessages.createdAt,
             })
             .from(directChatMessages)
-            .where(inArray(directChatMessages.id, latestTextIds))
+            .where(inUuidArray(directChatMessages.id, latestTextIds))
         : [];
       const latestTextById = new Map(latestTextRows.map((row) => [row.id, row]));
       const lastByChat = new Map(lastRows.map((row) => [row.chatId, row]));
@@ -214,7 +215,7 @@ export function directChatService(db: Db) {
               eq(directChatMessages.chatId, chat.id),
               gte(directChatMessages.createdAt, new Date(last)),
               lt(directChatMessages.createdAt, new Date(last + 1)),
-              notInArray(directChatMessages.id, rows.map((row) => row.id)),
+              sql`${directChatMessages.id} <> all(${sql.param(rows.map((row) => row.id))}::uuid[])`,
             ),
           )
           .orderBy(desc(directChatMessages.createdAt), desc(directChatMessages.id)));
