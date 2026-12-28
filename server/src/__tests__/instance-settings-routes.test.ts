@@ -15,6 +15,7 @@ const mockInstanceSettingsService = vi.hoisted(() => ({
   updateGeneral: vi.fn(),
   updateExperimental: vi.fn(),
   listCompanyIds: vi.fn(),
+  listAgentCompanies: vi.fn(),
 }));
 const mockHeartbeatService = vi.hoisted(() => ({
   computeTaskDrain: vi.fn(),
@@ -130,6 +131,8 @@ describe("instance settings routes", () => {
     mockInstanceSettingsService.updateGeneral.mockReset();
     mockInstanceSettingsService.updateExperimental.mockReset();
     mockInstanceSettingsService.listCompanyIds.mockReset();
+    mockInstanceSettingsService.listAgentCompanies.mockReset();
+    mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map());
     mockHeartbeatService.computeTaskDrain.mockReset();
     mockHeartbeatService.applyTaskDrain.mockReset();
     mockHeartbeatService.stopTaskDrain.mockReset();
@@ -1176,6 +1179,8 @@ describe("instance settings routes", () => {
       activeRuns: 0,
       pendingWakes: 0,
       quiescent: true,
+      exemptAgentIds: [] as string[],
+      exemptActiveRuns: 0,
     };
 
     afterEach(() => {
@@ -1228,6 +1233,32 @@ describe("instance settings routes", () => {
         .send({ exemptAgentIds: [exemptAgentId] }).expect(200);
       expect(mockHeartbeatService.computeTaskDrain).toHaveBeenCalledWith({ ttlMs: null, exemptAgentIds: [exemptAgentId] });
       expect(res.body.exemptAgentIds).toEqual([exemptAgentId]);
+    });
+
+    it("shows a member only the exempt agents of their own companies", async () => {
+      const ownAgentId = "5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21";
+      const otherAgentId = "8c3e4b1a-2d5f-4e6a-9b7c-1f0e2d3c4b5a";
+      mockHeartbeatService.getTaskDrainStatus.mockReturnValue({ ...idleStatus, draining: true, exemptAgentIds: [ownAgentId, otherAgentId] });
+      mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map([[ownAgentId, "company-1"], [otherAgentId, "company-2"]]));
+      const member = await request(createApp(nonAdminActor)).get("/api/instance/task-drain").expect(200);
+      expect(member.body.exemptAgentIds).toEqual([ownAgentId]);
+      const admin = await request(createApp(adminActor)).get("/api/instance/task-drain").expect(200);
+      expect(admin.body.exemptAgentIds).toEqual([ownAgentId, otherAgentId]);
+    });
+
+    it("names only each company's own exempt agents in its audit row", async () => {
+      const firstAgentId = "5a1d2c9e-7f3b-4c1e-9d2a-0b8e6f4a3c21";
+      const secondAgentId = "8c3e4b1a-2d5f-4e6a-9b7c-1f0e2d3c4b5a";
+      mockInstanceSettingsService.listCompanyIds.mockResolvedValue(["company-1", "company-2", "company-3"]);
+      mockInstanceSettingsService.listAgentCompanies.mockResolvedValue(new Map([[firstAgentId, "company-1"], [secondAgentId, "company-2"]]));
+      mockHeartbeatService.getTaskDrainStatus.mockReturnValue(idleStatus);
+      mockHeartbeatService.computeTaskDrain.mockReturnValue({ startedAt: new Date(), expiresAt: null, exemptAgentIds: [firstAgentId, secondAgentId] });
+      await request(createApp(adminActor)).post("/api/instance/task-drain")
+        .send({ exemptAgentIds: [firstAgentId, secondAgentId] }).expect(200);
+      const auditDetails = Object.fromEntries(mockLogActivity.mock.calls.map(([, input]) => [input.companyId, input.details]));
+      expect(auditDetails["company-1"].exemptAgentIds).toEqual([firstAgentId]);
+      expect(auditDetails["company-2"].exemptAgentIds).toEqual([secondAgentId]);
+      expect(auditDetails["company-3"]).not.toHaveProperty("exemptAgentIds");
     });
 
     it.each([

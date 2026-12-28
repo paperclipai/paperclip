@@ -12,7 +12,7 @@ import {
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
-import { companies, instanceSettings } from "@paperclipai/db";
+import { agents, companies, instanceSettings } from "@paperclipai/db";
 
 /**
  * A `Db` or an open transaction handle — the subset of query builders the
@@ -45,7 +45,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import {
   commitLiveManagedInstanceConfig,
   getLiveManagedConfigGeneration,
@@ -995,5 +995,15 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         .then((rows) => rows.map((row) => row.id));
       return isDatabaseTransaction(db) ? read() : retryIdempotentDatabaseOperation(read);
     },
+
+    /** The company of each named agent that exists. */
+    listAgentCompanies: async (agentIds: string[]): Promise<Map<string, string>> =>
+      agentIds.length === 0
+        ? new Map()
+        : db
+          .select({ id: agents.id, companyId: agents.companyId })
+          .from(agents)
+          .where(inArray(agents.id, agentIds))
+          .then((rows) => new Map(rows.map((row) => [row.id, row.companyId]))),
   };
 }

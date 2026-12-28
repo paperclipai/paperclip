@@ -330,6 +330,17 @@ export function instanceSettingsRoutes(
     },
   );
 
+  // The exemption list is instance-wide. A member who is not an instance
+  // admin sees only the exempt agents of the companies they belong to.
+  const visibleExemptAgentIds = async (req: Request, exemptAgentIds: string[]): Promise<string[]> => {
+    if (exemptAgentIds.length === 0 || req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
+      return exemptAgentIds;
+    }
+    const memberCompanyIds = new Set(req.actor.companyIds ?? []);
+    const agentCompanies = await svc.listAgentCompanies(exemptAgentIds);
+    return exemptAgentIds.filter(id => memberCompanyIds.has(agentCompanies.get(id) ?? ""));
+  };
+
   const readTaskDrainStatus: RequestHandler = async (req, res) => {
     assertBoardOrgAccess(req);
     if (req.query.upgradeReadiness === "1") {
@@ -375,7 +386,8 @@ export function instanceSettingsRoutes(
       res.json({ ...heartbeat.getTaskDrainStatus(), idleSleepSafety });
       return;
     }
-    res.json(heartbeat.getTaskDrainStatus());
+    const status = heartbeat.getTaskDrainStatus();
+    res.json({ ...status, exemptAgentIds: await visibleExemptAgentIds(req, status.exemptAgentIds) });
   };
   router.get("/instance/task-drain", readTaskDrainStatus);
   router.post("/instance/task-drain/status", async (req, res, next) => {
@@ -413,6 +425,10 @@ export function instanceSettingsRoutes(
         // record, or none does. The drain mutation below runs only after
         // this transaction commits, so a failed write leaves the live
         // drain untouched and there is no partial state to roll back.
+        // Each company's audit row names only that company's exempt agents.
+        const agentCompanies = await svc.listAgentCompanies(computed.exemptAgentIds ?? []);
+        const companyExemptAgentIds = (companyId: string) =>
+          (computed.exemptAgentIds ?? []).filter(id => agentCompanies.get(id) === companyId);
         const postCommitActivityPublications: ActivityPublication[] = [];
         await db.transaction((tx) =>
           Promise.all(
@@ -431,7 +447,7 @@ export function instanceSettingsRoutes(
                   startedAt: computed.startedAt,
                   expiresAt: computed.expiresAt,
                   ...(computed.ownerId ? { purpose: "idle", ownerId: computed.ownerId } : {}),
-                  ...(computed.exemptAgentIds ? { exemptAgentIds: computed.exemptAgentIds } : {}),
+                  ...(companyExemptAgentIds(companyId).length ? { exemptAgentIds: companyExemptAgentIds(companyId) } : {}),
                 },
               }, postCommitActivityPublications),
             ),
