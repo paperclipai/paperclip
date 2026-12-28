@@ -4,7 +4,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
 import { CommandPalette } from "./CommandPalette";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 if (typeof globalThis.ResizeObserver === "undefined") {
   globalThis.ResizeObserver = class ResizeObserver {
@@ -13,8 +16,19 @@ if (typeof globalThis.ResizeObserver === "undefined") {
     disconnect() {}
   };
 }
+if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
+  Element.prototype.scrollIntoView = () => {};
+}
 
 const COMPANY_ID = "company-1";
+
+const mocks = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  getExperimental: vi.fn(),
+  combinedInboxTasksEnabled: false,
+  responsibilitiesEnabled: false,
+  teamsEnabled: false,
+}));
 
 vi.mock("@/api/issues", () => ({
   issuesApi: {
@@ -33,7 +47,7 @@ vi.mock("@/api/auth", () => ({
   authApi: { getSession: vi.fn().mockResolvedValue({ user: { id: "user-1" } }) },
 }));
 vi.mock("@/api/instanceSettings", () => ({
-  instanceSettingsApi: { getExperimental: vi.fn().mockResolvedValue({}) },
+  instanceSettingsApi: { getExperimental: mocks.getExperimental },
 }));
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: COMPANY_ID }),
@@ -45,25 +59,59 @@ vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: false, setSidebarOpen: vi.fn() }),
 }));
 vi.mock("@/hooks/useCombinedInboxTasksEnabled", () => ({
-  useCombinedInboxTasksEnabled: () => ({ enabled: false }),
+  useCombinedInboxTasksEnabled: () => ({ enabled: mocks.combinedInboxTasksEnabled }),
 }));
 vi.mock("@/hooks/useResponsibilitiesEnabled", () => ({
-  useResponsibilitiesEnabled: () => ({ enabled: false }),
+  useResponsibilitiesEnabled: () => ({ enabled: mocks.responsibilitiesEnabled }),
+}));
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => ({ enabled: mocks.teamsEnabled, loaded: true, error: null, retry: vi.fn() }),
 }));
 vi.mock("@/lib/router", () => ({
-  useNavigate: () => vi.fn(),
+  useNavigate: () => mocks.navigate,
   useLocation: () => ({ pathname: "/ACME/issues", search: "", hash: "" }),
 }));
 vi.mock("@/components/AgentIdentity", () => ({
   AgentIdentity: ({ agent }: { agent: { name: string } }) => <span>{agent.name}</span>,
 }));
 
-describe("CommandPalette stable modal height", () => {
+async function openPalette() {
+  await act(async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
+  });
+}
+
+async function typeQuery(value: string) {
+  const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
+  expect(input).not.toBeNull();
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    setter?.call(input, value);
+    input!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  return input!;
+}
+
+function getVisibleItems(): HTMLElement[] {
+  return Array.from(document.body.querySelectorAll<HTMLElement>('[data-slot="command-item"]'));
+}
+
+function findItemByExactLabel(label: string): HTMLElement | undefined {
+  return getVisibleItems().find((item) => item.textContent?.trim() === label);
+}
+
+describe("CommandPalette", () => {
   let client: QueryClient;
   let container: HTMLDivElement;
   let root: Root;
 
   beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.getExperimental.mockResolvedValue({});
+    mocks.combinedInboxTasksEnabled = false;
+    mocks.responsibilitiesEnabled = false;
+    mocks.teamsEnabled = false;
+
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -85,9 +133,7 @@ describe("CommandPalette stable modal height", () => {
       );
     });
 
-    await act(async () => {
-      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true }));
-    });
+    await openPalette();
 
     const list = document.body.querySelector('[data-slot="command-list"]');
     expect(list).not.toBeNull();
@@ -95,20 +141,13 @@ describe("CommandPalette stable modal height", () => {
     expect(list?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
     expect(document.body.querySelector('[data-testid="command-search-all"]')).toBeNull();
 
-    const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]');
-    expect(input).not.toBeNull();
+    const input = await typeQuery("zzzznonexistentquery");
 
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-      setter?.call(input, "zzzznonexistentquery");
-      input!.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-
-    expect(input?.value).toBe("zzzznonexistentquery");
+    expect(input.value).toBe("zzzznonexistentquery");
     const searchAll = document.body.querySelector('[data-testid="command-search-all"]');
     expect(searchAll).not.toBeNull();
     expect(searchAll?.textContent).toContain("zzzznonexistentquery");
-    const visibleItems = document.body.querySelectorAll('[data-slot="command-item"]');
+    const visibleItems = getVisibleItems();
     expect(visibleItems).toHaveLength(1);
     expect(visibleItems[0]).toBe(searchAll);
 
@@ -116,5 +155,192 @@ describe("CommandPalette stable modal height", () => {
     expect(listAfterSearch).not.toBeNull();
     expect(listAfterSearch?.classList.contains("h-(--sz-300px)")).toBe(true);
     expect(listAfterSearch?.classList.contains("max-h-(--sz-60vh)")).toBe(true);
+  });
+
+  it("exposes all key workspace and settings pages and navigates to them", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    const expectedPages: Array<[string, string]> = [
+      ["Chat", "/chats"],
+      ["Routines", "/routines"],
+      ["Routines Directory", "/routines/directory"],
+      ["Artifacts", "/artifacts"],
+      ["Skills", "/skills"],
+      ["Skill Sources", "/skills/sources"],
+      ["My Skills", "/skills/studio"],
+      ["Plugins", "/apps"],
+      ["Approvals", "/approvals/pending"],
+      ["Decisions", "/decisions"],
+      ["Activity", "/activity"],
+      ["Runs", "/activity/runs"],
+      ["Commentary", "/activity/commentary"],
+      ["Costs", "/activity/costs"],
+      ["Budgets", "/activity/budgets"],
+      ["Timeline", "/activity/timeline"],
+      ["Search", "/search"],
+      ["Companies", "/companies"],
+      ["Settings", "/company/settings"],
+      ["Profile", "/company/settings/instance/profile"],
+      ["Members", "/company/settings/members"],
+      ["Secrets", "/company/settings/secrets"],
+      ["Environments", "/company/settings/instance/environments"],
+      ["Connections", "/company/settings/connections"],
+      ["Access", "/company/settings/instance/access"],
+      ["Export", "/company/export"],
+      ["Import", "/company/import"],
+      ["Experimental", "/company/settings/instance/experimental"],
+      ["System plugins", "/company/settings/instance/plugins"],
+      ["Adapters", "/company/settings/instance/adapters"],
+    ];
+
+    for (const [label, expectedPath] of expectedPages) {
+      mocks.navigate.mockClear();
+      await openPalette();
+      const item = findItemByExactLabel(label);
+      expect(item, `expected Cmd+K page item "${label}"`).toBeDefined();
+      await act(async () => {
+        item!.click();
+      });
+      expect(mocks.navigate).toHaveBeenCalledWith(expectedPath);
+    }
+  });
+
+  it("respects feature flags for Teams, Databases, Workspaces, Conference Room, Responsibilities, and combined Inbox", async () => {
+    mocks.teamsEnabled = true;
+    mocks.responsibilitiesEnabled = true;
+    mocks.combinedInboxTasksEnabled = true;
+    mocks.getExperimental.mockResolvedValue({
+      enableRecords: true,
+      enableIsolatedWorkspaces: true,
+      enableConferenceRoomChat: true,
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(findItemByExactLabel("Databases")).toBeDefined();
+    });
+
+    const gatedPages: Array<[string, string]> = [
+      ["Dashboard", "/responsibilities"],
+      ["Inbox", "/decisions"],
+      ["My work", "/issues?view=mine"],
+      ["Teams", "/company/settings/teams"],
+      ["Databases", "/records"],
+      ["Workspaces", "/workspaces"],
+      ["Conference Room", "/board-chat"],
+    ];
+
+    for (const [label, expectedPath] of gatedPages) {
+      mocks.navigate.mockClear();
+      await openPalette();
+      const item = findItemByExactLabel(label);
+      expect(item, `expected feature-gated Cmd+K item "${label}"`).toBeDefined();
+      await act(async () => {
+        item!.click();
+      });
+      expect(mocks.navigate).toHaveBeenCalledWith(expectedPath);
+    }
+  });
+
+  it("hides feature-gated pages when disabled and omits operator-hidden settings pages", async () => {
+    client.setQueryData(queryKeys.health, {
+      status: "ok",
+      hiddenSettings: ["company.secrets", "instance.plugins", "instance.adapters"],
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+
+    expect(findItemByExactLabel("Teams")).toBeUndefined();
+    expect(findItemByExactLabel("Databases")).toBeUndefined();
+    expect(findItemByExactLabel("Workspaces")).toBeUndefined();
+    expect(findItemByExactLabel("Conference Room")).toBeUndefined();
+
+    expect(findItemByExactLabel("Secrets")).toBeUndefined();
+    expect(findItemByExactLabel("System plugins")).toBeUndefined();
+    expect(findItemByExactLabel("Adapters")).toBeUndefined();
+    expect(findItemByExactLabel("Members")).toBeDefined();
+  });
+
+  it("navigates to a matching page via keyboard Enter instead of hijacking to full search when no tasks match", async () => {
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    const input = await typeQuery("routines");
+
+    const routinesItem = findItemByExactLabel("Routines");
+    expect(routinesItem).toBeDefined();
+
+    // Move selection from "Search all for routines" down to "Routines" and press Enter.
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
+    expect(mocks.navigate).toHaveBeenCalledWith("/routines");
+
+    // When no pages/items match, Enter still triggers full search via the Search all item.
+    mocks.navigate.mockClear();
+    await openPalette();
+    const emptyInput = await typeQuery("zzzznonexistentquery");
+    await act(async () => {
+      emptyInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("/search?q=zzzznonexistentquery");
+  });
+
+  it("matches pages by common keywords like apps, audit, and records", async () => {
+    mocks.getExperimental.mockResolvedValue({ enableRecords: true });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(findItemByExactLabel("Databases")).toBeDefined();
+    });
+
+    await typeQuery("apps");
+    expect(findItemByExactLabel("Plugins")).toBeDefined();
+
+    await typeQuery("audit");
+    expect(findItemByExactLabel("Activity")).toBeDefined();
+
+    await typeQuery("records");
+    expect(findItemByExactLabel("Databases")).toBeDefined();
   });
 });
