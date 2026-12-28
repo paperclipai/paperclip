@@ -144,6 +144,21 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       .where(eq(issueThreadInteractions.id, review.interactionId)))[0]).toMatchObject({ status: "pending" });
   });
 
+  it("defers the reviewer's retryable failure instead of ending it when the reviewer agent is paused while its review is open", async () => {
+    const review = await seedInterruptedReview();
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, reviewerId));
+    try {
+      const [claim] = await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [review.runId] });
+      expect(claim).toMatchObject({ kind: "blocked", runId: review.runId, reason: "native_retry_admission_ineligible" });
+      expect((await db.select().from(issues).where(eq(issues.id, review.issueId)))[0])
+        .toMatchObject({ status: "in_review", executionRunId: review.runId });
+      expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, review.runId)))[0])
+        .toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+    } finally {
+      await db.update(agents).set({ status: "active" }).where(eq(agents.id, reviewerId));
+    }
+  });
+
   it("still ends the reviewer's run when the task has moved past that review", async () => {
     const review = await seedInterruptedReview();
     // The worker's task took a newer status decision, so this review is stale.

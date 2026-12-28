@@ -19,6 +19,8 @@ import { nativeSha256 } from "./canonical.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "./native-run-log-export.js";
 import { readRecoverableRunLog, recoverSettledNativeRunLog } from "./native-run-log-recovery.js";
 import { invalidateInstanceSettingsCache } from "../instance-settings-cache.js";
+import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 
 // Use an explicit guarded test database or a new owned embedded fixture.
 const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_NATIVE_LOG_WATERMARK_DATABASE_URL");
@@ -158,7 +160,10 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
 
   async function publishProductionPrefix(
     f: Awaited<ReturnType<typeof fixture>>, event: PrpEvent,
-    options: { watermark?: boolean; redaction?: () => Promise<CurrentUserRedactionOptions>; diagnostic?: string } = {},
+    options: {
+      watermark?: boolean; redaction?: () => Promise<CurrentUserRedactionOptions>; diagnostic?: string;
+      identityRedactor?: ReturnType<typeof createAgentIdentityRedactor>;
+    } = {},
   ) {
     const [saved] = await db.select({ runtimeMode: heartbeatRuns.runtimeMode }).from(heartbeatRuns)
       .where(eq(heartbeatRuns.id, f.binding.runId));
@@ -168,7 +173,7 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
     const store = f.store();
     const output = createHeartbeatRunOutput(db, {
       run: row!, runId: row!.id, issueId: null, runLogStore: store,
-      identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+      identityRedactor: options.identityRedactor ?? { chunk: (_stream, chunk) => chunk, redact: value => value },
       secretKeys: new Set(), appendRunEvent: async () => undefined,
       getCurrentUserRedactionOptions: options.redaction ?? (async () => ({ enabled: false })),
     });
@@ -295,6 +300,84 @@ describe.skipIf(!support.supported)("native run log source watermarks", () => {
       expect(entry.payload.api_key).toBe("***REDACTED***");
       expect(entry.payload.header).toBe("Authorization: ***REDACTED***");
     }
+  });
+
+  async function publishWithRotatedSecret(
+    previous = "fixture-rotated-installation-token-previous-0001",
+    current = "fixture-rotated-installation-token-current-0002",
+  ) {
+    const f = await fixture();
+    await createRunOutputSecretStore(db).registerAll(f.binding.companyId, f.binding.runId, [previous]);
+    const event = toolEvent(f, `remote origin uses ${previous} for fetch`);
+    const outage = failPublishedPrefixProof(f);
+    const published = await publishProductionPrefix(f, event, {
+      identityRedactor: createAgentIdentityRedactor(undefined, [previous]),
+    });
+    expect(outage.failures()).toBeGreaterThan(0);
+    outage.restore();
+    expect(published.prefix).not.toContain(previous);
+    expect(published.prefix).toContain("***REDACTED***");
+    const suffix: PrpEvent = { ...f.event(2), payload: { text: `retained ${previous} and fresh ${current}` } };
+    await f.persist(suffix, 5);
+    return { f, previous, current, ...published };
+  }
+
+  it.each([
+    ["a since-rotated secret", undefined, undefined],
+    ["a secret that contains the current attempt's secret",
+      "fixture-prefix-overlapping-installation-token-0001", "overlapping-installation-token-0001"],
+  ])("re-verifies a resumed attempt's prefix that an earlier attempt redacted with %s", async (_name, earlier, later) => {
+    const { f, previous, current, handle, prefix } = await publishWithRotatedSecret(earlier, later);
+    const row = { id: f.binding.runId, companyId: f.binding.companyId, agentId: f.binding.agentId,
+      status: "running", runtimeMode: "native", logStore: "s3_segments", logRef: handle.logRef,
+      logBytes: null, lastOutputSeq: 1, lastOutputAt: null } as typeof heartbeatRuns.$inferSelect;
+    const store = f.store();
+    const resumed = createHeartbeatRunOutput(db, {
+      run: row, runId: row.id, issueId: null, runLogStore: store,
+      identityRedactor: createAgentIdentityRedactor(undefined, [current]),
+      secretKeys: new Set(), appendRunEvent: async () => undefined,
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+      retainedOutputSecretValues: () => createRunOutputSecretStore(db).valuesForRun(row.companyId, row.id),
+    });
+    await resumed.begin(row);
+    await store.finalize(resumed.handle!);
+    const content = await readAll(f.store(), handle);
+    expect(content.startsWith(prefix)).toBe(true);
+    expect(content).not.toContain(previous);
+    expect(content).not.toContain(current);
+    const entries = content.trim().split("\n").map(line => JSON.parse(JSON.parse(line).chunk).event);
+    expect(entries.map(entry => entry.sourceEventId)).toEqual(["source:1", "source:2"]);
+  });
+
+  it("rejects a resumed prefix whose redaction no retained secret explains", async () => {
+    const { f, handle, prefix } = await publishWithRotatedSecret();
+    const row = { id: f.binding.runId, companyId: f.binding.companyId, agentId: f.binding.agentId,
+      status: "running", runtimeMode: "native", logStore: "s3_segments", logRef: handle.logRef,
+      logBytes: null, lastOutputSeq: 1, lastOutputAt: null } as typeof heartbeatRuns.$inferSelect;
+    const store = f.store();
+    const resumed = createHeartbeatRunOutput(db, {
+      run: row, runId: row.id, issueId: null, runLogStore: store,
+      identityRedactor: createAgentIdentityRedactor(undefined, ["fixture-unrelated-current-secret-0003"]),
+      secretKeys: new Set(), appendRunEvent: async () => undefined,
+      getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+      retainedOutputSecretValues: async () => ["fixture-unrelated-retained-secret-0004"],
+    });
+    await expect(resumed.begin(row)).rejects.toThrow("native_log_source_coverage_unproven");
+    if (resumed.handle) await store.finalize(resumed.handle);
+    expect(await readAll(f.store(), handle)).toBe(prefix);
+  });
+
+  it("cold-recovers a settled prefix that an attempt redacted with its secret environment", async () => {
+    const { f, previous, current, handle, prefix } = await publishWithRotatedSecret();
+    await f.settle(handle.logRef);
+    const cold = f.store();
+    await recoverSettledNativeRunLog(db, cold, handle.logRef, async () => ({ enabled: false }));
+    const content = await readAll(cold, handle);
+    expect(content.startsWith(prefix)).toBe(true);
+    expect(content).not.toContain(previous);
+    expect(content).toContain(current);
+    const entries = content.trim().split("\n").map(line => JSON.parse(JSON.parse(line).chunk).event);
+    expect(entries.map(entry => entry.sourceEventId)).toEqual(["source:1", "source:2"]);
   });
 
   it("leaves old unprovable multi-string compaction failed and byte-identical", async () => {

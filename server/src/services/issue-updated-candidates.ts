@@ -345,11 +345,11 @@ export async function selectUpdatedCandidatePage(
         WITH
           narrow_limited AS MATERIALIZED (
             SELECT
-              ${issues.id} AS id,
-              ${issues.updatedAt} AS updated_at
-            FROM ${issues}
+              "issues"."id" AS id,
+              "issues"."updated_at" AS updated_at
+            FROM "issues"
             WHERE ${whereClause}
-            ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+            ORDER BY "issues"."updated_at" DESC, "issues"."id" DESC
             LIMIT ${probeLimit}
           ),
           narrow_raw AS MATERIALIZED (
@@ -380,19 +380,19 @@ export async function selectUpdatedCandidatePage(
               ) AS canonical_at
             FROM seed_raw s
             LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = s.id
-              ORDER BY ${issueComments.createdAt} DESC
+              SELECT "issue_comments"."created_at" AS latest_comment_at
+              FROM "issue_comments"
+              WHERE "issue_comments"."company_id" = ${companyId}
+                AND "issue_comments"."issue_id" = s.id
+              ORDER BY "issue_comments"."created_at" DESC
               LIMIT 1
             ) lc ON TRUE
             LEFT JOIN LATERAL (
-              SELECT ${activityLog.createdAt} AS latest_log_at
-              FROM ${activityLog}
+              SELECT "activity_log"."created_at" AS latest_log_at
+              FROM "activity_log"
               WHERE ${canonicalLogFilter}
-                AND ${activityLog.entityId} = s.id::text
-              ORDER BY ${activityLog.createdAt} DESC
+                AND "activity_log"."entity_id" = s.id::text
+              ORDER BY "activity_log"."created_at" DESC
               LIMIT 1
             ) ll ON TRUE
           ),
@@ -423,26 +423,26 @@ export async function selectUpdatedCandidatePage(
               ON (SELECT use_recent_comments FROM recent_cutoff_flags)
               AND rc.issue_id = e.id
             LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
+              SELECT "issue_comments"."created_at" AS latest_comment_at
+              FROM "issue_comments"
               WHERE NOT (SELECT use_recent_comments FROM recent_cutoff_flags)
-                AND ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = e.id
-                AND ${issueComments.createdAt} > (SELECT t_cutoff FROM cutoff)
-              ORDER BY ${issueComments.createdAt} DESC
+                AND "issue_comments"."company_id" = ${companyId}
+                AND "issue_comments"."issue_id" = e.id
+                AND "issue_comments"."created_at" > (SELECT t_cutoff FROM cutoff)
+              ORDER BY "issue_comments"."created_at" DESC
               LIMIT 1
             ) lc ON TRUE
             LEFT JOIN recent_logs_agg rl
               ON (SELECT use_recent_logs FROM recent_cutoff_flags)
               AND rl.entity_id = e.id::text
             LEFT JOIN LATERAL (
-              SELECT ${activityLog.createdAt} AS latest_log_at
-              FROM ${activityLog}
+              SELECT "activity_log"."created_at" AS latest_log_at
+              FROM "activity_log"
               WHERE NOT (SELECT use_recent_logs FROM recent_cutoff_flags)
                 AND ${canonicalLogFilter}
-                AND ${activityLog.entityId} = e.id::text
-                AND ${activityLog.createdAt} > (SELECT t_cutoff FROM cutoff)
-              ORDER BY ${activityLog.createdAt} DESC
+                AND "activity_log"."entity_id" = e.id::text
+                AND "activity_log"."created_at" > (SELECT t_cutoff FROM cutoff)
+              ORDER BY "activity_log"."created_at" DESC
               LIMIT 1
             ) ll ON TRUE
             WHERE (
@@ -481,10 +481,10 @@ export async function selectUpdatedCandidatePage(
       await db.execute(sql`
         WITH
           seed_raw AS MATERIALIZED (
-            SELECT ${issues.id} AS id, ${issues.updatedAt} AS updated_at
-            FROM ${issues}
+            SELECT "issues"."id" AS id, "issues"."updated_at" AS updated_at
+            FROM "issues"
             WHERE ${whereClause}
-            ORDER BY ${issues.updatedAt} DESC, ${issues.id} DESC
+            ORDER BY "issues"."updated_at" DESC, "issues"."id" DESC
             LIMIT ${pageWindow}
           ),
           seed_top AS MATERIALIZED (
@@ -500,19 +500,19 @@ export async function selectUpdatedCandidatePage(
               ) AS canonical_at
             FROM seed_raw s
             LEFT JOIN LATERAL (
-              SELECT ${issueComments.createdAt} AS latest_comment_at
-              FROM ${issueComments}
-              WHERE ${issueComments.companyId} = ${companyId}
-                AND ${issueComments.issueId} = s.id
-              ORDER BY ${issueComments.createdAt} DESC
+              SELECT "issue_comments"."created_at" AS latest_comment_at
+              FROM "issue_comments"
+              WHERE "issue_comments"."company_id" = ${companyId}
+                AND "issue_comments"."issue_id" = s.id
+              ORDER BY "issue_comments"."created_at" DESC
               LIMIT 1
             ) lc ON TRUE
             LEFT JOIN LATERAL (
-              SELECT ${activityLog.createdAt} AS latest_log_at
-              FROM ${activityLog}
+              SELECT "activity_log"."created_at" AS latest_log_at
+              FROM "activity_log"
               WHERE ${canonicalLogFilter}
-                AND ${activityLog.entityId} = s.id::text
-              ORDER BY ${activityLog.createdAt} DESC
+                AND "activity_log"."entity_id" = s.id::text
+              ORDER BY "activity_log"."created_at" DESC
               LIMIT 1
             ) ll ON TRUE
           )

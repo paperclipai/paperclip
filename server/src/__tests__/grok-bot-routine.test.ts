@@ -52,25 +52,6 @@ function acknowledgement(row: Awaited<ReturnType<typeof verification>>) {
   return { correlationId: row.id, bindingId: row.bindingId, bindingGeneration: row.bindingGeneration, challenge: wake.challenge };
 }
 
-async function admittedWork(f: Awaited<ReturnType<typeof fixture>>, status: "offered" | "accepted") {
-  const verified = await verification(f);
-  await f.service.send(f.company.id, f.agent.id, verified.id);
-  await f.service.acknowledge(f.principal, acknowledgement(verified));
-  const sessionId = randomUUID();
-  const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id,
-    status: "running", runtimeMode: "native", nativeSessionId: sessionId, invocationSource: "assignment", triggerDetail: "system" }).returning();
-  const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Grok assignment",
-    assigneeAgentId: f.agent.id, executionRunId: run!.id, checkoutRunId: run!.id, status: "in_progress" }).returning();
-  await db.update(heartbeatRuns).set({ nativeIssueId: task!.id }).where(eq(heartbeatRuns.id, run!.id));
-  await db.insert(nativeRunFinalizations).values({ runId: run!.id, companyId: f.company.id, issueId: task!.id,
-    phase: "observed", controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 60_000) });
-  const [work] = await db.insert(dotRunnerAssignments).values({ companyId: f.company.id, agentId: f.agent.id,
-    bindingId: f.pairing.bindingId, bindingGeneration: 1, runId: run!.id, normalizedSessionId: sessionId, turnId: randomUUID(),
-    controllerGeneration: 1, catalogDigest: "test", status, projection: {},
-    acceptBy: new Date(Date.now() + 60_000), expiresAt: new Date(Date.now() + 60_000) }).returning();
-  return { run: run!, task: task!, work: work! };
-}
-
 async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof dotRunnerAssignments.$inferSelect, issueId?: string) {
   const requestId = randomUUID();
   await db.insert(dotRunnerOperations).values({ companyId: f.company.id, assignmentId: work.id, requestId,
@@ -86,7 +67,7 @@ async function acceptance(f: Awaited<ReturnType<typeof fixture>>, work: typeof d
 describe("durable Grok routine qualification", () => {
   it("refreshes task chat once an acceptance receipt commits", async () => {
     const f = await fixture();
-    const { task, work } = await admittedWork(f, "offered");
+    const { task, work } = await f.admitWork("offered");
     const accept = await acceptance(f, work, task.id);
     const updates: Array<Promise<typeof dotRunnerAssignments.$inferSelect | undefined>> = [];
     const unsubscribe = subscribeCompanyLiveEvents(f.company.id, (event) => {
@@ -214,6 +195,10 @@ describe("durable Grok routine qualification", () => {
     expect(list.status).toBe(200);
     const names = list.body.result.tools.map((tool: {name: string}) => tool.name);
     expect(names).toContain("paperclip_grok_ack_wake");
+    const inboxTool = list.body.result.tools.find((tool: { name: string }) => tool.name === "paperclip_grok_inbox");
+    expect(inboxTool.description).toContain("Continue paging only when a page contains 50 items and nextCursor advances.");
+    expect(inboxTool.description).not.toMatch(/drain after every (?:event|routine wake)/i);
+    expect(inboxTool.inputSchema.properties.after).toMatchObject({ type: "integer", minimum: 0 });
     expect(names).not.toContain("paperclip_dot_confirm_event");
     expect(names).not.toContain("paperclip_call_api");
     expect(listTools).toHaveBeenCalledTimes(1);
@@ -229,7 +214,7 @@ describe("durable Grok routine qualification", () => {
     expect(listTools).toHaveBeenCalledTimes(1);
     expect(await f.service.state(f.company.id, f.agent.id, row.bindingId)).toMatchObject({ verified: true });
 
-    const { work } = await admittedWork(f, "offered");
+    const { work } = await f.admitWork("offered");
     const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
       assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, wake.id);
@@ -245,6 +230,9 @@ describe("durable Grok routine qualification", () => {
     const read = await invoke("tools/call", { name: "paperclip_grok_read", arguments: { assignmentId: work.id } });
     const assignment = read.body.result.structuredContent.result;
     expect(assignment).toMatchObject({ status: "offered", assignmentId: work.id });
+    expect(assignment.toolUsageInstructions).toContain("For a short self-contained reply, check paperclip_grok_inbox once just before reporting.");
+    expect(assignment.toolUsageInstructions).toContain("Follow the current assignment instructions if an older routine gives different inbox or completion steps.");
+    expect(assignment.completionInstructions).toContain("Use one paperclip_grok_finish call");
     const firstPickup = await pickup();
     const repeatedPickup = await pickup();
     expect(firstPickup.assignment).toEqual(assignment);
@@ -254,6 +242,41 @@ describe("durable Grok routine qualification", () => {
     expect(late.offerAvailable).toBe(false);
     expect(late).not.toHaveProperty("assignment");
     expect(late).not.toHaveProperty("assignmentId");
+  });
+
+  it("preserves a correction arriving after the first Grok inbox page", async () => {
+    const f = await fixture();
+    const verified = await verification(f);
+    await f.service.send(f.company.id, f.agent.id, verified.id);
+    await f.service.acknowledge(f.principal, acknowledgement(verified));
+    const { work } = await f.admitWork("accepted");
+    const extension = createDotRunnerMcpTools(db);
+    const inbox = async (after: number) => {
+      const { result } = await extension.callTool(f.principal, "paperclip_grok_inbox", { after });
+      return result as Awaited<ReturnType<ReturnType<typeof dotRunnerBroker>["mailbox"]>>;
+    };
+    const baseline = await inbox(0);
+    const reference = {
+      companyId: f.company.id, bindingId: f.pairing.bindingId, bindingGeneration: baseline.generation, assignmentId: work.id,
+    };
+    const old = await db.insert(dotMailboxItems).values(Array.from({ length: 50 }, () => ({
+      ...reference, kind: "operation_result" as const, sourceEventId: randomUUID(),
+      references: { assignmentId: work.id, requestId: randomUUID() },
+    }))).returning({ id: dotMailboxItems.id });
+    const first = await inbox(baseline.nextCursor);
+    expect(first.items.map(item => item.id)).toEqual(old.map(item => item.id));
+    expect(first.nextCursor).toEqual(first.items.at(-1)?.id);
+
+    const commentId = randomUUID();
+    await db.insert(dotMailboxItems).values({
+      ...reference, kind: "follow_up", sourceEventId: randomUUID(), references: { assignmentId: work.id, commentId },
+    });
+    const second = await inbox(first.nextCursor);
+    expect(second.items).toEqual([expect.objectContaining({
+      assignmentId: work.id, kind: "follow_up", references: { assignmentId: work.id, commentId },
+    })]);
+    expect(second.nextCursor).toEqual(second.items[0]!.id);
+    expect(await inbox(second.nextCursor)).toMatchObject({ nextCursor: second.nextCursor, items: [] });
   });
 
   it("rejects acknowledgement after the authorizing person loses permission to manage the agent", async () => {
@@ -336,7 +359,7 @@ describe("durable Grok routine qualification", () => {
 
   it("claims a work wake even when the dispatch pool has only one connection", async () => {
     const f = await fixture();
-    const { work } = await admittedWork(f, "offered");
+    const { work } = await f.admitWork("offered");
     const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     const url = resolveExternalTestDatabaseUrl("PAPERCLIP_GROK_ROUTINE_TEST_DATABASE_URL") ?? temporary!.connectionString;
@@ -353,7 +376,7 @@ describe("durable Grok routine qualification", () => {
   it("lets an unrelated Bot acknowledge work while another company's webhook is stalled", async () => {
     const slow = await fixture(), healthy = await fixture();
     async function offer(f: Awaited<ReturnType<typeof fixture>>) {
-      const { work } = await admittedWork(f, "offered");
+      const { work } = await f.admitWork("offered");
       return f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
         bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     }
@@ -538,7 +561,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it.each(["follow_up", "operation_result"] as const)("does not start another routine for %s during accepted work", async kind => {
-    const f = await fixture(); const { work } = await admittedWork(f, "accepted");
+    const f = await fixture(); const { work } = await f.admitWork("accepted");
     await db.update(grokBotRoutines).set({ lastContactAt: new Date(Date.now() - 60_000) }).where(eq(grokBotRoutines.bindingId, f.pairing.bindingId));
     const sourceEventId = randomUUID(); const requestId = randomUUID();
     if (kind === "follow_up") await db.insert(dotMailboxItems).values({ companyId: f.company.id,
@@ -562,7 +585,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it.each(["new offer", "prepared before restart"] as const)("does not echo delayed Bot-initiated work: %s", async scenario => {
-    const f = await fixture(); const { work, run } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work, run } = await f.admitWork("offered");
     await db.update(heartbeatRuns).set({ contextSnapshot: { grokProactiveRequest: {
       requestId: randomUUID(), bindingId: f.pairing.bindingId, bindingGeneration: 1,
     } } }).where(eq(heartbeatRuns.id, run.id));
@@ -584,7 +607,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("cancels a queued wake when its assignment was already accepted", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const queued = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, work.id));
@@ -641,7 +664,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("cancels an unsent wake when acceptance commits during secret lookup", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const queued = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     const accept = await acceptance(f, work);
@@ -659,7 +682,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("serializes acceptance during the final send check without blocking an authenticated reply", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const queued = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     const accept = await acceptance(f, work);
@@ -690,7 +713,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("allows Stop to fence work while webhook delivery is pending", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const queued = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     const cancelRun = vi.fn().mockResolvedValue(undefined);
@@ -708,7 +731,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("accepts a late acknowledgement after the Bot has claimed its offer", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const sent = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, sent.id);
@@ -721,7 +744,7 @@ describe("durable Grok routine qualification", () => {
 
   it("returns the exact offered assignment on acknowledgement and retries only while it can be accepted", async () => {
     const f = await fixture();
-    const { work } = await admittedWork(f, "offered");
+    const { work } = await f.admitWork("offered");
     const sent = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id,
       bindingId: f.pairing.bindingId, assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
     await f.service.send(f.company.id, f.agent.id, sent.id);
@@ -740,7 +763,7 @@ describe("durable Grok routine qualification", () => {
   });
 
   it("retries rejected offer delivery explicitly while retaining unread feedback", async () => {
-    const f = await fixture(); const { work } = await admittedWork(f, "offered");
+    const f = await fixture(); const { work } = await f.admitWork("offered");
     const sourceEventId = randomUUID();
     await db.insert(dotMailboxItems).values({ companyId: f.company.id, bindingId: f.pairing.bindingId, bindingGeneration: 1,
       assignmentId: work!.id, kind: "follow_up", sourceEventId, references: { consumed: false } });
@@ -829,7 +852,7 @@ describe("durable Grok routine qualification", () => {
 describe("Grok inspection of historical workspace-less Stop", () => {
   async function historicalHold() {
     const f = await fixture();
-    const { run, task, work } = await admittedWork(f, "accepted");
+    const { run, task, work } = await f.admitWork("accepted");
     const finishedAt = new Date(Date.now() - 1000);
     const fileHold = { workspaceRestoreFailure: "restore_failed", workspaceRestoreRecovery: {
       schema: "paperclip.workspace-restore-recovery.v1", runId: run.id, leaseIds: [] as string[],

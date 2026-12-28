@@ -71,12 +71,21 @@ export type AgentPrewarmSource = "composer" | "onboarding";
 export type AgentPrewarmMode = "memory_only" | "full";
 export type AgentPrewarmStatus = "started" | "debounced" | "skipped";
 
+function formatPrewarmBaseScope(
+  projectId: string | null,
+  mentionedSkillKeys: readonly string[],
+  issueId: string | null = null,
+): string {
+  return `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}\0${issueId?.trim().toLowerCase() || ""}`;
+}
+
 export function formatPrewarmScopeSignature(
   projectId: string | null,
   mentionedSkillKeys: readonly string[],
   mode: AgentPrewarmMode = "full",
+  issueId: string | null = null,
 ): string {
-  return `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}\0${mode}`;
+  return `${formatPrewarmBaseScope(projectId, mentionedSkillKeys, issueId)}\0${mode}`;
 }
 
 export interface AgentPrewarmRequest {
@@ -87,6 +96,7 @@ export interface AgentPrewarmRequest {
   mode?: AgentPrewarmMode;
   previousAgentId?: string | null;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: string[];
 }
 
@@ -105,6 +115,7 @@ export interface AgentPrewarmRunnerInput {
   source: AgentPrewarmSource;
   mode?: AgentPrewarmMode;
   projectId: string | null;
+  issueId?: string | null;
   mentionedSkillKeys: string[];
   signal: AbortSignal;
 }
@@ -144,6 +155,7 @@ interface InFlightPrewarmEntry {
     source: AgentPrewarmSource;
     mode: AgentPrewarmMode;
     projectId: string | null;
+    issueId: string | null;
     mentionedSkillKeys: string[];
     scopeSignature: string;
   } | null;
@@ -295,6 +307,7 @@ export class AgentPrewarmCoordinator {
     source: AgentPrewarmSource;
     mode: AgentPrewarmMode;
     projectId: string | null;
+    issueId: string | null;
     mentionedSkillKeys: string[];
     scopeSignature: string;
     nowMs: number;
@@ -378,7 +391,7 @@ export class AgentPrewarmCoordinator {
         ts: input.nowMs,
         scopeSignature: input.scopeSignature,
         mode: input.mode,
-        baseScope: `${input.projectId ?? ""}\0${input.mentionedSkillKeys.join("\u001f")}`,
+        baseScope: formatPrewarmBaseScope(input.projectId, input.mentionedSkillKeys, input.issueId),
       },
     );
     this.recordStart(userKey, input.nowMs);
@@ -393,6 +406,7 @@ export class AgentPrewarmCoordinator {
           source: input.source,
           mode: input.mode,
           projectId: input.projectId,
+          issueId: input.issueId,
           mentionedSkillKeys: input.mentionedSkillKeys,
           signal: controller.signal,
         }),
@@ -412,7 +426,7 @@ export class AgentPrewarmCoordinator {
       controller,
       scopeSignature: input.scopeSignature,
       mode: input.mode,
-      baseScope: `${input.projectId ?? ""}\0${input.mentionedSkillKeys.join("\u001f")}`,
+      baseScope: formatPrewarmBaseScope(input.projectId, input.mentionedSkillKeys, input.issueId),
       pendingRestart: null,
     };
 
@@ -473,9 +487,10 @@ export class AgentPrewarmCoordinator {
     const source: AgentPrewarmSource = input.source ?? "composer";
     const mode: AgentPrewarmMode = input.mode ?? "full";
     const projectId = input.projectId ?? null;
+    const issueId = input.issueId?.trim().toLowerCase() || null;
     const mentionedSkillKeys = normalizeMentionedSkillKeys(input.mentionedSkillKeys);
-    const baseScope = `${projectId ?? ""}\0${mentionedSkillKeys.join("\u001f")}`;
-    const scopeSignature = formatPrewarmScopeSignature(projectId, mentionedSkillKeys, mode);
+    const baseScope = formatPrewarmBaseScope(projectId, mentionedSkillKeys, issueId);
+    const scopeSignature = formatPrewarmScopeSignature(projectId, mentionedSkillKeys, mode, issueId);
 
     this.pruneExpired(userKey, nowMs);
     this.pruneStaleDebounce(nowMs);
@@ -526,6 +541,7 @@ export class AgentPrewarmCoordinator {
             source,
             mode,
             projectId,
+            issueId,
             mentionedSkillKeys,
             scopeSignature,
           };
@@ -552,6 +568,7 @@ export class AgentPrewarmCoordinator {
             source,
             mode,
             projectId,
+            issueId,
             mentionedSkillKeys,
             scopeSignature,
           };
@@ -608,6 +625,7 @@ export class AgentPrewarmCoordinator {
       source,
       mode,
       projectId,
+      issueId,
       mentionedSkillKeys,
       scopeSignature,
       nowMs,
@@ -903,6 +921,7 @@ export async function runAgentPrewarmWork(
         userId: input.userId,
         source: input.source,
         projectId: resolvedProject?.id ?? null,
+        issueId: input.issueId ?? null,
         timeoutMs: deps.envWakeTimeoutMs ?? PREWARM_ENV_WAKE_TIMEOUT_MS,
         signal: input.signal,
         standbyLeaseRegistry: deps.standbyLeaseRegistry,

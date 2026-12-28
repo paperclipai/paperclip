@@ -38,6 +38,7 @@ import {
   type MicrosoftFoundryFormState,
 } from "./MicrosoftFoundryFields";
 import { isHiddenFromProviderPicker } from "./managed-harness";
+import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -280,6 +281,7 @@ export function AiProviderSetup({
   );
   const [apiKey, setApiKey] = useState("");
   const client = useQueryClient();
+  const azureFoundry = useAzureFoundryEnabled();
   const accounts = useQuery(aiConnectionsQueryOptions(companyId, { agentId }));
   const accountsView = useQueryView(accounts);
   const canManageConnections = accounts.data?.canManageConnections ?? false;
@@ -456,7 +458,7 @@ export function AiProviderSetup({
     const options = [
       ...pluginOptions,
       ...providers
-        .filter(p => allowYouCom || p.id !== "youcom-inference")
+        .filter(p => (allowYouCom || p.id !== "youcom-inference") && (azureFoundry.enabled || p.id !== "microsoft-foundry"))
         .filter(p => advancedFilter === undefined || ("advanced" in p) === advancedFilter)
         .map(p => ({
           ...p,
@@ -543,6 +545,19 @@ export function AiProviderSetup({
             </Button>
           )}
         </>
+      ) : isMicrosoftFoundry && !reconnect && !azureFoundry.enabled ? (
+        <div className="space-y-3">
+          <p role="status" className="text-sm text-muted-foreground">
+            {!azureFoundry.loaded
+              ? "Loading connection settings…"
+              : "Microsoft Foundry is not available on this instance."}
+          </p>
+          {!hideCancel && (
+            <Button type="button" variant="ghost" onClick={onCancel}>
+              Cancel
+            </Button>
+          )}
+        </div>
       ) : !advanced ? (
         <AiConnectionCredentialStep
           providerDialog={providerGrid}

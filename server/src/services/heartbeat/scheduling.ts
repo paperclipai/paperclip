@@ -1,5 +1,4 @@
 import { textAsUuid } from "../../database-id-filter.js";
-import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { notifyIssueReviewState } from "../issue-review-state-notifications.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -639,7 +638,6 @@ export function createHeartbeatScheduling(
     try {
       await db.transaction(async (tx) => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch, quietWindowMs } = await resolveReleaseUpdate(tx as unknown as Db);
         const released = await tx.update(issues)
           .set(patch)
@@ -674,7 +672,6 @@ export function createHeartbeatScheduling(
       // failed, and never clobber a monitor that was replaced in the meantime.
       await db.transaction(async tx => {
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         const { patch } = await resolveReleaseUpdate(tx as unknown as Db);
         await tx.update(issues).set(patch)
           .where(issueMonitorClaimCondition(claimed));
@@ -889,7 +886,6 @@ export function createHeartbeatScheduling(
       }
 
       const consumed = await db.transaction(async tx => {
-        await notifyStatusCardIssueChange(tx, claimed.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         return tx.update(issues)
         .set({
@@ -1044,7 +1040,6 @@ export function createHeartbeatScheduling(
 
     const staleClaimThreshold = new Date(now.getTime() - 5 * 60 * 1000);
     const claimed = await db.transaction(async (tx) => {
-      await notifyStatusCardIssueChange(tx, issue.companyId);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       const [updated] = await tx
         .update(issues)
@@ -1118,7 +1113,6 @@ export function createHeartbeatScheduling(
     for (const due of dueMonitors) {
       if (!canContinue()) break;
       const claimed = await db.transaction(async (tx) => {
-        await notifyStatusCardIssueChange(tx, due.companyId);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         const [updated] = await tx
           .update(issues)

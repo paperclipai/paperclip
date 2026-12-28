@@ -10,6 +10,11 @@ import { mockOnboardingLocalAiConnection } from "./helpers/onboarding-ai-connect
 const COMPANY_NAME = `E2E-Test-${Date.now()}`;
 
 test.describe("Onboarding wizard", () => {
+  test.afterEach(async ({ page }) => {
+    await page.unrouteAll({ behavior: "wait" }).catch(() => {});
+    await page.context().unrouteAll({ behavior: "wait" }).catch(() => {});
+  });
+
   test("a reload during a login resumes the same session", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));

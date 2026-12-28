@@ -122,7 +122,9 @@ const support = await getEmbeddedPostgresTestSupport();
 
   function expectPrivateFieldsAbsent(spans: ReadableSpan[]) {
     for (const span of spans) {
-      expect(Object.keys(span.attributes)).toEqual(["paperclip.task.run.run_id"]);
+      expect(Object.keys(span.attributes)).toEqual(span.name === "task.execution_attempt"
+      ? ["paperclip.task.run.run_id", "paperclip.task.run.attempt_class", "paperclip.task.run.input_class", "paperclip.task.run.worktree_state"]
+      : ["paperclip.task.run.run_id"]);
       expect(span.events).toEqual([]);
       expect(span.status.message).toBeUndefined();
     }

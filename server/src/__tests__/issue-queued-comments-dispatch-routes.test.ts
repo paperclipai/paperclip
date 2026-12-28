@@ -29,6 +29,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
+import { settleConversationTurn } from "../services/agent-conversations.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
@@ -584,6 +585,90 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
     });
   });
 
+  describe("agent chats", () => {
+    async function seedChat(bodies: [string, string] = ["First queued message", "Second queued message"]) {
+      const seeded = await seedQueue();
+      const { companyId, agentId, issueId, runId, wakeId, commentIds } = seeded;
+      await seedDispatchIdentity(seeded);
+      const openingId = randomUUID();
+      const secondWakeId = randomUUID();
+      await db.insert(issueComments).values({ id: openingId, companyId, issueId, authorType: "user",
+        authorUserId: "queue-owner", body: "Start the work", createdAt: new Date("2026-08-22T15:00:00.000Z") });
+      for (const [index, body] of bodies.entries()) {
+        await db.update(issueComments).set({ body }).where(eq(issueComments.id, commentIds[index]!));
+      }
+      const wakePayload = (commentId: string) => ({ issueId, commentId,
+        _paperclipWakeContext: { commentId, wakeCommentId: commentId, wakeCommentIds: [commentId] } });
+      await db.update(agentWakeupRequests).set({ payload: wakePayload(commentIds[0]!),
+        requestedAt: new Date("2026-08-22T15:01:00.000Z") }).where(eq(agentWakeupRequests.id, wakeId));
+      await db.insert(agentWakeupRequests).values({ id: secondWakeId, companyId, agentId, source: "issue_comment",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: "queue-owner",
+        requestedAt: new Date("2026-08-22T15:02:00.000Z"), payload: wakePayload(commentIds[1]!) });
+      await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: "queue-owner",
+        conversationState: "active", originKind: "agent_conversation", originId: `agent:${agentId}:user:queue-owner`,
+      }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId, commentId: openingId, wakeCommentId: openingId,
+        conversationSessionGeneration: 0, conversationReplyBoundaryCommentId: openingId,
+        conversationReplayThroughCommentId: openingId } }).where(eq(heartbeatRuns.id, runId));
+      const client = app(companyId);
+      const read = async () => (await request(client).get(`/api/issues/${issueId}/queued-comments`).expect(200)).body;
+      const steer = (index: 0 | 1, queueId: string, revision: string, actor = client) => request(actor)
+        .post(`/api/issues/${issueId}/queued-comments/${commentIds[index]}/steer`)
+        .send({ queueId, targetRunId: runId, revision });
+      const run = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+      const finish = async () => {
+        await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
+          createdByRunId: runId, body: "Both done." });
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+        expect(await settleConversationTurn(db, await run())).toBe(true);
+        return (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      };
+      return { ...seeded, openingId, secondWakeId, read, steer, run, finish };
+    }
+
+    it("steers each message into the running turn, which then answers all of them", async () => {
+      const chat = await seedChat();
+      steerNativeSessionMock.mockResolvedValueOnce({ turnId: "turn-1" }).mockResolvedValueOnce({ turnId: "turn-1" });
+      const first = await chat.read();
+      expect(first).toMatchObject({ queueId: chat.wakeId, protocol: "paperclip_runner_v1",
+        entries: [{ comment: { id: chat.commentIds[0] } }] });
+      await chat.steer(0, first.queueId, first.revision).expect(200);
+      expect((await chat.run()).contextSnapshot).toMatchObject({ wakeCommentId: chat.openingId,
+        conversationReplyBoundaryCommentId: chat.commentIds[0], conversationReplayThroughCommentId: chat.commentIds[0] });
+      const second = await chat.read();
+      expect(second).toMatchObject({ queueId: chat.secondWakeId, entries: [{ comment: { id: chat.commentIds[1] } }] });
+      await chat.steer(1, second.queueId, second.revision).expect(200);
+      expect((await chat.read()).entries).toEqual([]);
+      expect(await chat.finish()).toMatchObject({ status: "in_review", conversationState: "waiting" });
+    });
+
+    it("still owes a turn to a message that was not steered", async () => {
+      const chat = await seedChat();
+      steerNativeSessionMock.mockResolvedValueOnce({ turnId: "turn-1" });
+      const first = await chat.read();
+      await chat.steer(0, first.queueId, first.revision).expect(200);
+      expect(await chat.finish()).toMatchObject({ status: "in_progress", conversationState: "active" });
+    });
+
+    it.each(["reset", "after reset", "older session", "another user"] as const)("does not steer: %s", async (scenario) => {
+      const chat = await seedChat(scenario === "reset" || scenario === "after reset" ? ["/new", "A fresh idea"] : undefined);
+      const calls = steerNativeSessionMock.mock.calls.length;
+      const queue = await chat.read();
+      if (scenario === "older session") {
+        await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, chat.issueId));
+      }
+      const index = scenario === "after reset" ? 1 : 0;
+      const response = await chat.steer(index, index ? chat.secondWakeId : queue.queueId, queue.revision,
+        scenario === "another user" ? app(chat.companyId, "other-operator") : undefined);
+      expect([403, 404, 409], JSON.stringify(response.body)).toContain(response.status);
+      if (scenario === "reset") expect(queue.steeringDisposition).toBe("unsupported");
+      expect(steerNativeSessionMock.mock.calls).toHaveLength(calls);
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, chat.wakeId)))[0])
+        .toMatchObject({ status: "deferred_issue_execution" });
+      expect((await chat.run()).contextSnapshot).toMatchObject({ conversationReplyBoundaryCommentId: chat.openingId });
+    });
+  });
+
   it("allows the runner to persist its acknowledgement while steering, preserving concurrent run updates", async () => {
     const seeded = await seedQueue();
     await seedDispatchIdentity(seeded);
@@ -618,6 +703,43 @@ describeEmbeddedPostgres("issue queued-comment dispatch routes", () => {
       [seeded.commentIds[0]]: { status: "acknowledged", turnId: "turn-before-model-change" },
     } });
     expect(steered.body.entries.map((entry: any) => entry.comment.id)).toEqual([seeded.commentIds[1]]);
+  });
+
+  it.each([
+    ["a writer that updates the run and then checks its task", "key share"],
+    ["a writer that updates the run and then its task", "update"],
+  ] as const)("delivers a message once and removes it from the queue despite %s", async (_name, taskLock) => {
+    const seeded = await seedQueue();
+    await seedDispatchIdentity(seeded);
+    let writer: Promise<unknown> = Promise.resolve();
+    const deliveries = steerNativeSessionMock.mock.calls.length;
+    steerNativeSessionMock.mockImplementationOnce(async () => {
+      let locked!: () => void;
+      const runLocked = new Promise<void>(resolve => { locked = resolve; });
+      writer = db.transaction(async tx => {
+        await tx.execute(sql`set local deadlock_timeout = '30s'`);
+        await tx.update(heartbeatRuns).set({ resultJson: { concurrentProviderReceipt: "preserve" } })
+          .where(eq(heartbeatRuns.id, seeded.runId));
+        locked();
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, seeded.issueId)).for(taskLock);
+        return true;
+      });
+      await Promise.race([runLocked, writer]);
+      return { turnId: "turn-1" };
+    });
+    const client = app(seeded.companyId);
+    const initial = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`);
+    const steered = await request(client)
+      .post(`/api/issues/${seeded.issueId}/queued-comments/${seeded.commentIds[0]}/steer`)
+      .send({ queueId: seeded.wakeId, targetRunId: seeded.runId, revision: initial.body.revision });
+    await expect(writer).resolves.toBeDefined();
+    expect(steered.status, JSON.stringify(steered.body)).toBe(200);
+    expect(steerNativeSessionMock.mock.calls).toHaveLength(deliveries + 1);
+    expect(steered.body.entries.map((entry: any) => entry.comment.id)).toEqual([seeded.commentIds[1]]);
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    expect(run.resultJson).toMatchObject({ concurrentProviderReceipt: "preserve", queuedSteeringAcknowledgements: {
+      [seeded.commentIds[0]]: { status: "acknowledged", turnId: "turn-1" },
+    } });
   });
 
   it.each(["cancelled", "failed", "succeeded", "different task"] as const)("preserves queued input when the run stops or changes scope during acknowledgement (%s)", async outcome => {

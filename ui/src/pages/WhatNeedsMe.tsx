@@ -11,6 +11,7 @@ import { useNavigate, useSearchParams } from "@/lib/router";
 import { accessApi } from "../api/access";
 import { attentionApi } from "../api/attention";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { decisionsApi } from "../api/decisions";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
@@ -96,7 +97,10 @@ function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
 
 export function WhatNeedsMe() {
   const { enabled } = useCoordinatorWorkspaceEnabled();
-  return enabled ? <CoordinatorNeedsYou /> : <ClassicWhatNeedsMe />;
+  const { data: settings } = useQuery(focusAwareExperimentalSettingsQueryOptions);
+  const threeColumn = settings?.canUseThreeColumnDecisionInbox === true
+    && settings.enableThreeColumnDecisionInbox;
+  return enabled || threeColumn ? <CoordinatorNeedsYou threeColumn={threeColumn} /> : <ClassicWhatNeedsMe />;
 }
 
 function ClassicWhatNeedsMe() {

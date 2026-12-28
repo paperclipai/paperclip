@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
+import { DialogProvider, useDialogActions } from "../context/DialogContext";
 import { ToastProvider, useToastActions, type ToastInput } from "../context/ToastContext";
 import { ToastViewport } from "./ToastViewport";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
@@ -238,6 +240,64 @@ describe("mobile bottom nav clearance and viewport fit", () => {
       expect(classes).toContain("bottom-(--mobile-nav-overlay-bottom)");
       expect(classes).toContain("md:bottom-3");
       expect(classes).not.toContain("w-full");
+    } finally { act(() => root.unmount()); }
+  });
+});
+
+describe("onboarding toast suppression", () => {
+  it("hides toasts on /onboarding until the onboarding route overlay is dismissed", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let dismissRoute!: () => void;
+    function Controls() {
+      const { setOnboardingRouteDismissed } = useDialogActions();
+      dismissRoute = () => setOnboardingRouteDismissed(true);
+      return null;
+    }
+    try {
+      act(() => root.render(
+        <MemoryRouter initialEntries={["/PAP/onboarding"]}>
+          <DialogProvider>
+            <ToastProvider>
+              <Controls />
+              <Notify toast={{ title: "Ava is ready", tone: "success" }} />
+            </ToastProvider>
+          </DialogProvider>
+        </MemoryRouter>,
+      ));
+      expect(container.querySelector("aside")).toBeNull();
+      act(() => dismissRoute());
+      expect(container.textContent).toContain("Ava is ready");
+    } finally { act(() => root.unmount()); }
+  });
+
+  it("hides toasts while the onboarding modal is open on another route", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let openModal!: () => void;
+    let closeModal!: () => void;
+    function Controls() {
+      const { openOnboarding, closeOnboarding } = useDialogActions();
+      openModal = () => openOnboarding();
+      closeModal = () => closeOnboarding();
+      return null;
+    }
+    try {
+      act(() => root.render(
+        <MemoryRouter initialEntries={["/PAP/dashboard"]}>
+          <DialogProvider>
+            <ToastProvider>
+              <Controls />
+              <Notify toast={{ title: "Ava is ready", tone: "success" }} />
+            </ToastProvider>
+          </DialogProvider>
+        </MemoryRouter>,
+      ));
+      expect(container.textContent).toContain("Ava is ready");
+      act(() => openModal());
+      expect(container.querySelector("aside")).toBeNull();
+      act(() => closeModal());
+      expect(container.textContent).toContain("Ava is ready");
     } finally { act(() => root.unmount()); }
   });
 });

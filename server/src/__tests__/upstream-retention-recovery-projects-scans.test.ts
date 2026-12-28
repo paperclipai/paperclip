@@ -11,16 +11,21 @@ import {
   heartbeatRuns,
   issueRecoveryActions,
   issues,
+  issueThreadInteractions,
   projects,
   runnerApiResponseReservations,
 } from "@paperclipai/db";
+import { enableDatabaseWorkNotifications, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { captureClientQueries, explainGenericPlan, explainGenericPlanTree } from "./helpers/query-plan.js";
 import { authorizationPreparedStatements, issueReadSqlCondition } from "../services/authorization.js";
-import { listAttentionRetentionCandidates, registerAttentionRetentionWork } from "../services/attention-retention.js";
+import { attentionRetentionService, listAttentionRetentionCandidates, registerAttentionRetentionWork } from "../services/attention-retention.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { executionControlSchedule } from "../services/execution-control-work.js";
 import { runnerApiCaptureUsageBytes } from "../services/native-runtime/runner-api-capture-retention.js";
+import { notifyAttentionRetentionWork } from "../services/retention-work-notifications.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
 import { reconcileRetainedWorkspaces, type PassiveSweep } from "../services/workspace-recovery.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
 
@@ -482,6 +487,91 @@ describe("upstream zero-write retention, recovery, projects, and capture scan st
       expect(loadCalls).toBe(1);
     } finally {
       await coordinator.stop();
+    }
+  });
+
+  it("settles idle tracking immediately when attentionRetention auto-archives or throttles notifications", async () => {
+    const settleCompanyId = randomUUID();
+    const settleIssueId = randomUUID();
+    const interactionId = randomUUID();
+    await db.insert(companies).values({
+      id: settleCompanyId,
+      name: "Retention Settle Company",
+      issuePrefix: `RZ${settleCompanyId.slice(0, 6)}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values({
+      id: settleIssueId,
+      companyId: settleCompanyId,
+      title: "Overdue Retention Interaction Issue",
+      status: "todo",
+    });
+    await db.insert(issueThreadInteractions).values({
+      id: interactionId,
+      companyId: settleCompanyId,
+      issueId: settleIssueId,
+      kind: "request_confirmation",
+      title: "Overdue Retention Confirmation",
+      continuationPolicy: "none",
+      payload: { version: 1, prompt: "Choose a color?" },
+      updatedAt: new Date(Date.now() - 91 * 86_400_000),
+    });
+
+    const notifiedDb = createDb(temporary!.connectionString, { maxConnections: 2, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0 });
+    enableDatabaseWorkNotifications(notifiedDb);
+    const settledEvents: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(notifiedDb, DELIVERY_QUEUES.attentionRetention, (event) => {
+      if (event === "settled") settledEvents.push(event);
+    });
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: notifiedDb,
+      canRun: () => true,
+      onError: (error) => {
+        throw error;
+      },
+    });
+    const service = attentionRetentionService(notifiedDb);
+    let loadCalls = 0;
+    const worker = registerAttentionRetentionWork(
+      coordinator,
+      {
+        load: async (...args) => {
+          loadCalls += 1;
+          return service.load(...args);
+        },
+        check: service.check,
+      },
+      () => true,
+    );
+    try {
+      await worker.ready;
+      await expect.poll(async () => {
+        const [row] = await notifiedDb
+          .select({ archivedReason: decisionRetention.archivedReason, archivedAt: decisionRetention.archivedAt })
+          .from(decisionRetention)
+          .where(eq(decisionRetention.sourceId, interactionId));
+        return row?.archivedAt ? row.archivedReason : null;
+      }, { timeout: 5_000 }).toBe("idle_ttl");
+
+      // Self-archiving must not re-notify attentionRetention or leave finishIntent active for 30s.
+      expect(settledEvents).toEqual([]);
+      expect(idleWorkSnapshot().active).toBe(0);
+      expect(worker.reconciliationSnapshot().reconciled).toBe(true);
+
+      // External notifications during the 30s pass-throttle window still schedule the deferred pass
+      // without holding idle tracking active while throttled.
+      await notifiedDb.transaction(async (tx) => {
+        await notifyAttentionRetentionWork(tx, { companyId: settleCompanyId, issueId: randomUUID() });
+      });
+      await expect.poll(() => idleWorkSnapshot().active, { timeout: 2_000 }).toBe(0);
+      expect(settledEvents).toEqual(["settled"]);
+      expect(loadCalls).toBe(1);
+      expect(worker.reconciliationSnapshot().reconciled).toBe(false);
+      expect(coordinator.nextWakeAt()).toBeGreaterThan(Date.now());
+    } finally {
+      unsubscribe();
+      await coordinator.stop();
+      await notifiedDb.$client.end({ timeout: 1 });
     }
   });
 });

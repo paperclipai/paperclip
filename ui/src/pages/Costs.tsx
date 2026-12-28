@@ -39,7 +39,6 @@ import { ProviderQuotaCard } from "../components/ProviderQuotaCard";
 import { StatusBadge } from "../components/StatusBadge";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useCompany } from "../context/CompanyContext";
-import { useCloudInstance } from "../hooks/useCloudInstance";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { usePageContentReady } from "../hooks/usePageContentReady";
@@ -220,11 +219,11 @@ export function Costs({
   const { selectedCompanyId, selectedCompany } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
-  const cloudInstance = useCloudInstance();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const hideFastResponsesTab =
-    cloudInstance?.managed === true ||
-    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
+  const hideFastResponsesTab = hidesCompanySection(
+    hiddenSettings,
+    "company.connections.fastResponses",
+  );
 
   const [searchParams, setSearchParams] = useSearchParams();
   const scopedAgentId = searchParams.get("agentId");

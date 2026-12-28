@@ -682,6 +682,26 @@ export function setupLiveEventsWebSocketServer(
           },
         };
       }
+      if (event.type === "team.break_glass_read") {
+        const viewerId = context!.actor.type === "board" ? context!.actor.userId : null;
+        const teamLeadUserIds = Array.isArray(payload.teamLeadUserIds)
+          ? payload.teamLeadUserIds.filter((id): id is string => typeof id === "string")
+          : [];
+        if (!viewerId || !teamLeadUserIds.includes(viewerId)) return null;
+        return {
+          ...event,
+          payload: {
+            teamId: payload.teamId ?? null,
+            teamSlug: payload.teamSlug ?? null,
+            teamName: payload.teamName ?? null,
+            resourceType: payload.resourceType ?? null,
+            resourceId: payload.resourceId ?? null,
+            actorType: payload.actorType ?? null,
+            actorId: payload.actorId ?? null,
+            occurredAt: payload.occurredAt ?? null,
+          },
+        };
+      }
       if (event.type.startsWith("plugin.")) return event;
       return null;
     }

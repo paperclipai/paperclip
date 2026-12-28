@@ -295,6 +295,8 @@ export type AttentionAudienceReason =
   | "reviewer"
   | "assignee"
   | "instigator"
+  /** The person in the chat the card's task was handed off from (PAP-15194). */
+  | "chat_handoff"
   | "requester"
   /** The company's default decision owner (task 1d-lite). */
   | "escalation_owner"

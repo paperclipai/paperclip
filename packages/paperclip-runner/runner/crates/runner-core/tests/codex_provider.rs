@@ -856,6 +856,218 @@ fn provider_receives_isolated_codex_auth_home_subprocess() {
     provider.shutdown().expect("stop fake Codex provider");
 }
 
+#[cfg(unix)]
+#[test]
+fn provider_materializes_routed_codex_config_and_hydrates_provider_key_from_auth_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temporary_directory("routed-codex-plugin-home");
+    let home = directory.join("codex-home");
+    let workspace = directory.join("workspace");
+    fs::create_dir_all(&home).expect("create isolated codex home");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(
+        home.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"pcfoundry_v1.synthetic-routed-token"}"#,
+    )
+    .expect("write routed Codex auth.json fixture");
+
+    let base = provider_config(&workspace, &["--require-codex-home-auth"]);
+    let observed_key_path = directory.join("observed-provider-key.txt");
+    let observed_url_path = directory.join("observed-provider-url.txt");
+    let wrapper = directory.join("codex-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$PAPERCLIP_AI_PROVIDER_KEY\" > '{}'\nprintf '%s' \"$PAPERCLIP_AI_PROVIDER_URL\" > '{}'\nexec '{}' \"$@\"\n",
+            observed_key_path.display(),
+            observed_url_path.display(),
+            base.command.display(),
+        ),
+    )
+    .expect("write codex wrapper");
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    let test_binary = std::env::current_exe().expect("resolve current test binary");
+    let status = std::process::Command::new(test_binary)
+        .arg("provider_materializes_routed_codex_config_subprocess")
+        .arg("--exact")
+        .arg("--ignored")
+        .arg("--nocapture")
+        .env("PAPERCLIP_ROUTED_CODEX_TEST_DIR", &directory)
+        .env("HOME", &home)
+        .env("CODEX_HOME", &home)
+        .env(
+            "PAPERCLIP_CONFIGURED_ENV_KEYS",
+            r#"["PAPERCLIP_AI_PROVIDER_URL"]"#,
+        )
+        .env(
+            "PAPERCLIP_AI_PROVIDER_URL",
+            "https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1",
+        )
+        .env_remove("PAPERCLIP_AI_PROVIDER_KEY")
+        .status()
+        .expect("run routed codex subprocess assertion");
+    assert!(status.success());
+
+    let generated_config =
+        fs::read_to_string(home.join("config.toml")).expect("config.toml should be materialized");
+    assert!(generated_config.contains("model_provider = \"paperclip\""));
+    assert!(generated_config.contains(
+        "base_url = \"https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1\""
+    ));
+    assert!(generated_config.contains("env_key = \"PAPERCLIP_AI_PROVIDER_KEY\""));
+    assert_eq!(
+        fs::read_to_string(&observed_key_path).expect("read observed provider key"),
+        "pcfoundry_v1.synthetic-routed-token"
+    );
+    assert_eq!(
+        fs::read_to_string(&observed_url_path).expect("read observed provider url"),
+        "https://stack.example.test/api/mcp/foundry-inference/run-1/openai/v1"
+    );
+    fs::remove_dir_all(directory).expect("remove routed Codex integration-test directory");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess helper for provider_materializes_routed_codex_config_and_hydrates_provider_key_from_auth_file"]
+fn provider_materializes_routed_codex_config_subprocess() {
+    let Some(directory) = std::env::var_os("PAPERCLIP_ROUTED_CODEX_TEST_DIR").map(PathBuf::from)
+    else {
+        return;
+    };
+    let workspace = directory.join("workspace");
+    let mut config = provider_config(&workspace, &["--require-codex-home-auth"]);
+    config.command = directory.join("codex-wrapper.sh");
+    let mut provider = CodexProvider::start(&config, None).expect(
+        "Codex provider should materialize config.toml and hydrate PAPERCLIP_AI_PROVIDER_KEY",
+    );
+    provider.shutdown().expect("stop fake Codex provider");
+}
+
+#[cfg(unix)]
+#[test]
+fn preconfigured_home_reconciles_routed_codex_from_auth_file_without_provider_url_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = temporary_directory("unikraft-preconfigured-routed-codex");
+    let home = directory.join("codex-home");
+    let workspace = directory.join("workspace");
+    fs::create_dir_all(&home).expect("create preconfigured codex home");
+    fs::create_dir_all(&workspace).expect("create workspace");
+    fs::write(
+        home.join("config.toml"),
+        "cli_auth_credentials_store = \"file\"\n[features]\nshell_snapshot = false\n",
+    )
+    .expect("seed agent-computer preconfigured config.toml");
+
+    let base = provider_config(&workspace, &["--require-codex-home-auth"]);
+    let observed_key_path = directory.join("observed-provider-key.txt");
+    let wrapper = directory.join("codex-wrapper.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$PAPERCLIP_AI_PROVIDER_KEY\" > '{}'\nexec '{}' \"$@\"\n",
+            observed_key_path.display(),
+            base.command.display(),
+        ),
+    )
+    .expect("write codex wrapper");
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    let run_subprocess = |ambient_url: Option<&str>| {
+        let _ = fs::remove_file(&observed_key_path);
+        let test_binary = std::env::current_exe().expect("resolve current test binary");
+        let mut command = std::process::Command::new(test_binary);
+        command
+            .arg("provider_materializes_routed_codex_config_subprocess")
+            .arg("--exact")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env("PAPERCLIP_ROUTED_CODEX_TEST_DIR", &directory)
+            .env("HOME", &home)
+            .env("CODEX_HOME", &home)
+            .env("PAPERCLIP_RUNNER_HOME_MODE", "preconfigured")
+            .env_remove("PAPERCLIP_AI_PROVIDER_KEY")
+            .env_remove("PAPERCLIP_CONFIGURED_ENV_KEYS");
+        if let Some(url) = ambient_url {
+            command.env("PAPERCLIP_AI_PROVIDER_URL", url);
+        } else {
+            command.env_remove("PAPERCLIP_AI_PROVIDER_URL");
+        }
+        let status = command
+            .status()
+            .expect("run preconfigured codex subprocess");
+        assert!(status.success());
+    };
+
+    // Run 1: Unikraft launcher drops PAPERCLIP_AI_PROVIDER_URL and sets PAPERCLIP_RUNNER_HOME_MODE=preconfigured.
+    fs::write(
+        home.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"proxy-jwt-1","paperclip_routing":{"base_url":"https://tenant.example/api/mcp/foundry-inference/p1/openai/v1","auth":"bearer","openrouter":false}}"#,
+    )
+    .expect("write Run 1 routed auth.json");
+    run_subprocess(None);
+
+    let config_run1 = fs::read_to_string(home.join("config.toml")).expect("read Run 1 config.toml");
+    assert!(config_run1.contains("model_provider = \"paperclip\""));
+    assert!(config_run1
+        .contains("base_url = \"https://tenant.example/api/mcp/foundry-inference/p1/openai/v1\""));
+    assert!(config_run1.contains("env_key = \"PAPERCLIP_AI_PROVIDER_KEY\""));
+    assert!(config_run1.contains("shell_snapshot = false"));
+    assert!(
+        !config_run1.contains("[projects"),
+        "preconfigured home mode must not alter startup project trust tables: {config_run1}"
+    );
+    assert_eq!(
+        fs::read_to_string(&observed_key_path).expect("read Run 1 provider key"),
+        "proxy-jwt-1"
+    );
+
+    // Run 2: per-run Foundry proxy rotates base_url (p2) and JWT (proxy-jwt-2).
+    fs::write(
+        home.join("auth.json"),
+        r#"{"OPENAI_API_KEY":"proxy-jwt-2","paperclip_routing":{"base_url":"https://tenant.example/api/mcp/foundry-inference/p2/openai/v1","auth":"bearer","openrouter":false}}"#,
+    )
+    .expect("write Run 2 routed auth.json");
+    run_subprocess(None);
+
+    let config_run2 = fs::read_to_string(home.join("config.toml")).expect("read Run 2 config.toml");
+    assert!(config_run2
+        .contains("base_url = \"https://tenant.example/api/mcp/foundry-inference/p2/openai/v1\""));
+    assert!(!config_run2.contains("/p1/openai/v1"));
+    assert!(config_run2.contains("shell_snapshot = false"));
+    assert_eq!(
+        fs::read_to_string(&observed_key_path).expect("read Run 2 provider key"),
+        "proxy-jwt-2"
+    );
+
+    // Run 3: agent switches back to direct OpenAI API key; even if an ambient PAPERCLIP_AI_PROVIDER_URL
+    // exists in env, preconfigured mode only trusts auth.json and cleans up [model_providers.paperclip].
+    fs::write(home.join("auth.json"), r#"{"OPENAI_API_KEY":"sk-direct"}"#)
+        .expect("write Run 3 direct auth.json");
+    run_subprocess(Some("https://untrusted-ambient.example/v1"));
+
+    let config_run3 = fs::read_to_string(home.join("config.toml")).expect("read Run 3 config.toml");
+    assert!(
+        !config_run3.contains("model_provider"),
+        "stale paperclip model_provider should be removed on direct credential run: {config_run3}"
+    );
+    assert!(!config_run3.contains("Paperclip connection"));
+    assert!(config_run3.contains("cli_auth_credentials_store = \"file\""));
+    assert!(config_run3.contains("shell_snapshot = false"));
+    assert_eq!(
+        fs::read_to_string(&observed_key_path).expect("read Run 3 provider key"),
+        ""
+    );
+
+    fs::remove_dir_all(directory).expect("remove Unikraft preconfigured Codex test directory");
+}
+
 fn task_context_tool() -> AuthorizedTool {
     AuthorizedTool {
         operation_id: "get_task_context".to_owned(),
@@ -9653,4 +9865,225 @@ fn durable_codex_usage_keeps_completed_turn_through_reconciled_provider_exit() {
         executor.shutdown().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[test]
+fn same_run_resume_turn_start_expires_calls_left_pending_by_closed_turn() {
+    let directory = temporary_directory("same-run-resume-closed-pending-turn");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--finish-turn-with-pending-tool",
+            "--durable-turn-ids",
+            "--durable-tool-ids",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut first_input_call_id = None;
+    let mut turn_completed = false;
+    let deadline = event_deadline();
+    while !turn_completed && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut first).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                first_input_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            } else if event.event_type == "turn.completed" {
+                turn_completed = true;
+            }
+        }
+    }
+    let first_call_id = first_input_call_id.expect("first turn emitted semantic_tool.input");
+    assert!(turn_completed);
+    first.shutdown().unwrap();
+    drop(first);
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let opened = resumed
+        .execute(&command("open-resumed", 4, "session.open", json!({})))
+        .expect("session.open resumes the checkpointed session");
+    assert!(opened
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "session.resumed"));
+
+    let started = resumed
+        .execute(&command(
+            "turn-resumed",
+            5,
+            "turn.start",
+            json!({"text": "Continue in the same run after resume."}),
+        ))
+        .expect("turn.start after session.resumed must expire closed-turn pending calls");
+    assert_eq!(started.result["status"], "accepted");
+    assert!(started
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "turn.accepted"));
+
+    let mut resumed_events = Vec::new();
+    let mut second_turn_completed = false;
+    let deadline = event_deadline();
+    while !second_turn_completed && std::time::Instant::now() < deadline {
+        let batch = poll_and_ack(&mut resumed).unwrap();
+        second_turn_completed |= batch
+            .iter()
+            .any(|event| event.event_type == "turn.completed");
+        resumed_events.extend(batch);
+    }
+    assert!(second_turn_completed);
+    let expired = resumed_events
+        .iter()
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|event| event.payload.clone())
+        .expect("expired closed-turn call diagnostic is emitted");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": first_call_id, "operationId": "get_task_context"}])
+    );
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+
+    let late = resumed
+        .execute(&command(
+            "late-expired-result",
+            6,
+            "semantic_tool.result",
+            json!({
+                "callId": first_call_id,
+                "operationId": "get_task_context",
+                "result": {"ok": true},
+                "isError": false,
+            }),
+        ))
+        .unwrap_err();
+    assert!(late
+        .to_string()
+        .contains("semantic tool result was rejected"));
+
+    resumed.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn same_run_resume_turn_start_expires_pending_call_after_offline_turn_loss() {
+    let directory = temporary_directory("same-run-offline-loss-pending-turn");
+    let config = provider_config(
+        &directory,
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--durable-turn-ids",
+            "--durable-tool-ids",
+        ],
+    );
+    let runner_config = durable_config(&directory);
+    let mut first = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    start_turn_with_pending_tool(&mut first, config);
+    let mut first_call_id = None;
+    let deadline = event_deadline();
+    while first_call_id.is_none() && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut first).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                first_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+        }
+    }
+    let first_call_id = first_call_id.expect("first turn emitted semantic_tool.input");
+    drop(first);
+
+    fs::write(
+        directory.join("fake-state.json"),
+        serde_json::to_vec_pretty(&json!({
+            "threadId": "codex-thread-1",
+            "activeTurnId": null,
+            "nextTurn": 1,
+        }))
+        .unwrap(),
+    )
+    .expect("record that the provider turn ended while offline");
+
+    let mut resumed = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let opened = resumed
+        .execute(&command("open-resumed", 4, "session.open", json!({})))
+        .expect("session.open recovers the ended turn");
+    assert!(opened
+        .events
+        .iter()
+        .any(|(event_type, _, _)| event_type == "session.resumed"));
+    let mut observed = Vec::new();
+    for _ in 0..32 {
+        let events = poll_and_ack(&mut resumed).unwrap();
+        if events.is_empty() {
+            break;
+        }
+        observed.extend(events.into_iter().map(|event| event.event_type));
+    }
+    assert!(observed.iter().any(|event| event == "session.reconciled"));
+    assert!(observed.iter().any(|event| event == "turn.failed"));
+    assert!(!observed.iter().any(|event| event == "run.terminal"));
+
+    let started = resumed
+        .execute(&command(
+            "turn-after-loss",
+            5,
+            "turn.start",
+            json!({"text": "Continue after offline turn loss."}),
+        ))
+        .expect("turn.start after offline turn loss must expire closed-turn pending calls");
+    assert_eq!(started.result["status"], "accepted");
+
+    let mut post_start_events = Vec::new();
+    let mut second_call_id = None;
+    let deadline = event_deadline();
+    while second_call_id.is_none() && std::time::Instant::now() < deadline {
+        for event in poll_and_ack(&mut resumed).unwrap() {
+            if event.event_type == "semantic_tool.input" {
+                second_call_id = event.payload["semantic_tool"]["callId"]
+                    .as_str()
+                    .map(str::to_owned);
+            }
+            post_start_events.push(event);
+        }
+    }
+    let expired = post_start_events
+        .iter()
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "semantic_tool_result_expired"
+        })
+        .map(|event| event.payload.clone())
+        .expect("expired closed-turn call diagnostic is emitted");
+    assert_eq!(
+        expired["calls"],
+        json!([{"callId": first_call_id, "operationId": "get_task_context"}])
+    );
+
+    let second_call_id = second_call_id.expect("second turn emitted semantic_tool.input");
+    assert_ne!(second_call_id, first_call_id);
+    resumed
+        .execute(&command(
+            "second-result",
+            6,
+            "semantic_tool.result",
+            json!({
+                "callId": second_call_id,
+                "operationId": "get_task_context",
+                "result": {"ok": true, "task": {"id": "task-1"}},
+                "isError": false,
+            }),
+        ))
+        .unwrap();
+    drain_completed_turn(&mut resumed, "recovered continuation turn");
+    assert_eq!(call_count(&directory, "turn/start"), 2);
+    resumed.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
 }

@@ -11,7 +11,7 @@ import {
   photonFailure,
   type PhotonLineAuthentication,
 } from "./cloud.js";
-import { MAX_ATTACHMENT_BYTES } from "../../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 
 export type PhotonRecoveryEvent =
   | CatchUpEvent
@@ -126,7 +126,7 @@ export class PhotonRecoveryTransport {
       new Client(authentication.address, credentials.createSsl(), {
         "grpc.use_local_subchannel_pool": 1,
         "grpc-node.transport_owner": this.resources,
-        "grpc.max_receive_message_length": MAX_ATTACHMENT_BYTES + 1024 * 1024,
+        "grpc.max_receive_message_length": MAX_BUFFERED_ATTACHMENT_BYTES + 1024 * 1024,
       });
   }
   catchUp(sequence?: number): TypedEventStream<PhotonRecoveryEvent> {

@@ -19,7 +19,7 @@ const registryWrite = /docker\/login-action|skopeo|imagetools create|actions\/at
 
 function expectPinnedAndExpressionFree(text: string) {
   const uses = [...text.matchAll(/^\s*(?:- )?uses: (\S+)/gm)].map((match) => match[1]);
-  expect(uses.length).toBeGreaterThanOrEqual(4);
+  expect(uses.length).toBeGreaterThanOrEqual(3);
   for (const action of uses) expect(action).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
   const shell = scripts(text);
   expect(shell.length).toBeGreaterThanOrEqual(2);
@@ -208,9 +208,10 @@ describe("the Runner image an application image build copies in docker.yml", () 
       "Find the published Runner image of these inputs",
       "Verify the attestation of the Runner image",
     ]);
-    const building = steps(resolver).filter((step) => /runner-image-resolve\.mjs inputs|docker buildx|setup-buildx/.test(step));
-    expect(building).toHaveLength(2);
+    const building = steps(resolver).filter((step) => /runner-image-resolve\.mjs inputs/.test(step));
+    expect(building).toHaveLength(1);
     for (const step of building) expect(step).not.toMatch(/\n {8}env:\n/);
+    expect(resolver).not.toMatch(/docker buildx|setup-buildx/);
     expect(resolver).not.toMatch(/github\.actor|REGISTRY_USERNAME|REGISTRY_PASSWORD/);
     expect(resolver).not.toMatch(registryWrite);
     expect(resolver).toContain("persist-credentials: false");
@@ -264,6 +265,7 @@ describe("the merge-queue build's Runner image in docker-merge-group.yml", () =>
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver).toContain("\n    continue-on-error: true\n");
     expect(resolver).toContain("persist-credentials: false");
+    expect(resolver).not.toMatch(/docker buildx|setup-buildx/);
     expect(resolver).not.toMatch(registryWrite);
     expectPinnedAndExpressionFree(resolver);
     // Non-blocking lookup in the merge queue: never passes --wait.
