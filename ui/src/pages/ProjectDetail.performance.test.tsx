@@ -1194,6 +1194,110 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["an active isolated workspace", "isolated_workspace", "active", true],
+    ["only a shared workspace", "shared_workspace", "active", false],
+    ["only an archived workspace", "isolated_workspace", "archived", false],
+  ] as const)(
+    "opens Workspaces from Configuration with the issue index pending and %s",
+    async (_label, mode, status, listed) => {
+      const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
+      client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [bareProject]);
+      client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
+      api.getProject.mockResolvedValue(bareProject);
+      const lastUsedAt = new Date("2026-04-02T00:00:00.000Z");
+      const summary = {
+        id: "exec-ws-unlinked",
+        projectWorkspaceId: null,
+        mode,
+        name: "unlinked",
+        status,
+        cwd: "/workspace/unlinked",
+        branchName: "feat/unlinked",
+        lastUsedAt,
+      };
+      api.listExecutionWorkspaceSummaries.mockResolvedValue([summary]);
+      api.listExecutionWorkspacesByIds.mockResolvedValue([
+        {
+          ...summary,
+          companyId: COMPANY_ID,
+          projectId: PROJECT_ID,
+          strategyType: "git_worktree",
+          deliveryState: "unknown",
+          repoUrl: null,
+          baseRef: null,
+          providerType: "local_fs",
+          providerRef: null,
+          sourceIssueId: null,
+          derivedFromExecutionWorkspaceId: null,
+          openedAt: lastUsedAt,
+          closedAt: null,
+          cleanupEligibleAt: null,
+          cleanupReason: null,
+          config: null,
+          metadata: null,
+          runtimeServices: [],
+          createdAt: lastUsedAt,
+          updatedAt: lastUsedAt,
+        } satisfies ExecutionWorkspace,
+      ]);
+      let resolveIssues: (issues: Issue[]) => void = () => {};
+      api.listAllIssues.mockImplementation(
+        () => new Promise<Issue[]>((resolve) => { resolveIssues = resolve; }),
+      );
+      const renderAt = async (view: string) => {
+        route.pathname = `/ACME/projects/platform-core/${view}`;
+        await act(async () => {
+          root.render(
+            <QueryClientProvider client={client}>
+              <ProjectSettingsSidebar projectRef="platform-core" />
+              <ProjectDetail />
+            </QueryClientProvider>,
+          );
+        });
+      };
+      const workspacesLink = () => container.querySelector("nav a[href$='/workspaces']");
+      const summariesKey = [...queryKeys.executionWorkspaces.list(COMPANY_ID, { projectId: PROJECT_ID }), "summary"];
+
+      await renderAt("configuration");
+      await vi.waitFor(() => {
+        expect(client.getQueryData(summariesKey)).toBeDefined();
+        expect(workspacesLink() !== null).toBe(listed);
+      });
+      expect(api.listAllIssues).not.toHaveBeenCalled();
+
+      await renderAt("workspaces");
+      await vi.waitFor(() => {
+        expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+      });
+      // The index is pending: the summaries alone decide the entry, and nothing redirects yet.
+      expect(workspacesLink() !== null).toBe(listed);
+      expect(container.querySelector("[data-navigate]")).toBeNull();
+      expect(api.listExecutionWorkspacesByIds).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveIssues([]);
+      });
+      if (listed) {
+        await vi.waitFor(() => {
+          expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(
+            "execution:exec-ws-unlinked",
+          );
+        });
+        expect(workspacesLink()).not.toBeNull();
+        expect(api.listExecutionWorkspacesByIds).toHaveBeenCalledTimes(1);
+      } else {
+        await vi.waitFor(() => {
+          expect(container.querySelector("[data-navigate]")).not.toBeNull();
+        });
+        expect(workspacesLink()).toBeNull();
+        expect(api.listExecutionWorkspacesByIds).not.toHaveBeenCalled();
+      }
+      expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
+      expect(api.listExecutionWorkspaces).not.toHaveBeenCalled();
+    },
+  );
+
   it("keeps the Workspaces view with a working Retry when the summaries request fails", async () => {
     const bareProject = makeProject({ workspaces: [], primaryWorkspace: null });
     route.pathname = "/ACME/projects/platform-core/workspaces";

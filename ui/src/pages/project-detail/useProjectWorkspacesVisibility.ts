@@ -179,13 +179,29 @@ export function useProjectWorkspacesVisibility({
       (view) => view.kind === "error",
     ) ?? null;
 
-  // On the Workspaces view, selected ids prove the view belongs while their full records
-  // load, and a failed load keeps the view so its Retry stays reachable.
+  // On the Workspaces view, the summaries can prove the view belongs before its full
+  // records load: by the selected ids, or, while the issue index that selection waits for
+  // is pending, by any workspace that shows without a linked issue. This only keeps the
+  // entry listed; `decisionLoaded` still waits for every request.
+  const pendingRecordsWillShow = useMemo(() => {
+    if (!needsFullWorkspaceSummaries || !project || shownExecutionWorkspacesQuery.data) return false;
+    if (shownExecutionWorkspaceIds) return shownExecutionWorkspaceIds.length > 0;
+    return (executionWorkspaceSummariesQuery.data ?? []).some(
+      (summary) => summary.status !== "archived" && summary.mode !== "shared_workspace",
+    );
+  }, [
+    needsFullWorkspaceSummaries,
+    project,
+    shownExecutionWorkspacesQuery.data,
+    shownExecutionWorkspaceIds,
+    executionWorkspaceSummariesQuery.data,
+  ]);
+  // A failed load keeps the view so its Retry stays reachable.
   const showWorkspaces =
     isolatedWorkspacesEnabled &&
     (intrinsicWorkspaceTab ||
       workspaceSummaries.length > 0 ||
-      (shownExecutionWorkspacesQuery.isLoading && (shownExecutionWorkspaceIds?.length ?? 0) > 0) ||
+      pendingRecordsWillShow ||
       (needsFullWorkspaceSummaries && failure !== null));
 
   return {
