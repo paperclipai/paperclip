@@ -1287,6 +1287,31 @@ describe("agent test-environment route", () => {
     });
   });
 
+  it("passes the realized workspace cwd on the lease used by the sandbox target", async () => {
+    mockEnvironmentRuntime.acquireRunLease.mockResolvedValueOnce({
+      lease: { id: "lease-1", provider: "kubernetes", providerLeaseId: "provider-lease-1", metadata: { backend: "sandbox-cr" } },
+      leaseContext: { executionWorkspaceId: null, executionWorkspaceMode: null },
+    });
+    mockEnvironmentRuntime.realizeWorkspace.mockResolvedValueOnce({ cwd: "/workspace" });
+    mockResolveEnvironmentExecutionTarget.mockResolvedValueOnce({
+      kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "kubernetes", runner: { execute: vi.fn() },
+    });
+    const app = await createApp();
+
+    const res = await request(app)
+      .post("/api/companies/company-1/adapters/external_test/test-environment")
+      .send({ adapterConfig: {}, environmentId: "11111111-1111-4111-8111-111111111111" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(mockResolveEnvironmentExecutionTarget).toHaveBeenCalledWith(expect.objectContaining({
+      leaseMetadata: expect.objectContaining({ backend: "sandbox-cr", remoteCwd: "/workspace" }),
+      lease: expect.objectContaining({
+        id: "lease-1",
+        metadata: expect.objectContaining({ backend: "sandbox-cr", remoteCwd: "/workspace" }),
+      }),
+    }));
+  });
+
   it("releases the lease as failed and returns a diagnostic when realizeWorkspace throws", async () => {
     mockEnvironmentRuntime.realizeWorkspace.mockRejectedValueOnce(
       new Error("workspace realization failed"),
