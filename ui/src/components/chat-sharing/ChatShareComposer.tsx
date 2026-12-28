@@ -250,7 +250,7 @@ export function ChatShareComposer({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           aria-label="Add a person or agent"
-          placeholder={recipientsFull ? `Up to ${CHAT_SHARE_MAX_RECIPIENTS} recipients` : recipients.length ? "Add another" : "A person or an agent"}
+          placeholder={recipientsFull ? `Up to ${CHAT_SHARE_MAX_RECIPIENTS} recipients` : recipients.length ? "Add" : "A person or an agent"}
           disabled={recipientsFull}
           autoFocus
           className="h-7 min-w-24 flex-1 bg-transparent px-1 text-sm text-foreground outline-none placeholder:text-muted-foreground"

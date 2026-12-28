@@ -61,7 +61,7 @@ function ActionBar({
     const item =
       "flex min-h-14 flex-1 flex-col items-center justify-center gap-1 rounded-xl text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
     return (
-      <div role="toolbar" aria-label="Selected messages" className={cn(surface, "flex items-stretch gap-1")}>
+      <div role="toolbar" aria-label="Selected messages" data-testid="chat-share-action-bar" className={cn(surface, "flex items-stretch gap-1")}>
         <button type="button" disabled={none} className={cn(item, "text-foreground hover:bg-(--selected)")} onClick={copy}>
           {text.copied ? <Check className="size-5" /> : <Copy className="size-5" />}
           {text.copied ? "Copied" : "Copy"}
@@ -79,7 +79,7 @@ function ActionBar({
     );
   }
   return (
-    <div role="toolbar" aria-label="Selected messages" className={cn(surface, "flex items-center gap-2")}>
+    <div role="toolbar" aria-label="Selected messages" data-testid="chat-share-action-bar" className={cn(surface, "flex items-center gap-2")}>
       <p className="min-w-0 flex-1 truncate px-2 text-label text-muted-foreground">
         {none ? "Click anything in the thread to pick it. Shift-click picks everything in between." : describeSelection(selection.picked)}
       </p>

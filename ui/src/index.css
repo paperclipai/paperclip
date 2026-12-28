@@ -6706,7 +6706,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .coordinator-workspace .task-chat-composer-dock:not(:has(> :not(
     [data-testid="task-chat-composer-stack"],
     [data-testid="task-chat-turn-status-island"],
-    [data-testid="runner-goal-widget"]
+    [data-testid="runner-goal-widget"],
+    [data-testid="chat-share-composer"],
+    [data-testid="chat-share-action-bar"]
   ))) {
     background: linear-gradient(
       to top,
