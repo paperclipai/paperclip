@@ -7,7 +7,7 @@ import type {
   DirectChatMessage,
   DirectChatSummary,
   DirectChatThread,
-  ListDirectChatMessagesQuery,
+  ListDirectChatMessagesQuery, ListDirectChatsQuery,
   SendDirectChatMessageInput,
 } from "@paperclipai/shared";
 import { DIRECT_CHAT_LIST_LIMIT, DIRECT_CHAT_PAGE_SIZE } from "@paperclipai/shared";
@@ -66,21 +66,43 @@ export function directChatService(db: Db) {
   }
 
   return {
-    /** The caller's conversations, most recently active first. */
-    async list(companyId: string, userId: string): Promise<DirectChatSummary[]> {
+    /**
+     * One page of the caller's conversations, most recently active first. A
+     * page of `limit` entries or more may have older ones after it: they are
+     * the page whose `before` is the `lastMessageAt` of entry number `limit`.
+     */
+    async list(companyId: string, userId: string, query: ListDirectChatsQuery = {}): Promise<DirectChatSummary[]> {
       await shares.assertEnabled();
+      const limit = query.limit ?? DIRECT_CHAT_LIST_LIMIT;
+      const mine = or(
+        and(eq(directChats.companyId, companyId), eq(directChats.userLowId, userId)),
+        and(eq(directChats.companyId, companyId), eq(directChats.userHighId, userId)),
+      );
       const chats = await db
         .select()
         .from(directChats)
-        .where(
-          or(
-            and(eq(directChats.companyId, companyId), eq(directChats.userLowId, userId)),
-            and(eq(directChats.companyId, companyId), eq(directChats.userHighId, userId)),
-          ),
-        )
-        .orderBy(desc(directChats.lastMessageAt))
-        .limit(DIRECT_CHAT_LIST_LIMIT);
+        .where(and(mine, query.before ? lt(directChats.lastMessageAt, new Date(query.before)) : undefined))
+        .orderBy(desc(directChats.lastMessageAt), desc(directChats.id))
+        .limit(limit);
       if (!chats.length) return [];
+      if (chats.length === limit) {
+        // The cursor is a millisecond and the column is finer. Conversations in
+        // the last row's millisecond join this page, so the next page starts
+        // strictly before it and never repeats or skips a conversation.
+        const last = chats.at(-1)!.lastMessageAt.getTime();
+        chats.push(...await db
+          .select()
+          .from(directChats)
+          .where(
+            and(
+              mine,
+              gte(directChats.lastMessageAt, new Date(last)),
+              lt(directChats.lastMessageAt, new Date(last + 1)),
+              sql`${directChats.id} <> all(${sql.param(chats.map((chat) => chat.id))}::uuid[])`,
+            ),
+          )
+          .orderBy(desc(directChats.lastMessageAt), desc(directChats.id)));
+      }
       const chatIds = chats.map((chat) => chat.id);
       const [lastRows, unreadRows] = await Promise.all([
         db

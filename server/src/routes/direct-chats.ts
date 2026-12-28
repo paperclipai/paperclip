@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import type { Db } from "@paperclipai/db";
-import { listDirectChatMessagesQuerySchema, markDirectChatReadSchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
+import { listDirectChatMessagesQuerySchema, listDirectChatsQuerySchema, markDirectChatReadSchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { directChatService, logActivity } from "../services/index.js";
@@ -20,7 +20,9 @@ export function directChatRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
-    res.json(await svc.list(companyId, userId));
+    const query = listDirectChatsQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid query parameters", query.error.issues);
+    res.json(await svc.list(companyId, userId, query.data));
   });
 
   router.get("/companies/:companyId/direct-chats/:userId", async (req, res) => {

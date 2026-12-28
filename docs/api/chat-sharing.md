@@ -107,7 +107,14 @@ A share to a person is also posted into the conversation between the sender and 
 GET /api/companies/{companyId}/direct-chats
 ```
 
-The caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage` and `unreadCount`. Message text in this list is cut to a short preview.
+One page of the caller's conversations, most recently active first. Each entry has `userId` (the other person), `lastMessage` and `unreadCount`. Message text in this list is cut to a short preview.
+
+| Param | Description |
+|-------|-------------|
+| `limit` | 1 to 200. Default 200. |
+| `before` | A `lastMessageAt` value, for conversations that are older. |
+
+A page with `limit` entries or more can have older conversations after it. To read them, set `before` to the `lastMessageAt` of entry number `limit` of that page. A page can hold more than `limit` entries: the extra entries were last active in the same millisecond as entry number `limit`.
 
 ### Read a Conversation
 
