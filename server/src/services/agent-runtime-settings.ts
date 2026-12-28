@@ -1,7 +1,59 @@
 import { isDeepStrictEqual } from "node:util";
 import { agentRuntimeSettingsHarness, type UpdateAgent } from "@paperclipai/shared";
+import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
+import { codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
+import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
 import type { AgentConfigurationRecord } from "../lib/agent-records.js";
 import { conflict, unprocessable } from "../errors.js";
+
+const THINKING_EFFORT_KEYS = ["modelReasoningEffort", "reasoningEffort", "effort"] as const;
+
+export function supportedThinkingEffortsForHarnessModel(
+  harness: string,
+  model: string,
+): readonly string[] | null {
+  switch (harness) {
+    case "codex_local":
+      return codexLocalReasoningEffortsForModel(model);
+    case "claude_local":
+      return claudeLocalReasoningEffortsForModel(model);
+    case "grok_local":
+      return grokLocalReasoningEffortsForModel(model);
+    default:
+      return null;
+  }
+}
+
+/**
+ * Strip thinking/reasoning effort fields that are unsupported by the new model
+ * when a PATCH changes an agent's model (via either roster runtimeSettings or
+ * direct adapterConfig updates).
+ */
+export function clearUnsupportedThinkingEffortsOnModelChange(
+  harness: string,
+  existingAdapterConfig: Record<string, unknown>,
+  nextAdapterConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  const prevModel = typeof existingAdapterConfig.model === "string" ? existingAdapterConfig.model.trim() : "";
+  const nextModel = typeof nextAdapterConfig.model === "string" ? nextAdapterConfig.model.trim() : "";
+  if (!nextModel || nextModel === prevModel) return nextAdapterConfig;
+
+  const supported = supportedThinkingEffortsForHarnessModel(harness, nextModel);
+  if (supported === null) return nextAdapterConfig;
+
+  let cleaned: Record<string, unknown> | null = null;
+  for (const key of THINKING_EFFORT_KEYS) {
+    const raw = nextAdapterConfig[key];
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!supported.includes(trimmed)) {
+      if (!cleaned) cleaned = { ...nextAdapterConfig };
+      delete cleaned[key];
+    }
+  }
+  return cleaned ?? nextAdapterConfig;
+}
 
 /** Translate a scoped edit into the existing validated configuration write. */
 export function prepareRuntimeSettingsPatch(existing: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "status">, input: UpdateAgent): Record<string, unknown> {

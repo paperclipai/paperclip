@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, ModelUpgradeRecommendation } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
+import { queryKeys } from "@/lib/queryKeys";
 import { AgentModelUpgradeButton } from "./AgentModelUpgradeButton";
 import { AgentModelUpgradeBanner } from "./AgentModelUpgradeBanner";
 
@@ -72,6 +73,7 @@ describe("AgentModelUpgradeButton and AgentModelUpgradeBanner", () => {
     const updateSpy = vi.spyOn(agentsApi, "updateRuntimeSettings").mockResolvedValue(upgradedAgent);
     const onUpgraded = vi.fn();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
 
     root = createRoot(container);
     await act(async () => {
@@ -117,6 +119,55 @@ describe("AgentModelUpgradeButton and AgentModelUpgradeBanner", () => {
       "company-1",
     );
     expect(onUpgraded).toHaveBeenCalledWith(upgradedAgent);
+  });
+
+  it("ignores late upgrade responses after switching accounts", async () => {
+    const agent = makeAgent();
+    const upgradedAgent = makeAgent({ adapterConfig: { model: "gpt-6.2-sol", secret: "privileged" } });
+    let resolvePatch!: (value: Agent) => void;
+    vi.spyOn(agentsApi, "updateRuntimeSettings").mockImplementation(
+      () => new Promise<Agent>((resolve) => { resolvePatch = resolve; }),
+    );
+    const onUpgraded = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-1" } });
+    const otherUserRow = makeAgent({ adapterConfig: { model: "gpt-6.1-sol" } });
+    queryClient.setQueryData(queryKeys.agents.list("company-1"), [otherUserRow]);
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          <AgentModelUpgradeButton
+            companyId="company-1"
+            agent={agent}
+            upgrade={upgrade}
+            onUpgraded={onUpgraded}
+            defaultOpen
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    const confirmBtn = Array.from(document.body.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Upgrade agent",
+    );
+    expect(confirmBtn).toBeDefined();
+
+    await act(async () => {
+      confirmBtn!.click();
+    });
+
+    // Another user signs in before the PATCH resolves.
+    queryClient.setQueryData(queryKeys.auth.session, { user: { id: "user-2" } });
+
+    await act(async () => {
+      resolvePatch(upgradedAgent);
+      await Promise.resolve();
+    });
+
+    expect(onUpgraded).not.toHaveBeenCalled();
+    expect(queryClient.getQueryData<Agent[]>(queryKeys.agents.list("company-1"))).toEqual([otherUserRow]);
   });
 
   it("renders AgentModelUpgradeBanner and invokes onUpgrade", async () => {

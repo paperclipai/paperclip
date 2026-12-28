@@ -12,7 +12,7 @@ import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-sett
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
-import { resolveAgentRosterModelUpgrade } from "@/lib/agent-model-upgrade";
+import { buildAgentRosterModelUpgrades } from "@/lib/agent-model-upgrade";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
 import { AgentModelUpgradeButton } from "./AgentModelUpgradeButton";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
@@ -127,6 +127,10 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   const directoryLoaded = userDirectory.data !== undefined;
   const visible = visibleAgents;
   const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
+  const modelUpgradesByAgentId = useMemo(
+    () => buildAgentRosterModelUpgrades(agents, accounts.data, harnessPolicy),
+    [agents, accounts.data, harnessPolicy],
+  );
   const selectable = visible.filter(a => !bulkAgentDisabledReason(a, harnessPolicy));
   const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, harnessPolicy)), [agents, selected, harnessPolicy]);
   const [lastSelection, setLastSelection] = useState<Agent[]>([]);
@@ -234,8 +238,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
           <td className="text-xs">
             <div className="inline-flex items-center gap-1.5">
               {(() => {
-                if (bulkAgentDisabledReason(agent, harnessPolicy)) return null;
-                const upgrade = resolveAgentRosterModelUpgrade(agent, accounts.data);
+                const upgrade = modelUpgradesByAgentId.get(agent.id);
                 if (!upgrade) return null;
                 return (
                   <AgentModelUpgradeButton

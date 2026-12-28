@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CircleArrowUp, Loader2 } from "lucide-react";
 import type { Agent, ModelUpgradeRecommendation } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
+import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { agentConnection, agentDefaultModel, bulkAgentHarness } from "@/lib/bulk-agent-settings";
 import { queryKeys } from "@/lib/queryKeys";
 import { Button } from "@/components/ui/button";
@@ -26,17 +27,11 @@ export function AgentModelUpgradeButton({
 }: AgentModelUpgradeButtonProps) {
   const client = useQueryClient();
   const [open, setOpen] = useState(defaultOpen);
-  const [upgrading, setUpgrading] = useState(false);
   const [error, setError] = useState("");
-  const upgradingRef = useRef(false);
 
-  async function handleUpgrade() {
-    if (upgradingRef.current) return;
-    upgradingRef.current = true;
-    setUpgrading(true);
-    setError("");
-    try {
-      const updated = await agentsApi.updateRuntimeSettings(
+  const upgradeMutation = useAccountBoundMutation({
+    mutationFn: async () =>
+      agentsApi.updateRuntimeSettings(
         agent.id,
         {
           harness: bulkAgentHarness(agent),
@@ -47,7 +42,8 @@ export function AgentModelUpgradeButton({
           },
         },
         companyId,
-      );
+      ),
+    onSuccess: (updated) => {
       client.setQueryData<Agent[]>(queryKeys.agents.list(companyId), (current) =>
         current?.map((entry) => (entry.id === updated.id ? updated : entry)),
       );
@@ -55,19 +51,25 @@ export function AgentModelUpgradeButton({
       void client.invalidateQueries({ queryKey: queryKeys.agents.list(companyId) });
       setOpen(false);
       onUpgraded?.(updated);
-    } catch (err) {
+    },
+    onError: (err) => {
       setError(describeError(err).body);
-    } finally {
-      upgradingRef.current = false;
-      setUpgrading(false);
-    }
+    },
+  });
+
+  const upgrading = upgradeMutation.isPending;
+
+  function handleUpgrade() {
+    if (upgrading) return;
+    setError("");
+    upgradeMutation.mutate();
   }
 
   return (
     <Popover
       open={open}
       onOpenChange={(nextOpen) => {
-        if (upgradingRef.current) return;
+        if (upgrading) return;
         setOpen(nextOpen);
         if (!nextOpen) setError("");
       }}

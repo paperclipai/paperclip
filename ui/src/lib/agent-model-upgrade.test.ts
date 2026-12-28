@@ -4,7 +4,7 @@ import { models as claudeLocalModels } from "@paperclipai/adapter-claude-local";
 import { models as codexLocalModels } from "@paperclipai/adapter-codex-local";
 import { models as geminiLocalModels } from "@paperclipai/adapter-gemini-local";
 import { models as grokLocalModels } from "@paperclipai/adapter-grok-local";
-import { resolveAgentRosterModelUpgrade } from "./agent-model-upgrade";
+import { buildAgentRosterModelUpgrades, resolveAgentRosterModelUpgrade } from "./agent-model-upgrade";
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
   return {
@@ -92,6 +92,109 @@ describe("agent-model-upgrade", () => {
     } as unknown as AiConnectionList;
 
     expect(resolveAgentRosterModelUpgrade(agent, accounts)).toBeNull();
+  });
+
+  it("suppresses upgrades for bound agents until their connection is resolved", () => {
+    const connectionId = "10000000-0000-4000-8000-000000000002";
+    const grantId = "20000000-0000-4000-8000-000000000002";
+    const boundAgent = makeAgent({
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-6.1-sol" },
+      runtimeConfig: {
+        aiConnection: {
+          provider: "openai",
+          method: "api_key",
+          mode: "shared",
+          connectionId,
+          grantId,
+        },
+      },
+    });
+
+    // Accounts still loading or failed -> do not fall back to unrestricted built-in catalog.
+    expect(resolveAgentRosterModelUpgrade(boundAgent, undefined)).toBeNull();
+
+    // Accounts loaded, but the agent's connection is absent -> do not advertise an unsavable upgrade.
+    const missingAccounts = {
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: [],
+      pools: [],
+    } as unknown as AiConnectionList;
+    expect(resolveAgentRosterModelUpgrade(boundAgent, missingAccounts)).toBeNull();
+
+    // Local credentials (no binding) still use the built-in catalog even when accounts is undefined.
+    const localAgent = makeAgent({
+      adapterType: "codex_local",
+      adapterConfig: { model: "gpt-6.1-sol" },
+      runtimeConfig: {},
+    });
+    expect(resolveAgentRosterModelUpgrade(localAgent, undefined)?.recommendedModel).toBe("gpt-6.2-sol");
+  });
+
+  it("indexes connections once in O(agents + connections) work at realistic roster size", () => {
+    const connectionCount = 200;
+    const agentCount = 400;
+    const rawConnections = Array.from({ length: connectionCount }, (_, idx) => {
+      const id = `10000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`;
+      const grantId = `20000000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`;
+      return {
+        id,
+        grantId,
+        name: `OpenAI ${idx}`,
+        provider: "openai",
+        method: "api_key",
+        ownership: "shared",
+        status: "connected",
+        companyId: "company-1",
+        isDefault: false,
+      };
+    });
+
+    let connectionReads = 0;
+    const maxReads = connectionCount * 2 + 10;
+    const trackedConnections = new Proxy(rawConnections, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          connectionReads += 1;
+          if (connectionReads > maxReads) {
+            throw new Error(`Exceeded linear connection scan budget (${connectionReads} > ${maxReads})`);
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const accounts = {
+      currentUserId: "user-1",
+      canManageConnections: true,
+      connections: trackedConnections,
+      pools: [],
+    } as unknown as AiConnectionList;
+
+    const agents = Array.from({ length: agentCount }, (_, idx) => {
+      const conn = rawConnections[idx % connectionCount]!;
+      return makeAgent({
+        id: `agent-${idx}`,
+        name: `Agent ${idx}`,
+        adapterType: "codex_local",
+        adapterConfig: { model: "gpt-6.1-sol" },
+        runtimeConfig: {
+          aiConnection: {
+            provider: "openai",
+            method: "api_key",
+            mode: "shared",
+            connectionId: conn.id,
+            grantId: conn.grantId,
+          },
+        },
+      });
+    });
+
+    const upgrades = buildAgentRosterModelUpgrades(agents, accounts);
+    expect(upgrades.size).toBe(agentCount);
+    expect(upgrades.get("agent-0")?.recommendedModel).toBe("gpt-6.2-sol");
+    expect(connectionReads).toBeLessThanOrEqual(maxReads);
   });
 
   it("keeps every built-in adapter model classifiable so future releases never silently drift", () => {
