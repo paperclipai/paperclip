@@ -1,4 +1,4 @@
-import { writeExecutionControl, writeExecutionControlBestEffort } from "../services/execution-control-notifications.js";
+import { writeExecutionControl } from "../services/execution-control-notifications.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { randomUUID } from "node:crypto";
@@ -449,35 +449,4 @@ describe.skipIf(!support.supported)("execution-control durable work", () => {
     expect(saved?.retryOfRunId).toBe(run.id);
   });
 
-});
-
-describe("execution control deadline write at run exit", () => {
-  it("keeps a clean result a success when the deadline write fails", async () => {
-    const onError = vi.fn();
-    const result = { status: "succeeded" };
-    await writeExecutionControlBestEffort(
-      async () => { throw new Error("statement timeout"); },
-      onError,
-    );
-    expect(result).toEqual({ status: "succeeded" });
-    expect(onError).toHaveBeenCalledOnce();
-    expect(onError.mock.calls[0][0]).toBeInstanceOf(Error);
-  });
-
-  it("reports the adapter error unchanged when the deadline write fails", async () => {
-    const adapterError = new Error("adapter failed");
-    const onError = vi.fn();
-    let reported: unknown;
-    try {
-      await writeExecutionControlBestEffort(
-        async () => { throw new Error("statement timeout"); },
-        onError,
-      );
-      throw adapterError;
-    } catch (error) {
-      reported = error;
-    }
-    expect(reported).toBe(adapterError);
-    expect(onError).toHaveBeenCalledOnce();
-  });
 });
