@@ -352,6 +352,14 @@ describeEmbeddedPostgres("agent privacy and subordinate delegation", { concurren
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/task-sessions`)).status).toBe(404);
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/keys`)).status).toBe(404);
     expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/skills`)).status).toBe(404);
+    expect((await request(outsiderBoardApp).get(`/api/agents/${f.subordinateAgent.id}/project-access`)).status).toBe(404);
+    expect(
+      (
+        await request(outsiderBoardApp)
+          .post(`/api/agents/${f.subordinateAgent.id}/project-access`)
+          .send({ projectIds: [randomUUID()] })
+      ).status,
+    ).toBe(404);
     expect(
       (
         await request(outsiderBoardApp)

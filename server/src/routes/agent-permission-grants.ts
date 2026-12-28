@@ -6,6 +6,7 @@ import { badRequest, conflict, forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../services/activity-log.js";
+import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { invalidatePermissionGrantReadCache } from "../services/membership-read-cache.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
@@ -20,11 +21,25 @@ export function agentPermissionGrantRoutes(db: Db) {
     const { permissionKey, enabled } = req.body;
     const publications: ActivityPublication[] = [];
     const result = await db.transaction(async (tx) => {
-      const agent = await tx.select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-        .from(agents).where(eq(agents.id, id)).for("update").then(rows => rows[0]);
+      const agent = await tx
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          status: agents.status,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
+          ownerTeamId: agents.ownerTeamId,
+        })
+        .from(agents)
+        .where(eq(agents.id, id))
+        .for("update")
+        .then((rows) => rows[0]);
       if (!agent || !hasCompanyAccess(req, agent.companyId)) throw notFound("Agent not found");
       assertCompanyAccess(req, agent.companyId);
       const txDb = tx as unknown as Db;
+      if (agent.visibility === "private" && !(await canActorReadPrivateAgent(txDb, req.actor, agent))) {
+        throw notFound("Agent not found");
+      }
       const access = accessService(txDb);
       if (req.actor.source !== "local_implicit"
         && !await access.canUser(agent.companyId, req.actor.userId, "users:manage_permissions")) {
