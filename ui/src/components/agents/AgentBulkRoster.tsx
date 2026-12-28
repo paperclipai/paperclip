@@ -233,7 +233,6 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {visibleColumnSet.has("model") && (
           <td className="text-xs">
             <div className="inline-flex items-center gap-1.5">
-              <span>{metadata.model.label}</span>
               {(() => {
                 if (bulkAgentDisabledReason(agent, harnessPolicy)) return null;
                 const upgrade = resolveAgentRosterModelUpgrade(agent, accounts.data);
@@ -247,6 +246,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
                   />
                 );
               })()}
+              <span>{metadata.model.label}</span>
             </div>
           </td>
         )}
