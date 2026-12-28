@@ -1,0 +1,70 @@
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { chatCompletionDeliveries, chatTaskHandoffs, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { isUuidLike } from "@paperclipai/shared";
+import { unprocessable } from "../errors.js";
+
+type Connection = Pick<Db, "select" | "selectDistinct">;
+const EXCERPT_LENGTH = 400;
+
+const idIn = (context: Record<string, unknown> | null, key: string) => {
+  const value = context?.[key];
+  return typeof value === "string" && isUuidLike(value) ? value : null;
+};
+
+/** The person's message that a conversation turn answers now. A steered message moves it. */
+export function turnMessageId(context: Record<string, unknown> | null) {
+  return idIn(context, "conversationReplyBoundaryCommentId") ?? idIn(context, "wakeCommentId") ?? idIn(context, "commentId");
+}
+
+export async function findLiveComment(db: Connection, scope: { companyId: string; issueId: string }, commentId: string | null) {
+  if (!commentId || !isUuidLike(commentId)) return null;
+  const [comment] = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.id, commentId),
+    eq(issueComments.issueId, scope.issueId), eq(issueComments.companyId, scope.companyId), isNull(issueComments.deletedAt)));
+  return comment?.id ?? null;
+}
+
+export async function requireReplyTarget(db: Connection, scope: { companyId: string; issueId: string }, commentId: string) {
+  const id = await findLiveComment(db, scope, commentId);
+  if (!id) throw unprocessable("The message you reply to is no longer in this conversation", { code: "reply_target_unavailable" });
+  return id;
+}
+
+/** An agent's chat reply belongs to the message its turn answers. News about a
+ * handed-off task belongs to the message that started the task. */
+export async function agentReplyTarget(db: Connection, scope: { companyId: string; issueId: string }, runId: string) {
+  const [run] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, scope.companyId)));
+  const context = run?.contextSnapshot ?? null;
+  const reported = context?.chatCompletionDeliveryIds;
+  const deliveryIds = Array.isArray(reported) ? reported.filter((id): id is string => typeof id === "string" && isUuidLike(id)) : [];
+  if (deliveryIds.length) {
+    const sources = await db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatCompletionDeliveries)
+      .innerJoin(chatTaskHandoffs, eq(chatTaskHandoffs.taskId, chatCompletionDeliveries.taskId))
+      .where(and(eq(chatCompletionDeliveries.companyId, scope.companyId), inArray(chatCompletionDeliveries.id, deliveryIds)));
+    return sources.length === 1 ? findLiveComment(db, scope, sources[0]!.id) : null;
+  }
+  return findLiveComment(db, scope, turnMessageId(context));
+}
+
+/** Agents read a person's reply together with the message it refers to. */
+export async function withReplyContext<Message extends { id: string; body: string }>(
+  db: Connection, scope: { companyId: string }, messages: Message[],
+): Promise<Message[]> {
+  if (!messages.length) return messages;
+  const rows = await db.select({
+    id: issueComments.id,
+    byAgent: sql<boolean>`target.author_agent_id is not null`,
+    excerpt: sql<string>`left(regexp_replace(target.body, '\\s+', ' ', 'g'), ${EXCERPT_LENGTH + 1})`,
+  }).from(issueComments)
+    .innerJoin(sql`issue_comments target`, sql`target.id = ${issueComments.replyToCommentId} and target.deleted_at is null`)
+    .where(and(eq(issueComments.companyId, scope.companyId), inArray(issueComments.id, messages.map(message => message.id)),
+      eq(issueComments.authorType, "user")));
+  if (!rows.length) return messages;
+  const targets = new Map(rows.map(row => [row.id, row]));
+  return messages.map(message => {
+    const target = targets.get(message.id);
+    if (!target) return message;
+    const excerpt = target.excerpt.length > EXCERPT_LENGTH ? `${target.excerpt.slice(0, EXCERPT_LENGTH)}…` : target.excerpt;
+    return { ...message, body: `[In reply to ${target.byAgent ? "your" : "their own"} message: ${JSON.stringify(excerpt)}]\n\n${message.body}` };
+  });
+}

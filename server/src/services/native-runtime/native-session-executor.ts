@@ -17449,6 +17449,7 @@ async function executePaperclipNativeSessionAttempt(
         normalizedSessionId: nativeSessionKey(input.execution),
         pinnedMcpDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
         workMode: input.execution.task.workMode,
+        conversation: reviewRun?.contextSnapshot?.conversationMode === true,
         runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined,
         workspaceBridge: false,
         taskAttachmentRead: false,

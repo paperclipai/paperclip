@@ -37,6 +37,7 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
@@ -307,6 +308,54 @@ import {
         enableAgentChat: true,
       });
     });
+    it("keeps replies, reactions and the update setting inside one person's chat", async () => {
+      const user = randomUUID();
+      const chat = await create(user), otherChat = await create();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active", membershipRole: "operator" });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: user, membershipRole: "operator", grantedByUserId: null });
+      const [asked, answered] = await db.insert(issueComments).values([
+        { companyId, issueId: chat.id, authorType: "user", authorUserId: user, body: "Which date?" },
+        { companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId, body: "Friday works." },
+      ]).returning();
+      const [foreign] = await db.insert(issueComments).values({ companyId, issueId: otherChat.id, authorType: "user", authorUserId: otherChat.conversationUserId, body: "Elsewhere" }).returning();
+      const appAs = (actor: Record<string, unknown>) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = actor as typeof req.actor; next(); });
+        app.use("/api", issueRoutes(db, {} as never));
+        app.use(errorHandler);
+        return app;
+      };
+      const board = (userId: string, companyIds = [companyId]) => ({ type: "board", userId, source: "session", companyIds,
+        memberships: companyIds.map(id => ({ companyId: id, status: "active", membershipRole: "owner" })) });
+      const run = await runFor(chat.id, asked.id), taskRun = await runFor(otherChat.id, foreign.id);
+      const agent = (runId: string) => ({ type: "agent", agentId, companyId, source: "agent_jwt", runId });
+      const owner = appAs(board(user)), reactions = `/api/issues/${chat.id}/comment-reactions`, settings = `/api/issues/${chat.id}/chat-settings`;
+
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body)
+        .toMatchObject({ commentId: answered.id, reactions: [{ emoji: "👍", actors: [{ type: "user", id: user }] }] });
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body.reactions[0].actors).toHaveLength(1);
+      expect((await request(appAs(agent(run.id))).post(reactions).send({ emoji: "🎉" })).body).toMatchObject({ commentId: asked.id });
+      const listed = (await request(owner).get(`/api/issues/${chat.id}/comments`)).body;
+      expect(listed.find((comment: { id: string }) => comment.id === asked.id).reactions).toMatchObject([{ emoji: "🎉", actors: [{ type: "agent" }] }]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍", remove: true })).body.reactions).toEqual([]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "not an emoji" })).status).toBe(400);
+      expect((await request(owner).post(reactions).send({ commentId: foreign.id, emoji: "👍" })).status).toBe(422);
+      expect((await request(appAs(board(randomUUID(), []))).post(reactions).send({ commentId: answered.id, emoji: "👍" })).status).toBe(404);
+
+      expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
+      expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
+        .toMatchObject({ updateLevel: "needs_me", updateNote: "only if you need me", updatedByType: "agent" });
+      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "all" })).status).toBe(403);
+      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "all" })).status).toBe(404);
+      expect((await request(owner).get(settings)).body.updateLevel).toBe("needs_me");
+
+      const reply = await issueService(db).addComment(chat.id, "Then Friday.", { userId: user }, { replyToCommentId: answered.id });
+      expect(reply.replyToCommentId).toBe(answered.id);
+      expect((await withReplyContext(db, { companyId }, [{ id: reply.id, body: reply.body }]))[0].body).toContain('your message: "Friday works."');
+      await expect(issueService(db).addComment(chat.id, "Wrong chat", { userId: user }, { replyToCommentId: foreign.id })).rejects.toMatchObject({ status: 422 });
+    });
+
     it("deduplicates concurrent message retries and preserves recoverable delivery", async () => {
       const issue = await create();
       const clientRequestId = randomUUID();

@@ -237,6 +237,12 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await db.select().from(issues).where(eq(issues.id, chat.id))).toMatchObject([{ status: "in_progress", executionRunId: null }]);
     const wakeup = vi.fn(async () => null);
     await chatCompletionDeliveryService(db, { wakeup }).deliver(deliveryId);
+    if (kind === "reset") {
+      // The work outlives the session, so the new session reports it instead.
+      expect(wakeup).toHaveBeenCalledExactlyOnceWith(agentId, expect.objectContaining({
+        contextSnapshot: expect.objectContaining({ issueId: chat.id, conversationSessionGeneration: 1 }) }));
+      return;
+    }
     expect(wakeup).not.toHaveBeenCalled();
     expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))
       .toMatchObject([{ status: "superseded" }]);

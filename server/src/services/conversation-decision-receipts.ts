@@ -1,5 +1,6 @@
 import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { loadTaskGroups, personRequestKindCondition } from "./task-groups.js";
 import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
@@ -154,7 +155,6 @@ export function conversationDecisionReceiptsService(db: Db) {
               eq(chatTaskHandoffs.companyId, companyId),
               eq(chatTaskHandoffs.conversationId, conversation.id),
               eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
-              eq(chatTaskHandoffs.sessionGeneration, conversationIssue.conversationSessionGeneration),
               eq(conversationIssue.conversationUserId, options.userId),
               readable,
               options.extraIssueCondition,
@@ -164,7 +164,6 @@ export function conversationDecisionReceiptsService(db: Db) {
           eq(chatTaskHandoffs.companyId, companyId),
           eq(chatTaskHandoffs.conversationId, conversation.id),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
-          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration),
           readable,
           options.extraIssueCondition,
         ));
@@ -244,7 +243,7 @@ export function conversationDecisionReceiptsService(db: Db) {
           .where(and(
             eq(issueThreadInteractions.companyId, companyId),
             sql`${issueThreadInteractions.status} = 'pending'`,
-            eq(issueThreadInteractions.kind, "ask_user_questions"),
+            personRequestKindCondition(),
           ))
           .limit(PENDING_QUESTION_FAST_PATH_LIMIT + 1);
 
@@ -279,7 +278,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       if (!overflowedFastPath && pendingQuestionIssueIds.length === 0) return [];
 
       const extraIssueCondition = overflowedFastPath
-        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID} and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`
+        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID} and ${issueThreadInteractions.status} = 'pending' and ${personRequestKindCondition()})`
         : inUuidArray(issues.id, pendingQuestionIssueIds);
 
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
@@ -313,7 +312,7 @@ export function conversationDecisionReceiptsService(db: Db) {
         } catch { throw badRequest("Invalid chat handoff cursor"); }
       }
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
-        status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceRunId: issues.originRunId,
+        status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceCommentId: chatTaskHandoffs.sourceCommentId, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${chatTaskHandoffs.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${conversationId}
@@ -327,14 +326,15 @@ export function conversationDecisionReceiptsService(db: Db) {
           order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
       }).from(chatTaskHandoffs).innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
         .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
-          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
-          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration), readable,
+          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!), readable,
           cursor ? sql`(${chatTaskHandoffs.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined))
         .orderBy(desc(chatTaskHandoffs.createdAt), desc(issues.id)).limit(limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
+      const groups = await loadTaskGroups(db, { companyId, taskIds: page.map(row => row.issueId), viewerUserId: options.userId });
       return {
-        items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row, id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
+        items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
+          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
         nextCursor: rows.length > limit && last
           ? Buffer.from(JSON.stringify({ at: last.createdAtCursor, id: last.issueId })).toString("base64url") : null,
       };

@@ -41,7 +41,7 @@ describe("heartbeat task markdown rendering", () => {
       expect(followup).toContain('interactionKind: "suggest_tasks"');
       expect(followup).toContain("acceptance creates the task atomically");
       expect(followup).toContain("omit projectId from the suggestion");
-      expect(followup).not.toContain("Coordinator task proposals:");
+      expect(followup).not.toContain("Coordinating from this conversation:");
       expect(followup).toContain("An explicit task-creation request authorizes creating it directly");
       expect(followup).not.toContain("Welcome turn:");
     }
@@ -133,16 +133,16 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue, personTimeZone: "America/Chicago" })).not.toContain("The person's time zone is");
   });
 
-  it("shows inferred task proposals only for opted-in native conversations while preserving explicit creation", () => {
+  it("makes an agent the coordinator only in its opted-in native conversation, never in a task", () => {
     const issue = { id: "chat", identifier: null, title: "Chat", conversationAgentId: "coordinator" };
     const classic = buildPaperclipTaskMarkdown({ issue, nativeRunner: true });
-    expect(classic).not.toContain("Coordinator task proposals:");
+    expect(classic).not.toContain("Coordinating from this conversation:");
     const optedIn = buildPaperclipTaskMarkdown({ issue, nativeRunner: true, coordinatorWorkspace: true });
-    expect(optedIn).toContain('interactionKind: "suggest_tasks"');
-    expect(optedIn).toContain("acceptance creates the task atomically");
-    expect(optedIn).toContain("If the user explicitly authorized task creation, use create_task directly");
+    expect(optedIn).toContain("Coordinating from this conversation:");
+    expect(buildPaperclipTaskMarkdown({ issue: { ...issue, conversationAgentId: null }, nativeRunner: true, coordinatorWorkspace: true }))
+      .not.toContain("Coordinating from this conversation:");
     expect(buildPaperclipTaskMarkdown({ issue, nativeRunner: false, coordinatorWorkspace: true }))
-      .not.toContain("Coordinator task proposals:");
+      .not.toContain("Coordinating from this conversation:");
   });
   it("gives a standing chat real company page paths instead of a /<prefix>/ placeholder it could copy into a link", () => {
     const chat = { id: "chat", identifier: "COM-12", title: "Chat", conversationAgentId: "ceo" };

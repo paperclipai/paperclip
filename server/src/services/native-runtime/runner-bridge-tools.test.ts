@@ -93,7 +93,7 @@ describe("Runner workspace bridge", () => {
     const comment = runnerBridgeDefinitions({ workspace: false, skills: false, api: true, mode: "standard" }).find(tool => tool.name === "comment_on_task");
     expect(comment?.description).toContain("existing task's assignee a new or changed requirement");
     expect(comment?.description).toContain("rather than creating a duplicate task or editing that task's workspace files");
-    expect(comment?.description).toContain("delivers it at the start of the assignee's next turn on that task");
+    expect(comment?.description).toContain("arrives at the start of the assignee's next turn");
     expect(comment?.description).toContain("set resume: true for such a requirement");
     expect(comment?.description).toContain("delivery still happens if the assignee completes the task first");
     expect(comment?.description).toContain("not as already applied");

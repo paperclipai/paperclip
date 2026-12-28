@@ -1,3 +1,7 @@
+import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
+import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
+import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -20021,7 +20025,7 @@ export function issueRoutes(
       await runRedactions.redactForIssue(
         issue.companyId,
         issue.id,
-        applyAntigravitySwarmMarkers(comments, swarmMarkers),
+        applyAntigravitySwarmMarkers(await withCommentReactions(db, issue.companyId, comments), swarmMarkers),
       ),
     );
   });
@@ -21978,6 +21982,63 @@ export function issueRoutes(
     res.json(deleted);
   });
 
+  router.post("/issues/:id/comment-reactions", validate(changeCommentReactionSchema), async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+    if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
+      throw forbidden("Only the conversation owner can react to messages");
+    }
+    const actor = getActorInfo(req);
+    if (actor.actorType === "agent" && !actor.runId) throw forbidden("Agent reactions require an authenticated run");
+    if (actor.actorType === "user" && !req.body.commentId) throw badRequest("Choose the message to react to");
+    const { changed, ...result } = await changeCommentReaction(db, {
+      companyId: issue.companyId, issueId: issue.id, commentId: req.body.commentId, emoji: req.body.emoji, remove: req.body.remove,
+      actor: actor.actorType === "agent" ? { agentId: actor.agentId!, runId: actor.runId! } : { userId: actor.actorId },
+    });
+    if (changed) {
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId, entityType: "issue", entityId: issue.id,
+        action: req.body.remove ? "issue.comment_reaction_removed" : "issue.comment_reaction_added",
+        details: { commentId: result.commentId, emoji: req.body.emoji, identifier: issue.identifier },
+      });
+    }
+    res.json(result);
+  });
+
+  async function chatSettingsConversation(req: Request, res: Response) {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Conversation not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return null;
+    const allowed = req.actor.type === "agent" ? req.actor.agentId === issue.conversationAgentId : req.actor.userId === issue.conversationUserId;
+    if (!issue.conversationAgentId || !allowed) throw notFound("Conversation not found");
+    return issue;
+  }
+
+  router.get("/issues/:id/chat-settings", async (req, res) => {
+    const issue = await chatSettingsConversation(req, res);
+    if (issue) res.json(await readChatSettings(db, issue));
+  });
+
+  router.put("/issues/:id/chat-settings", validate(updateChatSettingsSchema), async (req, res) => {
+    const issue = await chatSettingsConversation(req, res);
+    if (!issue) return;
+    const actor = getActorInfo(req);
+    if (actor.actorType === "agent") {
+      const [run] = actor.runId ? await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, issue.companyId))) : [];
+      if ((run?.nativeIssueId ?? run?.contextSnapshot?.issueId) !== issue.id) {
+        throw forbidden("Only a turn in this chat can change its update setting");
+      }
+    }
+    const settings = await saveChatSettings(db, issue, req.body, actor.actorType);
+    await logActivity(db, {
+      companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId, action: "issue.chat_settings_updated", entityType: "issue", entityId: issue.id,
+      details: { updateLevel: settings.updateLevel },
+    });
+    res.json(settings);
+  });
+
   router.post("/issues/:id/comments/:commentId/undo", async (req, res) => {
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
@@ -22446,6 +22507,7 @@ export function issueRoutes(
           const chatCommentMetadata = mergeCommentPageContextMetadata(undefined, req.body.pageContext);
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            replyToCommentId: req.body.replyToCommentId,
             ...(chatCommentMetadata ? { metadata: chatCommentMetadata } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -22917,6 +22979,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          replyToCommentId: req.body.replyToCommentId,
           mirrorToSlack: actor.actorType === "user",
         };
         let txResult: {
@@ -23051,6 +23114,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          replyToCommentId: req.body.replyToCommentId,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
         };
@@ -23693,6 +23757,11 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
+              if (actor.actorType === "agent" && wakeIssueId === currentIssue.id && wakeup.payload?.commentId === comment.id) {
+                void steerChatFollowUp(db, queuedCommentQueue, { companyId: currentIssue.companyId, taskId: currentIssue.id,
+                  commentId: comment.id, sourceRunId: comment.createdByRunId ?? null, actor })
+                  .catch((err) => logger.warn({ err, issueId: currentIssue.id }, "failed to pass a chat follow-up into the running turn"));
+              }
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"

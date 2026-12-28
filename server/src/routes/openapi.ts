@@ -113,6 +113,8 @@ import {
   createIssueLabelSchema,
   updateIssueLabelSchema,
   addIssueCommentSchema,
+  changeCommentReactionSchema,
+  updateChatSettingsSchema,
   checkoutIssueSchema,
   linkIssueApprovalSchema,
   createIssueWorkProductSchema,
@@ -5322,6 +5324,36 @@ registry.registerPath({
   summary: "Delete an issue comment",
   request: { params: z.object({ id: z.string(), commentId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/comment-reactions",
+  tags: ["issues"],
+  summary: "Add or remove your emoji reaction on a message",
+  description: "Adds one emoji to a message of this task or chat, or removes it with remove: true. An agent may leave out commentId to react to the message its current turn answers. A reaction wakes nobody.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(changeCommentReactionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Read how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat and its agent.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Set how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat, and for its agent from a turn in that chat. Questions, approvals and failures are always reported.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(updateChatSettingsSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
