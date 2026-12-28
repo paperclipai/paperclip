@@ -1985,7 +1985,8 @@ export function parseStatusFilter(
 export type IssueListPhase =
   | "candidates" | "query" | "labels" | "active_runs" | "user_stats" | "read_stats" | "last_activity"
   | "archives" | "active_archives" | "blocked_by" | "live_descendants" | "attention"
-  | "blocker_attention" | "review_attention" | "blocked_inbox_attention";
+  | "blocker_attention" | "review_attention" | "blocked_inbox_attention"
+  | "external_channel_providers";
 
 export interface IssueListOptions {
   /** Wraps each internal read so callers can report per-phase timing. */
@@ -3841,40 +3842,89 @@ async function externalConversationStateMapForIssueIds(
   return map;
 }
 
+const ORIGIN_ENDPOINT_UUID_RE =
+  /^(?:email:)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?::|$)/i;
+
+function extractOriginEndpointId(originId: string | null | undefined): string | null {
+  if (!originId) return null;
+  const match = ORIGIN_ENDPOINT_UUID_RE.exec(originId.trim());
+  return match?.[1] ?? null;
+}
+
 async function externalChannelProviderMapForIssueIds(
   dbOrTx: any,
   companyId: string,
-  issueIds: string[],
+  chatChannelRows: Array<{ id: string; originId?: string | null }>,
 ): Promise<Map<string, ChatProvider>> {
   const map = new Map<string, ChatProvider>();
-  if (issueIds.length === 0) return map;
-  const rows = await dbOrTx
-    .selectDistinctOn([chatConversations.issueId], {
-      issueId: chatConversations.issueId,
-      provider: chatEndpoints.provider,
-    })
-    .from(chatConversations)
-    .innerJoin(
-      chatEndpoints,
-      and(
-        eq(chatEndpoints.companyId, chatConversations.companyId),
-        eq(chatEndpoints.id, chatConversations.endpointId),
-      ),
-    )
-    .where(
-      and(
-        eq(chatConversations.companyId, companyId),
-        sql`${chatConversations.issueId} = ANY(${sql.param(issueIds)}::uuid[])`,
-      ),
-    )
-    .orderBy(
-      chatConversations.issueId,
-      desc(chatConversations.createdAt),
-      desc(chatConversations.id),
-    );
-  for (const row of rows as Array<{ issueId: string; provider: ChatProvider }>) {
-    map.set(row.issueId, row.provider);
+  if (chatChannelRows.length === 0) return map;
+
+  const originEndpointIdByIssueId = new Map<string, string>();
+  const uniqueEndpointIds = new Set<string>();
+  for (const row of chatChannelRows) {
+    const endpointId = extractOriginEndpointId(row.originId);
+    if (endpointId) {
+      originEndpointIdByIssueId.set(row.id, endpointId);
+      uniqueEndpointIds.add(endpointId);
+    }
   }
+
+  if (uniqueEndpointIds.size > 0) {
+    const endpointRows = await dbOrTx
+      .select({
+        id: chatEndpoints.id,
+        provider: chatEndpoints.provider,
+      })
+      .from(chatEndpoints)
+      .where(
+        and(
+          eq(chatEndpoints.companyId, companyId),
+          sql`${chatEndpoints.id} = ANY(${sql.param([...uniqueEndpointIds])}::uuid[])`,
+        ),
+      );
+    const providerByEndpointId = new Map<string, ChatProvider>();
+    for (const row of endpointRows as Array<{ id: string; provider: ChatProvider }>) {
+      providerByEndpointId.set(row.id, row.provider);
+    }
+    for (const [issueId, endpointId] of originEndpointIdByIssueId) {
+      const provider = providerByEndpointId.get(endpointId);
+      if (provider) map.set(issueId, provider);
+    }
+  }
+
+  const fallbackIssueIds = chatChannelRows
+    .filter((row) => !map.has(row.id))
+    .map((row) => row.id);
+  if (fallbackIssueIds.length > 0) {
+    const rows = await dbOrTx
+      .selectDistinctOn([chatConversations.issueId], {
+        issueId: chatConversations.issueId,
+        provider: chatEndpoints.provider,
+      })
+      .from(chatConversations)
+      .innerJoin(
+        chatEndpoints,
+        and(
+          eq(chatEndpoints.companyId, chatConversations.companyId),
+          eq(chatEndpoints.id, chatConversations.endpointId),
+        ),
+      )
+      .where(
+        and(
+          eq(chatConversations.companyId, companyId),
+          sql`${chatConversations.issueId} = ANY(${sql.param(fallbackIssueIds)}::uuid[])`,
+        ),
+      )
+      .orderBy(
+        chatConversations.issueId,
+        asc(chatConversations.createdAt),
+        asc(chatConversations.id),
+      );
+    for (const row of rows as Array<{ issueId: string; provider: ChatProvider }>) {
+      map.set(row.issueId, row.provider);
+    }
+  }
+
   return map;
 }
 
@@ -8322,9 +8372,9 @@ async function listBlockedInboxIssues(
     await activeRunMapForIssues(dbOrTx, withLabels),
   );
   const issueIds = withRuns.map((row) => row.id);
-  const chatChannelIssueIds = withRuns
+  const chatChannelRows = withRuns
     .filter((row) => row.originKind === "chat_channel")
-    .map((row) => row.id);
+    .map((row) => ({ id: row.id, originId: row.originId }));
   const includeLiveDescendantSummary =
     filters?.includeLiveDescendantSummary === true;
   const [
@@ -8352,8 +8402,8 @@ async function listBlockedInboxIssues(
     includeLiveDescendantSummary
       ? liveDescendantCountMapForIssues(dbOrTx, companyId, issueIds)
       : Promise.resolve(new Map<string, LiveDescendantCounts>()),
-    chatChannelIssueIds.length > 0
-      ? externalChannelProviderMapForIssueIds(dbOrTx, companyId, chatChannelIssueIds)
+    chatChannelRows.length > 0
+      ? externalChannelProviderMapForIssueIds(dbOrTx, companyId, chatChannelRows)
       : Promise.resolve(new Map<string, ChatProvider>()),
   ]);
 
@@ -10586,9 +10636,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
 
       const issueIds = pageRows.map((row) => row.id);
-      const chatChannelIssueIds = pageRows
+      const chatChannelRows = pageRows
         .filter((row) => row.originKind === "chat_channel")
-        .map((row) => row.id);
+        .map((row) => ({ id: row.id, originId: row.originId }));
       const readExternalReviewWaits = createExternalReviewWaitReader(db, companyId);
       const [
         labelData,
@@ -10641,9 +10691,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         applyExternalConversationStates && !resolveExtConvBeforeAttention
           ? applyExternalConversationStates()
           : Promise.resolve(),
-        chatChannelIssueIds.length > 0
+        chatChannelRows.length > 0
           ? timePhase("external_channel_providers", () =>
-              externalChannelProviderMapForIssueIds(db, companyId, chatChannelIssueIds),
+              externalChannelProviderMapForIssueIds(db, companyId, chatChannelRows),
             )
           : Promise.resolve(new Map<string, ChatProvider>()),
       ]);

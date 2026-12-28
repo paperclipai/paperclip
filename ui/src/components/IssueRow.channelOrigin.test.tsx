@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatProvider, Issue } from "@paperclipai/shared";
-import { resetAppBrandManifestCacheForTests } from "@/lib/app-brand-assets";
+import {
+  loadAppBrandManifest,
+  resetAppBrandManifestCacheForTests,
+  type AppBrandManifest,
+} from "@/lib/app-brand-assets";
 import { InboxIssueMetaLeading } from "./IssueColumns";
 import { IssueRow } from "./IssueRow";
 
@@ -183,5 +189,75 @@ describe("IssueRow chat channel origin icon", () => {
     const icons = container.querySelectorAll('[data-slot="task-row-channel-origin"]');
     expect(icons).toHaveLength(1);
     expect(icons[0]?.getAttribute("data-channel-provider")).toBe("telegram");
+  });
+
+  it("indexes the shipped brand manifest once across many channel rows instead of scanning per row", async () => {
+    const manifestPath = resolve(process.cwd(), "public/brands/apps/manifest.json");
+    const shippedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as AppBrandManifest;
+    expect(shippedManifest.providers.length).toBeGreaterThan(20);
+
+    let providerReads = 0;
+    const trackedProviders = new Proxy(shippedManifest.providers, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          providerReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const trackedManifest: AppBrandManifest = {
+      ...shippedManifest,
+      providers: trackedProviders,
+    };
+
+    resetAppBrandManifestCacheForTests();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => trackedManifest,
+      }) as Response),
+    );
+    await loadAppBrandManifest();
+    providerReads = 0;
+
+    const providers: ChatProvider[] = [
+      "slack",
+      "telegram",
+      "github",
+      "discord",
+      "microsoft-teams",
+      "speko",
+      "agentmail",
+      "imessage-photon",
+    ];
+    const rowCount = 120;
+    const rows = Array.from({ length: rowCount }, (_, i) =>
+      makeIssue({
+        id: `channel-row-${i}`,
+        identifier: `PAP-${20000 + i}`,
+        title: `Channel task ${i}`,
+        originKind: "chat_channel",
+        externalChannelProvider: providers[i % providers.length],
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            {rows.map((issue) => (
+              <IssueRow key={issue.id} issue={issue} presentation="task" stableLayout />
+            ))}
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const icons = container.querySelectorAll('[data-slot="task-row-channel-origin"]');
+    expect(icons).toHaveLength(rowCount);
+    // Indexing scans manifest.providers once (1x provider count), not once per row (120x provider count).
+    expect(providerReads).toBe(shippedManifest.providers.length);
   });
 });

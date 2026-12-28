@@ -86,14 +86,10 @@ export function AppLogo({
   const fallbackLogoUrl = lightLogoUrlForRender ?? darkLogoUrlForRender;
 
   useEffect(() => {
+    if (localAssetResult?.lookupKey === lookupKey) return;
     const cached = getCachedAppBrandManifest();
     if (cached) {
-      const assets = resolveLocalAppBrandAssets(cached, lookupKey);
-      setLocalAssetResult((prev) =>
-        prev?.lookupKey === lookupKey && prev.assets?.light === assets?.light && prev.assets?.dark === assets?.dark
-          ? prev
-          : { lookupKey, assets },
-      );
+      setLocalAssetResult({ lookupKey, assets: resolveLocalAppBrandAssets(cached, lookupKey) });
       return;
     }
     let active = true;
@@ -107,7 +103,7 @@ export function AppLogo({
     return () => {
       active = false;
     };
-  }, [lookupKey]);
+  }, [lookupKey, localAssetResult?.lookupKey]);
 
   useEffect(() => {
     setFailedLogoUrls(new Set());

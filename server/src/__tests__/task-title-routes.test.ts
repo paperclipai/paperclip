@@ -286,15 +286,19 @@ describe("task titles", () => {
 
     const slackAppId = randomUUID();
     const tgAppId = randomUUID();
+    const spekoAppId = randomUUID();
     const slackConnId = randomUUID();
     const tgConnId = randomUUID();
+    const spekoConnId = randomUUID();
     await server.db.insert(toolApplications).values([
       { id: slackAppId, companyId: f.companyId, name: "Slack", type: "chat" },
       { id: tgAppId, companyId: f.companyId, name: "Telegram", type: "chat" },
+      { id: spekoAppId, companyId: f.companyId, name: "Speko", type: "chat" },
     ]);
     await server.db.insert(toolConnections).values([
       { id: slackConnId, companyId: f.companyId, applicationId: slackAppId, name: "Slack test", uid: slackConnId, transport: "chat_sdk", connectionPurpose: "channel" },
       { id: tgConnId, companyId: f.companyId, applicationId: tgAppId, name: "Telegram test", uid: tgConnId, transport: "chat_sdk", connectionPurpose: "channel" },
+      { id: spekoConnId, companyId: f.companyId, applicationId: spekoAppId, name: "Speko test", uid: spekoConnId, transport: "chat_sdk", connectionPurpose: "channel" },
     ]);
     const [slackEndpoint] = await server.db.insert(chatEndpoints).values({
       companyId: f.companyId,
@@ -312,6 +316,22 @@ describe("task titles", () => {
       assignedAgentId: f.agentId,
       status: "active",
     }).returning();
+    const [spekoEndpoint] = await server.db.insert(chatEndpoints).values({
+      companyId: f.companyId,
+      connectionId: spekoConnId,
+      provider: "speko",
+      publicId: `speko-${randomUUID()}`,
+      assignedAgentId: f.agentId,
+      status: "active",
+    }).returning();
+
+    // Set originating originId on the Slack task, then attach a newer Speko voice conversation
+    // to verify the originating channel provider (slack) is preserved instead of replaced by speko.
+    await server.db
+      .update(issues)
+      .set({ originId: `${slackEndpoint!.id}:C123:1` })
+      .where(eq(issues.id, slackTask.id));
+
     await server.db.insert(chatConversations).values([
       {
         companyId: f.companyId,
@@ -320,6 +340,16 @@ describe("task titles", () => {
         externalConversationId: "C123",
         externalThreadId: "1700000000.000100",
         externalLabel: "#general",
+        createdAt: new Date("2026-12-28T10:00:00Z"),
+      },
+      {
+        companyId: f.companyId,
+        endpointId: spekoEndpoint!.id,
+        issueId: slackTask.id,
+        externalConversationId: "voice-session-1",
+        externalThreadId: "voice-session-1",
+        externalLabel: "Voice call",
+        createdAt: new Date("2026-12-28T11:00:00Z"),
       },
       {
         companyId: f.companyId,
@@ -338,5 +368,28 @@ describe("task titles", () => {
     expect((byId.get(slackTask.id) as { externalChannelProvider?: string })?.externalChannelProvider).toBe("slack");
     expect((byId.get(telegramTask.id) as { externalChannelProvider?: string })?.externalChannelProvider).toBe("telegram");
     expect((byId.get(manualTask.id) as { externalChannelProvider?: string })?.externalChannelProvider).toBeUndefined();
+
+    // Verify HTTP compact projections (view=index and view=rows) preserve externalChannelProvider.
+    const indexRes = await fetch(
+      `${server.apiUrl}/api/companies/${f.companyId}/issues?view=index`,
+      { headers: { Authorization: `Bearer ${token(f)}` } },
+    );
+    expect(indexRes.status).toBe(200);
+    const indexRows = (await indexRes.json()) as Array<{ id: string; externalChannelProvider?: string }>;
+    const indexById = new Map(indexRows.map((row) => [row.id, row]));
+    expect(indexById.get(slackTask.id)?.externalChannelProvider).toBe("slack");
+    expect(indexById.get(telegramTask.id)?.externalChannelProvider).toBe("telegram");
+    expect(indexById.get(manualTask.id)?.externalChannelProvider).toBeUndefined();
+
+    const rowsRes = await fetch(
+      `${server.apiUrl}/api/companies/${f.companyId}/issues?view=rows&ids=${encodeURIComponent([slackTask.id, telegramTask.id, manualTask.id].join(","))}`,
+      { headers: { Authorization: `Bearer ${token(f)}` } },
+    );
+    expect(rowsRes.status).toBe(200);
+    const rowsBody = (await rowsRes.json()) as Array<{ id: string; externalChannelProvider?: string }>;
+    const rowsById = new Map(rowsBody.map((row) => [row.id, row]));
+    expect(rowsById.get(slackTask.id)?.externalChannelProvider).toBe("slack");
+    expect(rowsById.get(telegramTask.id)?.externalChannelProvider).toBe("telegram");
+    expect(rowsById.get(manualTask.id)?.externalChannelProvider).toBeUndefined();
   });
 });
