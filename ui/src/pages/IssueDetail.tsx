@@ -158,6 +158,7 @@ import {
   canBoardConfirmOwnerStop,
   canBoardResolveRecoveryAction,
   isRetainedWorkspaceExportCause,
+  isWorkspaceExportRecoverySuperseded,
   readRecoveryReconcileWorkspaceId,
 } from "../lib/recovery-reconcile";
 import { agentsApi } from "../api/agents";
@@ -421,6 +422,7 @@ import {
 import { hasAssignedBacklogBlocker } from "../lib/issue-blockers";
 import {
   Activity as ActivityIcon,
+  AlertCircle,
   AlertTriangle,
   Archive,
   ArrowLeft,
@@ -724,17 +726,18 @@ export function shouldScrollIssueDetailToTopOnNavigation(input: {
   return input.previousIssueId !== input.nextIssueId;
 }
 
-type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null };
-const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null };
+type LiveRunSummary = { count: number; waitingOnly: boolean; agentQueue: ExecutionAgentQueue | null; runIds: readonly string[] };
+const EMPTY_LIVE_RUN_SUMMARY: LiveRunSummary = { count: 0, waitingOnly: false, agentQueue: null, runIds: [] };
 
 function summarizeLiveRuns(
-  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "status" | "startedAt" | "execution">>,
+  runs: ReadonlyArray<Pick<LiveRunForIssue | ActiveRunForIssue, "id" | "status" | "startedAt" | "execution">>,
 ): LiveRunSummary {
   if (!runs.length) return EMPTY_LIVE_RUN_SUMMARY;
   return {
     count: runs.length,
     waitingOnly: runs.every(run => isWaitingToStart(run)),
     agentQueue: runs.map(run => agentQueueWaitOf(run.execution)).find(Boolean) ?? null,
+    runIds: runs.map(run => run.id),
   };
 }
 
@@ -9550,9 +9553,12 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           }
         >
           {error && coreIssueQuery.data && !isTransientError(error) ? (
-            <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-              Some task details could not be loaded.
-              <Button type="button" variant="ghost" size="sm" onClick={() => void refetchIssueDetail()}>Retry</Button>
+            <div className={cn("pt-4", shellSectionClass)}>
+              <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
+                <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                <span className="min-w-0 flex-1">Some task details could not be loaded.</span>
+                <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => void refetchIssueDetail()}>Retry</Button>
+              </div>
             </div>
           ) : null}
           {/* Parent chain breadcrumb (redesign: rendered inside the thread viewport) */}
@@ -9561,7 +9567,18 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
 
           {taskChatShellEnabled && isMobile ? null : externallyConnectedBanner}
 
-          {resolvedDetailTab === "chat" && issue.activeRecoveryAction && (
+          {resolvedDetailTab === "chat" &&
+            issue.activeRecoveryAction &&
+            !isWorkspaceExportRecoverySuperseded(issue.activeRecoveryAction, {
+              issueStatus: issue.status,
+              hasLiveRuns,
+              liveRunIds: [
+                ...liveRunSummary.runIds,
+                ...(resolvedHasActiveRun ? activeRunSummary.runIds : []),
+              ],
+              executionRunId: issue.executionRunId,
+              retryOptimistic: taskRetry.optimistic,
+            }) && (
             <Suspense fallback={null}>
               <LazyWorkspaceExportRecovery key={`workspace-export:${issue.activeRecoveryAction.id}`}
                 className={shellSectionClass}
@@ -9600,22 +9617,28 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             </div>
           )}
           {treeControlWakeWarning ? (
-            <p
-              role="alert"
-              className={cn("text-sm text-muted-foreground", shellSectionClass)}
-            >
-              {treeControlWakeWarning}
-            </p>
+            <div className={cn("pt-4", shellSectionClass)}>
+              <div
+                role="alert"
+                className="flex items-center gap-3 rounded-lg border border-warning/25 bg-warning-surface p-4 text-sm text-foreground"
+              >
+                <AlertTriangle className="size-5 shrink-0 text-warning" aria-hidden="true" />
+                <span className="min-w-0 flex-1">{treeControlWakeWarning}</span>
+              </div>
+            </div>
           ) : null}
           {executeTreeControl.error &&
             !treeControlOpen &&
             executeTreeControl.variables?.feedback !== "composer" && (
-              <p
-                role="alert"
-                className={cn("text-sm text-destructive", shellSectionClass)}
-              >
-                {describeError(executeTreeControl.error).body}
-              </p>
+              <div className={cn("pt-4", shellSectionClass)}>
+                <div
+                  role="alert"
+                  className="flex items-center gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground"
+                >
+                  <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{describeError(executeTreeControl.error).body}</span>
+                </div>
+              </div>
             )}
 
           {taskChatShellEnabled ? null : issueHeaderBlock}
@@ -9980,12 +10003,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                     </Suspense>
                   ) : null}
                     {(childIssuesError || createdTasksQuery.isError) && (
-                      <div role="alert" className="flex items-center gap-2 px-4 text-sm text-destructive">
-                        <span>Could not load created tasks.</span>
-                        <Button variant="ghost" size="sm" onClick={() => {
-                          void refetchChildIssues();
-                          void createdTasksQuery.refetch();
-                        }}>Retry</Button>
+                      <div className={cn("pt-4", shellSectionClass)}>
+                        <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
+                          <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+                          <span className="min-w-0 flex-1">Could not load created tasks.</span>
+                          <Button variant="outline" size="sm" className="shrink-0" onClick={() => {
+                            void refetchChildIssues();
+                            void createdTasksQuery.refetch();
+                          }}>Retry</Button>
+                        </div>
                       </div>
                     )}
                   </>}
