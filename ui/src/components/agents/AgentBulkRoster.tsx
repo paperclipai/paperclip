@@ -12,7 +12,9 @@ import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-sett
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
+import { resolveAgentRosterModelUpgrade } from "@/lib/agent-model-upgrade";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
+import { AgentModelUpgradeButton } from "./AgentModelUpgradeButton";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
@@ -228,7 +230,26 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {renderChat && <td>{renderChat(agent)}</td>}
         {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
-        {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
+        {visibleColumnSet.has("model") && (
+          <td className="text-xs">
+            <div className="inline-flex items-center gap-1.5">
+              <span>{metadata.model.label}</span>
+              {(() => {
+                if (bulkAgentDisabledReason(agent, harnessPolicy)) return null;
+                const upgrade = resolveAgentRosterModelUpgrade(agent, accounts.data);
+                if (!upgrade) return null;
+                return (
+                  <AgentModelUpgradeButton
+                    companyId={companyId}
+                    agent={agent}
+                    upgrade={upgrade}
+                    onUpgraded={(updated) => setNotice(`Upgraded ${updated.name} to ${upgrade.recommendedModel}.`)}
+                  />
+                );
+              })()}
+            </div>
+          </td>
+        )}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
         {visibleColumnSet.has("environment") && (
           <td className="whitespace-nowrap text-xs text-muted-foreground">
