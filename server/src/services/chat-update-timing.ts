@@ -1,0 +1,151 @@
+import { sql } from "drizzle-orm";
+import type { Db } from "@paperclipai/db";
+import type { ChatTaskOutcome } from "@paperclipai/shared";
+import { uuidArrayParam } from "../database-id-filter.js";
+
+type Connection = Pick<Db, "execute">;
+const MINUTE = 60_000;
+
+export const CHAT_UPDATE_TIMING = {
+  quietMs: MINUTE,
+  combineMs: 10 * MINUTE,
+  awayMs: 30 * MINUTE,
+  checkInMs: 30 * MINUTE,
+} as const;
+
+const NEEDS_PERSON: ReadonlySet<ChatTaskOutcome> = new Set(["blocked", "in_review", "stopped"]);
+
+export interface ChatPace {
+  lastMessage: { id: string; at: Date; repliedAt: Date | null } | null;
+  lastActiveAt: Date | null;
+  otherRunning: { askedIn: string | null }[];
+}
+
+export interface ChatNews {
+  outcome: ChatTaskOutcome;
+  since: Date;
+  askedIn: string | null;
+}
+
+export type ChatUpdateTiming =
+  | { speak: true }
+  | { speak: false; heldFor: "conversation" | "other_work" | "away"; until: Date };
+
+export function isAway(lastActiveAt: Date | null, lastMessageAt: Date | null, now: Date) {
+  if (!lastActiveAt) return false;
+  return now.getTime() - Math.max(lastActiveAt.getTime(), lastMessageAt?.getTime() ?? 0) >= CHAT_UPDATE_TIMING.awayMs;
+}
+
+export function chatUpdateTiming(news: readonly ChatNews[], pace: ChatPace, now: Date): ChatUpdateTiming {
+  const message = pace.lastMessage;
+  const busy = pace.otherRunning.length > 0;
+  if (isAway(pace.lastActiveAt, message?.at ?? null, now)) {
+    return busy ? { speak: false, heldFor: "away", until: new Date(now.getTime() + CHAT_UPDATE_TIMING.combineMs) } : { speak: true };
+  }
+  const deadline = Math.min(...news.map(item => item.since.getTime())) + CHAT_UPDATE_TIMING.combineMs;
+  if (now.getTime() >= deadline) return { speak: true };
+  const answersLastMessage = message !== null && news.some(item => item.askedIn === message.id)
+    && !pace.otherRunning.some(task => task.askedIn === message.id);
+  if (answersLastMessage) return { speak: true };
+  if (message) {
+    const quietAt = Math.max(message.at.getTime(), message.repliedAt?.getTime() ?? 0) + CHAT_UPDATE_TIMING.quietMs;
+    if (now.getTime() < quietAt) return { speak: false, heldFor: "conversation", until: new Date(Math.min(quietAt, deadline)) };
+  }
+  if (!busy || news.some(item => NEEDS_PERSON.has(item.outcome))) return { speak: true };
+  return { speak: false, heldFor: "other_work", until: new Date(deadline) };
+}
+
+export function nextCheckInAt(lastWordAt: Date, lastMessageAt: Date | null) {
+  const silence = Math.max(CHAT_UPDATE_TIMING.checkInMs, lastMessageAt ? lastWordAt.getTime() - lastMessageAt.getTime() : 0);
+  return new Date(lastWordAt.getTime() + silence);
+}
+
+const dateOrNull = (value: string | Date | null) => value === null ? null : new Date(value);
+
+export async function loadChatPace(db: Connection, chat: { id: string; companyId: string; conversationUserId: string | null },
+  reportedTaskIds: readonly string[]): Promise<ChatPace> {
+  const [row] = Array.from(await db.execute(sql`
+    select message.id as message_id, message.created_at as message_at,
+      (select min(reply.created_at) from issue_comments reply
+        where reply.company_id = ${chat.companyId} and reply.issue_id = ${chat.id} and reply.author_agent_id is not null
+          and reply.deleted_at is null and reply.created_at > message.created_at) as replied_at,
+      (select presence.last_active_at from user_presence presence
+        where presence.company_id = ${chat.companyId} and presence.user_id = ${chat.conversationUserId}::text) as last_active_at,
+      (select json_agg(json_build_object('askedIn', handoff.source_comment_id))
+        from chat_task_handoffs handoff join issues task on task.id = handoff.task_id and task.company_id = handoff.company_id
+        where handoff.company_id = ${chat.companyId} and handoff.conversation_id = ${chat.id}
+          and task.status not in ('done', 'cancelled') and task.hidden_at is null
+          and task.id <> all(${uuidArrayParam(reportedTaskIds)})
+          and exists (select 1 from heartbeat_runs run where run.company_id = handoff.company_id and run.issue_id = task.id
+            and run.status in ('queued', 'running'))) as other_running
+    from (select 1) one
+    left join lateral (select comment.id, comment.created_at from issue_comments comment
+      where comment.company_id = ${chat.companyId} and comment.issue_id = ${chat.id}
+        and comment.author_user_id is not null and comment.author_agent_id is null and comment.deleted_at is null
+      order by comment.created_at desc limit 1) message on true
+  `) as unknown as Iterable<{ message_id: string | null; message_at: string | Date; replied_at: string | Date | null;
+    last_active_at: string | Date | null; other_running: { askedIn: string | null }[] | null }>);
+  return {
+    lastMessage: row?.message_id ? { id: row.message_id, at: new Date(row.message_at), repliedAt: dateOrNull(row.replied_at) } : null,
+    lastActiveAt: dateOrNull(row?.last_active_at ?? null),
+    otherRunning: row?.other_running ?? [],
+  };
+}
+
+export async function findCheckIns(db: Connection, now: Date) {
+  const fresh = new Date(now.getTime() - CHAT_UPDATE_TIMING.checkInMs).toISOString();
+  const chats = Array.from(await db.execute(sql`
+    select chat.id, last_word.at as last_word_at, message.at as message_at, presence.last_active_at,
+      exists (select 1 from chat_task_handoffs handoff join chat_completion_deliveries delivery on delivery.task_id = handoff.task_id
+        where handoff.company_id = chat.company_id and handoff.conversation_id = chat.id
+          and delivery.status in ('pending', 'queued')) as has_news
+    from (select handoff.company_id, handoff.conversation_id from heartbeat_runs run
+        join chat_task_handoffs handoff on handoff.task_id = run.issue_id and handoff.company_id = run.company_id
+        where run.status in ('queued', 'running')
+      union select handoff.company_id, handoff.conversation_id from chat_task_handoffs handoff
+        where handoff.created_at > ${fresh}::timestamptz) live
+    join issues chat on chat.id = live.conversation_id and chat.company_id = live.company_id and chat.conversation_user_id is not null
+    left join chat_update_preferences preference on preference.conversation_id = chat.id
+    left join user_presence presence on presence.company_id = chat.company_id and presence.user_id = chat.conversation_user_id
+    left join lateral (select max(comment.created_at) as at from issue_comments comment
+      where comment.company_id = chat.company_id and comment.issue_id = chat.id and comment.author_user_id is not null
+        and comment.author_agent_id is null and comment.deleted_at is null) message on true
+    cross join lateral (select greatest(
+      (select max(comment.created_at) from issue_comments comment where comment.company_id = chat.company_id
+        and comment.issue_id = chat.id and comment.deleted_at is null),
+      (select max(handoff.created_at) from chat_task_handoffs handoff where handoff.company_id = chat.company_id
+        and handoff.conversation_id = chat.id)) as at) last_word
+    where coalesce(preference.level, 'results') <> 'needs_me'
+  `) as unknown as Iterable<{ id: string; last_word_at: string | Date; message_at: string | Date | null;
+    last_active_at: string | Date | null; has_news: boolean }>);
+  const due: string[] = [];
+  let nextAt: number | null = null;
+  for (const chat of chats) {
+    const messageAt = dateOrNull(chat.message_at);
+    if (chat.has_news || isAway(dateOrNull(chat.last_active_at), messageAt, now)) continue;
+    let at = nextCheckInAt(new Date(chat.last_word_at), messageAt).getTime();
+    if (at <= now.getTime()) {
+      due.push(chat.id);
+      at = now.getTime() + CHAT_UPDATE_TIMING.checkInMs;
+    }
+    nextAt = Math.min(nextAt ?? at, at);
+  }
+  if (!due.length) return { tasks: [], nextAt };
+  const tasks = Array.from(await db.execute(sql`
+    select progress.* from (
+      select task.company_id, task.id as task_id, task.status_version, 'progress:' || coalesce(extract(epoch from greatest(
+        (select max(comment.created_at) from issue_comments comment where comment.company_id = task.company_id and comment.issue_id = task.id),
+        (select max(document.updated_at) from issue_documents document where document.company_id = task.company_id and document.issue_id = task.id),
+        (select max(greatest(subtask.created_at, subtask.completed_at)) from issues subtask
+          where subtask.company_id = task.company_id and subtask.parent_id = task.id)))::text, 'none') as event_key
+      from chat_task_handoffs handoff join issues task on task.id = handoff.task_id and task.company_id = handoff.company_id
+      where handoff.conversation_id = any(${uuidArrayParam(due)}) and task.status not in ('done', 'cancelled') and task.hidden_at is null
+        and exists (select 1 from heartbeat_runs run where run.company_id = task.company_id and run.issue_id = task.id
+          and run.status in ('queued', 'running'))) progress
+    where not exists (select 1 from chat_completion_deliveries delivery where delivery.task_id = progress.task_id
+      and delivery.status_version = progress.status_version
+      and (delivery.outcome <> 'still_running' or delivery.event_key = progress.event_key))
+  `) as unknown as Iterable<{ company_id: string; task_id: string; status_version: number; event_key: string }>);
+  return { tasks: tasks.map(task => ({ companyId: task.company_id, taskId: task.task_id, statusVersion: Number(task.status_version),
+    eventKey: task.event_key })), nextAt };
+}

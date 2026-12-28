@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { alias } from "drizzle-orm/pg-core";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
@@ -10,6 +10,7 @@ import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
+import { chatUpdateTiming, findCheckIns, loadChatPace } from "./chat-update-timing.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -60,6 +61,7 @@ export async function recordAcceptedChatHandoff(tx: Connection, task: Issue, sou
   if (!source.conversationAgentId || source.companyId !== task.companyId || task.conversationAgentId) {
     throw forbidden("Task handoff requires an execution task in the originating conversation's company");
   }
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   await tx.insert(handoffs).values({ taskId: task.id, companyId: task.companyId,
     conversationId: source.id, agentId: source.conversationAgentId,
     sessionGeneration: source.conversationSessionGeneration, sourceCommentId }).onConflictDoNothing();
@@ -121,11 +123,24 @@ async function recordStoppedTasks(db: Db) {
     .orderBy(asc(issueRecoveryActions.updatedAt), asc(issueRecoveryActions.id))
     .limit(STOPPED_PAGE_SIZE);
   if (!rows.length) return;
-  const report = { outcome: "stopped" as const, status: "pending" as const, attempts: 0,
+  const report = { outcome: "stopped" as const, status: "pending" as const, attempts: 0, heldFor: null, createdAt: new Date(),
     nextAttemptAt: new Date(Date.now() + SETTLE_MS), targetRunId: null, responseCommentId: null, error: null };
   await db.insert(deliveries).values(rows.map(row => ({ ...row, ...report })))
     .onConflictDoUpdate({ target: [deliveries.taskId, deliveries.statusVersion], set: { ...report, eventKey: sql`excluded.event_key` },
       setWhere: sql`${deliveries.eventKey} <> excluded.event_key` });
+}
+
+async function recordCheckIns(db: Db) {
+  const { tasks, nextAt } = await findCheckIns(db, new Date());
+  if (tasks.length) {
+    const report = { outcome: "still_running" as const, status: "pending" as const, attempts: 0,
+      nextAttemptAt: new Date(), heldFor: null, targetRunId: null, responseCommentId: null, error: null };
+    await db.insert(deliveries).values(tasks.map(task => ({ ...task, ...report })))
+      .onConflictDoUpdate({ target: [deliveries.taskId, deliveries.statusVersion],
+        set: { ...report, eventKey: sql`excluded.event_key`, createdAt: new Date() },
+        setWhere: and(eq(deliveries.outcome, "still_running"), notInArray(deliveries.status, [...pending])) });
+  }
+  return nextAt;
 }
 
 async function loadAudiences(tx: Connection, deliveryIds: readonly string[]) {
@@ -141,7 +156,7 @@ type Audience = Awaited<ReturnType<typeof loadAudiences>>[number];
 
 function current(row: Audience) {
   const { outcome } = row.delivery;
-  const holds = outcome === "stopped" ? !["done", "cancelled"].includes(row.task.status) : row.task.status === outcome;
+  const holds = outcome === "stopped" || outcome === "still_running" ? !["done", "cancelled"].includes(row.task.status) : row.task.status === outcome;
   return holds && !["superseded", "exhausted"].includes(row.delivery.status) &&
     row.source.conversationAgentId === row.handoff.agentId;
 }
@@ -167,6 +182,7 @@ async function dueStates(tx: Connection, conversation: Issue, rows: readonly Aud
 function dueState(outcome: ChatTaskOutcome, facts: TaskGroupFacts | undefined): DueState {
   if (outcome === "done" || outcome === "cancelled") return "yes";
   if (!facts || facts.request) return "no";
+  if (outcome === "still_running") return facts.run ? "yes" : "no";
   if (facts.run || facts.retrying) return "later";
   if (outcome === "stopped") return facts.stopped ? "yes" : "no";
   if (outcome === "blocked") return facts.openBlockers.length ? "no" : "yes";
@@ -326,6 +342,17 @@ export async function settleReportedChatCompletions(tx: Connection, input: { com
   return reported > 0 && remaining === 0;
 }
 
+async function runningHandoffs(tx: Connection, source: Issue, reportedTaskIds: string[]) {
+  const rows = await tx.select({ task: issues }).from(handoffs)
+    .innerJoin(issues, and(eq(issues.id, handoffs.taskId), eq(issues.companyId, handoffs.companyId)))
+    .where(and(eq(handoffs.companyId, source.companyId), eq(handoffs.conversationId, source.id), notInArray(issues.id, reportedTaskIds),
+      notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt),
+      exists(tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId),
+        eq(heartbeatRuns.issueId, issues.id), inArray(heartbeatRuns.status, ["queued", "running"]))))))
+    .orderBy(asc(issues.createdAt)).limit(10);
+  return rows.map(row => row.task);
+}
+
 /** Freeze the input at turn start. New completions cannot be consumed by an already-running turn. */
 export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> {
   const issueId = run.contextSnapshot?.issueId;
@@ -368,7 +395,9 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
       return { ...run, contextSnapshot };
     }
     if (accepted.length === 0) throw new ChatCompletionSupersededError();
+    const stillRunning = news.some(row => row.delivery.heldFor === "away") ? await runningHandoffs(tx, source, news.map(row => row.task.id)) : [];
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates,
+      chatStillRunning: await taskResults(tx, run.companyId, stillRunning.map(task => ({ task, outcome: "still_running" as const }))),
       chatUpdateNote: (await readUpdatePreference(tx, issueId))?.note ?? null };
     await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
@@ -385,16 +414,22 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
   const updates = context.chatCompletionUpdates;
   if (!Array.isArray(updates) || !updates.length) return "";
   const outcomes = new Set(updates.map(update => update?.outcome ?? "done"));
+  const checkIn = outcomes.size === 1 && outcomes.has("still_running");
+  const stillRunning = Array.isArray(context.chatStillRunning) ? context.chatStillRunning : [];
   const lines = [
-    "Work that you handed off from this conversation has news. The person did not write just now, so write one short message about it.",
-    "Read each listed task first. Lead with the outcome itself, in one or two sentences the person can use without opening the task, and link the task with the supplied link.",
-    updates.length > 1 ? "Cover all listed tasks in this one message: what needs the person comes first, then what finished." : "",
+    checkIn ? "Work that you handed off from this conversation has been running for a while without a word from you. None of the listed tasks needs the person, so write one short check-in that they can read and ignore."
+      : "Work that you handed off from this conversation has news. The person did not write just now, so write one short message about it.",
+    checkIn ? "Read each listed task first. For each one, say in one sentence what is done so far and what it is doing now, and link the task with the supplied link."
+      : "Read each listed task first. Lead with the outcome itself, in one or two sentences the person can use without opening the task, and link the task with the supplied link.",
+    updates.length > 1 && !checkIn ? "Cover all listed tasks in this one message: what needs the person comes first, then what finished, then what still runs." : "",
+    stillRunning.length ? `The person was away, so this is their catch-up on everything since. End with one line on each task that still runs, with its link: ${JSON.stringify(stillRunning)}.` : "",
+    outcomes.has("still_running") ? "still_running: report only progress that the task shows. Do not guess when it will finish." : "",
     outcomes.has("done") ? "done: say what the result is, not only that it finished. Do not repeat a promise to do work that is already Done." : "",
     outcomes.has("blocked") ? "blocked: say what it waits for and the one thing the person can do. If you can remove the block yourself with what this conversation already allows, do that on the task and say so." : "",
     outcomes.has("in_review") ? "in_review: say what is ready and what you need from the person." : "",
     outcomes.has("cancelled") ? "cancelled: say that the work stopped before it was finished, and why, if the task says so." : "",
     outcomes.has("stopped") ? "stopped: the run failed and will not continue by itself. Say so plainly, say what is already saved, and say what the person can do." : "",
-    "Report only the listed tasks. Other tasks get their own updates, so do not say how far they are. Do not start more work, change finished tasks, or create duplicate review requests. Reuse and link the task's existing review or decision; an update is a notification, not fresh quality-review authority.",
+    "Report only the tasks listed here. Other tasks get their own updates, so do not say how far they are. Do not start more work, change finished tasks, or create duplicate review requests. Reuse and link the task's existing review or decision; an update is a notification, not fresh quality-review authority.",
     "recordedOutputDecisions are human verdicts on the exact versions shown. Link them instead of re-requesting review of those versions; do not treat approval as permission to publish. A separate explicit user request may authorize a new review.",
     "Keep opaque IDs and hashes out of your visible reply.",
     typeof context.chatUpdateNote === "string" && context.chatUpdateNote
@@ -436,6 +471,17 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
   source: "automation"; triggerDetail: "system"; reason: string; idempotencyKey: string; allowRunCoalescing: boolean;
   requestedByActorType: "system"; requestedByActorId: string; payload: Record<string, unknown>; contextSnapshot: Record<string, unknown>;
 }): Promise<{ id: string } | null> }) {
+  async function holdNews(row: Audience, waiting: string[]) {
+    const audiences = await loadAudiences(db, waiting);
+    const states = await dueStates(db, row.source, audiences);
+    const news = audiences.filter(audience => states.get(audience.delivery.id) === "yes");
+    if (!news.length) return null;
+    const pace = await loadChatPace(db, row.source, news.map(audience => audience.task.id));
+    const timing = chatUpdateTiming(news.map(audience => ({ outcome: audience.delivery.outcome, since: audience.delivery.createdAt,
+      askedIn: audience.handoff.sourceCommentId })), pace, new Date());
+    return timing.speak ? null : timing;
+  }
+
   async function deliver(id: string): Promise<void> {
     // Lease outbox work before leaving the transaction; recovery reuses the same wake key.
     const claimed = await db.update(deliveries).set({ nextAttemptAt: new Date(Date.now() + LEASE_MS) })
@@ -529,7 +575,22 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .orderBy(asc(deliveries.createdAt), asc(deliveries.id));
       if (siblings.some(s => s.run && activeRuns.includes(s.run.status) &&
         !Array.isArray(s.run.contextSnapshot?.chatCompletionUpdates))) return;
-      if (siblings.find(s => !s.delivery.targetRunId)?.delivery.id !== id) return;
+      const waiting = siblings.filter(s => !s.delivery.targetRunId).map(s => s.delivery.id);
+      if (!waiting.includes(id)) return;
+      const heldUntil = claimed.attempts === 0 ? await holdNews(row, waiting) : null;
+      if (heldUntil) {
+        await db.update(deliveries).set({ heldFor: heldUntil.heldFor, nextAttemptAt: heldUntil.until })
+          .where(and(eq(deliveries.id, id), eq(deliveries.status, "pending"), isNull(deliveries.targetRunId),
+            eq(deliveries.nextAttemptAt, claimed.nextAttemptAt)));
+        return;
+      }
+      if (waiting[0] !== id) {
+        const released = await db.update(deliveries).set({ nextAttemptAt: new Date() })
+          .where(and(eq(deliveries.id, waiting[0]!), eq(deliveries.status, "pending"), isNull(deliveries.targetRunId), isNotNull(deliveries.heldFor)))
+          .returning({ id: deliveries.id });
+        if (released.length) await deliver(waiting[0]!);
+        return;
+      }
       // An earlier reply already reported this completion: no wake and no run.
       // The next undispatched sibling becomes the head on the following pass.
       if (await deliverByEarlierReply(db, row, null)) {
@@ -560,8 +621,12 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     }
   }
   let nextDueAt: number | null = null;
+  let checkInAt: number | null = null;
   async function sweepPending(scope?: { companyId: string; taskId: string }) {
-    if (!scope) await recordStoppedTasks(db);
+    if (!scope) {
+      await recordStoppedTasks(db);
+      checkInAt = await recordCheckIns(db);
+    }
     const rows = await db.select({ id: deliveries.id }).from(deliveries)
       .where(and(inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date()),
         ...(scope ? [eq(deliveries.companyId, scope.companyId), eq(deliveries.taskId, scope.taskId)] : [])))
@@ -569,10 +634,12 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     for (const row of rows) await deliver(row.id);
   }
   async function hasPending() {
-    const [next] = await db.select({ at: min(deliveries.nextAttemptAt) }).from(deliveries)
-      .where(inArray(deliveries.status, [...pending]));
-    nextDueAt = next?.at ? new Date(next.at).getTime() : null;
-    return nextDueAt !== null;
+    const [next] = await db.select({ at: min(deliveries.nextAttemptAt),
+      active: sql<boolean>`coalesce(bool_or(${deliveries.heldFor} is null or ${deliveries.nextAttemptAt} <= now()), false)` })
+      .from(deliveries).where(inArray(deliveries.status, [...pending]));
+    const deadlines = [next?.at ? new Date(next.at).getTime() : null, checkInAt].filter(at => at !== null);
+    nextDueAt = deadlines.length ? Math.min(...deadlines) : null;
+    return next?.active ?? false;
   }
   const nextRunAt = () => nextDueAt !== null && nextDueAt > Date.now() ? nextDueAt : null;
   return { deliver, sweepPending, hasPending, nextRunAt };

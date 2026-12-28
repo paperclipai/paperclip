@@ -27,6 +27,17 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
   });
+  it("lets a result wait for other work, but not for longer than ten minutes", () => {
+    const trace = base();
+    const other = { ...trace.tasks[0]!, id: "t2", identifier: "EV-3", statuses: [{ status: "todo", at: 6_000 }, { status: "done", at: 400_000 }] };
+    trace.tasks.push(other);
+    trace.endedAt = 900_000;
+    trace.messages.push({ id: "a2", at: 410_000, actor: "agent", body: "EV-2 and EV-3 are done.", step: null, runId: "r2", replyTo: [], reactions: [] });
+    expect(failed(trace)).toEqual([]);
+    trace.messages.at(-1)!.at = 800_000;
+    other.statuses[1]!.at = 795_000;
+    expect(failed(trace)).toEqual(["every-outcome-reported"]);
+  });
   it("does not count a kickoff that arrives after a quick task finished", () => {
     const trace = base();
     trace.messages[1]!.at = 62_000;

@@ -4131,6 +4131,13 @@
       "when": 1798490259911,
       "tag": "0591_unique_black_bolt",
       "breakpoints": true
+    },
+    {
+      "idx": 592,
+      "version": "7",
+      "when": 1798495012177,
+      "tag": "0592_chemical_junta",
+      "breakpoints": true
     }
   ]
 }

@@ -1,14 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, userPresence } from "@paperclipai/db";
 import { conflict } from "../errors.js";
+import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
-import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
+import { chatCompletionDeliveryService, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
 import { loadTaskGroups } from "../services/task-groups.js";
+import { recordUserPresence } from "../services/user-presence.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -269,6 +271,107 @@ const support = await getEmbeddedPostgresTestSupport();
       ownerType: "board", cause: again.cause, fingerprint: again.fingerprint, evidence: {}, nextAction: "Look again" }).returning();
     await service.sweepPending();
     expect((await recorded()).filter(row => row.status === "pending")).toMatchObject([{ taskId: again.sourceIssueId, eventKey: next.id }]);
+  });
+  describe("when the chat speaks", () => {
+    const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+
+    async function handedOffWork(options: { askedMinutesAgo?: number; activeMinutesAgo?: number } = {}) {
+      const { companyId, agentId, chat, comment } = await fixture("idle");
+      await db.update(issueComments).set({ createdAt: minutesAgo(options.askedMinutesAgo ?? 5) }).where(eq(issueComments.id, comment.id));
+      if (options.activeMinutesAgo !== undefined) {
+        await db.insert(userPresence).values({ companyId, userId: "local-board", lastActiveAt: minutesAgo(options.activeMinutesAgo) });
+      }
+      const [finished, running] = await db.insert(issues).values(["First", "Second"].map(title => ({
+        companyId, title, status: "in_progress", assigneeAgentId: agentId, createdByAgentId: agentId }))).returning();
+      await db.insert(chatTaskHandoffs).values([finished, running].map(task => ({ companyId, taskId: task.id, conversationId: chat.id, agentId,
+        sessionGeneration: 0, sourceCommentId: comment.id, createdAt: minutesAgo(options.askedMinutesAgo ?? 5) })));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", issueId: running.id,
+        contextSnapshot: { issueId: running.id } }).returning();
+      const wakeup = vi.fn(async (_agentId: string, _options: unknown): Promise<{ id: string } | null> => null);
+      const service = chatCompletionDeliveryService(db, { wakeup });
+      const rows = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.companyId, companyId));
+      const finish = (id: string) => issueService(db).update(id, { status: "done" });
+      return { companyId, agentId, chat, finished, running, run, wakeup, service, rows, finish };
+    }
+
+    it("holds a result while other work runs, then sends one update for both", async () => {
+      const work = await handedOffWork();
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(work.wakeup).not.toHaveBeenCalled();
+      const [held] = await work.rows();
+      expect(held).toMatchObject({ status: "pending", heldFor: "other_work" });
+      expect(held!.nextAttemptAt.getTime()).toBe(held!.createdAt.getTime() + 10 * 60_000);
+      expect(await work.service.hasPending()).toBe(true);
+
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+      await work.finish(work.running.id);
+      await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });
+      expect(work.wakeup).toHaveBeenCalledExactlyOnceWith(work.agentId, expect.objectContaining({
+        payload: { issueId: work.chat.id, chatCompletionDeliveryIds: [held!.id] } }));
+    });
+
+    it("sends a failure at once although other work runs", async () => {
+      const work = await handedOffWork();
+      await issueService(db).update(work.finished.id, { status: "blocked" });
+      await db.update(chatCompletionDeliveries).set({ nextAttemptAt: minutesAgo(1) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+    });
+
+    it("saves news while the person is away and releases it when they return", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
+      await work.finish(work.finished.id);
+      await db.update(chatCompletionDeliveries).set({ createdAt: minutesAgo(20) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending();
+      expect(work.wakeup).not.toHaveBeenCalled();
+      expect(await work.rows()).toMatchObject([{ status: "pending", heldFor: "away" }]);
+
+      await recordUserPresence(db, { companyId: work.companyId, userId: "local-board" });
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId: work.companyId, agentId: work.agentId, status: "running",
+        contextSnapshot: { issueId: work.chat.id, wakeReason: "chat_task_completed", conversationSessionGeneration: 0 } }).returning();
+      const prepared = await prepareChatCompletionTurn(db, turn!);
+      expect(prepared.contextSnapshot).toMatchObject({ chatCompletionUpdates: [{ id: work.finished.id, outcome: "done" }],
+        chatStillRunning: [{ id: work.running.id, outcome: "still_running" }] });
+    });
+
+    it("checks in once on long work, and again only when the work has moved on", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 40, activeMinutesAgo: 1 });
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+      expect(await work.rows()).toMatchObject([{ taskId: work.running.id, outcome: "still_running" }]);
+
+      await db.update(chatCompletionDeliveries).set({ status: "delivered" }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+
+      await db.insert(issueComments).values({ companyId: work.companyId, issueId: work.running.id, authorAgentId: work.agentId, body: "Half done" });
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not check in early, while the person is away, or when they only want what needs them", async () => {
+      const early = await handedOffWork({ askedMinutesAgo: 20, activeMinutesAgo: 1 });
+      const away = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
+      const quiet = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 1 });
+      await saveChatSettings(db, quiet.chat, { updateLevel: "needs_me" }, "user");
+      const service = chatCompletionDeliveryService(db, { wakeup: vi.fn(async () => null) });
+      await service.sweepPending();
+      for (const work of [early, away, quiet]) expect(await work.rows()).toEqual([]);
+
+      await service.hasPending();
+      expect(service.nextRunAt()).toBeLessThanOrEqual(Date.now() + 10 * 60_000);
+      await recordUserPresence(db, { companyId: away.companyId, userId: "local-board" });
+      await service.sweepPending();
+      expect(await away.rows()).toMatchObject([{ outcome: "still_running" }]);
+
+      await issueService(db).update(quiet.finished.id, { status: "done" });
+      await service.sweepPending();
+      expect(await quiet.rows()).toMatchObject([{ outcome: "done", status: "superseded" }]);
+    });
   });
   it("names a blocking task only to a person who can read it", async () => {
     const { companyId } = await fixture();
