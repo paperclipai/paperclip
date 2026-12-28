@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, not, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, approvals, chatShareRecipients, directChatMessages, directChats, heartbeatRuns, inboxDismissals } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
@@ -46,7 +46,8 @@ export type SidebarUnreadChatShare = { shareId: string; createdAt: Date | string
  * `hiddenShareIds` are the shares the user has archived or snoozed, read from
  * the dismissals the route already holds. They are left out in the statement,
  * before the limit, so hidden shares never push a live one out of the count.
- * The ids are compared as UUIDs, so the recipient index serves the statement.
+ * The ids are compared as UUIDs, bound as one array parameter, so the
+ * recipient index serves the statement and its size does not grow.
  */
 export function loadUnreadSidebarChatShares(
   db: Db,
@@ -63,7 +64,10 @@ export function loadUnreadSidebarChatShares(
         eq(chatShareRecipients.subjectType, "user"),
         eq(chatShareRecipients.subjectId, userId),
         isNull(chatShareRecipients.readAt),
-        hiddenShareIds.length ? notInArray(chatShareRecipients.shareId, [...hiddenShareIds]) : undefined,
+        // One array parameter, however many shares the user has archived.
+        hiddenShareIds.length
+          ? sql`${chatShareRecipients.shareId} <> all(${sql.param([...hiddenShareIds])}::uuid[])`
+          : undefined,
       ),
     )
     .orderBy(desc(chatShareRecipients.createdAt))
