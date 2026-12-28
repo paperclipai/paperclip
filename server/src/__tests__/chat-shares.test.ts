@@ -22,6 +22,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { activityService } from "../services/activity.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -159,6 +160,16 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const reads = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.read"));
     expect(reads).toHaveLength(1);
     expect(reads[0]?.details).toEqual({ recipientUserIds: [ctx.recipient] });
+
+    // The company's activity feed returns share entries to its sender and recipients only.
+    const feed = (viewer: string | null, entityType?: string) =>
+      activityService(db).list({ companyId: ctx.companyId, entityType, dashboardUserId: viewer })
+        .then((rows) => rows.filter((row) => row.entityType === "chat_share").length);
+    expect(await feed(ctx.sender, "chat_share")).toBeGreaterThan(0);
+    expect(await feed(ctx.recipient)).toBeGreaterThan(0);
+    expect(await feed("user-bystander", "chat_share")).toBe(0);
+    expect(await feed("user-bystander")).toBe(0);
+    expect(await feed(null, "chat_share")).toBe(0);
 
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);
