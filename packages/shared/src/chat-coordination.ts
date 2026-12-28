@@ -91,7 +91,8 @@ export function deriveTaskGroup(task: TaskGroupFacts, subtasks: TaskGroupState[]
     return is("working", `Waits for ${first!.identifier ?? "another task"}${others.length ? ` and ${others.length} more` : ""}`);
   }
   if (task.agentReview) return is("working", "In review by an agent");
-  if (subtasks.some(subtask => subtask.group === "working")) return is("working", SUBTASK_RUNNING);
+  if (subtasks.some(subtask => isTaskRunning({ group: subtask.group, groupReason: subtask.reason }))) return is("working", SUBTASK_RUNNING);
+  if (subtasks.some(subtask => subtask.group === "working")) return is("working", "Waits for a subtask");
   if (task.nextCheckAt) return is("working", "Checks again later");
   if (task.assignee === "other_person" && task.status !== "backlog") return is("working", "With another person");
   if (task.status === "backlog") return is("not_started", "In the backlog");

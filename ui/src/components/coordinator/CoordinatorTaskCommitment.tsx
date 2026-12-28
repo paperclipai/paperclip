@@ -3,8 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, FileCheck2 } from "lucide-react";
 import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared";
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
-import { issuesApi } from "@/api/issues";
-import { queryKeys } from "@/lib/queryKeys";
+import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { Link } from "@/lib/router";
 import { StatusIcon } from "@/components/StatusIcon";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
@@ -145,11 +144,7 @@ function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteractio
   const { userId } = useCoordinatorWorkspaceEnabled();
   const tasks = interaction.result?.createdTasks ?? [];
   const ids = tasks.map(task => task.issueId).sort();
-  const query = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(interaction.companyId, userId, ids),
-    queryFn: ({ signal }) => issuesApi.summaries(interaction.companyId, ids, { signal }),
-    enabled: ids.length > 0,
-    });
+  const query = useQuery(issueSummaryBatchQuery(interaction.companyId, userId, ids));
   if (tasks.length === 0) return <p className="p-4 text-sm text-muted-foreground">No tasks were created.</p>;
   return <div className="divide-y divide-border">
     {tasks.map(task => {

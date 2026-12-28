@@ -1,3 +1,4 @@
+import { ISSUE_SUMMARY_BATCH_STALE_TIME_MS } from "@/lib/issue-summary-batch-query";
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type IssueSummary } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
@@ -8,7 +9,7 @@ type ClientInvalidationTracker = {
 
 const clientTrackers = new WeakMap<QueryClient, ClientInvalidationTracker>();
 const NAVIGATION_SUMMARY_PREFIX = "recent-task-navigation-summary";
-export const RECENT_TASK_SUMMARY_STALE_TIME_MS = 30_000;
+export const RECENT_TASK_SUMMARY_STALE_TIME_MS = ISSUE_SUMMARY_BATCH_STALE_TIME_MS;
 
 export function navigationSummaryKey(
   companyId: string,

@@ -32,6 +32,13 @@ describe("linkTasksToMessages", () => {
     expect(linkTasksToMessages(person, NONE, NONE)).toBe(person);
   });
 
+  it("hangs a task under the final reply inside a finished turn", () => {
+    const turn: TaskChatItem = { id: "t", kind: "turn", items: [], settled: true, finalResponse: reply("a"), summary: { toolCount: 0, added: 0, removed: 0 } };
+    const [linked, ...rest] = linkTasksToMessages([turn, card("one"), card("two")], NONE, NONE);
+    expect(rest).toEqual([]);
+    expect(linked?.kind === "turn" && linked.finalResponse?.startedTasks?.map((task) => task.issueId)).toEqual(["one", "two"]);
+  });
+
   it("marks every reply that reported a task, not only the latest one", () => {
     const reports = reportedTasksByComment([handoff("one", { reportCommentIds: ["a", "b"] }), handoff("two", { reportCommentIds: ["b"] })]);
     const linked = linkTasksToMessages([reply("a"), reply("b"), reply("c")], reports, NONE) as TaskChatMessageItem[];

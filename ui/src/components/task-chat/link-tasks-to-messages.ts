@@ -16,6 +16,14 @@ function ownsStartedTask(message: TaskChatItem | undefined, runId: string | null
     && !!runId && message.sourceRunId === runId;
 }
 
+function withStartedTask(owner: TaskChatItem | undefined, task: TaskChatLinkedTask, runId: string | null | undefined): TaskChatItem | null {
+  if (owner?.kind === "turn") {
+    const reply = withStartedTask(owner.finalResponse, task, runId);
+    return reply?.kind === "message" ? { ...owner, finalResponse: reply } : null;
+  }
+  return ownsStartedTask(owner, runId) ? { ...owner, startedTasks: [...owner.startedTasks ?? [], task] } : null;
+}
+
 export function linkTasksToMessages(
   items: TaskChatItem[],
   reports: ReadonlyMap<string, TaskChatLinkedTask[]>,
@@ -25,10 +33,9 @@ export function linkTasksToMessages(
   let changed = false;
   for (const item of items) {
     if (item.kind === "task_handoff") {
-      const previous = out.at(-1);
-      if (ownsStartedTask(previous, item.handoff.sourceRunId)) {
-        const task = { ...item.handoff, animateEntry: item.animateEntry };
-        out[out.length - 1] = { ...previous, startedTasks: [...previous.startedTasks ?? [], task] };
+      const owner = withStartedTask(out.at(-1), { ...item.handoff, animateEntry: item.animateEntry }, item.handoff.sourceRunId);
+      if (owner) {
+        out[out.length - 1] = owner;
         changed = true;
         continue;
       }
