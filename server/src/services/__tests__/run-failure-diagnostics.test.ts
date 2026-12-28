@@ -503,6 +503,13 @@ describe("run failure diagnostics", () => {
       failurePhase: "execute",
     });
     expect(JSON.stringify(result.execution)).not.toContain("private");
+
+    // The close and its retirement receipt both failed: the close error is an
+    // AggregateError member of the retirement cause.
+    const both = new NativePredecessorRetirementUnprovenError("private-run", "private-lease",
+      new AggregateError([close, new Error("private receipt failure")], "Warm instruction retirement and receipt both failed"));
+    expect(collectRunFailureDiagnostics(run({ errorCode: "native_predecessor_retirement_unproven" }), { error: both }).execution)
+      .toMatchObject({ closeRunnerSuspended: false, closeSuspendCommandStatus: "completed", closeProviderState: "not_local" });
   });
 
   it("ignores unrelated errors and unknown or hostile native close settlement values", () => {
