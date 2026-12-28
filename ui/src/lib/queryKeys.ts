@@ -658,6 +658,8 @@ export const queryKeys = {
   budgets: {
     overview: (companyId: string) =>
       ["budgets", "overview", companyId] as const,
+    agentUnpricedUsage: (companyId: string, agentId: string) =>
+      ["budgets", "agent-unpriced-usage", companyId, agentId] as const,
   },
   approvals: {
     list: (companyId: string, status?: string) =>

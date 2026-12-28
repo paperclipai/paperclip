@@ -4123,7 +4123,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </Suspense>
   ) : null;
 
-  const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
+  const noticeInDock = uiRefresh && showComposer && !composerPause;
   const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice

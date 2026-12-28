@@ -144,22 +144,32 @@ export function startAgentLifecycle(db: Db, driver: lifecycle.LifecycleDriver, c
 /** Budget evaluation owns the transaction and supplies the aggregate agent decision. */
 /** Pass the transaction's post-commit `publications` so the entry reaches live
  * subscribers after commit; without them it publishes nothing until reload. */
-export async function applyAgentBudgetHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
+export function applyAgentBudgetHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
+  publications?: ActivityPublication[]) {
+  return applyBudgetOwnedHold(tx, companyId, agentId, "budget", blocked, publications);
+}
+
+export function applyAgentUnpricedUsageHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
+  publications?: ActivityPublication[]) {
+  return applyBudgetOwnedHold(tx, companyId, agentId, "budget_unpriced", blocked, publications);
+}
+
+async function applyBudgetOwnedHold(tx: Db, companyId: string, agentId: string, hold: "budget" | "budget_unpriced", blocked: boolean,
   publications?: ActivityPublication[]) {
   const [before] = await tx.select({ holds: agents.lifecycleHolds }).from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
-  const updated = await applyAgentPolicyHoldsInTransaction(tx, createAgentLifecycleEffects(), companyId, agentId, { budget: blocked });
+  const updated = await applyAgentPolicyHoldsInTransaction(tx, createAgentLifecycleEffects(), companyId, agentId, hold === "budget" ? { budget: blocked } : { budgetUnpriced: blocked });
   // A budget pause is a governance stop: record it, and its release, with the
   // reason, in the transaction that applies it.
-  const had = before?.holds?.includes("budget") ?? false;
-  const has = updated?.lifecycleHolds?.includes("budget") ?? had;
+  const had = before?.holds?.includes(hold) ?? false;
+  const has = updated?.lifecycleHolds?.includes(hold) ?? had;
   if (updated && had !== has) {
     const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "budget",
       // Releasing the budget hold resumes the agent only when no other hold
       // (a manual or company pause) still keeps it paused.
       agentId, action: has ? "agent.paused" : updated.lifecycleHolds.length === 0 ? "agent.resumed" : "agent.budget_hold_released",
       entityType: "agent", entityId: agentId,
-      details: { reason: "budget", lifecycleState: updated.lifecycleState, holds: updated.lifecycleHolds } });
+      details: { reason: hold, lifecycleState: updated.lifecycleState, holds: updated.lifecycleHolds } });
     if (publication) publications?.push(publication);
   }
   return updated;

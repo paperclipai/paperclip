@@ -342,6 +342,15 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   return { ...presentation, canRetry: false };
 }
 
+const isBudgetPause = (reason: string | null | undefined) =>
+  reason === "budget" || reason === "budget_unpriced" || reason === "budget_exceeded";
+
+function unpricedPauseWait(userAction: string, { agent, project, company }: ProjectionState): Pick<TaskInterruptionPresentation, "retryWait"> {
+  if (userAction !== "budget" || agent?.pauseReason !== "budget_unpriced"
+    || [project?.pauseReason, company?.pauseReason].some(isBudgetPause)) return {};
+  return { retryWait: { reason: UNPRICED_USAGE_WAIT, message: admissionWaitMessages[UNPRICED_USAGE_WAIT] } };
+}
+
 function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionState, now: number): TaskInterruptionPresentation | null {
   const { run, wait, action, agent, project, company } = input;
   const retryWait = input.retryWait ?? wait;
@@ -354,9 +363,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     // Budget pauses, ordinary pauses and approvals wait on a person; only an
     // accounting hold settles by itself. Admission records all of them as budget.blocked.
     const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval ? "approval"
-      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
+      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction };
+    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction, ...unpricedPauseWait(userAction, input) };
     return { ...waiting, retryWait: { reason: admission.reason!, message: admissionWaitMessages[admission.reason!] } };
   }
   const system = readSystemRecovery(action?.evidence);
@@ -401,9 +410,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval || run.errorCode === "native_provider_approval_required" ? "approval"
     : !aiAuthRepaired && !aiConnectionSuperseded && !aiProviderBudgetExhausted && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
-      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
+      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction,
+  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction, ...unpricedPauseWait(userAction, input),
     ...(userAction === "choose_model" && run.rejectedModel ? { rejectedModel: run.rejectedModel } : {}) };
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).

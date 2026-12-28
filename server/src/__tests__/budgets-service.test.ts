@@ -15,8 +15,12 @@ import {
   issues,
   nativeRunFinalizations,
   projects,
+  teamMembers,
+  teams,
 } from "@paperclipai/db";
-import { budgetService, deliverBudgetEnforcement, hasPendingBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.ts";
+import { isBoardOwnedBudgetBlock } from "../services/budget-block-ownership.js";
+import { budgetService, deliverBudgetEnforcement, describeAgentUnpricedUsage, hasPendingBudgetEnforcement, flushBudgetEvaluationWork,
+  nextBudgetReconciliationAt, reconcileAgentsBudgetHolds, reconcileDueBudgetPolicies } from "../services/budgets.ts";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   getEmbeddedPostgresTestSupport,
@@ -56,6 +60,8 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projects);
+    await db.delete(teamMembers);
+    await db.delete(teams);
     await db.delete(agents);
     await db.delete(companies);
     mockLogActivity.mockClear();
@@ -565,6 +571,128 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       pauseReason: null,
     });
     expect(overviewAfterResume.activeIncidents).toHaveLength(0);
+  });
+
+  async function insertUnpricedEvent(input: { companyId: string; agentId: string; projectId?: string; occurredAt?: Date }) {
+    await db.insert(costEvents).values({ companyId: input.companyId, agentId: input.agentId, projectId: input.projectId ?? null,
+      provider: "google", biller: "google", billingType: "metered_api", model: "gemini-unpriced", inputTokens: 100,
+      cachedInputTokens: 0, outputTokens: 20, costCents: 0, costStatus: "unpriced", occurredAt: input.occurredAt ?? new Date() });
+  }
+
+  async function insertSecondAgent(companyId: string) {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Priced agent", role: "engineer", status: "active",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {} }).returning();
+    return agent.id;
+  }
+
+  const readAgent = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+  const readCompany = async (id: string) => (await db.select().from(companies).where(eq(companies.id, id)))[0]!;
+
+  it("pauses only the agent with unpriced usage under a company budget until the usage is allowed", async () => {
+    const { companyId, agentId, projectId } = await createBudgetFixture();
+    const pricedAgentId = await insertSecondAgent(companyId);
+    const service = budgetService(db);
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
+      windowKind: "calendar_month_utc", amount: 5000 });
+    await insertUnpricedEvent({ companyId, agentId });
+    await service.evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
+
+    expect(await readCompany(companyId)).toMatchObject({ status: "active", pauseReason: null });
+    expect(await readAgent(agentId)).toMatchObject({ pauseReason: "budget_unpriced", lifecycleHolds: ["budget_unpriced"] });
+    expect(await readAgent(pricedAgentId)).toMatchObject({ status: "active", lifecycleHolds: [] });
+    const block = await service.getInvocationBlock(companyId, agentId, { projectId });
+    expect(block).toMatchObject({ cause: "budget_exhausted", scopeType: "company",
+      reason: "Agent cannot start work because its recorded usage has no reliable price." });
+    expect(await isBoardOwnedBudgetBlock(db, companyId, block!)).toBe(true);
+    expect(await service.getInvocationBlock(companyId, pricedAgentId, { projectId })).toBeNull();
+    expect(await service.getInvocationBlock(companyId, null)).toBeNull();
+    expect(await db.select().from(budgetIncidents).where(eq(budgetIncidents.companyId, companyId)))
+      .toMatchObject([{ thresholdType: "hard", status: "open" }]);
+    expect(await describeAgentUnpricedUsage(db, companyId, agentId)).toMatchObject({ models: ["gemini-unpriced"],
+      policies: [{ scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc" }] });
+    expect(await describeAgentUnpricedUsage(db, companyId, pricedAgentId)).toEqual({ models: [], policies: [] });
+    expect((await budgetService(db).overview(companyId)).pausedAgentCount).toBe(1);
+    expect((await budgetService(db).dashboardCounts(companyId)).pausedAgentCount).toBe(1);
+
+    await service.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId, unpricedUsagePolicy: "allow" }, "board");
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
+    expect(await service.getInvocationBlock(companyId, agentId, { projectId })).toBeNull();
+    expect(await db.select().from(budgetIncidents).where(eq(budgetIncidents.companyId, companyId))).toMatchObject([{ status: "resolved" }]);
+  });
+
+  it("still pauses the whole company when priced spend reaches the limit beside unpriced usage", async () => {
+    const { companyId, agentId } = await createBudgetFixture();
+    const pricedAgentId = await insertSecondAgent(companyId);
+    const service = budgetService(db);
+    const [policy] = await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
+      windowKind: "calendar_month_utc", amount: 100 }).returning();
+    await insertUnpricedEvent({ companyId, agentId });
+    await insertCostEvent({ companyId, agentId: pricedAgentId, costCents: 100 });
+    await service.evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
+
+    expect(await readCompany(companyId)).toMatchObject({ status: "paused", pauseReason: "budget" });
+    expect(await service.getInvocationBlock(companyId, pricedAgentId)).toMatchObject({ cause: "company_paused",
+      reason: "Company is paused because its budget hard-stop was reached." });
+
+    const [incident] = await db.select().from(budgetIncidents).where(eq(budgetIncidents.policyId, policy.id));
+    await service.resolveIncident(companyId, incident.id, { action: "raise_budget_and_resume", amount: 500 }, "board");
+    await flushBudgetEvaluationWork(db, { companyId });
+    expect(await readCompany(companyId)).toMatchObject({ status: "active", pauseReason: null });
+    expect(await service.getInvocationBlock(companyId, pricedAgentId)).toBeNull();
+    expect((await readAgent(agentId)).lifecycleHolds).toContain("budget_unpriced");
+    expect(await service.getInvocationBlock(companyId, agentId)).not.toBeNull();
+  });
+
+  it("releases a company that the earlier rule paused for unpriced usage, and the agent when the month ends", async () => {
+    const { companyId, agentId } = await createBudgetFixture();
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId,
+      windowKind: "calendar_month_utc", amount: 5000 });
+    await insertUnpricedEvent({ companyId, agentId });
+    await db.update(companies).set({ status: "paused", pauseReason: "budget", pausedAt: new Date() }).where(eq(companies.id, companyId));
+    await reconcileDueBudgetPolicies(db, { startup: true });
+    expect(await readCompany(companyId)).toMatchObject({ status: "active", pauseReason: null });
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual(["budget_unpriced"]);
+
+    await db.update(budgetIncidents).set({ status: "dismissed" }).where(eq(budgetIncidents.companyId, companyId));
+    expect(await nextBudgetReconciliationAt(db)).toEqual(expect.any(Date));
+    await db.update(costEvents).set({ occurredAt: new Date(0) }).where(eq(costEvents.companyId, companyId));
+    await reconcileDueBudgetPolicies(db);
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
+  });
+
+  it("limits a project's unpriced usage to the responsible agent in that project", async () => {
+    const { companyId, agentId, projectId } = await createBudgetFixture();
+    const pricedAgentId = await insertSecondAgent(companyId);
+    const service = budgetService(db);
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "project", scopeId: projectId, windowKind: "lifetime", amount: 5000 });
+    await insertUnpricedEvent({ companyId, agentId, projectId });
+    await service.evaluateAffectedScopes(companyId, agentId, projectId);
+    await flushBudgetEvaluationWork(db, { companyId });
+
+    expect((await db.select().from(projects).where(eq(projects.id, projectId)))[0]).toMatchObject({ pausedAt: null, pauseReason: null });
+    expect(await service.getInvocationBlock(companyId, agentId, { projectId })).toMatchObject({ scopeType: "project" });
+    expect(await service.getInvocationBlock(companyId, agentId)).toBeNull();
+    expect(await service.getInvocationBlock(companyId, pricedAgentId, { projectId })).toBeNull();
+  });
+
+  it("pauses only the responsible team member and releases it when it leaves the team", async () => {
+    const { companyId, agentId } = await createBudgetFixture();
+    const pricedAgentId = await insertSecondAgent(companyId);
+    const [team] = await db.insert(teams).values({ companyId, name: "Budget team", slug: "budget-team" }).returning();
+    await db.insert(teamMembers).values([agentId, pricedAgentId].map(subjectId => ({ companyId, teamId: team.id, subjectType: "agent" as const, subjectId })));
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "team", scopeId: team.id, windowKind: "calendar_month_utc", amount: 5000 });
+    await insertUnpricedEvent({ companyId, agentId });
+    await budgetService(db).evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual(["budget_unpriced"]);
+    expect((await readAgent(pricedAgentId)).lifecycleHolds).toEqual([]);
+    expect((await budgetService(db).overview(companyId)).policies).toMatchObject([{ scopeType: "team", paused: false, unpricedUsageBlocked: true }]);
+
+    await db.delete(teamMembers).where(eq(teamMembers.subjectId, agentId));
+    await reconcileAgentsBudgetHolds(db, companyId, [agentId]);
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
   });
 
   it("discards stale undelivered enforcement when a budget is raised before dispatch", async () => {

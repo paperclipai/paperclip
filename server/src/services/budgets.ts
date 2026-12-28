@@ -7,7 +7,7 @@ import { notifyExternalObjectRefresh } from "./external-object-refresh-notificat
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyAttentionRetentionWork, notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { addCents, compareCents, normalizeCents } from "@paperclipai/shared";
-import { and, desc, eq, inArray, sql, or, isNull, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray, sql, or, isNull, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 import {
@@ -31,6 +31,7 @@ import {
 import type {
   BudgetIncident,
   BudgetIncidentResolutionInput,
+  AgentUnpricedUsage,
   BudgetMetric,
   BudgetOverview,
   BudgetRunAttemptOutcome,
@@ -47,7 +48,7 @@ import { HttpError, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { withAccountingReadSnapshot, withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { logActivity, publishActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
-import { budgetWindow, computeObservedSpend, computeObservedSpends, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
+import { budgetWindow, computeObservedSpend, computeObservedSpends, listUnpricedUsageSources, rollingWindowDurationMs, type ObservedSpend } from "./budget-exposure.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { listPendingBudgetCancellationScopes } from "./heartbeat/budget-cancellation.js";
@@ -574,11 +575,80 @@ function shouldResolveSoftIncident(policy: PolicyRow, observed: ObservedSpend) {
     || compareCents(observed.totalExact, Math.ceil(policy.amount * policy.warnPercent / 100)) < 0;
 }
 
-/** Spend reached the limit, or the operator blocks unpriced usage. Only this
- * opens a hard-stop incident, pauses a scope, or stops running work. */
-function hardStopReached(policy: Pick<PolicyRow, "isActive" | "hardStopEnabled" | "amount" | "unpricedUsagePolicy">, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
+/** Spend reached the limit, or an agent's own policy blocks its unpriced usage.
+ * Only this pauses a scope or stops all of its running work. */
+function hardStopReached(policy: Pick<PolicyRow, "scopeType" | "isActive" | "hardStopEnabled" | "amount" | "unpricedUsagePolicy">, observed: Awaited<ReturnType<typeof computeObservedSpend>>) {
   if (!policy.isActive || !policy.hardStopEnabled || policy.amount <= 0) return false;
-  return compareCents(observed.totalExact, policy.amount) >= 0 || unpricedUsageBlocks(policy, observed);
+  return compareCents(observed.totalExact, policy.amount) >= 0
+    || (policy.scopeType === "agent" && unpricedUsageBlocks(policy, observed));
+}
+
+function unpricedUsageEnforced(policy: PolicyRow, observed: ObservedSpend) {
+  return policy.isActive && policy.hardStopEnabled && policy.amount > 0 && unpricedUsageBlocks(policy, observed);
+}
+
+function needsBudgetDecision(policy: PolicyRow, observed: ObservedSpend) {
+  return hardStopReached(policy, observed) || unpricedUsageEnforced(policy, observed);
+}
+
+export async function policyNeedsBudgetDecision(db: Db, policy: PolicyRow) {
+  return needsBudgetDecision(policy, await computeObservedSpend(db, policy));
+}
+
+async function unpricedUsageBlocksAgent(db: Db, policy: PolicyRow, observed: ObservedSpend, agentId: string | null, now?: Date) {
+  if (!unpricedUsageEnforced(policy, observed)) return false;
+  return (await listUnpricedUsageSources(db, policy, now)).some(source => source.agentId === agentId);
+}
+
+async function unpricedUsagePolicies(db: Db, companyId: string) {
+  return db.select().from(budgetPolicies).where(and(
+    eq(budgetPolicies.companyId, companyId), inArray(budgetPolicies.scopeType, ["company", "team"]),
+    eq(budgetPolicies.metric, "billed_cents"), eq(budgetPolicies.isActive, true), eq(budgetPolicies.hardStopEnabled, true),
+    sql`${budgetPolicies.amount} > 0`, sql`${budgetPolicies.unpricedUsagePolicy} <> 'allow'`,
+    sql`(${budgetPolicies.scopeType} <> 'team' or exists (select 1 from ${teams}
+      where ${teams.id} = ${budgetPolicies.scopeId} and ${teams.archivedAt} is null))`,
+  ));
+}
+
+export async function reconcileUnpricedUsageHolds(db: Db, companyId: string, publications: ActivityPublication[], now = new Date()) {
+  const policies = await unpricedUsagePolicies(db, companyId);
+  const blocked = new Set<string>();
+  for (const policy of policies) {
+    for (const source of await listUnpricedUsageSources(db, policy, now)) if (source.agentId) blocked.add(source.agentId);
+  }
+  const isHeld = sql<boolean>`${agents.lifecycleHolds} @> '["budget_unpriced"]'::jsonb`;
+  const candidates = await db.select({ id: agents.id, held: isHeld }).from(agents).where(and(
+    eq(agents.companyId, companyId),
+    notInArray(agents.lifecycleState, ["pending_approval", "terminating", "cleaning_up", "terminated", "rejected"]),
+    or(isHeld, blocked.size > 0 ? inArray(agents.id, [...blocked]) : undefined),
+  )).orderBy(agents.id);
+  const released = candidates.filter(agent => agent.held && !blocked.has(agent.id)).map(agent => agent.id);
+  const added = candidates.filter(agent => !agent.held && blocked.has(agent.id)).map(agent => agent.id);
+  if (released.length + added.length === 0) return;
+  await withoutWaitingForBudgetControl(() => db.select({ id: agents.id }).from(agents)
+    .where(inArray(agents.id, [...released, ...added])).orderBy(agents.id).for("no key update", { noWait: true }));
+  if (released.length > 0) {
+    await promoteDeferredWorkIntents(db, { companyId, trigger: "pause_lifted" });
+    await notifyRunDispatch(db, { companyId, everyTask: true });
+  } else await notifyRunDispatch(db, { companyId });
+  await notifyDeferredExecutionEligibility(db, { companyId });
+  const { applyAgentUnpricedUsageHoldInTransaction } = await import("./agent-lifecycle.js");
+  for (const agentId of added) await applyAgentUnpricedUsageHoldInTransaction(db, companyId, agentId, true, publications);
+  for (const agentId of released) await applyAgentUnpricedUsageHoldInTransaction(db, companyId, agentId, false, publications);
+}
+
+export async function describeAgentUnpricedUsage(db: Db, companyId: string, agentId: string): Promise<AgentUnpricedUsage> {
+  const policies: AgentUnpricedUsage["policies"] = [];
+  const models = new Set<string>();
+  for (const policy of await unpricedUsagePolicies(db, companyId)) {
+    const sources = (await listUnpricedUsageSources(db, policy)).filter(source => source.agentId === agentId);
+    if (sources.length === 0) continue;
+    for (const source of sources) if (source.model && source.model !== "unknown") models.add(source.model);
+    policies.push({ scopeType: policy.scopeType as BudgetScopeType, scopeId: policy.scopeId,
+      scopeName: await budgetScopeName(db, policy.scopeType as BudgetScopeType, policy.scopeId),
+      metric: policy.metric as BudgetMetric, windowKind: policy.windowKind as BudgetWindowKind });
+  }
+  return { models: [...models].sort(), policies };
 }
 
 export async function policyBlocks(db: Db, policy: PolicyRow) {
@@ -696,7 +766,8 @@ export async function recheckAdmittedRunBudgetReadOnly(db: Db, input: {
     const observations = await computeObservedSpends(db, policies);
     for (const [index, policy] of policies.entries()) {
       const observed = observations[index];
-      if (hardStopReached(policy, observed)) return "Applicable budget no longer permits provider work";
+      if (hardStopReached(policy, observed) || await unpricedUsageBlocksAgent(db, policy, observed, input.agentId))
+        return "Applicable budget no longer permits provider work";
       // An owned recovery reuses the hold reserveRunBudget already admitted;
       // other runs' holds filling the budget must not refuse it.
       if (input.admittedRecovery) continue;
@@ -1019,6 +1090,8 @@ export async function reconcileAgentsBudgetHolds(
   const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
   if (uniqueAgentIds.length === 0) return;
 
+  await withOperationAccountingTransaction(db, companyId, (tx, unpricedPublications) =>
+    reconcileUnpricedUsageHolds(tx, companyId, unpricedPublications));
   const now = new Date();
   const publications: ActivityPublication[] = [];
   await db.transaction(async (rawTx) => {
@@ -1369,8 +1442,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       status: hardStopReached(policy, observed) ? "hard_stop" : policy.isActive
         ? budgetStatusFromObserved(observedAmountExact, amount, policy.warnPercent)
         : "ok",
-      paused: scope.paused,
-      pauseReason: scope.pauseReason,
+      ...(policy.scopeType === "team" && !hardStopReached(policy, observed)
+        ? { paused: false, pauseReason: null } : { paused: scope.paused, pauseReason: scope.pauseReason }),
       windowStart: start,
       windowEnd: end,
     };
@@ -1559,7 +1632,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           policy,
           policy.metric === "attempted_runs" ? false : !scope.budgetHeld,
         );
-        if (unpricedUsageBlocks(policy, observed)) {
+        if (scopeType === "agent" && unpricedUsageBlocks(policy, observed)) {
           return { scopeType, scopeId, scopeName: scope.name, cause, reason: `${title} cannot start work because recorded usage has no reliable price.` };
         }
         return { scopeType, scopeId, scopeName: scope.name, cause, reason: scopeType === "project"
@@ -1570,11 +1643,13 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       }
       // A closed UTC window, inactive policy, or budget raise releases only
       // budget-owned pauses. Manual pauses remain operator decisions.
-      await resolveOpenIncidentsForPolicy(policy.id, policy.companyId, "approved", "budget_service", "hard");
+      if (unpricedUsageEnforced(policy, observed)) await createIncidentIfNeeded(policy, "hard", observed);
+      else await resolveOpenIncidentsForPolicy(policy.id, policy.companyId, "approved", "budget_service", "hard");
       if (shouldResolveSoftIncident(policy, observed)) {
         await resolveOpenIncidentsForPolicy(policy.id, policy.companyId, "approved", "budget_service", "soft");
       }
     }
+    if (scopeType === "company" || scopeType === "team") await reconcileUnpricedUsageHolds(db, companyId, publications, now);
     const pauseBlock = scopePauseBlock(scopeType, scopeId, scope, policies.length > 0);
     if (pauseBlock) return pauseBlock;
     if (scope.budgetHeld && policies[0]) await resumeScopeFromBudget(policies[0]);
@@ -1612,10 +1687,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       }
     }
 
-    if (hardStopReached(policy, observed)) {
-      await resolveOpenSoftIncidents(policy.id, policy.companyId);
+    if (needsBudgetDecision(policy, observed)) {
+      if (hardStopReached(policy, observed)) await resolveOpenSoftIncidents(policy.id, policy.companyId);
       const hardIncident = await createIncidentIfNeeded(policy, "hard", observed);
-      if (pauseScope) {
+      if (pauseScope && hardStopReached(policy, observed)) {
         await pauseAndCancelScopeForBudget(policy, requestCancellation);
       }
       if (hardIncident?.created) {
@@ -1678,6 +1753,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
       const scope = await resolveScopeRecord(db, policy.scopeType as BudgetScopeType, policy.scopeId);
       if (scope.budgetHeld) await resumeScopeFromBudget(policy);
     }
+    if (policies.some(policy => policy.scopeType === "company" || policy.scopeType === "team"))
+      await reconcileUnpricedUsageHolds(db, companyId, publications, now);
   }
 
   async function evaluateAdmissionInTransaction(companyId: string, agentId: string | null,
@@ -1712,10 +1789,13 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         const observed = enforcedObservations[enforcedIndex];
         const title = scopeType === "company" ? "Company" : scopeType === "agent" ? "Agent" : scopeType === "team" ? "Team" : "Project";
         if (hardStopReached(policy, observed)) return admission({ scopeType, scopeId, scopeName: scope.name, cause,
-          reason: unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`
+          reason: scopeType === "agent" && unpricedUsageBlocks(policy, observed) ? `${title} cannot start work because recorded usage has no reliable price.`
             : scopeType === "project" ? "Project cannot start work because its budget hard-stop is still exceeded."
               : scopeType === "team" ? "Team cannot start work because its budget hard-stop is still exceeded."
                 : `${title} is paused because its budget hard-stop was reached.` });
+        if (await unpricedUsageBlocksAgent(db, policy, observed, agentId, now)) return admission({ scopeType, scopeId, scopeName: scope.name,
+          cause: "budget_exhausted", reason: agentId ? "Agent cannot start work because its recorded usage has no reliable price."
+            : `${title} cannot start this work because recorded usage has no reliable price.` });
       }
     }
     return admission(null);
@@ -1848,7 +1928,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         const observed = await computeObservedSpend(db, row);
         if (!hardStopReached(row, observed)) {
           await resumeScopeFromBudget(row);
-          await resolveOpenIncidentsForPolicy(row.id, row.companyId, "approved", actorUserId ?? "budget_service", "hard");
+          if (unpricedUsageEnforced(row, observed)) await createIncidentIfNeeded(row, "hard", observed);
+          else await resolveOpenIncidentsForPolicy(row.id, row.companyId, "approved", actorUserId ?? "budget_service", "hard");
           if (row.notifyEnabled && compareCents(observed.totalExact, Math.ceil(row.amount * row.warnPercent / 100)) >= 0) {
             await createIncidentIfNeeded(row, "soft", observed);
           } else {
@@ -1869,6 +1950,7 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         await resumeScopeFromBudget(row);
         await resolveOpenIncidentsForPolicy(row.id, row.companyId, "approved", actorUserId ?? "budget_service");
       }
+      if (row.scopeType === "company" || row.scopeType === "team") await reconcileUnpricedUsageHolds(db, companyId, publications, now);
 
       await recordActivity({
         companyId,
@@ -2797,8 +2879,11 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         SELECT
           EXISTS (SELECT 1 FROM ${companies} WHERE id = ${companyId}) AS company_exists,
           coalesce((SELECT json_agg(pr.payload ORDER BY pr.ord) FROM policy_results AS pr), '[]'::json) AS policies,
-          coalesce((SELECT json_agg(ir.payload ORDER BY ir.ord) FROM incident_results AS ir), '[]'::json) AS incidents
+          coalesce((SELECT json_agg(ir.payload ORDER BY ir.ord) FROM incident_results AS ir), '[]'::json) AS incidents,
+          ${scopeFilter ? sql`'[]'::json` : sql`coalesce((SELECT json_agg(ag.id) FROM ${agents} AS ag
+            WHERE ag.company_id = ${companyId} AND ag.status = 'paused' AND ag.pause_reason = 'budget_unpriced'), '[]'::json)`} AS unpriced_paused_agent_ids
       `)) as unknown as Array<{
+        unpriced_paused_agent_ids: string[];
         company_exists: boolean;
         policies: OverviewPolicyResultRow[];
         incidents: OverviewIncidentResultRow[];
@@ -2944,7 +3029,10 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
         companyId,
         policies,
         activeIncidents,
-        pausedAgentCount: new Set(policies.filter((policy) => policy.scopeType === "agent" && policy.paused).map((policy) => policy.scopeId)).size,
+        pausedAgentCount: new Set([
+          ...policies.filter((policy) => policy.scopeType === "agent" && policy.paused).map((policy) => policy.scopeId),
+          ...row.unpriced_paused_agent_ids,
+        ]).size,
         pausedProjectCount: new Set(policies.filter((policy) => policy.scopeType === "project" && policy.paused).map((policy) => policy.scopeId)).size,
         pendingApprovalCount: activeIncidents.filter((incident) => incident.approvalStatus === "pending").length,
       };
@@ -3145,7 +3233,8 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
           projectId: policy.scopeType === "project" ? policy.scopeId : null });
         const nextAmount = Math.max(0, Math.floor(input.amount ?? 0));
         const observed = await computeObservedSpend(db, policy, now);
-        if (unpricedUsageBlocks(policy, observed)) {
+        if (unpricedUsageBlocks(policy, observed)
+          && (policy.scopeType === "agent" || compareCents(observed.totalExact, policy.amount) < 0)) {
           throw unprocessable("Resolve unpriced usage or explicitly allow it in the budget policy before resuming");
         }
         if (compareCents(observed.totalExact, nextAmount) >= 0) {
@@ -3321,6 +3410,16 @@ export async function hasPendingBudgetEnforcement(db: Db): Promise<boolean> {
   return Boolean(pending) || (await listPendingBudgetCancellationScopes(db, 1)).length > 0;
 }
 
+async function withoutWaitingForBudgetControl<T>(lock: () => Promise<T>): Promise<T> {
+  try {
+    return await lock();
+  } catch (error) {
+    const code = (error as { cause?: { code?: string }; code?: string }).cause?.code ?? (error as { code?: string }).code;
+    if (code === "55P03") throw Object.assign(new Error("Budget control changed during evaluation", { cause: error }), { code: "40001" });
+    throw error;
+  }
+}
+
 /** Policy-only coordination, off the financial path. RR detects a policy edit
  * or newer evaluator after this snapshot; every pass advances its publication
  * fence even when no threshold transition is needed. */
@@ -3332,17 +3431,13 @@ async function fenceBudgetPolicies(tx: Db, companyId: string, extra?: { scopeTyp
   // relinquish this transaction so the control writer can finish. These locks
   // are only for aggregate publication, never receipt or settlement commits.
   const scopes = [...policies, ...(extra ? [extra] : [])];
-  try {
+  await withoutWaitingForBudgetControl(async () => {
     for (const [table, scopeType] of [[companies, "company"], [agents, "agent"], [projects, "project"], [teams, "team"]] as const) {
       const ids = [...new Set(scopes.filter(scope => scope.scopeType === scopeType).map(scope => scope.scopeId))].sort();
       if (ids.length) await tx.select({ id: table.id }).from(table).where(inArray(table.id, ids))
         .orderBy(table.id).for("no key update", { noWait: true });
     }
-  } catch (error) {
-    const code = (error as { cause?: { code?: string }; code?: string }).cause?.code ?? (error as { code?: string }).code;
-    if (code === "55P03") throw Object.assign(new Error("Budget control changed during evaluation", { cause: error }), { code: "40001" });
-    throw error;
-  }
+  });
   if (policies.length) await tx.update(budgetPolicies).set({ evaluationVersion: sql`${budgetPolicies.evaluationVersion} + 1` })
     .where(inArray(budgetPolicies.id, policies.map(row => row.id)));
   return policies;
@@ -3445,6 +3540,7 @@ const budgetOwnedScope = or(
   and(eq(budgetPolicies.scopeType, "company"), sql`exists (select 1 from ${companies} where ${companies.id} = ${budgetPolicies.scopeId} and ${companies.pauseReason} = 'budget')`),
   and(eq(budgetPolicies.scopeType, "agent"), sql`exists (select 1 from ${agents} where ${agents.id} = ${budgetPolicies.scopeId} and ${agents.lifecycleHolds} @> '["budget"]'::jsonb)`),
   and(eq(budgetPolicies.scopeType, "project"), sql`exists (select 1 from ${projects} where ${projects.id} = ${budgetPolicies.scopeId} and ${projects.pauseReason} = 'budget')`),
+  and(inArray(budgetPolicies.scopeType, ["company", "team"]), sql`exists (select 1 from ${agents} where ${agents.companyId} = ${budgetPolicies.companyId} and ${agents.lifecycleHolds} @> '["budget_unpriced"]'::jsonb)`),
   and(eq(budgetPolicies.scopeType, "team"), sql`exists (select 1 from ${budgetIncidents} where ${budgetIncidents.policyId} = ${budgetPolicies.id} and ${budgetIncidents.thresholdType} = 'hard' and ${budgetIncidents.status} = 'open')`),
 )!;
 
@@ -3545,14 +3641,16 @@ export function budgetService(db: Db, _hooks: BudgetServiceHooks = {}) {
           ic.active_incidents,
           ic.pending_approvals,
           (
-            SELECT count(DISTINCT bp.scope_id)::int
-            FROM ${budgetPolicies} AS bp
-            INNER JOIN ${agents} AS ag
-              ON ag.id = bp.scope_id
-              AND ag.company_id = bp.company_id
-            WHERE bp.company_id = ${companyId}
-              AND bp.scope_type = 'agent'
+            SELECT count(*)::int
+            FROM ${agents} AS ag
+            WHERE ag.company_id = ${companyId}
               AND ag.status = 'paused'
+              AND (ag.pause_reason = 'budget_unpriced' OR EXISTS (
+                SELECT 1 FROM ${budgetPolicies} AS bp
+                WHERE bp.company_id = ag.company_id
+                  AND bp.scope_type = 'agent'
+                  AND bp.scope_id = ag.id
+              ))
           ) AS paused_agents,
           (
             SELECT count(DISTINCT bp.scope_id)::int

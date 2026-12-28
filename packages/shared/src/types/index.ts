@@ -969,6 +969,7 @@ export type { Approval, ApprovalComment } from "./approval.js";
 export type {
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,

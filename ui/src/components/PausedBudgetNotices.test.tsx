@@ -4,17 +4,22 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, BudgetIncident, BudgetPolicySummary } from "@paperclipai/shared";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "@/lib/router";
 import { IssueAssigneePausedNotice } from "./IssueAssigneePausedNotice";
 import { BudgetIncidentCard } from "./BudgetIncidentCard";
 
-vi.mock("@/context/CompanyContext", () => ({
-  useCompany: () => ({
-    selectedCompany: { id: "company-1", issuePrefix: "FIF" },
-    selectedCompanyId: "company-1",
-    companies: [{ id: "company-1", issuePrefix: "FIF" }],
-  }),
-}));
+const companyState = vi.hoisted(() => ({ pauseReason: null as string | null }));
+const budgetsApiMock = vi.hoisted(() => ({ agentUnpricedUsage: vi.fn(), upsertPolicy: vi.fn() }));
+
+vi.mock("@/api/budgets", () => ({ budgetsApi: budgetsApiMock }));
+vi.mock("@/context/CompanyContext", () => {
+  const useCompany = () => {
+    const company = { id: "company-1", issuePrefix: "FIF", pauseReason: companyState.pauseReason };
+    return { selectedCompany: company, selectedCompanyId: company.id, companies: [company] };
+  };
+  return { useCompany, useOptionalCompany: useCompany };
+});
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -61,6 +66,8 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
   let root: Root;
 
   beforeEach(() => {
+    companyState.pauseReason = null;
+    vi.clearAllMocks();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -91,6 +98,48 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
     const budgetLink = container.querySelector<HTMLAnchorElement>('[data-testid="issue-assignee-paused-budget"]');
     expect(budgetLink).not.toBeNull();
     expect(budgetLink?.getAttribute("href")).toBe("/FIF/agents/dorian/budgets");
+    expect(container.querySelector('[data-testid="issue-assignee-paused-resume"]')).toBeNull();
+  });
+
+  function renderNotice(agent: Agent) {
+    act(() => {
+      root.render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <MemoryRouter initialEntries={["/FIF/issues/issue-1"]}>
+            <IssueAssigneePausedNotice agent={agent} issueStatus="in_progress" onResume={vi.fn()} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+  }
+
+  it("names the unpriced model and allows its usage from the chat", async () => {
+    budgetsApiMock.agentUnpricedUsage.mockResolvedValue({ models: ["gemini-3.1-pro-low"], policies: [
+      { scopeType: "company", scopeId: "company-1", scopeName: "Fifth", metric: "billed_cents", windowKind: "calendar_month_utc" },
+    ] });
+    budgetsApiMock.upsertPolicy.mockResolvedValue({});
+    renderNotice(makeAgent({ pauseReason: "budget_unpriced" }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Dorian is paused: gemini-3.1-pro-low has no known price."));
+    expect(container.textContent).toContain("can’t count this cost toward the company budget. Your messages are saved.");
+    expect(container.querySelector('[data-testid="issue-assignee-paused-resume"]')).toBeNull();
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="unpriced-usage-allow"]')!.click());
+    expect(budgetsApiMock.upsertPolicy).toHaveBeenCalledWith("company-1", { scopeType: "company", scopeId: "company-1",
+      metric: "billed_cents", windowKind: "calendar_month_utc", unpricedUsagePolicy: "allow" });
+  });
+
+  it("explains the pause without an allow action when the budget cannot be read", async () => {
+    budgetsApiMock.agentUnpricedUsage.mockRejectedValue(new Error("Forbidden"));
+    renderNotice(makeAgent({ pauseReason: "budget_unpriced" }));
+    await vi.waitFor(() => expect(budgetsApiMock.agentUnpricedUsage).toHaveBeenCalled());
+    expect(container.textContent).toContain("Dorian is paused: its model has no known price.");
+    expect(container.querySelector('[data-testid="unpriced-usage-allow"]')).toBeNull();
+  });
+
+  it("explains a company budget stop instead of offering to resume one agent", () => {
+    companyState.pauseReason = "budget";
+    renderNotice(makeAgent({ pauseReason: "manual" }));
+    expect(container.textContent).toContain("All agents are paused: the company budget is used up.");
+    expect(container.querySelector('[data-testid="issue-assignee-paused-company-budget"]')?.getAttribute("href")).toBe("/FIF/activity/budgets");
     expect(container.querySelector('[data-testid="issue-assignee-paused-resume"]')).toBeNull();
   });
 

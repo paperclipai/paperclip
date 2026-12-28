@@ -197,7 +197,7 @@ Set it under **Advanced settings** on the budget card, or with `reservationCents
 
 Sometimes Paperclip has a complete usage receipt for a run but cannot give it a price. `unpricedUsagePolicy` controls what a budget with a hard stop does with that usage:
 
-- `block` (default) — a hard stop opens, even when the known spend is under the limit. To resume, resolve the unpriced usage or change the setting to `allow`. You cannot raise the budget past this stop.
+- `block` (default) — a hard stop opens, even when the known spend is under the limit. Only the agent that made the unpriced usage pauses. In a company or team budget, that agent stops all work. In a project budget, that agent stops work in that project. Other agents continue, and the known spend still counts toward the limit. The agent's chat names the model that has no price. To resume, select **Allow unpriced usage** there, or change the setting to `allow`. You cannot raise the budget past this stop.
 - `allow` — the budget ignores the unpriced usage and counts known spend only.
 
 The budget card shows the usage that counts for this setting as **usage events are unpriced**. Hosted browser work with a cost that is not known yet also counts.

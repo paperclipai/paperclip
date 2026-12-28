@@ -5210,6 +5210,15 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(onResume).toHaveBeenCalledOnce();
   });
 
+  it("keeps the paused agent notice above the composer without an open question", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const agent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
+    render(<TaskChatThread {...props} comments={[]} interactions={[]} agentMap={new Map([[agent.id, agent]])}
+      currentAssigneeValue={`agent:${agent.id}`} onResumeAssignee={vi.fn()} />);
+    expect(takeover()).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-dock"] [data-testid="issue-assignee-paused-notice"]')).not.toBeNull();
+  });
+
   it.each([false, true])("removes an old plan approval as soon as the newer document arrives (coordinator=%s)", coordinator => {
     const review = planReviewInteraction();
     planState.data = planDocument();
