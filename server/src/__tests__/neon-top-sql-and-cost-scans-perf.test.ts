@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentTaskSessions,
   agents,
+  budgetRunAttempts,
   companies,
   costEvents,
   createDb,
@@ -11,10 +12,14 @@ import {
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
+  projects,
   startEmbeddedPostgresTestDatabase,
+  teamMembers,
+  teams,
   type Db,
 } from "@paperclipai/db";
 import { sql } from "drizzle-orm";
+import { computeObservedSpends, type SpendPolicy } from "../services/budget-exposure.js";
 import { isCanonicalExecutionUuid } from "../services/execution-identity.js";
 import { createHeartbeatTimerPolicy } from "../services/heartbeat/timer-policy.js";
 import { agentExecutionStopBlocker } from "../services/agent-execution-stop.js";
@@ -25,6 +30,12 @@ import {
   migrateRuntimeSkillAssets,
 } from "../services/native-runtime/runtime-skill-preservation.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import {
+  captureClientQueries,
+  captureTransactionQueries,
+  explainGenericPlan,
+  type CapturedQuery,
+} from "./helpers/query-plan.js";
 
 type ExplainNode = {
   "Node Type": string;
@@ -550,5 +561,261 @@ describe("Neon top-SQL & cost_events scan regressions", () => {
     }
 
     expect(await agentExecutionStopBlocker(db, [isolatedAgent!.id])).toBeNull();
+  });
+
+  it("uses agent and project indexes for team budget ledger and run-cap exposure without company-wide cost_events scans", async () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    const monthStart = new Date("2026-12-01T00:00:00.000Z");
+
+    const [teamCo] = await db
+      .insert(companies)
+      .values({ name: "Team Budget Perf Co", issuePrefix: "TBP" })
+      .returning();
+    const [secondCo] = await db
+      .insert(companies)
+      .values({ name: "Second Team Budget Co", issuePrefix: "STB" })
+      .returning();
+    const teamCompanyId = teamCo!.id;
+    const secondCompanyId = secondCo!.id;
+
+    const [noiseAgent] = await db.insert(agents).values({ companyId: teamCompanyId, name: "High-Volume Agent" }).returning();
+    const [noiseProject] = await db
+      .insert(projects)
+      .values({ companyId: teamCompanyId, name: "High-Volume Project", status: "in_progress" })
+      .returning();
+    const [teamA] = await db.insert(teams).values({ companyId: teamCompanyId, name: "Team Alpha", slug: "team-alpha" }).returning();
+    const [teamB] = await db.insert(teams).values({ companyId: secondCompanyId, name: "Team Beta", slug: "team-beta" }).returning();
+
+    const [memberAgent] = await db.insert(agents).values({ companyId: teamCompanyId, name: "Member Agent" }).returning();
+    const [ownedAgent] = await db
+      .insert(agents)
+      .values({ companyId: teamCompanyId, name: "Owned Agent", ownerTeamId: teamA!.id })
+      .returning();
+    const [dualAgent] = await db
+      .insert(agents)
+      .values({ companyId: teamCompanyId, name: "Dual Agent", ownerTeamId: teamA!.id })
+      .returning();
+    const [teamBagent] = await db
+      .insert(agents)
+      .values({ companyId: secondCompanyId, name: "Beta Owned Agent", ownerTeamId: teamB!.id })
+      .returning();
+    const [ownedProject] = await db
+      .insert(projects)
+      .values({ companyId: teamCompanyId, name: "Team Alpha Project", status: "in_progress", ownerTeamId: teamA!.id })
+      .returning();
+
+    await db.insert(teamMembers).values([
+      { companyId: teamCompanyId, teamId: teamA!.id, subjectType: "agent", subjectId: memberAgent!.id },
+      { companyId: teamCompanyId, teamId: teamA!.id, subjectType: "agent", subjectId: dualAgent!.id },
+      { companyId: teamCompanyId, teamId: teamA!.id, subjectType: "agent", subjectId: "legacy-non-uuid-subject" },
+      { companyId: teamCompanyId, teamId: teamA!.id, subjectType: "user", subjectId: "board-user-1" },
+    ]);
+
+    // Seed 15,000 in-month non-team cost_events and 4,000 non-team budget_run_attempts
+    // inside the same company so any fallback to Seq Scan or company_occurred_idx is caught.
+    await db.execute(sql`
+      insert into cost_events (
+        id, company_id, agent_id, project_id, provider, model, cost_cents, occurred_at
+      )
+      select
+        gen_random_uuid(),
+        ${teamCompanyId}::uuid,
+        ${noiseAgent!.id}::uuid,
+        case when g % 2 = 0 then ${noiseProject!.id}::uuid else null end,
+        'openai',
+        'gpt-5',
+        1,
+        ${monthStart.toISOString()}::timestamptz + ((g % 20) || ' days')::interval
+      from generate_series(1, 15000) as g
+    `);
+    await db.execute(sql`
+      insert into budget_run_attempts (
+        id, company_id, agent_id, project_id, outcome, trigger_kind, attempted_at
+      )
+      select
+        gen_random_uuid(),
+        ${teamCompanyId}::uuid,
+        ${noiseAgent!.id}::uuid,
+        case when g % 2 = 0 then ${noiseProject!.id}::uuid else null end,
+        'admitted',
+        'scheduled',
+        ${monthStart.toISOString()}::timestamptz + ((g % 20) || ' days')::interval
+      from generate_series(1, 4000) as g
+    `);
+
+    // Team Alpha ledger rows:
+    // 10 (memberAgent) + 20 (ownedAgent) + 5 (dualAgent) + 30 (noiseAgent on ownedProject)
+    // + 7 (decision null-agent on ownedProject) + 40 (memberAgent + ownedProject overlap, counted once) = 112
+    // Plus 1 blocking unpriced row on memberAgent + ownedProject (counted once).
+    await db.insert(costEvents).values([
+      { companyId: teamCompanyId, agentId: memberAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 10, occurredAt: now },
+      { companyId: teamCompanyId, agentId: ownedAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 20, occurredAt: now },
+      { companyId: teamCompanyId, agentId: dualAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 5, occurredAt: now },
+      { companyId: teamCompanyId, agentId: noiseAgent!.id, projectId: ownedProject!.id, provider: "openai", model: "gpt-5", costCents: 30, occurredAt: now },
+      {
+        companyId: teamCompanyId,
+        usageKind: "decision",
+        agentId: null,
+        projectId: ownedProject!.id,
+        provider: "openai",
+        model: "gpt-5",
+        costCents: 7,
+        occurredAt: now,
+      },
+      {
+        companyId: teamCompanyId,
+        agentId: memberAgent!.id,
+        projectId: ownedProject!.id,
+        provider: "openai",
+        model: "gpt-5",
+        costCents: 40,
+        occurredAt: now,
+      },
+      {
+        companyId: teamCompanyId,
+        agentId: memberAgent!.id,
+        projectId: ownedProject!.id,
+        provider: "openai",
+        model: "gpt-5",
+        billingType: "metered_api",
+        costStatus: "unpriced",
+        inputTokens: 120,
+        outputTokens: 30,
+        costCents: 0,
+        occurredAt: now,
+      },
+      { companyId: secondCompanyId, agentId: teamBagent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 88, occurredAt: now },
+    ]);
+
+    // Team Alpha run attempts:
+    // 1 (memberAgent manual) + 1 (noiseAgent on ownedProject scheduled) + 1 (memberAgent on ownedProject overlap delegated) = 3
+    await db.insert(budgetRunAttempts).values([
+      { companyId: teamCompanyId, agentId: memberAgent!.id, projectId: null, outcome: "admitted", triggerKind: "manual", attemptedAt: now },
+      { companyId: teamCompanyId, agentId: noiseAgent!.id, projectId: ownedProject!.id, outcome: "admitted", triggerKind: "scheduled", attemptedAt: now },
+      { companyId: teamCompanyId, agentId: memberAgent!.id, projectId: ownedProject!.id, outcome: "admitted", triggerKind: "delegated", attemptedAt: now },
+      { companyId: secondCompanyId, agentId: teamBagent!.id, projectId: null, outcome: "admitted", triggerKind: "webhook", attemptedAt: now },
+    ]);
+
+    await db.execute(sql`analyze teams, team_members, agents, projects, cost_events, budget_run_attempts`);
+
+    const teamAlphaBillable: SpendPolicy = {
+      companyId: teamCompanyId,
+      scopeType: "team",
+      scopeId: teamA!.id,
+      windowKind: "calendar_month_utc",
+      metric: "billed_cents",
+    };
+    const teamBetaBillable: SpendPolicy = {
+      companyId: secondCompanyId,
+      scopeType: "team",
+      scopeId: teamB!.id,
+      windowKind: "calendar_month_utc",
+      metric: "billed_cents",
+    };
+    const memberAgentBillable: SpendPolicy = {
+      companyId: teamCompanyId,
+      scopeType: "agent",
+      scopeId: memberAgent!.id,
+      windowKind: "calendar_month_utc",
+      metric: "billed_cents",
+    };
+    const teamAlphaAttempts: SpendPolicy = {
+      companyId: teamCompanyId,
+      scopeType: "team",
+      scopeId: teamA!.id,
+      windowKind: "rolling_24h",
+      metric: "attempted_runs",
+    };
+    const teamBetaAttempts: SpendPolicy = {
+      companyId: secondCompanyId,
+      scopeType: "team",
+      scopeId: teamB!.id,
+      windowKind: "rolling_24h",
+      metric: "attempted_runs",
+    };
+
+    const assertIndexedCostEventsPlan = async (captured: CapturedQuery) => {
+      const autoNodes = await explainAnalyzeJson(db, captured.query, captured.params);
+      expect(autoNodes.filter((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "cost_events")).toEqual([]);
+      expect(autoNodes.filter((n) => n["Index Name"] === "cost_events_company_occurred_idx")).toEqual([]);
+      expect(autoNodes.some((n) => n["Index Name"] === "cost_events_company_agent_occurred_idx")).toBe(true);
+      expect(autoNodes.some((n) => n["Index Name"] === "cost_events_company_project_occurred_idx")).toBe(true);
+
+      const genericNodes = await explainGenericPlan(db, captured);
+      expect(genericNodes.filter((n) => n.type === "Seq Scan" && n.relation === "cost_events")).toEqual([]);
+      expect(genericNodes.filter((n) => n.index === "cost_events_company_occurred_idx")).toEqual([]);
+      expect(genericNodes.some((n) => n.index === "cost_events_company_agent_occurred_idx")).toBe(true);
+      expect(genericNodes.some((n) => n.index === "cost_events_company_project_occurred_idx")).toBe(true);
+      const removedCostRows = genericNodes
+        .filter((n) => n.relation === "cost_events")
+        .reduce((sum, n) => sum + n.removed, 0);
+      expect(removedCostRows).toBeLessThan(20);
+    };
+
+    // 1. Root Db path (compiled ledger-only template + spend read cache) across two distinct teams/companies.
+    const rootAlpha = await captureClientQueries(db, () => computeObservedSpends(db, [teamAlphaBillable], now));
+    expect(rootAlpha.result[0]).toMatchObject({
+      ledgerCents: "112.0000000",
+      totalExact: "112.0000000",
+      unpricedEventCount: 1,
+    });
+    const rootLedgerQuery = rootAlpha.queries.find((q) => q.query.includes("cost_events"));
+    expect(rootLedgerQuery).toBeDefined();
+    await assertIndexedCostEventsPlan(rootLedgerQuery!);
+
+    const [betaOut] = await computeObservedSpends(db, [teamBetaBillable], now);
+    expect(betaOut).toMatchObject({
+      ledgerCents: "88.0000000",
+      totalExact: "88.0000000",
+      unpricedEventCount: 0,
+    });
+
+    // 2. Transactional path batching [agent, team] billable policies + team attempted_runs cap.
+    const txAlpha = await captureTransactionQueries(db, (wrappedDb) =>
+      wrappedDb.transaction((tx) =>
+        computeObservedSpends(tx as unknown as Db, [memberAgentBillable, teamAlphaBillable, teamAlphaAttempts], now),
+      ),
+    );
+    expect(txAlpha.result[0]).toMatchObject({
+      ledgerCents: "50.0000000",
+      unpricedEventCount: 1,
+    });
+    expect(txAlpha.result[1]).toMatchObject({
+      ledgerCents: "112.0000000",
+      unpricedEventCount: 1,
+    });
+    expect(txAlpha.result[2]).toMatchObject({
+      total: 3,
+      attemptBreakdown: {
+        manual: 1,
+        scheduled: 1,
+        delegated: 1,
+        webhook: 0,
+        retried: 0,
+        preLeaseFailed: 0,
+      },
+    });
+
+    const txBillableQuery = txAlpha.queries.find((q) => q.query.includes("cost_events"));
+    expect(txBillableQuery).toBeDefined();
+    await assertIndexedCostEventsPlan(txBillableQuery!);
+
+    const txAttemptQuery = txAlpha.queries.find((q) => q.query.includes("budget_run_attempts"));
+    expect(txAttemptQuery).toBeDefined();
+    const genericAttemptNodes = await explainGenericPlan(db, txAttemptQuery!);
+    expect(genericAttemptNodes.filter((n) => n.type === "Seq Scan" && n.relation === "budget_run_attempts")).toEqual([]);
+    expect(genericAttemptNodes.filter((n) => n.index === "budget_run_attempts_company_attempted_at_idx")).toEqual([]);
+    expect(genericAttemptNodes.some((n) => n.index === "budget_run_attempts_company_agent_attempted_at_idx")).toBe(true);
+    expect(genericAttemptNodes.some((n) => n.index === "budget_run_attempts_company_project_attempted_at_idx")).toBe(true);
+
+    // Verify transactional compiled template rebinding across a second company/team.
+    const [txBetaBillable, txBetaAttempts] = await db.transaction((tx) =>
+      computeObservedSpends(tx as unknown as Db, [teamBetaBillable, teamBetaAttempts], now),
+    );
+    expect(txBetaBillable).toMatchObject({ ledgerCents: "88.0000000", unpricedEventCount: 0 });
+    expect(txBetaAttempts).toMatchObject({
+      total: 1,
+      attemptBreakdown: { manual: 0, scheduled: 0, delegated: 0, webhook: 1, retried: 0, preLeaseFailed: 0 },
+    });
   });
 });

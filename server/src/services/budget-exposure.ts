@@ -2,6 +2,7 @@ import { addCents, normalizeCents, usdToUnits, unitsToCents, type BudgetAttemptB
 import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import { agents, budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, projects, teamMembers, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
+import { buildTeamPolicyLedgerSubquery, buildTeamPolicyRunCapSubquery } from "./budget-team-scope-sql.js";
 import {
   isCacheableCostSpendDbHandle,
   readCachedBudgetLedgerSpends,
@@ -239,17 +240,31 @@ function buildLedgerSubquery(
 ) {
   const ledgerColumns: Record<string, SQL> = {};
   const ledgerPredicates: SQL[] = [];
+  const teamSubqueries: SQL[] = [];
+  let hasNonTeamPolicy = false;
+
   for (let pos = 0; pos < items.length; pos += 1) {
     const { policy, index, window } = items[pos]!;
     const { start, end } = window;
+    if (policy.scopeType === "team") {
+      teamSubqueries.push(
+        buildTeamPolicyLedgerSubquery({
+          companyId: policy.companyId,
+          teamId: policy.scopeId,
+          index,
+          windowKind: policy.windowKind,
+          start,
+          end,
+        }),
+      );
+      continue;
+    }
+    hasNonTeamPolicy = true;
     const hasTimeBounds = policy.windowKind !== "lifetime";
     const ledger = and(
       eq(costEvents.companyId, policy.companyId),
       policy.scopeType === "agent" ? eq(costEvents.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(costEvents.projectId, policy.scopeId) : undefined,
-      policy.scopeType === "team"
-        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${costEvents.agentId}`, sql`${costEvents.projectId}`, false)
-        : undefined,
       hasTimeBounds ? and(gte(costEvents.occurredAt, start), lt(costEvents.occurredAt, end)) : undefined,
     )!;
     if (!ledgerMask || ledgerMask[pos]) {
@@ -270,7 +285,20 @@ function buildLedgerSubquery(
     ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
   }
-  return db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+
+  if (teamSubqueries.length === 0) {
+    return db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+  }
+
+  const relations: SQL[] = [];
+  if (hasNonTeamPolicy) {
+    const baseSubquery = db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+    relations.push(sql`(${baseSubquery}) as ledger_base`);
+  }
+  for (let i = 0; i < teamSubqueries.length; i += 1) {
+    relations.push(sql`(${teamSubqueries[i]!}) as ${sql.raw(`team_ledger_${i}`)}`);
+  }
+  return sql`select * from ${sql.join(relations, sql` cross join `)}`;
 }
 
 function buildNonLedgerSubqueries(
@@ -410,7 +438,6 @@ function getCompiledBillableTemplate(
   scopeMask: readonly boolean[],
 ): CompiledSqlTemplate<BillableBindCtx> | null {
   if (billable.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
-  if (billable.some(({ policy }) => policy.scopeType === "team")) return null;
   const shapeKey = billable
     .map(
       ({ policy, index }, pos) =>
@@ -550,8 +577,26 @@ function buildRunCapDrizzleSql(
 ): SQL {
   const attemptColumns: Record<string, SQL> = {};
   const attemptPredicates: SQL[] = [];
+  const teamSubqueries: SQL[] = [];
+  let hasNonTeamPolicy = false;
+
   for (const { policy, index, window } of runCapPolicies) {
     const { start, end } = window;
+    if (policy.scopeType === "team") {
+      teamSubqueries.push(
+        buildTeamPolicyRunCapSubquery({
+          companyId: policy.companyId,
+          teamId: policy.scopeId,
+          index,
+          windowKind: policy.windowKind,
+          start,
+          end,
+          excludeRunId,
+        }),
+      );
+      continue;
+    }
+    hasNonTeamPolicy = true;
     const hasTimeBounds = policy.windowKind !== "lifetime";
     const predicate = and(
       eq(budgetRunAttempts.companyId, policy.companyId),
@@ -561,9 +606,6 @@ function buildRunCapDrizzleSql(
         : undefined,
       policy.scopeType === "agent" ? eq(budgetRunAttempts.agentId, policy.scopeId) : undefined,
       policy.scopeType === "project" ? eq(budgetRunAttempts.projectId, policy.scopeId) : undefined,
-      policy.scopeType === "team"
-        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${budgetRunAttempts.agentId}`, sql`${budgetRunAttempts.projectId}`)
-        : undefined,
       hasTimeBounds
         ? and(gte(budgetRunAttempts.attemptedAt, start), sql`${budgetRunAttempts.attemptedAt} <= ${end.toISOString()}::timestamptz`)
         : undefined,
@@ -578,9 +620,21 @@ function buildRunCapDrizzleSql(
     attemptColumns[`preLeaseFailed${index}`] = sql`count(*) filter (where ${predicate} and (${budgetRunAttempts.outcome} = 'pre_lease_failed' or ${budgetRunAttempts.triggerKind} = 'pre_lease_failed'))::int`;
     attemptColumns[`oldest${index}`] = sql`min(${budgetRunAttempts.attemptedAt}) filter (where ${predicate})`;
   }
-  const columns = (values: Record<string, SQL>) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
-  const attemptQuery = db.select(columns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
-  return sql`select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`;
+
+  if (teamSubqueries.length === 0) {
+    const attemptQuery = db.select(aliasSqlColumns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    return sql`select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`;
+  }
+
+  const relations: SQL[] = [];
+  if (hasNonTeamPolicy) {
+    const baseQuery = db.select(aliasSqlColumns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    relations.push(sql`(${baseQuery}) as attempts_base`);
+  }
+  for (let i = 0; i < teamSubqueries.length; i += 1) {
+    relations.push(sql`(${teamSubqueries[i]!}) as ${sql.raw(`team_attempts_${i}`)}`);
+  }
+  return sql`select row_to_json(attempts) as attempts from (select * from ${sql.join(relations, sql` cross join `)}) attempts`;
 }
 
 function getCompiledRunCapTemplate(
@@ -589,7 +643,6 @@ function getCompiledRunCapTemplate(
   hasExcludeRunId: boolean,
 ): CompiledSqlTemplate<RunCapBindCtx> | null {
   if (runCapPolicies.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
-  if (runCapPolicies.some(({ policy }) => policy.scopeType === "team")) return null;
   const shapeKey = `${hasExcludeRunId ? "ex" : "all"}|` + runCapPolicies
     .map(({ policy, index }) => `${index}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : "B"}`)
     .join("|");
