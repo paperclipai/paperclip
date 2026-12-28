@@ -173,7 +173,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
   const knownCards = new Map(previous.cards.map(card => [card.id, card]));
   for (const card of [...cards, ...taskCards]) knownCards.set(card.id, {
     id: card.id, issueId: card.issueId, kind: card.kind, status: card.status, at: at(card.createdAt),
-    prompt: JSON.stringify(card.payload ?? {}).slice(0, 1_200),
+    prompt: JSON.stringify({ title: card.title, summary: card.summary, payload: card.payload }).slice(0, 2_000),
     inChat: card.issueId === scope.chatId || shownInChat.has(card.id) || Boolean(knownCards.get(card.id)?.inChat),
   });
   return {
