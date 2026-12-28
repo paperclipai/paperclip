@@ -6,7 +6,6 @@ import {
   resolveFrontierModel,
   selectSupportedReasoningEffort,
   type AntigravityModelLevel,
-  type IssueAssigneeAdapterOverrides,
   type ModelCatalogEntry,
   type TaskModelOverrideInput,
   type TaskReasoningEffort,
@@ -27,8 +26,12 @@ export interface AgentModelRuntimeSummary {
   reasoningEffort: string | null;
 }
 
+export type TaskModelAssigneeAdapterOverrides = {
+  adapterConfig: Record<string, unknown>;
+};
+
 export interface ResolvedTaskModelOverride {
-  assigneeAdapterOverrides: IssueAssigneeAdapterOverrides;
+  assigneeAdapterOverrides: TaskModelAssigneeAdapterOverrides;
   applied: {
     model: string | null;
     modelTier: "default" | "frontier" | null;
