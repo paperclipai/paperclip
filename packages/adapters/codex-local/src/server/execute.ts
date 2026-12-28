@@ -1664,6 +1664,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
             stderr: attempt.proc.stderr,
             errorMessage: fallbackErrorMessage,
           });
+        const workspaceDiscoveryUnreachable =
+          (attempt.proc.exitCode ?? 0) !== 0 &&
+          !authRefreshFailure && !providerQuota &&
+          attempt.parsed.workspaceDiscoveryUnreachable === true;
         const transientUpstream =
           (attempt.proc.exitCode ?? 0) !== 0 &&
           !authRefreshFailure &&
@@ -1684,7 +1688,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           });
         const errorFamily =
           authRefreshFailure ??
-          (providerQuota ? "provider_quota" : transientUpstream || harnessCrash ? "transient_upstream" : null);
+          (providerQuota ? "provider_quota" : workspaceDiscoveryUnreachable || transientUpstream || harnessCrash ? "transient_upstream" : null);
 
         return {
           exitCode: attempt.proc.exitCode,
@@ -1706,6 +1710,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               ? authRefreshFailure
               : providerQuota
               ? "provider_quota"
+              : workspaceDiscoveryUnreachable
+              ? "workspace_discovery_unreachable"
               : transientUpstream
               ? "codex_transient_upstream"
               : harnessCrash

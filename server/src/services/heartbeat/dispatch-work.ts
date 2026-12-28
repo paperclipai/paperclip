@@ -6,6 +6,8 @@ import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { createQueuedRunRedriveSchedule, type QueuedRunRedrivePlan, type UndispatchedQueuedRun } from "../queued-run-dispatch-liveness.js";
 import { nextAutomaticRunWakeAt, takeDueAutomaticRunWakes } from "../recovery/automatic-run-brake.js";
 
+import type { WakeRow } from "../recovery/agent-outage/serving-admission.js";
+
 type Coordinator = ReturnType<typeof createDeliveryWorkCoordinator>;
 type ScheduledRetryOwner = {
   promoteDueScheduledRetries(): Promise<unknown>;
@@ -16,6 +18,11 @@ type QueuedRunOwner = {
   resumeQueuedRunsAfterDrain(scope?: RunDispatchScope): Promise<unknown>;
   listUndispatchedQueuedRuns?(scope?: RunDispatchScope): Promise<UndispatchedQueuedRun[]>;
   schedulingSuppressed(): Promise<boolean>;
+  automaticRetryWakes?: {
+    due(scope?: RunDispatchScope): Promise<WakeRow[]>;
+    next(scope?: RunDispatchScope): Promise<number | null>;
+    acknowledge(rows: WakeRow[]): Promise<void>;
+  };
 };
 
 export function registerRunDispatchWork(coordinator: Coordinator, owner: ScheduledRetryOwner & QueuedRunOwner, canRun: () => boolean) {
@@ -48,6 +55,9 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
   const scopes = new Set<string>(["*"]);
   const redrive = createQueuedRunRedriveSchedule();
   let dispatched: "all" | Set<string> = new Set();
+  let durableAt: number | null = null;
+  let refreshDurableGlobally = true;
+  const durableCompanies = new Set<string>();
   let unsubscribeRefresh: (() => void) | undefined;
   const queue = registerDeadlineWork(coordinator, DELIVERY_QUEUES.queuedRunDispatch, {
     retryMs: 30_000,
@@ -59,9 +69,22 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
       const dueWakes = takeDueAutomaticRunWakes();
       if (dueWakes.all) scopes.add("*");
       for (const companyId of dueWakes.companyIds) scopes.add(JSON.stringify({ companyId }));
+      refreshDurableGlobally ||= scopes.has("*") || (durableAt !== null && durableAt <= Date.now());
+      for (const hint of scopes) {
+        if (hint !== "*") durableCompanies.add((JSON.parse(hint) as RunDispatchScope).companyId);
+      }
+      const durableWakes = !owner.automaticRetryWakes ? [] : refreshDurableGlobally
+        ? await owner.automaticRetryWakes.due()
+        : (await Promise.all([...durableCompanies].map(companyId => owner.automaticRetryWakes!.due({ companyId })))).flat();
+      for (const row of durableWakes) scopes.add(JSON.stringify({ companyId: row.companyId }));
       const requested = scopes.has("*") ? ["*"] : [...scopes];
-      if (requested[0] === "*") scopes.clear();
-      else for (const hint of requested) scopes.delete(hint);
+      if (requested[0] === "*") {
+        refreshDurableGlobally = true;
+        scopes.clear();
+      } else for (const hint of requested) {
+        durableCompanies.add((JSON.parse(hint) as RunDispatchScope).companyId);
+        scopes.delete(hint);
+      }
       for (let index = 0; index < requested.length; index++) {
         if (signal.aborted || !canRun()) {
           for (const hint of requested.slice(index)) scopes.add(hint);
@@ -77,9 +100,23 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
           throw error;
         }
       }
+      if (!signal.aborted && canRun()) await owner.automaticRetryWakes?.acknowledge(durableWakes);
     },
     next: async () => {
-      if (!owner.listUndispatchedQueuedRuns) return null;
+      if (owner.automaticRetryWakes) {
+        const companies = [...durableCompanies];
+        if (refreshDurableGlobally) {
+          durableAt = await owner.automaticRetryWakes.next();
+          refreshDurableGlobally = false;
+        } else {
+          const deadlines = await Promise.all(companies.map(companyId => owner.automaticRetryWakes!.next({ companyId })));
+          for (const deadline of deadlines) {
+            if (deadline !== null) durableAt = durableAt === null ? deadline : Math.min(durableAt, deadline);
+          }
+        }
+        for (const companyId of companies) durableCompanies.delete(companyId);
+      }
+      if (!owner.listUndispatchedQueuedRuns) return durableAt;
       const list = owner.listUndispatchedQueuedRuns;
       const refreshed = dispatched;
       dispatched = new Set();
@@ -98,7 +135,8 @@ export function registerQueuedRunDispatchWork(coordinator: Coordinator, owner: Q
         throw error;
       }
       for (const companyId of plan.companyIds) scopes.add(JSON.stringify({ companyId }));
-      const wakeAt = nextAutomaticRunWakeAt();
+      const stockAt = nextAutomaticRunWakeAt();
+      const wakeAt = stockAt === null ? durableAt : durableAt === null ? stockAt : Math.min(stockAt, durableAt);
       return plan.nextAt === null ? wakeAt : wakeAt === null ? plan.nextAt : Math.min(plan.nextAt, wakeAt);
     },
   });

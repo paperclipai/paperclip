@@ -1,0 +1,2 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "scoped_outage_brakes_wake_idx" ON "scoped_outage_brakes" USING btree ("wake_at","company_id","agent_id") WHERE "scoped_outage_brakes"."wake_at" is not null;--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "scoped_outage_brakes_company_wake_idx" ON "scoped_outage_brakes" USING btree ("company_id","wake_at","agent_id") WHERE "scoped_outage_brakes"."wake_at" is not null;

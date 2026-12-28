@@ -19,11 +19,14 @@ import { healthRoutes } from "../routes/health.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { nativeRestartRecoverySummary } from "../services/native-runtime/native-restart-recovery.js";
+import { automaticRetryWakeSource, reserveAutomaticRunCreation } from "../services/recovery/automatic-retry-admission.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { automaticRunBrake } from "../services/recovery/automatic-run-brake.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
-import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_INGRESS_QUEUE_DB_TEST_DATABASE_URL");
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -705,4 +708,121 @@ describe.skipIf(!support.supported)("native_run_finalizations partial indexes an
       reserveMissingSpy.mockRestore();
     }
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+  it("scopes outage deadline reads to the notified company with indexed tenant and global plans", async () => {
+    const companyId = randomUUID(), otherCompanyId = randomUUID();
+    await db.execute(sql`insert into scoped_outage_brakes(company_id, agent_id, opened, wake_at)
+      select ${otherCompanyId} || '-' || (n % 256), 'agent-' || n, false, statement_timestamp() - interval '1 hour'
+      from generate_series(1, 4096) n`);
+    await db.execute(sql`insert into scoped_outage_brakes(company_id, agent_id, opened, wake_at)
+      values (${companyId}, 'due', false, statement_timestamp() - interval '1 minute'),
+             (${companyId}, 'future', false, statement_timestamp() + interval '1 hour')`);
+    try {
+      await db.execute(sql`analyze scoped_outage_brakes`);
+      const tenant = await captureTransactionQueries(db, wrapped => automaticRetryWakeSource(wrapped).due({ companyId }));
+      expect(tenant.result).toHaveLength(1);
+      expect(tenant.result[0]).toMatchObject({ companyId, agentId: "due" });
+      const tenantNext = await captureClientQueries(db, () => automaticRetryWakeSource(db).next({ companyId }));
+      expect(tenantNext.result).toBe(tenant.result[0]!.wakeAt);
+      const global = await captureTransactionQueries(db, wrapped => automaticRetryWakeSource(wrapped).due());
+      expect(global.result).toHaveLength(256);
+      expect(global.result.every(row => row.companyId.startsWith(otherCompanyId + "-"))).toBe(true);
+      const globalNext = await captureClientQueries(db, () => automaticRetryWakeSource(db).next());
+      expect(globalNext.result).toBe(global.result[0]!.wakeAt);
+      for (const [capture, index] of [
+        [tenant, "scoped_outage_brakes_company_wake_idx"],
+        [tenantNext, "scoped_outage_brakes_company_wake_idx"],
+        [global, "scoped_outage_brakes_wake_idx"],
+        [globalNext, "scoped_outage_brakes_wake_idx"],
+      ] as const) {
+        const query = capture.queries.find(row => /select[\s\S]*from scoped_outage_brakes/i.test(row.query));
+        expect(query).toBeDefined();
+        const plan = flattenRawPlan(await explainGenericPlanTree(db, query!));
+        const scans = plan.filter(node => node["Index Name"]);
+        expect(scans.length, JSON.stringify(plan)).toBeGreaterThan(0);
+        if (index === "scoped_outage_brakes_company_wake_idx") {
+          expect(scans.every(node => /company_id/.test(String(node["Index Cond"]))), JSON.stringify(plan)).toBe(true);
+        } else expect(scans.some(node => node["Index Name"] === index), JSON.stringify(plan)).toBe(true);
+        expect(plan.some(node => node["Node Type"] === "Seq Scan" || node["Node Type"] === "Sort")).toBe(false);
+        expect(plan.every(node => Number(node["Rows Removed by Filter"] ?? 0) === 0), JSON.stringify(plan)).toBe(true);
+      }
+      await automaticRetryWakeSource(db).acknowledge(tenant.result);
+      expect(await automaticRetryWakeSource(db).next({ companyId })).toBeGreaterThan(Date.now());
+      expect((await automaticRetryWakeSource(db).due()).every(row => row.companyId.startsWith(otherCompanyId + "-"))).toBe(true);
+    } finally {
+      await db.execute(sql`delete from scoped_outage_brakes where company_id=${companyId} or company_id like ${otherCompanyId + "-%"}`);
+    }
+  });
+
+  it("acknowledges recovered microsecond deadlines in one batch and preserves replaced wakes", async () => {
+    const companyId = randomUUID();
+    const ids = Array.from({ length: 300 }, () => randomUUID());
+    await db.execute(sql`insert into scoped_outage_brakes(company_id, agent_id, opened, wake_at)
+      select ${companyId}, a, false, '2026-01-01T00:00:00.123456Z'::timestamptz
+      from unnest(${sql.param(ids)}::text[]) a`);
+    try {
+      const source = automaticRetryWakeSource(db);
+      const due = (await source.due()).filter(row => row.companyId === companyId);
+      expect(due).toHaveLength(256);
+      await db.execute(sql`update scoped_outage_brakes set wake_at='2026-01-01T00:00:00.123789Z'
+        where company_id=${companyId} and agent_id=${due[0]!.agentId}`);
+      const meter = meterDatabaseStatements(db, database!.connectionString);
+      try {
+        meter.startLog();
+        await source.acknowledge(due);
+        const statements = meter.stopLog();
+        expect(statements.filter(row => /update scoped_outage_brakes/.test(row.sql))).toHaveLength(1);
+        expect(statements.find(row => /update scoped_outage_brakes/.test(row.sql))?.parameters).toBe(1);
+      } finally { meter.uninstall(); }
+      expect((await source.due()).filter(row => row.companyId === companyId)).toHaveLength(45);
+      await source.acknowledge((await source.due()).filter(row => row.companyId === companyId));
+      expect((await source.due()).filter(row => row.companyId === companyId)).toEqual([]);
+      expect(await source.next()).toBeNull();
+    } finally {
+      await db.execute(sql`delete from scoped_outage_brakes where company_id=${companyId}`);
+    }
+  });
+
+  it("notifies dispatch on a committed company-only hold and retains rollback semantics", async () => {
+    const companyId = randomUUID(), agentId = randomUUID();
+    const wake = vi.fn();
+    const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, wake);
+    const person = vi.spyOn(automaticRunBrake, "isPersonWork").mockResolvedValue(false);
+    const reserve = vi.spyOn(automaticRunBrake, "reserveCreation")
+      .mockResolvedValue({ heldUntil: new Date(Date.now() + 60_000) });
+    try {
+      expect((await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID())).heldUntil).not.toBeNull();
+      expect(wake).toHaveBeenCalled();
+      expect((await db.execute(sql`select wake_at from scoped_outage_brakes where company_id=${companyId}`))).toHaveLength(1);
+      const [first] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      wake.mockClear();
+      reserve.mockResolvedValue({ heldUntil: new Date(Date.now() + 120_000) });
+      await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
+      expect(wake).not.toHaveBeenCalled();
+      const [unchanged] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(unchanged!.wake_at).toEqual(first!.wake_at);
+      reserve.mockResolvedValue({ heldUntil: new Date(Date.now() + 30_000) });
+      await expect(db.transaction(async tx => {
+        await reserveAutomaticRunCreation(tx as unknown as typeof db, companyId,
+          { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
+        expect(wake).not.toHaveBeenCalled();
+        throw new Error("rollback hold");
+      })).rejects.toThrow("rollback hold");
+      expect(wake).toHaveBeenCalled();
+      const [rolledBack] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(rolledBack!.wake_at).toEqual(first!.wake_at);
+      wake.mockClear();
+      await reserveAutomaticRunCreation(db, companyId, { issueId: randomUUID(), sourceRunId: null }, agentId, randomUUID());
+      expect(wake).toHaveBeenCalled();
+      const [earlier] = [...await db.execute<{ wake_at: Date }>(sql`select wake_at from scoped_outage_brakes
+        where company_id=${companyId} and agent_id=${agentId}`)];
+      expect(new Date(earlier!.wake_at).getTime()).toBeLessThan(new Date(first!.wake_at).getTime());
+    } finally {
+      stop(); person.mockRestore(); reserve.mockRestore();
+      await db.execute(sql`delete from scoped_outage_brakes where company_id=${companyId}`);
+    }
+  });
+
 });

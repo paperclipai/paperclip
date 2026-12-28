@@ -16,7 +16,7 @@ import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
-import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
+import { reserveAutomaticRunStart, automaticRetryWakeSource } from "../recovery/automatic-retry-admission.js";
 import { decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork, unattendedWorkLimitText } from "../recovery/unattended-work-limit.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
@@ -5299,6 +5299,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 existingRun.contextSnapshot?.previousRunId !== sourceRunId
               )
                 return { kind: "deferred" as const };
+              await opts.automaticRetryAdmission?.bindRun(existingRun.id, tx as unknown as Db);
               return { kind: "replayed" as const, run: existingRun };
             }
             if (action.evidence.continuationDelivery !== "pending")
@@ -6535,7 +6536,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
             retryOfRunId: failedChatRetry
               ? durableRequest!.failedRunRetry!.failedRunId
-              : opts.failedRunId ?? automaticParentRunId,
+              : opts.failedRunId ?? reconciledSourceRunId ?? automaticParentRunId,
             contextSnapshot: enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,
@@ -6566,6 +6567,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           });
           if (!newRun) return { kind: "deferred" as const };
 
+          await opts.automaticRetryAdmission?.bindRun(newRun.id, tx as unknown as Db);
           newlyQueuedRun = newRun;
           if (
             canDirectClaimInteractiveRun &&
@@ -7469,6 +7471,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   return {
+    automaticRetryWakes: automaticRetryWakeSource(db),
     enqueueWakeup,
     dispatchPendingNativeStatusWakeups,
     createNativeStatusWakeBatch,

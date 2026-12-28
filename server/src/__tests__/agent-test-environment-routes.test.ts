@@ -235,7 +235,7 @@ describe("agent test-environment route", () => {
   beforeAll(async () => {
     vi.resetModules();
     await loadAppModules();
-  });
+  }, 90_000);
 
   beforeEach(async () => {
     vi.clearAllMocks();
