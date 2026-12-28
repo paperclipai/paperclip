@@ -2,7 +2,7 @@ import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./re
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
-import { createGrokLiveSteering, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
+import { createGrokLiveSteering, grokBackgroundCommandRequest, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
 import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
@@ -135,6 +135,7 @@ interface AcpxRuntimeExtensionBoundary {
   active: AcpxRuntimeExtensionTurn | null;
   sessionIds: Set<string>;
   steering: AcpxRuntimeSteeringCapability | null;
+  backgroundCommand?: (sessionId: string, toolCallId: string) => void;
   /** The started turn whose first session/prompt request is not yet written. */
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
@@ -521,10 +522,13 @@ export async function openQualifiedAcpxRuntime(
   const extensionRequests = new Set(extensionProfile.extensionRequests);
   const extensionNotifications = new Set(extensionProfile.extensionNotifications);
   const promptUsage = options.profile.agent === "grok" ? createGrokPromptUsageCollector() : undefined;
-  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering((sessionId) => {
+  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering({
     // ACPX can cancel only its own prompt, and this turn has none.
-    const input = agentProcess?.stdin;
-    if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+    cancelStrayTurn: (sessionId) => {
+      const input = agentProcess?.stdin;
+      if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+    },
+    backgroundCommand: (sessionId, toolCallId) => extensionBoundary.backgroundCommand?.(sessionId, toolCallId),
   }) : null;
   let agentProcess: ChildProcess | null = null;
   const promptReceipts = createAcpxPromptReceiptCollector(options.profile.agent);
@@ -643,6 +647,7 @@ export async function openQualifiedAcpxRuntime(
       ? "approve-reads"
       : options.permissionMode,
     elicitationModes: ["form"],
+    ...(options.profile.agent === "grok" ? { terminal: false } : {}),
     clientCapabilities: acpxTypedSessionFailureClientCapabilities(
       options.clientCapabilities,
       providerCycles ? [CLAUDE_ASYNC_TASKS_CAPABILITY] : [],
@@ -1518,6 +1523,12 @@ function runtimePort(
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
   let extensionControls: Promise<void> = Promise.resolve();
+  extensionBoundary.backgroundCommand = (sessionId, toolCallId) => {
+    if (!extensionBoundary.active || extensionBoundary.active.signal.aborted) return;
+    void runtime.requestExtension?.({
+      handle, ...grokBackgroundCommandRequest(sessionId, toolCallId), sessionMode: "persistent",
+    }).catch(() => undefined);
+  };
   const controlActiveTurn = (mode: AcpxTurnControlMode, text: string, requestId: string): Promise<void> => {
     const active = extensionBoundary.active;
     const supported = mode === "steer"
