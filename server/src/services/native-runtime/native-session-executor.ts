@@ -406,6 +406,7 @@ import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
+  steeredCommentAttachmentIds,
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
@@ -580,6 +581,7 @@ export class NativeControllerDetachedForRestartError extends Error {
 }
 
 const activeNativeSessions = new Map<string, ActiveNativeSession>();
+const steeredAttachmentPrompts = new Map<string, (commentId: string) => Promise<string>>();
 // Shutdown can race provider startup before onSession publishes its handle.
 const nativeRunsDetachingForRestart = new Map<string, symbol>();
 
@@ -13477,6 +13479,34 @@ function clearSteeringDeliveries(runId: string) {
     if (key.startsWith(`${runId}:`)) steeringDeliveries.delete(key);
 }
 
+const ATTACHMENT_LINK = /\/api\/(?:attachments|assets)\/[^\s/)]+\/content/;
+
+async function steeredAttachmentPrompt(
+  input: { runId: string; correlationId: string; message: string },
+  timeoutMs: number,
+): Promise<string> {
+  const prepare = steeredAttachmentPrompts.get(input.runId);
+  if (!prepare && !ATTACHMENT_LINK.test(input.message)) return "";
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (!prepare) throw new Error("paperclip_runner_attachment_staging_unsupported");
+    return await Promise.race([
+      prepare(input.correlationId),
+      new Promise<never>((_resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error("paperclip_runner_attachment_staging_pending")), timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    logger.warn({ err: error, runId: input.runId }, "Steered message attachments are not ready for the live turn");
+    throw new NativeSessionSteeringError(
+      "steering_temporarily_unavailable",
+      "The message attachments are not ready for the live turn.",
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 /** Dispatches a true same-turn steering message and resolves only after ack. */
 export async function steerNativeSession(input: {
   runId: string;
@@ -13499,25 +13529,34 @@ export async function steerNativeSession(input: {
       "This provider does not support same-turn steering.",
     );
   }
-  const snapshot = await active.session.snapshot();
-  const turnId = snapshot.activeTurnId ?? null;
-  if (!turnId) {
+  const { session } = active;
+  const steer = active.session.steer.bind(session);
+  const readActiveTurnId = async () => {
+    const activeTurnId = (await session.snapshot()).activeTurnId;
+    if (activeTurnId) return activeTurnId;
     throw new NativeSessionSteeringError(
       "steering_stale_turn",
       "The target turn is no longer active.",
     );
-  }
+  };
+  let turnId = await readActiveTurnId();
+  const timeoutMs = input.timeoutMs ?? 10_000;
 
   const deliveryKey = `${input.runId}:${input.correlationId}`;
+  let attachmentPrompt = "";
+  if (!steeringDeliveries.has(deliveryKey)) {
+    attachmentPrompt = await steeredAttachmentPrompt(input, timeoutMs * 0.4);
+    if (attachmentPrompt) turnId = await readActiveTurnId();
+  }
   let delivery = steeringDeliveries.get(deliveryKey);
   if (!delivery) {
-    delivery = active.session
-      .steer({
-        turnId,
-        message: { role: "user", text: input.message },
-        correlationId: input.correlationId,
-      })
-      .then(() => ({ turnId }));
+    const deliveredTurnId = turnId;
+    const text = [input.message, attachmentPrompt].filter(Boolean).join("\n\n");
+    delivery = steer({
+      turnId,
+      message: { role: "user", text },
+      correlationId: input.correlationId,
+    }).then(() => ({ turnId: deliveredTurnId }));
     steeringDeliveries.set(deliveryKey, delivery);
     void delivery.catch(() => {
       steeringDeliveries.delete(deliveryKey);
@@ -13541,7 +13580,7 @@ export async function steerNativeSession(input: {
                 "The provider did not acknowledge steering in time.",
               ),
             ),
-          input.timeoutMs ?? 10_000,
+          timeoutMs,
         );
       }),
     ]);
@@ -14283,6 +14322,7 @@ export async function executePaperclipNativeSession(input: {
   chatAttachmentReadScope?: NativeChatAttachmentReadScope;
   bindAttachmentSession?: (session: NativeSession | null) => void;
   prepareAttachmentPrompt?: () => Promise<string>;
+  prepareSteeredAttachmentPrompt?: (commentId: string) => Promise<string>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
@@ -14499,10 +14539,11 @@ export async function executePaperclipNativeSession(input: {
       });
       const wakeStages: Promise<NativeRunnerAttachmentStage>[] = [];
       let closed = false;
-      const prepareAttachmentPrompt = async () => {
+      const stageAttachmentPrompt = async (steeredCommentId?: string) => {
         if (closed) throw new Error("paperclip_runner_attachment_staging_scope_closed");
         const wakeStage = stageNativeRunnerWakeAttachments({
           db: input.db,
+          steeredCommentId,
           stageRemoteAttachment,
           downloadRemoteAttachment,
           binding: {
@@ -14515,10 +14556,31 @@ export async function executePaperclipNativeSession(input: {
           },
         });
         wakeStages.push(wakeStage);
-        return renderNativeRunnerStagedAttachmentPrompt((await wakeStage).attachments);
+        const { attachments } = await wakeStage;
+        if (steeredCommentId && attachments.some((attachment) => attachment.unavailableReason !== null)) {
+          throw new Error("paperclip_runner_attachment_staging_failed");
+        }
+        return renderNativeRunnerStagedAttachmentPrompt(attachments);
       };
+      const prepareAttachmentPrompt = () => stageAttachmentPrompt();
+      const steeredPrompts = new Map<string, Promise<string>>();
+      const prepareSteeredAttachmentPrompt = (commentId: string) => {
+        let prompt = steeredPrompts.get(commentId);
+        if (!prompt) {
+          prompt = steeredCommentAttachmentIds(input.db, {
+            companyId: input.execution.binding.companyId,
+            issueId: input.execution.binding.issueId,
+            commentId,
+          }).then((ids) => ids.length > 0 ? stageAttachmentPrompt(commentId) : "");
+          steeredPrompts.set(commentId, prompt);
+          void prompt.catch(() => steeredPrompts.delete(commentId));
+        }
+        return prompt;
+      };
+      steeredAttachmentPrompts.set(runId, prepareSteeredAttachmentPrompt);
       cleanupStagedAttachments = async () => {
         closed = true;
+        if (steeredAttachmentPrompts.get(runId) === prepareSteeredAttachmentPrompt) steeredAttachmentPrompts.delete(runId);
         const cleanupResults = await Promise.allSettled([
           chatAttachmentReadScope.close(),
           ...wakeStages.map(wake => wake.then(stage => stage.cleanup(), () => undefined)),
@@ -14528,7 +14590,7 @@ export async function executePaperclipNativeSession(input: {
           throw new Error("paperclip_runner_attachment_staging_cleanup_failed");
         }
       };
-      preparedInput = { ...input, chatAttachmentReadScope };
+      preparedInput = { ...input, chatAttachmentReadScope, prepareSteeredAttachmentPrompt };
       if (downloadRemoteAttachment) {
         return {
           ...preparedInput,
@@ -18083,11 +18145,18 @@ async function executePaperclipNativeSessionAttempt(
               logger.warn({ err: error, runId: input.execution.binding.runId }, "first-turn queued input was not sealed");
               return null;
             }),
-            getUnreadSteeredMessages: () => readUnreadSteeredMessages(input.db, {
-              companyId: input.execution.binding.companyId,
-              runId: input.execution.binding.runId,
-              issueId: input.execution.binding.issueId,
-            }),
+            getUnreadSteeredMessages: async () => {
+              const messages = await readUnreadSteeredMessages(input.db, {
+                companyId: input.execution.binding.companyId,
+                runId: input.execution.binding.runId,
+                issueId: input.execution.binding.issueId,
+              });
+              return Promise.all(messages.map(async (message) => {
+                const attachments = await input.prepareSteeredAttachmentPrompt?.(message.id)
+                  .catch(() => "The files attached to this message could not be opened after a restart. Say so instead of guessing their contents.");
+                return attachments ? { ...message, text: `${message.text}\n\n${attachments}` } : message;
+              }));
+            },
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // Invalidate prior stop evidence before a backend can spawn.
