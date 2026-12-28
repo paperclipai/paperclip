@@ -91,6 +91,18 @@ export function ChatShareDetail() {
   const notFound = <p className="text-sm text-muted-foreground">Shared messages not found.</p>;
   if (!shareId) return notFound;
   if (!settingsSettled || waitingForShare) return <PageSkeleton variant="detail" />;
+  // A failed read of the settings is not the same as the feature being off.
+  if (settingsQuery.data === undefined && settingsQuery.error) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={settingsQuery.error}
+        action="load these shared messages"
+        onRetry={() => void settingsQuery.refetch()}
+        retrying={settingsQuery.isFetching}
+      />
+    );
+  }
   if (!sharingEnabled) return notFound;
   if (shareView.kind === "error") {
     if (shareView.errorKind === "not_found") return notFound;
