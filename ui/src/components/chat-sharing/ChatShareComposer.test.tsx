@@ -26,6 +26,7 @@ vi.mock("@/api/access", () => ({
 }));
 vi.mock("@/api/agents", () => ({ agentsApi: { list: (...args: unknown[]) => api.agents(...args) } }));
 vi.mock("@/context/ToastContext", () => ({ useToast: () => ({ pushToast: api.pushToast }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [{ id: "c1", issuePrefix: "ACM" }, { id: "c2", issuePrefix: "BET" }] }) }));
 vi.mock("@/components/AgentAvatar", () => ({ AgentAvatar: () => null }));
 vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: string }) => <div>{children}</div> }));
 
@@ -105,7 +106,10 @@ describe("chat share composer", () => {
     expect(api.ensure).toHaveBeenCalledWith("c1", "buyer");
     expect(api.addComment.mock.calls[0]![0]).toBe("chat-1");
     expect(api.addComment.mock.calls[0]![1]).toBe("Shared from ACM-3 · Brand deck:\n\n> **Designer**\n>\n> Approved.");
-    expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor and Print Buyer" }));
+    // The link is tied to the company the share was sent in.
+    expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Sent to Maya Okafor and Print Buyer", action: { label: "View sent", href: "/ACM/shares" },
+    }));
     expect(container.querySelector("[data-stage]")).toBeNull();
   });
 
