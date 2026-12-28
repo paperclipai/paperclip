@@ -15,26 +15,29 @@ import { ensureAgents, prepareCompany } from "./setup.ts";
 import { distribution } from "./stats.ts";
 import { agentName, emptyState, fileStateStore, mapLimit, type RunState } from "./state.ts";
 import { runTiming } from "./workload.ts";
-import { assertCleanedUp, baseArgs, goodMetrics, harness, HOST, METRICS_TOKEN, METRICS_URL, ORIGIN, PROVIDER_KEY, readResult, tempDir, TOKEN } from "./test-harness.ts";
+import { assertCleanedUp, baseArgs, goodMetrics, GUARD_ENV, harness, HOST, METRICS_TOKEN, METRICS_URL, ORIGIN, PROVIDER_KEY, readResult, tempDir, TOKEN } from "./test-harness.ts";
 
 describe("target guard", () => {
-  it("classifies hosts", () => {
-    assert.equal(classifyHost("localhost"), "local");
-    assert.equal(classifyHost("app.localhost"), "local");
-    assert.equal(classifyHost("127.0.0.1"), "local");
-    assert.equal(classifyHost("scale1.test.paperclip.app"), "test-stack");
-    assert.equal(classifyHost("chaos-a.staging.paperclip.app"), "test-stack");
-    assert.equal(classifyHost("paperclip.staging.paperclip.app"), "shared-staging");
-    assert.equal(classifyHost("admin.staging.paperclip.app"), "production");
-    assert.equal(classifyHost("paperclip.app"), "production");
-    assert.equal(classifyHost("acme.paperclip.app"), "production");
-    assert.equal(classifyHost("example.com"), "production");
+  it("classifies hosts and fails closed when test domain suffixes are unset or malformed", () => {
+    assert.equal(classifyHost("localhost", {}), "local");
+    assert.equal(classifyHost("app.localhost", {}), "local");
+    assert.equal(classifyHost("127.0.0.1", {}), "local");
+    assert.equal(classifyHost("scale1.test.example.test", {}), "production");
+    assert.equal(classifyHost("scale1.test.example.test", { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "*.example.test" }), "production");
+    assert.equal(classifyHost("scale1.test.example.test", GUARD_ENV), "test-stack");
+    assert.equal(classifyHost("chaos-a.staging.example.test", GUARD_ENV), "test-stack");
+    assert.equal(classifyHost("shared.staging.example.test", GUARD_ENV), "shared-staging");
+    assert.equal(classifyHost("admin.staging.example.test", GUARD_ENV), "production");
+    assert.equal(classifyHost("example.test", GUARD_ENV), "production");
+    assert.equal(classifyHost("acme.example.test", GUARD_ENV), "production");
+    assert.equal(classifyHost("example.com", GUARD_ENV), "production");
   });
 
   it("requires a target kind that matches the host", () => {
-    const base = { allowSharedStaging: false, allowProductionHost: undefined };
+    const base = { allowSharedStaging: false, allowProductionHost: undefined, env: GUARD_ENV };
     assert.throws(() => resolveTarget({ ...base, baseUrl: ORIGIN, kind: undefined }), /--target-kind is required/);
-    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.paperclip.app", kind: "test-stack" }), /looks like a production host/);
+    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "test-stack" }), /looks like a production host/);
+    assert.throws(() => resolveTarget({ ...base, env: {}, baseUrl: ORIGIN, kind: "test-stack" }), /looks like a production host/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: ORIGIN, kind: "local" }), /looks like a test-stack host/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: `http://${HOST}`, kind: "test-stack" }), /must use https/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: `${ORIGIN}/api`, kind: "test-stack" }), /bare origin/);
@@ -42,18 +45,18 @@ describe("target guard", () => {
   });
 
   it("refuses production and shared staging without the second explicit flag", () => {
-    const base = { allowSharedStaging: false, allowProductionHost: undefined };
-    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.paperclip.app", kind: "production" }), TargetRefused);
-    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.paperclip.app", kind: "production", allowProductionHost: "other.paperclip.app" }), TargetRefused);
-    assert.equal(resolveTarget({ ...base, baseUrl: "https://acme.paperclip.app", kind: "production", allowProductionHost: "acme.paperclip.app" }).kind, "production");
-    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://paperclip.staging.paperclip.app", kind: "shared-staging" }), /owner's go-ahead/);
-    assert.equal(resolveTarget({ ...base, allowSharedStaging: true, baseUrl: "https://paperclip.staging.paperclip.app", kind: "shared-staging" }).kind, "shared-staging");
+    const base = { allowSharedStaging: false, allowProductionHost: undefined, env: GUARD_ENV };
+    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "production" }), TargetRefused);
+    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "production", allowProductionHost: "other.example.test" }), TargetRefused);
+    assert.equal(resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "production", allowProductionHost: "acme.example.test" }).kind, "production");
+    assert.throws(() => resolveTarget({ ...base, baseUrl: "https://shared.staging.example.test", kind: "shared-staging" }), /owner's go-ahead/);
+    assert.equal(resolveTarget({ ...base, allowSharedStaging: true, baseUrl: "https://shared.staging.example.test", kind: "shared-staging" }).kind, "shared-staging");
   });
 
   it("stops before any request when the host looks like production", async () => {
     const out = await tempDir();
     const h = harness();
-    const code = await main(["--base-url", "https://acme.paperclip.app", "--target-kind", "production", "--out", out, "--yes"], h.deps);
+    const code = await main(["--base-url", "https://acme.example.test", "--target-kind", "production", "--out", out, "--yes"], h.deps);
     assert.equal(code, EXIT.usage);
     assert.equal(h.fetchCalls(), 0);
     assert.match(h.err.join("\n"), /looks like a production host/);
@@ -80,7 +83,7 @@ describe("criteria", () => {
       runEventLatenessP99MsMax: null, agentApiPreHandlerP99MsMax: null, leaseRenewalsMissed: null, samples: 0 },
     recordedSpendUsd: 0, ...patch,
   });
-  const thresholds = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], {}, 0).thresholds;
+  const thresholds = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], GUARD_ENV, 0).thresholds;
   const byId = (results: ReturnType<typeof evaluate>) => Object.fromEntries(results.map(result => [result.id, result.status]));
 
   it("reports missing server metrics as not measured, never as zero", () => {
@@ -123,7 +126,7 @@ describe("criteria", () => {
     const justOver = evaluate(metrics({ runsEnded: 49, runsFailed: 1, runsFailedRecovered: 1 }), thresholds).find(result => result.id === "failed_run_rate")!;
     assert.equal(justOver.status, "fail");
     assert.equal(justOver.observed, 2);
-    const zero = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack", "--max-failed-run-percent", "0"], {}, 0).thresholds;
+    const zero = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack", "--max-failed-run-percent", "0"], GUARD_ENV, 0).thresholds;
     assert.equal(byId(evaluate(metrics({ runsEnded: 2_500, runsFailed: 1, runsFailedRecovered: 1 }), zero)).failed_run_rate, "fail");
     assert.equal(byId(evaluate(metrics({ runsEnded: 50, runsFailed: 1, runsFailedRecovered: 1 }), thresholds)).failed_run_rate, "pass");
   });
@@ -187,10 +190,10 @@ describe("server metrics endpoint contract", () => {
   });
 
   it("sends the board token to a metrics URL on the target origin, and no token to another origin", () => {
-    const options = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], { PAPERCLIP_SCALE_METRICS_URL: SERVER_METRICS_URL }, 0);
+    const options = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], { ...GUARD_ENV, PAPERCLIP_SCALE_METRICS_URL: SERVER_METRICS_URL }, 0);
     assert.equal(metricsCredential(options, readSecrets({ PAPERCLIP_SCALE_TOKEN: TOKEN }, null)), TOKEN);
     assert.equal(metricsCredential(options, readSecrets({ PAPERCLIP_SCALE_TOKEN: TOKEN, PAPERCLIP_SCALE_METRICS_TOKEN: METRICS_TOKEN }, null)), METRICS_TOKEN);
-    const elsewhere = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], { PAPERCLIP_SCALE_METRICS_URL: METRICS_URL }, 0);
+    const elsewhere = parseOptions(["--base-url", ORIGIN, "--target-kind", "test-stack"], { ...GUARD_ENV, PAPERCLIP_SCALE_METRICS_URL: METRICS_URL }, 0);
     assert.equal(metricsCredential(elsewhere, readSecrets({ PAPERCLIP_SCALE_TOKEN: TOKEN }, null)), null);
   });
 

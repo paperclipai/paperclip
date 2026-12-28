@@ -1,6 +1,6 @@
 import { PUBLIC_ORIGIN_CONTROL_ENV, PUBLIC_ORIGIN_RECEIPT_ENV } from "./chat-public-origin.js";
 import { scrubChatPrivateEnvironment } from "./chat-private-inputs.js";
-import { CHAT_ANNOUNCEMENT_FEED_URL, CHAT_ANNOUNCEMENT_SCENARIO } from "./chat-announcement-fixture.js";
+import { CHAT_ANNOUNCEMENT_SCENARIO, resolveChatAnnouncementFeedUrl } from "./chat-announcement-fixture.js";
 import { PRIVATE_DIAGNOSTICS_ENV } from "./private-diagnostics.js";
 import { installedDaytonaPluginKeys } from "./installed-daytona-plugin.js";
 import { QUALIFIED_ACPX_PROFILES } from "../../packages/paperclip-runner/src/drivers/acpx/qualified-profiles.js";
@@ -165,7 +165,7 @@ export function buildRunnerE2EProcessEnvironment(
   const announcement = executions.length === 1 && executions[0]!.suite.id === "chat-features"
     && executions[0]!.task.id === CHAT_ANNOUNCEMENT_SCENARIO;
   result.PAPERCLIP_ANNOUNCEMENTS_ENABLED = announcement ? "true" : "false";
-  if (announcement) result.PAPERCLIP_ANNOUNCEMENTS_FEED_URL = CHAT_ANNOUNCEMENT_FEED_URL;
+  if (announcement) result.PAPERCLIP_ANNOUNCEMENTS_FEED_URL = resolveChatAnnouncementFeedUrl(source);
   delete result.OPENCODE_ALLOW_ALL_MODELS;
   // Discard ambient admission. Only explicit candidate cells authorize the
   // exact model in their isolated server; credentials still use company secrets.

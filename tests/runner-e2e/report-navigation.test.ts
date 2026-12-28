@@ -43,9 +43,13 @@ describe("evaluation report navigation", () => {
     const history = emptyRunnerHistory();
     history.campaigns = [{campaignId:"campaign-a",publicUrl:"/custom/reports/campaigns/campaign-a/"} as typeof history.campaigns[number]];
     expect(reportHistoryHref(history,"campaign-a")).toBe("/custom/reports/");
-    expect(reportHistoryHref(undefined,"campaign-a")).toBe("https://d1p6rlowie26tp.cloudfront.net/runner-e2e/");
+    expect(reportHistoryHref(undefined,"campaign-a",{})).toBe("https://history.example.test/runner-e2e/");
     history.campaigns[0]!.publicUrl = "https://pages.paperclip.ing/standalone-report/";
-    expect(reportHistoryHref(history,"campaign-a")).toBe("https://d1p6rlowie26tp.cloudfront.net/runner-e2e/");
+    expect(reportHistoryHref(history,"campaign-a",{})).toBe("https://history.example.test/runner-e2e/");
+    expect(reportHistoryHref(undefined,"campaign-a",{ PAPERCLIP_EVALS_HISTORY_ORIGIN: "https://evals.example.test" }))
+      .toBe("https://evals.example.test/runner-e2e/");
+    expect(reportHistoryHref(undefined,"campaign-a",{ RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: "https://cdn.example.test/" }))
+      .toBe("https://cdn.example.test/runner-e2e/");
     expect(page).toContain('class="brand-lockup report-brand" href="https://pages.paperclip.ing/evals/"');
   });
 });

@@ -1,3 +1,4 @@
+import { DEFAULT_RUNNER_E2E_HISTORY_ORIGIN, resolveRunnerE2EHistoryRoot } from "./history-origin.js";
 import { paperclipReportLogo } from "./report-brand.js";
 import type { ReportExecution } from "./report-catalog.js";
 import type { RunnerE2EHistoryIndex } from "./types.js";
@@ -8,11 +9,15 @@ export function reportHtml(value: unknown) {
   );
 }
 
-export function reportHistoryHref(history: RunnerE2EHistoryIndex | undefined, campaignId: string | undefined) {
+export function reportHistoryHref(
+  history: RunnerE2EHistoryIndex | undefined,
+  campaignId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+) {
   const url = history?.campaigns.find(campaign => campaign.campaignId === campaignId)?.publicUrl;
   return url && /campaigns\/[^/]+\/(?:index\.html)?$/.test(url)
     ? url.replace(/campaigns\/[^/]+\/(?:index\.html)?$/, "")
-    : "https://d1p6rlowie26tp.cloudfront.net/runner-e2e/";
+    : resolveRunnerE2EHistoryRoot(env, { fallbackOrigin: DEFAULT_RUNNER_E2E_HISTORY_ORIGIN })!;
 }
 
 export function renderReportShell(input: {
@@ -24,7 +29,9 @@ export function renderReportShell(input: {
   const h = reportHtml;
   const campaign = Boolean(input.catalog);
   const label = input.campaignId ?? "Current campaign";
-  const root = campaign ? reportHistoryHref(input.history, input.campaignId) : "./";
+  const historyRoot = reportHistoryHref(input.history, input.campaignId);
+  const root = campaign ? historyRoot : "./";
+  const catalogOverviewHref = `${historyRoot}campaigns/chat-catalog-overview-20261029-175400z/`;
   const suites = [...new Map((input.catalog ?? []).map(row => [row.suite.id, row.suite])).values()];
   const tree = campaign ? `<nav class="report-suite-tree" aria-label="Campaign suites"><p class="report-side-label">Suites</p>${suites.map(suite => {
     const cases = [...new Map(input.catalog!.filter(row => row.suite.id === suite.id).map(row => [row.task.id, row])).values()];
@@ -37,7 +44,7 @@ export function renderReportShell(input: {
       <a class="brand-lockup report-brand" href="https://pages.paperclip.ing/evals/" aria-label="Paperclip evaluations">${paperclipReportLogo}<small>Evaluations</small></a>
       <div class="report-sidebar-scroll"><nav class="report-global-nav" aria-label="Evaluations">
         <a href="${campaign ? "?view=all" : "?view=overview"}" data-nav-view="${campaign ? "all" : "overview"}" aria-current="page"><span aria-hidden="true">◫</span>${campaign ? "All results" : "Overview"}</a>
-        <a href="https://d1p6rlowie26tp.cloudfront.net/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog><span aria-hidden="true">▦</span>Chat catalog · Oct 29</a>
+        <a href="${h(catalogOverviewHref)}" data-nav-catalog><span aria-hidden="true">▦</span>Chat catalog · Oct 29</a>
         <a href="?view=attention" data-nav-view="attention"><span aria-hidden="true">○</span>Needs attention</a>
         <a href="${h(root)}?view=history" ${campaign ? "" : 'data-nav-view="history"'}><span aria-hidden="true">↶</span>Campaign history</a>
       </nav>${!campaign && presets.length ? `<nav class="report-global-nav" aria-label="Run presets"><p class="report-side-label">Run presets</p>${presets.map(preset => `<a href="?view=history&amp;preset=${encodeURIComponent(preset)}" data-index-preset-link="${h(preset)}">${h(preset === "qa-smoke" ? "QA smoke" : preset)}</a>`).join("")}</nav>` : ""}${tree}</div><div class="report-sidebar-footer">E2E tests${campaign ? `<span>${input.catalog!.length} executions</span>` : ""}</div>

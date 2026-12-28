@@ -1,4 +1,4 @@
-import { REFUSED_HOSTS, TEST_HOST_PATTERN } from "../../tests/restart-chaos/hosted-guard.ts";
+import { isAllowedTestStackHost, parseSharedStagingHosts } from "../../tests/restart-chaos/hosted-guard.ts";
 
 export const TARGET_KINDS = ["local", "test-stack", "shared-staging", "production"] as const;
 export type TargetKind = (typeof TARGET_KINDS)[number];
@@ -17,13 +17,18 @@ export class TargetRefused extends Error {
 }
 
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
-const RESERVED_LABELS = new Set(["admin", "admin-staging", "my", "my-staging", "api", "cloud", "www", "app"]);
 
-export function classifyHost(host: string): TargetKind {
+/**
+ * Classify a host into a safety tier. Fails closed: when
+ * `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES` is unset or invalid, every non-local
+ * host (outside `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`) classifies as
+ * `production`.
+ */
+export function classifyHost(host: string, env: NodeJS.ProcessEnv = process.env): TargetKind {
   const lower = host.toLowerCase();
   if (LOCAL_HOSTS.has(lower) || lower.endsWith(".localhost")) return "local";
-  if (REFUSED_HOSTS.has(lower)) return "shared-staging";
-  if (TEST_HOST_PATTERN.test(lower) && !RESERVED_LABELS.has(lower.split(".")[0]!)) return "test-stack";
+  if (parseSharedStagingHosts(env).has(lower)) return "shared-staging";
+  if (isAllowedTestStackHost(lower, env)) return "test-stack";
   return "production";
 }
 
@@ -32,6 +37,7 @@ export interface TargetInput {
   kind: string | undefined;
   allowSharedStaging: boolean;
   allowProductionHost: string | undefined;
+  env?: NodeJS.ProcessEnv;
 }
 
 export function resolveTarget(input: TargetInput): Target {
@@ -50,7 +56,7 @@ export function resolveTarget(input: TargetInput): Target {
     throw new TargetRefused("The base URL must be a bare origin, with no path, query or credentials");
   }
   const host = url.hostname.toLowerCase();
-  const kind = classifyHost(host);
+  const kind = classifyHost(host, input.env);
   if (kind !== input.kind) {
     throw new TargetRefused(`${host} looks like a ${kind} host, not ${input.kind}; refusing`);
   }

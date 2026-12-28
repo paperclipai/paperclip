@@ -13,7 +13,7 @@ afterEach(async () => { await Promise.all(temporary.splice(0).map(root => rm(roo
 function fixture() {
   const result: RunnerE2EResult = { schema: "paperclip.runner-e2e.result/v2", executionId: "app-basics.browser.daytona.create",
     suiteId: "app-basics", suiteDefinitionHash: "recorded-definition", profileId: "browser", environmentId: "daytona", caseId: "create",
-    provider: null, model: null, runtimeMode: "none", targetUrl: "https://qa.test.paperclip.app/", attempt: 1,
+    provider: null, model: null, runtimeMode: "none", targetUrl: "https://qa.example.test/", attempt: 1,
     status: "passed", cleanup: "passed", startedAt: "2026-10-27T12:00:00Z", finishedAt: "2026-10-27T12:00:01Z", durationMs: 1000 };
   const campaign = buildRunnerCampaign({ campaignId: "qa-unchanged", generatedAt: result.finishedAt, expected: [result.executionId], results: [result] });
   return { result, campaign, record: campaignHistoryRecord(campaign, "https://reports.example.test/e2e") };
@@ -42,9 +42,9 @@ describe("E2E history organization", () => {
 
   it("records target and agent execution separately without inventing historical targets", () => {
     const { record } = fixture();
-    expect(record.executions[0]).toMatchObject({ targetUrl: "https://qa.test.paperclip.app/", runtimeMode: "none", environmentId: "daytona" });
+    expect(record.executions[0]).toMatchObject({ targetUrl: "https://qa.example.test/", runtimeMode: "none", environmentId: "daytona" });
     const row = historyBrowserCampaign(record);
-    expect(row.executions[0]).toMatchObject({ target: "https://qa.test.paperclip.app", environment: "daytona", provider: "__none__", model: "__none__" });
+    expect(row.executions[0]).toMatchObject({ target: "https://qa.example.test", environment: "daytona", provider: "__none__", model: "__none__" });
     delete record.executions[0]!.targetUrl;
     delete record.executions[0]!.runtimeMode;
     expect(historyBrowserCampaign(record).executions[0]).toMatchObject({ target: "__unknown__", model: "__unknown__" });
@@ -54,9 +54,16 @@ describe("E2E history organization", () => {
 
   it("keeps public metadata inert inside the embedded JSON script", () => {
     const { record } = fixture(); record.source.ref = "</script><script>alert(1)</script>";
-    const json = historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, []);
+    const json = historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, [], { env: {} });
     expect(json).not.toContain("<");
     expect(JSON.parse(json).campaigns[0].search).toContain(record.source.ref);
+    expect(JSON.parse(json).qaTargetHost).toBeUndefined();
+    const configured = JSON.parse(
+      historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, [], {
+        env: { PAPERCLIP_RUNNER_E2E_QA_TARGET_HOST: "qa.example.test" },
+      }),
+    );
+    expect(configured.qaTargetHost).toBe("qa.example.test");
   });
 
   it("imports a reviewed QA measurement as an ordinary campaign and preserves original files and results", async () => {

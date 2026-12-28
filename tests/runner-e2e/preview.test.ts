@@ -102,4 +102,22 @@ describe("local report preview boundaries", () => {
     expect(await missing.text()).toContain(`Not cached: ${missingPath}`);
     expect(download).not.toHaveBeenCalled();
   });
+
+  it("requires an explicit history origin env var to download uncached artifacts and uses it when configured", async () => {
+    const cacheRoot = await cacheDirectory();
+    await expect(createRunnerReportPreview({ cacheRoot, env: {} }))
+      .rejects.toThrow(/PAPERCLIP_EVALS_HISTORY_ORIGIN/);
+
+    const fetched: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      fetched.push(String(input));
+      return new Response(files.get("history.json"), { status: 200 });
+    });
+    const { campaignCount } = await createRunnerReportPreview({
+      cacheRoot,
+      env: { RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: "https://cdn.example.test" },
+    });
+    expect(campaignCount).toBe(1);
+    expect(fetched).toEqual(["https://cdn.example.test/runner-e2e/history.json"]);
+  });
 });

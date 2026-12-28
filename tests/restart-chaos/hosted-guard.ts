@@ -1,6 +1,87 @@
-export const REFUSED_HOSTS: ReadonlySet<string> = new Set(["paperclip.staging.paperclip.app"]);
-export const TEST_HOST_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:staging|test)\.paperclip\.app$/;
-const RESERVED_LABELS = new Set(["admin", "admin-staging", "my", "my-staging", "api", "cloud", "www", "app"]);
+export const HOSTED_TEST_DOMAIN_SUFFIXES_ENV = "PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES";
+export const HOSTED_SHARED_STAGING_HOSTS_ENV = "PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS";
+export const HOSTED_RESERVED_LABELS_ENV = "PAPERCLIP_HOSTED_RESERVED_LABELS";
+
+const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const MULTI_LABEL_DNS_DOMAIN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const DEFAULT_RESERVED_LABELS = new Set(["admin", "admin-staging", "my", "my-staging", "api", "cloud", "www", "app"]);
+
+function splitCsv(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+}
+
+/**
+ * Parse allowed single-stack test domain suffixes from
+ * `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES`.
+ *
+ * Fail closed: an unset/empty variable yields an empty suffix list (matching no
+ * hosts), and any malformed suffix (wildcard, single-label TLD, URL scheme,
+ * whitespace, invalid DNS label) is reported in `invalid` so callers refuse all
+ * hosted targets rather than failing open.
+ */
+export function parseAllowedTestDomainSuffixes(env: NodeJS.ProcessEnv = process.env): {
+  suffixes: readonly string[];
+  invalid: readonly string[];
+} {
+  const entries = splitCsv(env[HOSTED_TEST_DOMAIN_SUFFIXES_ENV]);
+  const suffixes: string[] = [];
+  const invalid: string[] = [];
+  for (const entry of entries) {
+    const normalized = entry.startsWith(".") ? entry.slice(1) : entry;
+    if (!normalized || !MULTI_LABEL_DNS_DOMAIN.test(normalized)) {
+      invalid.push(entry);
+      continue;
+    }
+    if (!suffixes.includes(normalized)) suffixes.push(normalized);
+  }
+  return { suffixes, invalid };
+}
+
+/**
+ * Parse explicitly refused shared-staging FQDNs from
+ * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`.
+ */
+export function parseSharedStagingHosts(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const hosts = new Set<string>();
+  for (const entry of splitCsv(env[HOSTED_SHARED_STAGING_HOSTS_ENV])) {
+    if (MULTI_LABEL_DNS_DOMAIN.test(entry)) hosts.add(entry);
+  }
+  return hosts;
+}
+
+export function parseReservedLabels(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const labels = new Set<string>(DEFAULT_RESERVED_LABELS);
+  for (const entry of splitCsv(env[HOSTED_RESERVED_LABELS_ENV])) {
+    if (DNS_LABEL.test(entry)) labels.add(entry);
+  }
+  return labels;
+}
+
+/**
+ * Returns true only when `host` is a single-label `<name>.<suffix>` host under a
+ * validly configured test domain suffix in `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES`,
+ * its leading label is not reserved, and it is not listed in
+ * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`. Fails closed when unconfigured or
+ * misconfigured.
+ */
+export function isAllowedTestStackHost(host: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const lower = host.trim().toLowerCase();
+  if (!lower) return false;
+  if (parseSharedStagingHosts(env).has(lower)) return false;
+  const { suffixes, invalid } = parseAllowedTestDomainSuffixes(env);
+  if (invalid.length > 0 || suffixes.length === 0) return false;
+  const reserved = parseReservedLabels(env);
+  return suffixes.some((suffix) => {
+    const dotted = `.${suffix}`;
+    if (!lower.endsWith(dotted)) return false;
+    const prefix = lower.slice(0, -dotted.length);
+    return DNS_LABEL.test(prefix) && !reserved.has(prefix);
+  });
+}
 
 export interface HostedTarget {
   baseUrl: string;
@@ -11,7 +92,11 @@ export class HostedTargetError extends Error {
   constructor(message: string) { super(message); this.name = "HostedTargetError"; }
 }
 
-export function hostedTarget(baseUrl: string | undefined, allow: string | undefined): HostedTarget {
+export function hostedTarget(
+  baseUrl: string | undefined,
+  allow: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): HostedTarget {
   if (!baseUrl) throw new HostedTargetError("Hosted mode needs --hosted-base-url <https://host>");
   if (!allow) throw new HostedTargetError("Hosted mode needs --hosted-allow <host>, the same host as --hosted-base-url");
   let url: URL;
@@ -23,9 +108,24 @@ export function hostedTarget(baseUrl: string | undefined, allow: string | undefi
   const host = url.hostname.toLowerCase();
   const allowed = allow.trim().toLowerCase();
   if (host !== allowed) throw new HostedTargetError(`--hosted-allow ${allowed} does not match the --hosted-base-url host ${host}`);
-  if (REFUSED_HOSTS.has(host)) throw new HostedTargetError(`${host} is refused: the harness never writes to the shared staging instance`);
-  if (!TEST_HOST_PATTERN.test(host) || RESERVED_LABELS.has(host.split(".")[0]!)) {
-    throw new HostedTargetError(`${host} is refused: hosted mode only targets a single-stack <name>.staging.paperclip.app or <name>.test.paperclip.app host`);
+  if (parseSharedStagingHosts(env).has(host)) {
+    throw new HostedTargetError(`${host} is refused: the harness never writes to the shared staging instance`);
+  }
+  const { suffixes, invalid } = parseAllowedTestDomainSuffixes(env);
+  if (invalid.length > 0) {
+    throw new HostedTargetError(
+      `${host} is refused: ${HOSTED_TEST_DOMAIN_SUFFIXES_ENV} contains invalid domain suffix(es): ${invalid.join(", ")}`,
+    );
+  }
+  if (suffixes.length === 0) {
+    throw new HostedTargetError(
+      `${host} is refused: set ${HOSTED_TEST_DOMAIN_SUFFIXES_ENV} to the allowed single-stack test domain suffix(es)`,
+    );
+  }
+  if (!isAllowedTestStackHost(host, env)) {
+    throw new HostedTargetError(
+      `${host} is refused: hosted mode only targets a single-stack <name>.<suffix> host under ${suffixes.join(" or ")}`,
+    );
   }
   return { baseUrl: `https://${host}`, host };
 }

@@ -20,6 +20,13 @@ describe("singleton announcement fixture admission", () => {
     expect(url.protocol).toBe("https:"); expect(url.username + url.password + url.search + url.hash).toBe("");
     expect(url.pathname).toContain("/announcements/staging/chat-dismissal-eval-");
     expect(url.pathname).not.toBe("/announcements/v1/current.json");
+
+    const configured = buildRunnerE2EProcessEnvironment(
+      { ...source, RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: "https://cdn.example.test" },
+      [selected],
+    );
+    expect(buildPaperclipServerEnvironment(configured).PAPERCLIP_ANNOUNCEMENTS_FEED_URL)
+      .toMatch(/^https:\/\/cdn\.example\.test\/.*\/announcements\/staging\/chat-dismissal-eval-/);
   });
   it.each(["unrelated", "mixed", "empty", "wrong suite"])("keeps announcements disabled for %s selections", selection => {
     const executions = selection === "unrelated" ? [unrelated] : selection === "mixed" ? [selected, unrelated] : selection === "wrong suite" ? [{ ...selected, suite: { ...selected.suite, id: "other" } }] : [];

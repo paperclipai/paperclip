@@ -13,8 +13,10 @@ import { hostedTarget } from "./hosted-guard.js";
 import { watchIdentity } from "./hosted-main.js";
 import { detectReleases, type HealthSample } from "./hosted-release.js";
 
-const host = "release-proof-1.staging.paperclip.app";
-const target = hostedTarget(`https://${host}`, host);
+const host = "release-proof-1.staging.example.test";
+const target = hostedTarget(`https://${host}`, host, {
+  PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+});
 const servers: http.Server[] = [];
 afterEach(async () => { for (const server of servers.splice(0)) await new Promise(resolve => server.close(resolve)); });
 

@@ -373,6 +373,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
     let effectiveCapabilities: Awaited<
       ReturnType<NonNullable<EnvironmentRuntimeService["resolveCapabilities"]>>
     > | null = null;
+    let requireRunnerWebSocketIngress = false;
     let capabilityResolutionFailed = false;
     const driverHasLeaseCapabilityModel =
       getEnvironmentDriverTraits(input.environment.driver)?.hasLeaseCapabilityModel ?? false;
@@ -388,6 +389,16 @@ export async function resolveEnvironmentExecutionTarget(input: {
         // behavior from an unknown capability set.
         capabilityResolutionFailed = true;
         effectiveCapabilities = null;
+      }
+      if (input.environmentRuntime.requiresRunnerWebSocketIngress) {
+        try {
+          requireRunnerWebSocketIngress = await input.environmentRuntime.requiresRunnerWebSocketIngress({
+            environment: input.environment as Environment,
+            lease: input.lease,
+          });
+        } catch {
+          requireRunnerWebSocketIngress = false;
+        }
       }
     }
 
@@ -460,6 +471,7 @@ export async function resolveEnvironmentExecutionTarget(input: {
       // default, so the surface stays inert on a run with no injected recorder.
       duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       ...(effectiveCapabilities ? { effectiveCapabilities: Object.freeze({ ...effectiveCapabilities }) } : {}),
+      ...(requireRunnerWebSocketIngress ? { requireRunnerWebSocketIngress: true } : {}),
       ...(input.environmentRuntime?.getRunnerIngressEndpoint && input.lease
         ? {
             getRunnerIngressEndpoint: ({ port, path }) =>
