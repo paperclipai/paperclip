@@ -10407,7 +10407,11 @@ describe("executeNativeSession recovery", () => {
         if (activeTurn === 2) releasedDisposition = true;
         return { turnId };
       },
-      async result() { return dispositionSemanticResult; },
+      async result() {
+        return dispositionSemanticResult
+          ? { result: dispositionSemanticResult, terminal, turnId: "turn-disposition" }
+          : null;
+      },
       async snapshot() {
         return {
           backendKind: "mock", sessionId: identity.sessionId, identity,
@@ -10415,7 +10419,7 @@ describe("executeNativeSession recovery", () => {
           terminalTurns: activeTurn === 1
             ? [{ turnId: "turn-1", fingerprint: "clean-1" }]
             : [{ turnId: "turn-1", fingerprint: "clean-1" }, { turnId: "turn-disposition", fingerprint: "clean-2" }],
-          semanticResult: dispositionSemanticResult ? { result: dispositionSemanticResult, turnId: "turn-disposition", fingerprint: "accepted" } : null,
+          semanticResult: dispositionSemanticResult,
           dispositionOnlyRecoveryConsumed: activeTurn >= 2,
           dispositionOnlyRecoveryTurnId: activeTurn >= 2 ? "turn-disposition" : null,
           pendingRuntimeRequests: [], lineage: [],
