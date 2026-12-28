@@ -22,6 +22,7 @@ import {
   issueRecoveryActions,
   issueDocuments,
   issues,
+  issueTimers,
   nativeRunFinalizations,
   nativeRunResults,
   workspaceRuntimeServices,
@@ -31,6 +32,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.ts";
 import { issueTimerService } from "../services/issue-timers.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
@@ -1272,5 +1274,144 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     expect(remaining).toHaveLength(0);
     const allTimers = await timersSvc.listForIssue(fixture.companyId, fixture.issueId, { includeCompleted: true });
     expect(allTimers).toHaveLength(2);
+  });
+
+  it("recovers expired manual timer claims, deduplicates durable wake receipts, queues running followups, and batches due ticks", async () => {
+    const fixture = await seedFixture();
+    const timersSvc = issueTimerService(db);
+    const baseNow = new Date("2026-04-11T10:00:00.000Z");
+
+    // 1. Timer wakes arriving during a running turn must queue a follow-up instead
+    //    of coalescing into a prompt that was already delivered.
+    expect(
+      shouldQueueFollowupForRunningIssueWake({
+        contextSnapshot: { wakeReason: "issue_timer_due" },
+        wakeCommentId: null,
+      }),
+    ).toBe(true);
+
+    // 2. Failed manual Run now on a timer scheduled days ahead releases the claim
+    //    immediately when unadmitted so Cancel/Reschedule are not locked.
+    const daysAheadFireAt = "2026-04-15T14:00:00.000Z";
+    const future = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: daysAheadFireAt,
+        label: "Future check-in",
+        prompt: "Check status in 4 days.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+
+    await expect(
+      timersSvc.triggerNow(
+        fixture.companyId,
+        fixture.issueId,
+        future.timer.id,
+        { actorType: "user", actorId: "user-1", userId: "user-1" },
+        async () => null,
+        baseNow,
+      ),
+    ).rejects.toThrow(/could not be admitted/i);
+
+    const rescheduledAfterFail = await timersSvc.reschedule(
+      fixture.companyId,
+      fixture.issueId,
+      future.timer.id,
+      { fireAt: "2026-04-16T14:00:00.000Z" },
+      { actorType: "user", actorId: "user-1", userId: "user-1" },
+      baseNow,
+    );
+    expect(rescheduledAfterFail.fireAt).toBe("2026-04-16T14:00:00.000Z");
+
+    // 3. Simulate a hard crash during manual Run now leaving an expired claim on a
+    //    future timer: nextDueTimerAt wakes at claim + 2m (not 6 days later) and
+    //    tickDueTimers clears the stale claim without firing the future timer early.
+    const crashedClaimAt = new Date("2026-04-11T10:05:00.000Z");
+    await db
+      .update(issueTimers)
+      .set({ wakeRequestedAt: crashedClaimAt })
+      .where(eq(issueTimers.id, future.timer.id));
+
+    expect(await timersSvc.nextDueTimerAt()).toBe(crashedClaimAt.getTime() + 2 * 60_000);
+    const recoveryWakeups: unknown[] = [];
+    const recoveryTick = await timersSvc.tickDueTimers(
+      async (_agentId, opts) => {
+        recoveryWakeups.push(opts);
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T10:08:00.000Z"),
+    );
+    expect(recoveryTick.triggered).toBe(0);
+    expect(recoveryWakeups).toHaveLength(0);
+    expect(await timersSvc.nextDueTimerAt()).toBe(Date.parse("2026-04-16T14:00:00.000Z"));
+
+    // 4. Crash after wake commit (durable receipt exists in agent_wakeup_requests):
+    //    tickDueTimers finalizes the timer as fired without sending a duplicate wake.
+    const dedupeFireAt = "2026-04-11T11:00:00.000Z";
+    const dedupeTimer = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: dedupeFireAt,
+        label: "One-shot action",
+        prompt: "Send exactly one follow-up.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    await db.insert(agentWakeupRequests).values({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_timer_due",
+      status: "queued",
+      idempotencyKey: `issue-timer:${dedupeTimer.timer.id}:${dedupeFireAt}`,
+      payload: { issueId: fixture.issueId, timerId: dedupeTimer.timer.id },
+    });
+    await db
+      .update(issueTimers)
+      .set({ wakeRequestedAt: new Date("2026-04-11T11:00:01.000Z") })
+      .where(eq(issueTimers.id, dedupeTimer.timer.id));
+
+    const dupWakeups: unknown[] = [];
+    const dedupeTick = await timersSvc.tickDueTimers(
+      async (_agentId, opts) => {
+        dupWakeups.push(opts);
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T11:05:00.000Z"),
+    );
+    expect(dedupeTick.triggered).toBe(1);
+    expect(dupWakeups).toHaveLength(0);
+
+    // 5. Batch dispatch fires multiple due timers in a single tick pass.
+    const batchFireAt = "2026-04-11T12:00:00.000Z";
+    for (let i = 0; i < 4; i += 1) {
+      await timersSvc.schedule(
+        fixture.companyId,
+        fixture.issueId,
+        {
+          fireAt: batchFireAt,
+          label: `Batch timer ${i + 1}`,
+          prompt: `Run batch action ${i + 1}.`,
+        },
+        { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+        baseNow,
+      );
+    }
+    const batchWakeups: unknown[] = [];
+    const batchTick = await timersSvc.tickDueTimers(
+      async (_agentId, opts) => {
+        batchWakeups.push(opts);
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T12:01:00.000Z"),
+    );
+    expect(batchTick.triggered).toBe(4);
+    expect(batchWakeups).toHaveLength(4);
   });
 });

@@ -24,7 +24,7 @@ function errorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-function useIssueTimerMutations(issueId: string) {
+export function useIssueTimerMutations(issueId: string) {
   const queryClient = useQueryClient();
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
 

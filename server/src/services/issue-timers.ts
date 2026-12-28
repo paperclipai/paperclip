@@ -1,8 +1,9 @@
 import { agentWakeupRequests, companies, issues, issueTimers, type Db, type IssueTimerRow } from "@paperclipai/db";
 import type { CreateIssueTimerInput, IssueTimer, IssueTimerStatus, UpdateIssueTimerInput } from "@paperclipai/shared";
 import { and, asc, desc, eq, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { conflict, notFound, unprocessable } from "../errors.js";
-import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivitiesBatch, persistActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 
@@ -80,6 +81,30 @@ function isUniqueViolation(err: unknown): boolean {
   const code = (err as { code?: unknown; cause?: { code?: unknown } }).code
     ?? (err as { cause?: { code?: unknown } }).cause?.code;
   return code === "23505";
+}
+
+function buildTimerWakeIdempotencyKey(timerId: string, fireAt: Date): string {
+  return `issue-timer:${timerId}:${fireAt.toISOString()}`;
+}
+
+async function hasDurableTimerWakeReceipt(
+  conn: Pick<Db, "select">,
+  companyId: string,
+  wakeIdempotencyKey: string,
+): Promise<boolean> {
+  const [existing] = await conn
+    .select({ id: agentWakeupRequests.id })
+    .from(agentWakeupRequests)
+    .where(
+      and(
+        eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.reason, "issue_timer_due"),
+        eq(agentWakeupRequests.idempotencyKey, wakeIdempotencyKey),
+        notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
+      ),
+    )
+    .limit(1);
+  return Boolean(existing);
 }
 
 export function issueTimerService(db: Db) {
@@ -232,6 +257,8 @@ export function issueTimerService(db: Db) {
       input.fireAt !== undefined ? assertFutureTimestamp(parseIsoTimestamp(input.fireAt), now) : undefined;
     let publication: ActivityPublication | null = null;
 
+    const staleClaimThreshold = new Date(now.getTime() - TIMER_STALE_CLAIM_MS);
+
     const updated = await db.transaction(async (tx) => {
       const [existing] = await tx
         .select()
@@ -249,7 +276,17 @@ export function issueTimerService(db: Db) {
         throw unprocessable(`Cannot reschedule a ${existing.status} timer`);
       }
       if (existing.wakeRequestedAt !== null) {
-        throw conflict("Timer is currently being dispatched and cannot be rescheduled");
+        if (existing.wakeRequestedAt.getTime() >= staleClaimThreshold.getTime()) {
+          throw conflict("Timer is currently being dispatched and cannot be rescheduled");
+        }
+        const alreadyDelivered = await hasDurableTimerWakeReceipt(
+          tx,
+          companyId,
+          buildTimerWakeIdempotencyKey(existing.id, existing.fireAt),
+        );
+        if (alreadyDelivered) {
+          throw conflict("Timer was already dispatched and cannot be rescheduled");
+        }
       }
 
       const [issue] = await tx
@@ -263,7 +300,8 @@ export function issueTimerService(db: Db) {
       const [row] = await tx
         .update(issueTimers)
         .set({
-          ...(nextFireAt ? { fireAt: nextFireAt, wakeRequestedAt: null } : {}),
+          ...(nextFireAt ? { fireAt: nextFireAt } : {}),
+          wakeRequestedAt: null,
           ...(input.label !== undefined ? { label: input.label } : {}),
           ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
           ...(input.timezone !== undefined ? { timezone: input.timezone } : {}),
@@ -274,7 +312,7 @@ export function issueTimerService(db: Db) {
             eq(issueTimers.id, timerId),
             eq(issueTimers.companyId, companyId),
             eq(issueTimers.status, "scheduled"),
-            isNull(issueTimers.wakeRequestedAt),
+            or(isNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
           ),
         )
         .returning();
@@ -317,6 +355,8 @@ export function issueTimerService(db: Db) {
   ): Promise<{ timer: IssueTimer; alreadyCancelled: boolean; activityPublication?: ActivityPublication | null }> {
     let publication: ActivityPublication | null = null;
 
+    const staleClaimThreshold = new Date(now.getTime() - TIMER_STALE_CLAIM_MS);
+
     const result = await db.transaction(async (tx) => {
       const [existing] = await tx
         .select()
@@ -337,7 +377,17 @@ export function issueTimerService(db: Db) {
         throw unprocessable(`Cannot cancel a ${existing.status} timer`);
       }
       if (existing.wakeRequestedAt !== null) {
-        throw conflict("Timer is currently being dispatched and cannot be cancelled");
+        if (existing.wakeRequestedAt.getTime() >= staleClaimThreshold.getTime()) {
+          throw conflict("Timer is currently being dispatched and cannot be cancelled");
+        }
+        const alreadyDelivered = await hasDurableTimerWakeReceipt(
+          tx,
+          companyId,
+          buildTimerWakeIdempotencyKey(existing.id, existing.fireAt),
+        );
+        if (alreadyDelivered) {
+          throw conflict("Timer was already dispatched and cannot be cancelled");
+        }
       }
 
       const [issue] = await tx
@@ -352,6 +402,7 @@ export function issueTimerService(db: Db) {
         .update(issueTimers)
         .set({
           status: "cancelled",
+          wakeRequestedAt: null,
           cancelledAt: now,
           updatedAt: now,
         })
@@ -360,7 +411,7 @@ export function issueTimerService(db: Db) {
             eq(issueTimers.id, timerId),
             eq(issueTimers.companyId, companyId),
             eq(issueTimers.status, "scheduled"),
-            isNull(issueTimers.wakeRequestedAt),
+            or(isNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
           ),
         )
         .returning();
@@ -393,6 +444,28 @@ export function issueTimerService(db: Db) {
     return { ...result, ...(opts?.deferActivityPublication ? { activityPublication: publication } : {}) };
   }
 
+  async function releaseUnadmittedFutureClaim(
+    timer: IssueTimerRow,
+    claimedAt: Date,
+    now: Date,
+  ): Promise<void> {
+    if (timer.fireAt.getTime() <= now.getTime()) return;
+    await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
+      await tx
+        .update(issueTimers)
+        .set({ wakeRequestedAt: null, updatedAt: now })
+        .where(
+          and(
+            eq(issueTimers.id, timer.id),
+            eq(issueTimers.companyId, timer.companyId),
+            eq(issueTimers.status, "scheduled"),
+            eq(issueTimers.wakeRequestedAt, claimedAt),
+          ),
+        );
+    });
+  }
+
   async function dispatchClaimedTimer(
     claimed: {
       timer: IssueTimerRow;
@@ -409,23 +482,15 @@ export function issueTimerService(db: Db) {
     },
   ): Promise<IssueTimer | null> {
     const fireAtIso = claimed.timer.fireAt.toISOString();
-    const wakeIdempotencyKey = `issue-timer:${claimed.timer.id}:${fireAtIso}`;
+    const wakeIdempotencyKey = buildTimerWakeIdempotencyKey(claimed.timer.id, claimed.timer.fireAt);
 
     // Check durable wakeup receipt before sending again so a crash between
     // wake commit and timer finalization never delivers a one-shot timer twice.
-    const [existingWake] = await db
-      .select({ id: agentWakeupRequests.id })
-      .from(agentWakeupRequests)
-      .where(
-        and(
-          eq(agentWakeupRequests.companyId, claimed.timer.companyId),
-          eq(agentWakeupRequests.agentId, claimed.assigneeAgentId),
-          eq(agentWakeupRequests.reason, "issue_timer_due"),
-          eq(agentWakeupRequests.idempotencyKey, wakeIdempotencyKey),
-          notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
-        ),
-      )
-      .limit(1);
+    const existingWake = await hasDurableTimerWakeReceipt(
+      db,
+      claimed.timer.companyId,
+      wakeIdempotencyKey,
+    );
 
     if (!existingWake) {
       const timerPayload = {
@@ -435,32 +500,50 @@ export function issueTimerService(db: Db) {
         fireAt: fireAtIso,
         timezone: claimed.timer.timezone,
       };
-      const wakeResult = await enqueueWakeup(claimed.assigneeAgentId, {
-        source: opts.source,
-        triggerDetail: opts.triggerDetail,
-        reason: "issue_timer_due",
-        payload: {
-          issueId: claimed.timer.issueId,
-          ...timerPayload,
-        },
-        idempotencyKey: wakeIdempotencyKey,
-        requestedByActorType: opts.actor.actorType === "user" ? "user" : "system",
-        requestedByActorId: opts.actor.actorId,
-        contextSnapshot: {
-          source: "issue.timer",
-          issueId: claimed.timer.issueId,
-          taskId: claimed.timer.issueId,
-          wakeReason: "issue_timer_due",
-          taskTimer: timerPayload,
-          taskTimers: [timerPayload],
-        },
-      });
+      let wakeResult: unknown;
+      try {
+        wakeResult = await enqueueWakeup(claimed.assigneeAgentId, {
+          source: opts.source,
+          triggerDetail: opts.triggerDetail,
+          reason: "issue_timer_due",
+          payload: {
+            issueId: claimed.timer.issueId,
+            ...timerPayload,
+          },
+          idempotencyKey: wakeIdempotencyKey,
+          requestedByActorType: opts.actor.actorType === "user" ? "user" : "system",
+          requestedByActorId: opts.actor.actorId,
+          contextSnapshot: {
+            source: "issue.timer",
+            issueId: claimed.timer.issueId,
+            taskId: claimed.timer.issueId,
+            wakeReason: "issue_timer_due",
+            taskTimer: timerPayload,
+            taskTimers: [timerPayload],
+          },
+        });
+      } catch (err) {
+        // If manual Run now failed before persisting a wake receipt for a future
+        // timer, release the claim so Cancel/Reschedule are not locked until fireAt.
+        if (claimed.timer.fireAt.getTime() > opts.now.getTime()) {
+          const savedReceipt = await hasDurableTimerWakeReceipt(
+            db,
+            claimed.timer.companyId,
+            wakeIdempotencyKey,
+          ).catch(() => true);
+          if (!savedReceipt) {
+            await releaseUnadmittedFutureClaim(claimed.timer, opts.claimedAt, opts.now).catch(() => {});
+          }
+        }
+        throw err;
+      }
       // Do not consume the timer if wakeup admission returned null/skipped.
       if (wakeResult === null) {
         logger.warn(
           { timerId: claimed.timer.id, issueId: claimed.timer.issueId },
           "issue timer wakeup was not admitted; preserving scheduled timer for retry",
         );
+        await releaseUnadmittedFutureClaim(claimed.timer, opts.claimedAt, opts.now);
         return null;
       }
     }
@@ -591,7 +674,7 @@ export function issueTimerService(db: Db) {
   async function nextDueTimerAt(): Promise<number | null> {
     const [row] = await db
       .select({
-        at: sql<Date | string | null>`min(case when ${issueTimers.wakeRequestedAt} is not null then greatest(${issueTimers.fireAt}, ${issueTimers.wakeRequestedAt} + interval '2 minutes') else ${issueTimers.fireAt} end)`,
+        at: sql<Date | string | null>`min(case when ${issueTimers.wakeRequestedAt} is not null then ${issueTimers.wakeRequestedAt} + interval '2 minutes' else ${issueTimers.fireAt} end)`,
       })
       .from(issueTimers)
       .innerJoin(issues, and(eq(issues.id, issueTimers.issueId), eq(issues.companyId, issueTimers.companyId)))
@@ -622,6 +705,9 @@ export function issueTimerService(db: Db) {
         issueId: issueTimers.issueId,
         issueIdentifier: issues.identifier,
         assigneeAgentId: issues.assigneeAgentId,
+        issueResponsibleUserId: issues.responsibleUserId,
+        issueCreatedByUserId: issues.createdByUserId,
+        companyDefaultResponsibleUserId: companies.defaultResponsibleUserId,
       })
       .from(issueTimers)
       .innerJoin(issues, and(eq(issues.id, issueTimers.issueId), eq(issues.companyId, issueTimers.companyId)))
@@ -629,7 +715,10 @@ export function issueTimerService(db: Db) {
       .where(
         and(
           eq(issueTimers.status, "scheduled"),
-          lte(issueTimers.fireAt, now),
+          or(
+            lte(issueTimers.fireAt, now),
+            and(isNotNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
+          ),
           eq(companies.status, "active"),
           ne(issues.status, "cancelled"),
           isNotNull(issues.assigneeAgentId),
@@ -640,59 +729,210 @@ export function issueTimerService(db: Db) {
       .orderBy(asc(issueTimers.fireAt), asc(issueTimers.createdAt))
       .limit(50);
 
-    let triggered = 0;
+    if (dueRows.length === 0 || !canContinue()) {
+      return { checked: dueRows.length, triggered: 0, failed: 0 };
+    }
+
+    const metaByTimerId = new Map(dueRows.map((row) => [row.timerId, row]));
+    const candidateIds = dueRows.filter((row) => row.assigneeAgentId !== null).map((row) => row.timerId);
+    if (candidateIds.length === 0) {
+      return { checked: dueRows.length, triggered: 0, failed: 0 };
+    }
+
+    // 1. Batch-claim all eligible due timers and expired manual claims in one transaction.
+    const claimedRows = await db.transaction(async (tx) => {
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
+      return tx
+        .update(issueTimers)
+        .set({ wakeRequestedAt: now, updatedAt: now })
+        .where(
+          and(
+            inUuidArray(issueTimers.id, candidateIds),
+            eq(issueTimers.status, "scheduled"),
+            or(isNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
+          ),
+        )
+        .returning();
+    });
+
+    if (claimedRows.length === 0) {
+      return { checked: dueRows.length, triggered: 0, failed: 0 };
+    }
+
+    // 2. Batch-check durable wake receipts so crashes between wake commit and
+    //    timer finalization never deliver a one-shot timer twice.
+    const companyIds = Array.from(new Set(claimedRows.map((row) => row.companyId)));
+    const wakeKeys = claimedRows.map((row) => buildTimerWakeIdempotencyKey(row.id, row.fireAt));
+    const existingWakeRows = await db
+      .select({
+        companyId: agentWakeupRequests.companyId,
+        idempotencyKey: agentWakeupRequests.idempotencyKey,
+      })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          inUuidArray(agentWakeupRequests.companyId, companyIds),
+          eq(agentWakeupRequests.reason, "issue_timer_due"),
+          inTextArray(agentWakeupRequests.idempotencyKey, wakeKeys),
+          notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
+        ),
+      );
+    const existingWakeSet = new Set(
+      existingWakeRows
+        .filter((row): row is { companyId: string; idempotencyKey: string } => Boolean(row.idempotencyKey))
+        .map((row) => `${row.companyId}:${row.idempotencyKey}`),
+    );
+
+    // 3. Dispatch wakeups outside DB transactions (no per-item DB queries).
+    const toFinalize: IssueTimerRow[] = [];
+    const toReleaseClaim: IssueTimerRow[] = [];
     let failed = 0;
 
-    for (const due of dueRows) {
+    for (const claimed of claimedRows) {
       if (!canContinue()) break;
-      if (!due.assigneeAgentId) continue;
+      const meta = metaByTimerId.get(claimed.id);
+      if (!meta?.assigneeAgentId) continue;
 
-      const claimed = await db.transaction(async (tx) => {
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
-        const [updated] = await tx
-          .update(issueTimers)
-          .set({ wakeRequestedAt: now, updatedAt: now })
-          .where(
-            and(
-              eq(issueTimers.id, due.timerId),
-              eq(issueTimers.status, "scheduled"),
-              lte(issueTimers.fireAt, now),
-              or(isNull(issueTimers.wakeRequestedAt), lt(issueTimers.wakeRequestedAt, staleClaimThreshold)),
-            ),
-          )
-          .returning();
-        return updated ?? null;
-      });
+      const fireAtIso = claimed.fireAt.toISOString();
+      const wakeIdempotencyKey = buildTimerWakeIdempotencyKey(claimed.id, claimed.fireAt);
+      if (existingWakeSet.has(`${claimed.companyId}:${wakeIdempotencyKey}`)) {
+        toFinalize.push(claimed);
+        continue;
+      }
 
-      if (!claimed) continue;
-      if (!canContinue()) break;
+      // Expired manual Run now claim for a future timer with no saved wake:
+      // release the stale claim so the timer returns to clean scheduled state.
+      if (claimed.fireAt.getTime() > now.getTime()) {
+        toReleaseClaim.push(claimed);
+        continue;
+      }
 
       try {
-        const dispatched = await dispatchClaimedTimer(
-          {
-            timer: claimed,
-            issueIdentifier: due.issueIdentifier,
-            assigneeAgentId: due.assigneeAgentId,
+        const timerPayload = {
+          timerId: claimed.id,
+          label: claimed.label,
+          prompt: claimed.prompt,
+          fireAt: fireAtIso,
+          timezone: claimed.timezone,
+        };
+        const wakeResult = await enqueueWakeup(meta.assigneeAgentId, {
+          source: "automation",
+          triggerDetail: "system",
+          reason: "issue_timer_due",
+          payload: {
+            issueId: claimed.issueId,
+            ...timerPayload,
           },
-          enqueueWakeup,
-          {
-            now,
-            claimedAt: now,
-            source: "automation",
-            triggerDetail: "system",
-            actor: {
-              actorType: "system",
-              actorId: "timer_scheduler",
-              agentId: null,
-              runId: null,
-            },
+          idempotencyKey: wakeIdempotencyKey,
+          requestedByActorType: "system",
+          requestedByActorId: "timer_scheduler",
+          contextSnapshot: {
+            source: "issue.timer",
+            issueId: claimed.issueId,
+            taskId: claimed.issueId,
+            wakeReason: "issue_timer_due",
+            taskTimer: timerPayload,
+            taskTimers: [timerPayload],
           },
-        );
-        if (dispatched) triggered += 1;
-        else failed += 1;
+        });
+        if (wakeResult === null) {
+          logger.warn(
+            { timerId: claimed.id, issueId: claimed.issueId },
+            "issue timer wakeup was not admitted; preserving scheduled timer for retry",
+          );
+          failed += 1;
+        } else {
+          toFinalize.push(claimed);
+        }
       } catch (err) {
         failed += 1;
         logger.error({ err, timerId: claimed.id, issueId: claimed.issueId }, "issue timer tick failed");
+      }
+    }
+
+    // 4. Batch-commit finalizations, expired-claim releases, and activity logs.
+    let triggered = 0;
+    const postCommitPublications: ActivityPublication[] = [];
+
+    if (toFinalize.length > 0 || toReleaseClaim.length > 0) {
+      await db.transaction(async (tx) => {
+        await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
+
+        if (toFinalize.length > 0) {
+          const finalizeIds = toFinalize.map((row) => row.id);
+          const finalizedRows = await tx
+            .update(issueTimers)
+            .set({
+              status: "fired",
+              firedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                inUuidArray(issueTimers.id, finalizeIds),
+                eq(issueTimers.status, "scheduled"),
+                eq(issueTimers.wakeRequestedAt, now),
+              ),
+            )
+            .returning({ id: issueTimers.id });
+
+          const finalizedIdSet = new Set(finalizedRows.map((row) => row.id));
+          triggered = finalizedIdSet.size;
+
+          const activityInputs: LogActivityInput[] = toFinalize
+            .filter((row) => finalizedIdSet.has(row.id))
+            .map((row) => {
+              const meta = metaByTimerId.get(row.id);
+              const responsibleUserIdOverride =
+                meta?.issueResponsibleUserId ??
+                meta?.issueCreatedByUserId ??
+                meta?.companyDefaultResponsibleUserId ??
+                null;
+              return {
+                companyId: row.companyId,
+                actorType: "system",
+                actorId: "timer_scheduler",
+                agentId: null,
+                runId: null,
+                action: "issue.timer_triggered",
+                entityType: "issue",
+                entityId: row.issueId,
+                responsibleUserIdOverride,
+                details: {
+                  identifier: meta?.issueIdentifier ?? null,
+                  timerId: row.id,
+                  fireAt: row.fireAt.toISOString(),
+                  label: row.label,
+                  source: "system",
+                },
+              };
+            });
+
+          if (activityInputs.length > 0) {
+            await logActivitiesBatch(tx, activityInputs, postCommitPublications);
+          }
+        }
+
+        if (toReleaseClaim.length > 0) {
+          const releaseIds = toReleaseClaim.map((row) => row.id);
+          await tx
+            .update(issueTimers)
+            .set({
+              wakeRequestedAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                inUuidArray(issueTimers.id, releaseIds),
+                eq(issueTimers.status, "scheduled"),
+                eq(issueTimers.wakeRequestedAt, now),
+              ),
+            );
+        }
+      });
+
+      for (const publication of postCommitPublications) {
+        publishActivity(publication);
       }
     }
 
