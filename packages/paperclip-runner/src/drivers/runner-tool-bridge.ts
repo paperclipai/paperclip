@@ -269,8 +269,10 @@ export async function startRunnerToolBridge(
     : [...RESERVED_TOOLS];
   const visibleTools = [...tools.filter((tool) => validators.has(tool.name)), ...reservedTools];
   if (options.preloadClaudeTaskTools) {
+    // A chat turn starts with these two; a tool search first would delay its first visible sign.
+    const chat = visibleTools.some((tool) => tool.name === "react_to_message");
     for (const tool of visibleTools) {
-      if (tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
+      if ((chat && (tool.name === "react_to_message" || tool.name === "create_task")) || tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
         tool._meta = { "anthropic/alwaysLoad": true };
       }
     }

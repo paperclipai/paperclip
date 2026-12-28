@@ -16,7 +16,9 @@ export async function createFixture(board: Board, provider: Provider, model: str
   const profile = PROVIDERS[provider];
   const value = process.env[profile.key]?.trim();
   if (!value) throw new Error(`${profile.key} is not set`);
-  const company = await board.post("/companies", { name: `Eval ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
+  // Task prefixes come from the first letters, and companies that share them get ever longer prefixes.
+  const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
+  const company = await board.post("/companies", { name: `${letters} ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
   await board.put(`/companies/${company.id}/workspace-preferences/me`, { coordinatorWorkspaceEnabled: true, timeZone: "America/Chicago" });
   const secret = await board.post(`/companies/${company.id}/secrets`, { name: profile.key, key: profile.key, value, description: "Model provider credential" });
   const reference = { type: "secret_ref", secretId: secret.id, version: "latest" };

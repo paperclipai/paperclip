@@ -378,7 +378,7 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
     outcomes.has("in_review") ? "in_review: say what is ready and what you need from the person." : "",
     outcomes.has("cancelled") ? "cancelled: say that the work stopped before it was finished, and why, if the task says so." : "",
     outcomes.has("stopped") ? "stopped: the run failed and will not continue by itself. Say so plainly, say what is already saved, and say what the person can do." : "",
-    "Report only the listed tasks; other tasks get their own updates. Do not start more work, change finished tasks, or create duplicate review requests. Reuse and link the task's existing review or decision; an update is a notification, not fresh quality-review authority.",
+    "Report only the listed tasks. Other tasks get their own updates, so do not say how far they are. Do not start more work, change finished tasks, or create duplicate review requests. Reuse and link the task's existing review or decision; an update is a notification, not fresh quality-review authority.",
     "recordedOutputDecisions are human verdicts on the exact versions shown. Link them instead of re-requesting review of those versions; do not treat approval as permission to publish. A separate explicit user request may authorize a new review.",
     "Keep opaque IDs and hashes out of your visible reply.",
     typeof context.chatUpdateNote === "string" && context.chatUpdateNote
