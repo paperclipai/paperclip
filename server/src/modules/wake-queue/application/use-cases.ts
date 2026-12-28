@@ -437,9 +437,19 @@ async function promoteDeferredWake(
     await ports.transaction.isCompletedOnboardingHandoffWake({ companyId: run.companyId, issueId: currentIssue.id,
       agentId: workingCandidate.agentId, reason: workingCandidate.wakeReason ?? workingCandidate.reason,
       contextSnapshot: workingCandidate.deferredContextSeed });
+  const authorizedIssueTimerWake = currentIssue.status === "done" &&
+    (workingCandidate.wakeReason ?? workingCandidate.reason) === "issue_timer_due" &&
+    Boolean(await ports.transaction.isAuthorizedIssueTimerWake?.({
+      companyId: run.companyId,
+      issueId: currentIssue.id,
+      agentId: workingCandidate.agentId,
+      reason: workingCandidate.wakeReason ?? workingCandidate.reason,
+      contextSnapshot: workingCandidate.deferredContextSeed,
+    }));
   if (
     !shouldReopen &&
     !onboardingResultReport &&
+    !authorizedIssueTimerWake &&
     (currentIssue.status === "done" || currentIssue.status === "cancelled") &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
