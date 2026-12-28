@@ -1528,7 +1528,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/agent-setup-progress/{id}/github-app",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding",
   "POST /api/companies/{companyId}/chats/{agentRef}/onboarding/greeting",
-  "PATCH /api/agents/{id}/permission-grants",
   "GET /api/agents/{id}/runtime-state",
   "POST /api/agents/{id}/runtime-state/reset-session",
   "GET /api/agents/{id}/task-sessions",
@@ -4152,11 +4151,25 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/permission-grants/{permissionKey}",
+  tags: ["agents"],
+  summary: "Read one explicit agent permission grant",
+  description: "Requires users:manage_permissions in the target agent's home company. Board and standard agent credentials are supported; agent self-administration and restricted credentials are denied. Returns the explicit grant and scope, not effective access. Query parameters and foreign-company selectors are rejected. Does not change grants or memberships.",
+  request: { params: z.object({ id: z.string().uuid(), permissionKey: updateAgentPermissionGrantSchema.shape.permissionKey }) },
+  responses: {
+    200: r.ok(z.object({ agentId: z.string().uuid(), companyId: z.string().uuid(),
+      permissionKey: updateAgentPermissionGrantSchema.shape.permissionKey, enabled: z.boolean(), scope: z.unknown().nullable() })),
+    400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+  },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/agents/{id}/permission-grants",
   tags: ["agents"],
   summary: "Grant or revoke one explicit agent permission",
-  description: "User-only. Requires users:manage_permissions in the agent's company. Enables an unscoped grant or removes that permission key without replacing other grants. Does not reactivate inactive memberships or start agent work. Writes an activity record in the same transaction.",
+  description: "Requires users:manage_permissions in the target agent's home company. Board and standard agent credentials are supported; agent self-administration and restricted credentials are denied. Enables an unscoped grant or removes that permission key without replacing other grants. Does not reactivate inactive memberships or start agent work. Writes an activity record in the same transaction.",
   request: { params: z.object({ id: z.string().uuid() }), body: jsonBody(updateAgentPermissionGrantSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });

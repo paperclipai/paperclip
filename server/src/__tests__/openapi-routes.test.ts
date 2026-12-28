@@ -1424,10 +1424,21 @@ describe("openapi routes", () => {
     });
   });
 
-  it("documents agent permission grants as Board-only with a strict request", () => {
+  it("documents grant-gated agent permission reads and writes with a strict request", () => {
     const operation = loadSpecRoutes().spec.paths["/api/agents/{id}/permission-grants"].patch;
-    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
-    expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
+    const read = loadSpecRoutes().spec.paths["/api/agents/{id}/permission-grants/{permissionKey}"].get;
+    for (const entry of [operation, read]) {
+      expect(entry["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+      expect(entry.description).toContain("users:manage_permissions");
+      expect(entry.description).toContain("self-administration");
+      expect(entry.security).toEqual(expect.arrayContaining([{ AgentBearerAuth: [] }]));
+    }
+    expect(read.parameters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ in: "path", name: "permissionKey", required: true,
+        schema: expect.objectContaining({ enum: expect.arrayContaining(["commentary:view"]) }) }),
+    ]));
+    expect(read.responses["400"]).toBeDefined();
+    expect(read.responses["403"]).toBeDefined();
     expect(operation.requestBody.content["application/json"].schema).toMatchObject({
       additionalProperties: false, required: ["permissionKey", "enabled"],
       properties: { enabled: { type: "boolean" }, permissionKey: { enum: expect.arrayContaining(["commentary:view"]) } },

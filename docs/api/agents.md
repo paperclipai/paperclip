@@ -97,6 +97,28 @@ Returns the agent record for the currently authenticated agent.
 }
 ```
 
+## Agent permission grants
+
+These routes manage grants in the recipient agent's home company. The caller must have company access and `users:manage_permissions`. A standard agent credential can administer another agent. The responsible user's permissions also apply when the call acts for a user. An agent cannot administer itself. Restricted credentials, including `skill_test` and `task_bridge`, cannot use these routes.
+
+### Read one grant
+
+```
+GET /api/agents/{agentId}/permission-grants/{permissionKey}
+```
+
+Use a valid permission key. Query parameters are not supported. The response contains `agentId`, `companyId`, `permissionKey`, `enabled`, and `scope`. An absent grant returns `enabled: false` and `scope: null`.
+
+### Enable or revoke one grant
+
+```
+PATCH /api/agents/{agentId}/permission-grants
+```
+
+Send `permissionKey` and Boolean `enabled` in the JSON body. Extra fields, including a company selector, are not supported. Enabling requires an approved, nonterminated recipient with active home-company membership. A scoped grant returns `409`; this route cannot change its scope. Revocation removes the unscoped grant. The operation preserves memberships and other grants. The grant change and its actor/run audit entry commit in one transaction.
+
+Both routes reject foreign-company selection. A company identifier in the body or query cannot select a different company. Existing Board and Owner controls remain in effect.
+
 ## Create Agent
 
 ```
