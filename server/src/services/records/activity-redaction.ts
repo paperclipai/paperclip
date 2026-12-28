@@ -1,5 +1,5 @@
 import type { Request } from "express";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import {
   recordDatabaseNamespacePermissions,
   recordDatabaseNamespaces,
@@ -10,7 +10,7 @@ import {
   type RecordDatabaseNamespacePermissionRow,
   type RecordDatabasePermissionRow,
 } from "@paperclipai/db";
-import { inUuidArray } from "../../database-id-filter.js";
+import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { authorizationService } from "../authorization.js";
 import {
   evaluateEffectivePermissions,
@@ -113,7 +113,7 @@ export async function redactUnauthorizedRecordActivityRows<
       .where(
         and(
           eq(records.companyId, companyId),
-          inArray(records.id, Array.from(recordIdsToLookup)),
+          inUuidArray(records.id, Array.from(recordIdsToLookup)),
         ),
       );
     const dbByRecordId = new Map(lookedUp.map((r) => [r.id, r.databaseId]));
@@ -130,12 +130,17 @@ export async function redactUnauthorizedRecordActivityRows<
   if (databaseIds.length > 0) {
     const [dbRows, permRows] = await Promise.all([
       db
-        .select()
+        .select({
+          id: recordDatabases.id,
+          accessMode: recordDatabases.accessMode,
+          createdByUserId: recordDatabases.createdByUserId,
+          ownerTeamId: recordDatabases.ownerTeamId,
+        })
         .from(recordDatabases)
         .where(
           and(
             eq(recordDatabases.companyId, companyId),
-            inArray(recordDatabases.id, databaseIds),
+            inUuidArray(recordDatabases.id, databaseIds),
           ),
         ),
       db
@@ -144,7 +149,7 @@ export async function redactUnauthorizedRecordActivityRows<
         .where(
           and(
             eq(recordDatabasePermissions.companyId, companyId),
-            inArray(recordDatabasePermissions.databaseId, databaseIds),
+            inUuidArray(recordDatabasePermissions.databaseId, databaseIds),
           ),
         ),
     ]);
@@ -193,23 +198,46 @@ export async function redactUnauthorizedRecordActivityRows<
         canReadByFolderPrefix.set(prefix, true);
       }
     } else {
-      const [allActiveDbs, allNamespaces] = await Promise.all([
+      const prefixList = [...folderPrefixes];
+      const prefixConditions = prefixList.map((prefix) => {
+        const prefixSlash = `${prefix}/`;
+        return sql`left(${recordDatabases.path}, ${prefixSlash.length}) = ${prefixSlash}`;
+      });
+      const [matchingSubtreeDbs, matchingNamespaces] = await Promise.all([
         db
-          .select()
+          .select({
+            id: recordDatabases.id,
+            path: recordDatabases.path,
+            accessMode: recordDatabases.accessMode,
+            createdByUserId: recordDatabases.createdByUserId,
+            ownerTeamId: recordDatabases.ownerTeamId,
+          })
           .from(recordDatabases)
-          .where(and(eq(recordDatabases.companyId, companyId), isNull(recordDatabases.archivedAt))),
+          .where(
+            and(
+              eq(recordDatabases.companyId, companyId),
+              isNull(recordDatabases.archivedAt),
+              or(...prefixConditions),
+            ),
+          ),
         db
-          .select()
+          .select({
+            id: recordDatabaseNamespaces.id,
+            path: recordDatabaseNamespaces.path,
+            accessMode: recordDatabaseNamespaces.accessMode,
+            createdByUserId: recordDatabaseNamespaces.createdByUserId,
+            ownerTeamId: recordDatabaseNamespaces.ownerTeamId,
+          })
           .from(recordDatabaseNamespaces)
-          .where(eq(recordDatabaseNamespaces.companyId, companyId)),
+          .where(
+            and(
+              eq(recordDatabaseNamespaces.companyId, companyId),
+              inTextArray(recordDatabaseNamespaces.path, prefixList),
+            ),
+          ),
       ]);
-      const nsByPath = new Map(allNamespaces.map((ns) => [ns.path, ns]));
-      const matchingNsIds = [...folderPrefixes]
-        .map((p) => nsByPath.get(p)?.id)
-        .filter((id): id is string => Boolean(id));
-      const matchingSubtreeDbs = allActiveDbs.filter((d) =>
-        [...folderPrefixes].some((prefix) => d.path.startsWith(`${prefix}/`)),
-      );
+      const nsByPath = new Map(matchingNamespaces.map((ns) => [ns.path, ns]));
+      const matchingNsIds = matchingNamespaces.map((ns) => ns.id);
 
       const [nsPermRows, subtreePermRows] = await Promise.all([
         matchingNsIds.length > 0

@@ -805,11 +805,14 @@ export async function renameFolder(
       await assertDatabasePermission(tx, dbRow, actor, "manage_schema");
     }
 
+    const movingIds = new Set(moving.map((d) => d.id));
+    const staticDbs = allActive.filter((d) => !movingIds.has(d.id));
     const existingNamespaces = await assertFolderRenameNamespacePermissionsInTx(
       tx,
       companyId,
       input.fromPrefix,
       input.toPrefix,
+      staticDbs,
       actor,
     );
     const sourcePolicyIdByDbId = resolveNearestNamespacePolicyIdByDatabaseId(
@@ -817,8 +820,7 @@ export async function renameFolder(
       existingNamespaces,
     );
 
-    const movingIds = new Set(moving.map((d) => d.id));
-    const staticPaths = allActive.filter((d) => !movingIds.has(d.id)).map((d) => d.path);
+    const staticPaths = staticDbs.map((d) => d.path);
 
     const plannedMoves: Array<{ row: RecordDatabaseRow; nextPath: string }> = [];
     const accumulatedPaths = [...staticPaths];

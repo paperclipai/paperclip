@@ -12,6 +12,7 @@ import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { forbidden } from "../../errors.js";
 import {
   evaluateEffectivePermissions,
+  loadDatabasePermissionRowsByDatabaseIds,
   type DbOrTx,
   type RecordServiceActor,
 } from "./common.js";
@@ -47,14 +48,16 @@ export function resolveNearestNamespacePolicyIdByDatabaseId(
 
 /**
  * Verifies that `actor` holds `manage_schema` on any moving namespace policies
- * under `fromPrefix` as well as any existing destination namespace policy at or
- * above `toPrefix` (or colliding with a moved nested policy path).
+ * under `fromPrefix`, any existing destination namespace policy at or above
+ * `toPrefix` (or colliding with a moved nested policy path), and—when moving
+ * namespace policies—any existing active databases under `toPrefix/`.
  */
 export async function assertFolderRenameNamespacePermissionsInTx(
   tx: DbOrTx,
   companyId: string,
   fromPrefix: string,
   toPrefix: string,
+  staticActiveDbs: readonly RecordDatabaseRow[],
   actor: RecordServiceActor | undefined,
 ): Promise<RecordDatabaseNamespaceRow[]> {
   const allNamespaces = await tx
@@ -67,6 +70,7 @@ export async function assertFolderRenameNamespacePermissionsInTx(
   }
 
   const fromSlash = `${fromPrefix}/`;
+  const toSlash = `${toPrefix}/`;
   const moving = allNamespaces.filter(
     (ns) => ns.path === fromPrefix || ns.path.startsWith(fromSlash),
   );
@@ -95,20 +99,36 @@ export async function assertFolderRenameNamespacePermissionsInTx(
     }
   }
 
-  if (policiesToAuthorize.size === 0) {
+  // When relocating namespace policies onto `toPrefix`, the actor must also hold
+  // `manage_schema` on all existing active databases already under `toPrefix/`.
+  const destSubtreeDbs =
+    moving.length > 0 ? staticActiveDbs.filter((d) => d.path.startsWith(toSlash)) : [];
+
+  if (policiesToAuthorize.size === 0 && destSubtreeDbs.length === 0) {
     return allNamespaces;
   }
 
   const policyIds = [...policiesToAuthorize.keys()];
-  const permRows = await tx
-    .select()
-    .from(recordDatabaseNamespacePermissions)
-    .where(
-      and(
-        eq(recordDatabaseNamespacePermissions.companyId, companyId),
-        inUuidArray(recordDatabaseNamespacePermissions.namespaceId, policyIds),
-      ),
-    );
+  const [permRows, destDbPermsById] = await Promise.all([
+    policyIds.length > 0
+      ? tx
+          .select()
+          .from(recordDatabaseNamespacePermissions)
+          .where(
+            and(
+              eq(recordDatabaseNamespacePermissions.companyId, companyId),
+              inUuidArray(recordDatabaseNamespacePermissions.namespaceId, policyIds),
+            ),
+          )
+      : Promise.resolve<RecordDatabaseNamespacePermissionRow[]>([]),
+    destSubtreeDbs.length > 0
+      ? loadDatabasePermissionRowsByDatabaseIds(
+          tx,
+          companyId,
+          destSubtreeDbs.map((d) => d.id),
+        )
+      : Promise.resolve(new Map()),
+  ]);
   const permsByNsId = new Map<string, RecordDatabaseNamespacePermissionRow[]>();
   for (const perm of permRows) {
     const list = permsByNsId.get(perm.namespaceId);
@@ -123,6 +143,24 @@ export async function assertFolderRenameNamespacePermissionsInTx(
         `Permission denied: missing "manage_schema" permission on namespace "${ns.path}"`,
         {
           code: "record_database_permission_denied",
+          action: "manage_schema",
+        },
+      );
+    }
+  }
+
+  for (const dbRow of destSubtreeDbs) {
+    const effective = evaluateEffectivePermissions(
+      actor,
+      dbRow,
+      destDbPermsById.get(dbRow.id) ?? [],
+    );
+    if (!effective.manage_schema) {
+      throw forbidden(
+        `Permission denied: missing "manage_schema" permission on record database "${dbRow.path}"`,
+        {
+          code: "record_database_permission_denied",
+          databaseId: dbRow.id,
           action: "manage_schema",
         },
       );
