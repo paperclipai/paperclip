@@ -1281,6 +1281,64 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     })]);
   });
 
+  it("does not re-block a restored task while a person-requested recovery run is in flight", async () => {
+    const { companyId, coderId, sourceIssueId } = await seedCompany();
+    await db.update(agents).set({ status: "error" }).where(eq(agents.id, coderId));
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: coderId,
+      issueId: sourceIssueId,
+      invocationSource: "manual",
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      startedAt: new Date("2026-07-15T20:00:00.000Z"),
+      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const wakeId = randomUUID();
+    const resumeRunId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: wakeId,
+      companyId,
+      agentId: coderId,
+      source: "issue_comment",
+      reason: "issue_recovery_action_restored",
+      requestedByActorType: "user",
+      requestedByActorId: "local-board",
+      payload: { issueId: sourceIssueId },
+      status: "claimed",
+      runId: resumeRunId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: resumeRunId,
+      companyId,
+      agentId: coderId,
+      issueId: sourceIssueId,
+      invocationSource: "manual",
+      status: "queued",
+      wakeupRequestId: wakeId,
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    const recovery = recoveryService(db, { enqueueWakeup });
+
+    const result = await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId });
+
+    expect(result.escalated).toBe(0);
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0].status)
+      .toBe("in_progress");
+    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+
+    await db.update(heartbeatRuns)
+      .set({ status: "failed", errorCode: "adapter_failed", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, resumeRunId));
+    const second = await recovery.reconcileStrandedAssignedIssues({ issueId: sourceIssueId });
+    expect(second.escalated).toBe(1);
+    expect((await db.select().from(issues).where(eq(issues.id, sourceIssueId)))[0].status)
+      .toBe("blocked");
+  });
+
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();

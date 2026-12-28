@@ -2685,6 +2685,11 @@ suite("fresh-continuation fallback", () => {
         },
       });
     }
+    // The shared beforeAll agent may carry an error status settled by an
+    // earlier test's failed run; an errored agent is non-invokable and the
+    // sweep parks its task as agent_paused before reaching the cap check.
+    // This scenario covers the cap, so restore the agent to invokable.
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
     const enqueueWakeup = vi.fn().mockResolvedValue({ id: randomUUID() });
     const sweep = assignedWorkSweep(db, { enqueueWakeup });
     const firstCheck = await sweep.checkIssue({ companyId, issueId: issue!.id });
@@ -2794,6 +2799,10 @@ suite("fresh-continuation fallback", () => {
       failureDetail: { replacementDenied: "fresh_continuation" },
     });
 
+    // An errored agent is non-invokable and the sweep parks its task as
+    // agent_paused before reaching the retry verdict; this scenario covers
+    // the superseded-finalization classification, not the errored gate.
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
     const enqueueWakeup = vi.fn().mockResolvedValue({ id: randomUUID() });
     const sweep = assignedWorkSweep(db, { enqueueWakeup });
     const check = await sweep.checkIssue({ companyId, issueId: issue!.id });

@@ -43,7 +43,14 @@ export { createAutomaticGoalCommentSteering } from "./application/automatic-goal
 export { WakeQueueApplicationError } from "./application/types.js";
 export { hasRetainedExternalChatRetry } from "./domain/context.js";
 export { QUEUED_MESSAGES_DELIVERED_REASON } from "./domain/policy.js";
-export { QUEUED_MESSAGE_DISCARD_REASON } from "./domain/values.js";
+export {
+  ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
+  QUEUED_MESSAGE_DISCARD_REASON,
+  TASK_RETRY_WAKE_REASON,
+  isErroredAgentRecoveryWakeup,
+  isPersonRecoveryWakeup,
+} from "./domain/values.js";
 export type {
   IssueSnapshot,
   RunSnapshot,

@@ -22,6 +22,16 @@ export function isWorkspaceValidationFailedRun(run: { errorCode: string | null }
   return run.errorCode === WORKSPACE_VALIDATION_FAILURE_CODE;
 }
 
+export {
+  ISSUE_CONTINUATION_NEEDED_WAKE_REASON,
+  ISSUE_RECOVERY_ACTION_RESTORED_WAKE_REASON,
+  PERSON_RECOVERY_WAKE_REASONS,
+  RETRY_FAILED_RUN_WAKE_REASON,
+  TASK_RETRY_WAKE_REASON,
+  isErroredAgentRecoveryWakeup,
+  isPersonRecoveryWakeup,
+} from "../../../lib/wake-reasons.js";
+
 export function isConfigurationIncompleteFailedRun(run: { errorCode: string | null }): boolean {
   return run.errorCode === CONFIGURATION_INCOMPLETE_FAILURE_CODE || run.errorCode === "model_not_found" ||
     run.errorCode === "native_provider_model_rejected" || run.errorCode === "claude_cli_version_incompatible" ||

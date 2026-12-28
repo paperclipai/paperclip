@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
+import { evaluateAgentInvokabilityFromDb, evaluateErroredAgentRecoveryInvokabilityFromDb } from "../agent-invokability.js";
 import { issueService } from "../issues.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "../recovery/pause-hold-guard.js";
 import { readRunCancellation } from "../run-cancellation.js";
@@ -53,7 +53,11 @@ export async function readNativeSessionResumptionAgent(db: Db, input: {
   const [agent] = await db.select().from(agents).where(and(
     eq(agents.companyId, run.companyId), eq(agents.id, run.agentId),
   )).limit(1);
-  if (!agent || !(await evaluateAgentInvokabilityFromDb(db, agent)).invokable) return null;
+  if (!agent) return null;
+  const invokable = (await evaluateAgentInvokabilityFromDb(db, agent)).invokable
+    || (agent.status === "error" &&
+      (await evaluateErroredAgentRecoveryInvokabilityFromDb(db, agent)).invokable);
+  if (!invokable) return null;
   if (issue.assigneeAgentId !== run.agentId && !await getNativeReviewAssignment(db, {
     companyId: run.companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
   })) return null;

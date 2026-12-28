@@ -12,6 +12,8 @@ import { issueService } from "./issues.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { connectionDeliveryWaitingForResponse, connectionIntentWaitingForResponse } from "./idle-work-proof.js";
+import { isAiAuthenticationRepairable } from "./ai-auth-failure.js";
+import { latestHeartbeatRunIdForIssueSubquery } from "./heartbeat-run-issue-lookup.js";
 type Heartbeat = ReturnType<typeof heartbeatService>;
 
 export async function wakeConnectionIntentAfterResolution(
@@ -19,11 +21,12 @@ export async function wakeConnectionIntentAfterResolution(
   input: {
     loaded: {
       issue: { id: string; assigneeAgentId: string | null; status: string };
-      interaction: { id: string; resolvedAt?: string | Date | null; payload?: unknown; addresseeUserId?: string | null };
+      interaction: { id: string; resolvedAt?: string | Date | null; payload?: unknown; addresseeUserId?: string | null; sourceRunId?: string | null };
     };
     status: string;
     actorId: string;
     actorType?: "user" | "system";
+    repairsProviderAuthentication?: boolean;
   },
 ) {
   const agentId = input.loaded.issue.assigneeAgentId;
@@ -34,7 +37,8 @@ export async function wakeConnectionIntentAfterResolution(
   // Setup repair resumes the accepted queued turn through lifecycle readiness.
   // It never creates an additional provider turn through the generic wake route.
   if (payload !== null && typeof payload === "object" && "agentSetup" in payload && payload.agentSetup === true) return;
-  const repairsProviderAuthentication = payload !== null && typeof payload === "object" && "purpose" in payload && payload.purpose === "ai";
+  const repairsProviderAuthentication = payload !== null && typeof payload === "object" && "purpose" in payload
+    && payload.purpose === "ai" && input.repairsProviderAuthentication === true;
   await heartbeat.wakeup(agentId, {
     source: "automation",
     triggerDetail: "system",
@@ -45,6 +49,14 @@ export async function wakeConnectionIntentAfterResolution(
       interactionKind: "connection_intent",
       interactionStatus: input.status,
       mutation: "interaction",
+      // Wake classification reads the payload on stored rows, where the
+      // context snapshot may be absent, so the AI-repair marker lives here too.
+      // repairSourceRunId is the evidence behind that conclusion: gates that
+      // would lift a current agent error re-derive it against the agent's
+      // latest run rather than trusting this delivery-time stamp.
+      ...(repairsProviderAuthentication
+        ? { repairsProviderAuthentication: true, repairSourceRunId: input.loaded.interaction.sourceRunId ?? null }
+        : {}),
     },
     idempotencyKey: `connection-intent:${input.loaded.interaction.id}:${input.status}`,
     requestedByActorType: input.actorType ?? "user",
@@ -68,7 +80,9 @@ export async function wakeConnectionIntentAfterResolution(
         : {}),
       // Provider authentication repair retains its existing restart fence.
       // Tool access alone asks the harness to refresh tools on recovery.
-      ...(repairsProviderAuthentication ? { forceFreshSession: true } : { refreshTools: true }),
+      ...(repairsProviderAuthentication
+        ? { forceFreshSession: true, repairSourceRunId: input.loaded.interaction.sourceRunId ?? null }
+        : { refreshTools: true }),
     },
     issueStateGuard: {
       statuses: ["in_progress", "in_review"],
@@ -251,6 +265,30 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
       loaded.issue = restored;
     }
     if (!["in_progress", "in_review"].includes(loaded.issue.status)) return;
+    const repairsProviderAuthentication = payload?.purpose === "ai"
+      && (interaction.status === "accepted" || retiredForAvailableConnection)
+      && await (async () => {
+        const [assignee] = await db.select({ status: agents.status }).from(agents)
+          .where(and(eq(agents.companyId, claimed.companyId), eq(agents.id, payload.requestingAgentId!)));
+        if (assignee?.status !== "error") return true;
+        if (!interaction.sourceRunId) return false;
+        const [latest] = await db
+          .select({
+            id: heartbeatRuns.id,
+            status: heartbeatRuns.status,
+            errorCode: heartbeatRuns.errorCode,
+            resultJson: heartbeatRuns.resultJson,
+          })
+          .from(heartbeatRuns)
+          .where(and(
+            eq(heartbeatRuns.companyId, claimed.companyId),
+            eq(heartbeatRuns.agentId, payload.requestingAgentId!),
+            sql`${heartbeatRuns.id} = (${latestHeartbeatRunIdForIssueSubquery(claimed.companyId, loaded.issue.id)})`,
+          ));
+        return latest?.id === interaction.sourceRunId
+          && latest.status === "failed"
+          && isAiAuthenticationRepairable(latest);
+      })();
     const durableWake = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, claimed.companyId),
       eq(agentWakeupRequests.idempotencyKey, `connection-intent:${interactionId}:${interaction.status}`),
@@ -263,6 +301,7 @@ export function connectionIntentDeliveryService(db: Db, heartbeat: Pick<Heartbea
         await wakeConnectionIntentAfterResolution(heartbeat, { loaded, status: interaction.status,
           actorId: retiredForAvailableConnection ? "connection-reconciliation" : interaction.resolvedByUserId ?? interaction.addresseeUserId!,
           ...(retiredForAvailableConnection ? { actorType: "system" as const } : {}),
+          repairsProviderAuthentication,
         });
       } catch (error) {
         // The unique wake key also protects overlapping leases. Other failures retry.
