@@ -360,12 +360,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         || issue.status !== "todo" || admission.agentId !== issue.assigneeAgentId) return null;
     const waiting: TaskInterruptionPresentation = { intentId: admission.id, responsibility: "system", state: "working",
       nextRetryAt: null, canRetry: false, userAction: null, sourceRunIds: [], observedRunId: null };
-    // Budget pauses, ordinary pauses and approvals wait on a person; only an
-    // accounting hold settles by itself. Admission records all of them as budget.blocked.
+    // Budget pauses, ordinary pauses and approvals wait on a person; only
+    // pending accounting settles by itself. Admission records all of them as budget.blocked.
     const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval ? "approval"
-      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
+      : admission.reason === UNPRICED_USAGE_WAIT || [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction, ...unpricedPauseWait(userAction, input) };
+    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction, ...(admission.reason === UNPRICED_USAGE_WAIT && userAction === "budget" && ![project?.pauseReason, company?.pauseReason].some(isBudgetPause)
+      ? { retryWait: { reason: UNPRICED_USAGE_WAIT, message: admissionWaitMessages[UNPRICED_USAGE_WAIT] } } : unpricedPauseWait(userAction, input)) };
     return { ...waiting, retryWait: { reason: admission.reason!, message: admissionWaitMessages[admission.reason!] } };
   }
   const system = readSystemRecovery(action?.evidence);

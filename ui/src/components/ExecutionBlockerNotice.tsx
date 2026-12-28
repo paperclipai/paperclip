@@ -23,7 +23,7 @@ const recoveryStepText: Record<NonNullable<TaskInterruptionPresentation["recover
  * attempt to report; a task refused before its first run just waits. */
 function budgetWaitText(presentation: TaskInterruptionPresentation) {
   const wait = presentation.retryWait?.reason === "accounting.unpriced_usage"
-    ? "It is waiting because the agent’s model has no known price. Allow unpriced usage in the budget to continue."
+    ? "It is waiting because this budget has usage with no known price. Allow unpriced usage in the budget to continue."
     : "It is waiting for the budget to allow new work. Raise the budget in Costs.";
   return presentation.observedRunId || presentation.sourceRunIds.length
     ? `Couldn’t finish this attempt. Your message is saved. ${wait}`

@@ -16,6 +16,7 @@ export function UnpricedUsagePausedNotice({ agent }: { agent: Agent }) {
   });
   const policies = usage.data?.policies ?? [];
   const models = usage.data?.models ?? [];
+  const newAgent = usage.data?.cause === "new_agent";
   const allow = useMutation({
     mutationFn: async () => {
       for (const { scopeType, scopeId, metric, windowKind } of policies) {
@@ -38,7 +39,7 @@ export function UnpricedUsagePausedNotice({ agent }: { agent: Agent }) {
         tone="warning"
         icon={PauseCircle}
         compact
-        title={<><span className="font-medium">{agent.name}</span> is paused: {models.length > 0 ? `${models.join(", ")} ${models.length === 1 ? "has" : "have"}` : "its model has"} no known price.</>}
+        title={<><span className="font-medium">{agent.name}</span> is paused: {newAgent ? "another agent created it, and this budget has usage with no known price" : models.length > 0 ? `${models.join(", ")} ${models.length === 1 ? "has" : "have"} no known price` : "its model has no known price"}.</>}
         actions={
           <>
             <Button size="sm" variant="outline" asChild>
@@ -53,7 +54,7 @@ export function UnpricedUsagePausedNotice({ agent }: { agent: Agent }) {
         }
       >
         <p>
-          Paperclip can’t count this cost toward {budgets}. Your messages are saved.
+          {newAgent ? `It waits so that unknown costs can’t grow in ${budgets}.` : `Paperclip can’t count this cost toward ${budgets}.`} Your messages are saved.
           {policies.length > 0 ? " If you allow it, unknown costs no longer stop any agent under this budget." : ""}
         </p>
         {allow.error ? <p role="alert" className="mt-1 text-destructive">{describeError(allow.error).body}</p> : null}

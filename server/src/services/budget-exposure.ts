@@ -963,34 +963,41 @@ export function computeObservedSpends(
 
 export type UnpricedUsageSource = { agentId: string | null; model: string | null };
 
-export async function listUnpricedUsageSources(db: Db, policy: SpendPolicy, now = new Date()): Promise<UnpricedUsageSource[]> {
-  if (policy.metric !== "billed_cents") return [];
-  const { start, end } = budgetWindow(policy.windowKind, now);
-  const inWindow = policy.windowKind === "lifetime" ? sql``
-    : sql`and ce.occurred_at >= ${start.toISOString()}::timestamptz and ce.occurred_at < ${end.toISOString()}::timestamptz`;
-  const eventScope = policy.scopeType === "agent" ? sql`and ce.agent_id = ${policy.scopeId}::uuid`
-    : policy.scopeType === "project" ? sql`and ce.project_id = ${policy.scopeId}::uuid`
-    : policy.scopeType === "team" ? sql`and (
-        ce.agent_id in (${buildTeamAgentsCteBodySql(policy.companyId, policy.scopeId)})
-        or ce.project_id in (select p.id from ${projects} p
-          where p.company_id = ${policy.companyId}::uuid and p.owner_team_id = ${policy.scopeId}::uuid))`
-    : sql``;
+export async function listUnpricedUsageSources(db: Db, policies: readonly SpendPolicy[], now = new Date()): Promise<UnpricedUsageSource[][]> {
+  const result: UnpricedUsageSource[][] = policies.map(() => []);
+  const billed = [...policies.entries()].filter(([, policy]) => policy.metric === "billed_cents");
+  if (billed.length === 0) return result;
   const { hasBrowserHold, browserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown } = browserExposureSql();
-  const [events, browserRuns] = await Promise.all([
-    db.execute<{ agent_id: string | null; model: string | null }>(sql`
-      select distinct ce.agent_id, ce.model from ${costEvents} ce
-      where ce.company_id = ${policy.companyId}::uuid ${inWindow} ${eventScope} and ${buildBlockingUnpricedCostEventSql()}`),
-    db.selectDistinct({ agentId: browserUseSessions.agentId }).from(browserUseRuns)
-      .innerJoin(browserUseSessions, and(eq(browserUseSessions.id, browserUseRuns.sessionId), eq(browserUseSessions.companyId, browserUseRuns.companyId)))
-      .leftJoin(issues, and(eq(issues.id, browserUseSessions.issueId), eq(issues.companyId, browserUseSessions.companyId)))
-      .where(and(eq(browserUseRuns.companyId, policy.companyId), browserIndexPredicate,
-        sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`, unknown,
-        policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
-        policy.scopeType === "project" ? sql`${browserProjectIdExpr} = ${policy.scopeId}` : undefined,
-        policy.scopeType === "team"
-          ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${browserUseSessions.agentId}`, browserProjectIdExpr, true)
-          : undefined)),
-  ]);
-  return [...[...events].map(row => ({ agentId: row.agent_id, model: row.model })),
-    ...browserRuns.map(row => ({ agentId: row.agentId, model: null }))];
+  const eventSelects = billed.map(([index, policy]) => {
+    const { start, end } = budgetWindow(policy.windowKind, now);
+    const inWindow = policy.windowKind === "lifetime" ? sql``
+      : sql`and ce.occurred_at >= ${start.toISOString()}::timestamptz and ce.occurred_at < ${end.toISOString()}::timestamptz`;
+    const eventScope = policy.scopeType === "agent" ? sql`and ce.agent_id = ${policy.scopeId}::uuid`
+      : policy.scopeType === "project" ? sql`and ce.project_id = ${policy.scopeId}::uuid`
+      : policy.scopeType === "team" ? sql`and (
+          ce.agent_id in (${buildTeamAgentsCteBodySql(policy.companyId, policy.scopeId)})
+          or ce.project_id in (select p.id from ${projects} p
+            where p.company_id = ${policy.companyId}::uuid and p.owner_team_id = ${policy.scopeId}::uuid))`
+      : sql``;
+    return sql`(select distinct ${index}::int as policy_index, ce.agent_id, ce.model from ${costEvents} ce
+      where ce.company_id = ${policy.companyId}::uuid ${inWindow} ${eventScope} and ${buildBlockingUnpricedCostEventSql()})`;
+  });
+  const browserSelects = billed.map(([index, policy]) => {
+    const scope = and(eq(browserUseRuns.companyId, policy.companyId), browserIndexPredicate,
+      sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`, unknown,
+      policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
+      policy.scopeType === "project" ? sql`${browserProjectIdExpr} = ${policy.scopeId}` : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${browserUseSessions.agentId}`, browserProjectIdExpr, true)
+        : undefined);
+    return sql`(select distinct ${index}::int as policy_index, ${browserUseSessions.agentId} as agent_id, null::text as model
+      from ${browserUseRuns}
+      inner join ${browserUseSessions} on ${browserUseSessions.id} = ${browserUseRuns.sessionId} and ${browserUseSessions.companyId} = ${browserUseRuns.companyId}
+      left join ${issues} on ${issues.id} = ${browserUseSessions.issueId} and ${issues.companyId} = ${browserUseSessions.companyId}
+      where ${scope})`;
+  });
+  const rows = await db.execute<{ policy_index: number; agent_id: string | null; model: string | null }>(
+    sql.join([...eventSelects, ...browserSelects], sql` union all `));
+  for (const row of rows) result[row.policy_index]!.push({ agentId: row.agent_id, model: row.model });
+  return result;
 }

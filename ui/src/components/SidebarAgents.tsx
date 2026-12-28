@@ -185,7 +185,7 @@ function SidebarAgentItem({
       }
       liveAccessory={
         agent.pauseReason === "budget" || agent.pauseReason === "budget_unpriced"
-          ? <BudgetSidebarMarker title={agent.pauseReason === "budget" ? "Agent paused by budget" : "Agent paused: its model has no known price"} /> : undefined
+          ? <BudgetSidebarMarker title={agent.pauseReason === "budget" ? "Agent paused by budget" : "Agent paused: a budget has usage with no known price"} /> : undefined
       }
     />
   );
@@ -263,7 +263,7 @@ function SidebarAgentItem({
               onPauseResume(agent, isPaused ? "resume" : "pause");
             }}
             disabled={pauseResumeDisabled}
-            title={isBudgetPaused ? agent.pauseReason === "budget" ? "Agent was paused by budget limits" : "Agent was paused because its model has no known price" : undefined}
+            title={isBudgetPaused ? agent.pauseReason === "budget" ? "Agent was paused by budget limits" : "Agent was paused because a budget has usage with no known price" : undefined}
           >
             {isPaused ? <PlayCircle className="size-4" /> : <PauseCircle className="size-4" />}
             <span>{pauseResumeDisabledLabel}</span>

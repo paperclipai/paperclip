@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agents,
   approvals,
   budgetIncidents,
@@ -18,6 +19,8 @@ import {
   teamMembers,
   teams,
 } from "@paperclipai/db";
+import { projectService } from "../services/projects.js";
+import { teamService } from "../services/teams.js";
 import { isBoardOwnedBudgetBlock } from "../services/budget-block-ownership.js";
 import { budgetService, deliverBudgetEnforcement, describeAgentUnpricedUsage, hasPendingBudgetEnforcement, flushBudgetEvaluationWork,
   nextBudgetReconciliationAt, reconcileAgentsBudgetHolds, reconcileDueBudgetPolicies } from "../services/budgets.ts";
@@ -55,6 +58,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await db.delete(budgetIncidents);
     await db.delete(approvals);
     await db.delete(budgetPolicies);
+    await db.delete(activityLog);
     await db.delete(costEvents);
     await db.delete(nativeRunFinalizations);
     await db.delete(heartbeatRuns);
@@ -611,7 +615,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
       .toMatchObject([{ thresholdType: "hard", status: "open" }]);
     expect(await describeAgentUnpricedUsage(db, companyId, agentId)).toMatchObject({ models: ["gemini-unpriced"],
       policies: [{ scopeType: "company", scopeId: companyId, metric: "billed_cents", windowKind: "calendar_month_utc" }] });
-    expect(await describeAgentUnpricedUsage(db, companyId, pricedAgentId)).toEqual({ models: [], policies: [] });
+    expect(await describeAgentUnpricedUsage(db, companyId, pricedAgentId)).toEqual({ cause: null, models: [], policies: [] });
     expect((await budgetService(db).overview(companyId)).pausedAgentCount).toBe(1);
     expect((await budgetService(db).dashboardCounts(companyId)).pausedAgentCount).toBe(1);
 
@@ -662,6 +666,37 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
   });
 
+  it("holds unproven agents that agents created while unpriced usage is blocked", async () => {
+    const { companyId, agentId, projectId } = await createBudgetFixture();
+    const [agentMade, approved, proven, personMade] = await Promise.all([1, 2, 3, 4].map(() => insertSecondAgent(companyId)));
+    const created = (entityId: string, actorType: "agent" | "user", details = {}) => ({ companyId, actorType, actorId: agentId,
+      action: "agent.hire_created", entityType: "agent", entityId, details });
+    await db.insert(activityLog).values([created(agentMade, "agent"), created(approved, "agent", { requiresApproval: true }),
+      created(proven, "agent"), created(personMade, "user")]);
+    await insertCostEvent({ companyId, agentId: proven, projectId, costCents: 5 });
+    const service = budgetService(db);
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
+    expect(await service.getInvocationBlock(companyId, agentMade)).toBeNull();
+    await insertUnpricedEvent({ companyId, agentId });
+    expect(await service.getInvocationBlock(companyId, agentMade)).toMatchObject({ cause: "budget_exhausted",
+      reason: "Agent cannot start work because another agent created it and this budget's recorded usage has no reliable price." });
+    await service.evaluateAffectedScopes(companyId, agentId, null);
+    await flushBudgetEvaluationWork(db, { companyId });
+    expect((await readAgent(agentMade)).lifecycleHolds).toEqual(["budget_unpriced"]);
+    expect(await describeAgentUnpricedUsage(db, companyId, agentMade)).toMatchObject({ cause: "new_agent", models: [], policies: [{ scopeType: "company" }] });
+    for (const id of [approved, proven, personMade]) {
+      expect(await service.getInvocationBlock(companyId, id)).toBeNull();
+      expect((await readAgent(id)).lifecycleHolds).toEqual([]);
+    }
+    const later = await insertSecondAgent(companyId);
+    await db.insert(activityLog).values(created(later, "agent"));
+    await reconcileAgentsBudgetHolds(db, companyId, [later]);
+    expect((await readAgent(later)).lifecycleHolds).toEqual(["budget_unpriced"]);
+    await service.upsertPolicy(companyId, { scopeType: "company", scopeId: companyId, unpricedUsagePolicy: "allow" }, "board");
+    expect((await readAgent(agentMade)).lifecycleHolds).toEqual([]);
+    expect((await readAgent(later)).lifecycleHolds).toEqual([]);
+  });
+
   it("limits a project's unpriced usage to the responsible agent in that project", async () => {
     const { companyId, agentId, projectId } = await createBudgetFixture();
     const pricedAgentId = await insertSecondAgent(companyId);
@@ -692,6 +727,25 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
 
     await db.delete(teamMembers).where(eq(teamMembers.subjectId, agentId));
     await reconcileAgentsBudgetHolds(db, companyId, [agentId]);
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
+  });
+
+  it("releases an agent outside the team when its team-owned project changes owner or the team is archived", async () => {
+    const { companyId, agentId, projectId } = await createBudgetFixture();
+    const [team] = await db.insert(teams).values({ companyId, name: "Owner team", slug: "owner-team" }).returning();
+    await db.update(projects).set({ ownerTeamId: team.id }).where(eq(projects.id, projectId));
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "team", scopeId: team.id, windowKind: "lifetime", amount: 5000 });
+    await insertUnpricedEvent({ companyId, agentId, projectId });
+    await budgetService(db).evaluateAffectedScopes(companyId, agentId, projectId);
+    await flushBudgetEvaluationWork(db, { companyId });
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual(["budget_unpriced"]);
+
+    await projectService(db).update(projectId, { ownerTeamId: null });
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
+    await projectService(db).update(projectId, { ownerTeamId: team.id });
+    expect((await readAgent(agentId)).lifecycleHolds).toEqual(["budget_unpriced"]);
+
+    await teamService(db).archiveTeam(companyId, team.id, { type: "board", source: "local_implicit", userId: "board", isInstanceAdmin: true });
     expect((await readAgent(agentId)).lifecycleHolds).toEqual([]);
   });
 

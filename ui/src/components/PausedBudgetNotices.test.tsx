@@ -114,7 +114,7 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
   }
 
   it("names the unpriced model and allows its usage from the chat", async () => {
-    budgetsApiMock.agentUnpricedUsage.mockResolvedValue({ models: ["gemini-3.1-pro-low"], policies: [
+    budgetsApiMock.agentUnpricedUsage.mockResolvedValue({ cause: "unpriced_usage", models: ["gemini-3.1-pro-low"], policies: [
       { scopeType: "company", scopeId: "company-1", scopeName: "Fifth", metric: "billed_cents", windowKind: "calendar_month_utc" },
     ] });
     budgetsApiMock.upsertPolicy.mockResolvedValue({});
@@ -125,6 +125,15 @@ describe("IssueAssigneePausedNotice and BudgetIncidentCard", () => {
     await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="unpriced-usage-allow"]')!.click());
     expect(budgetsApiMock.upsertPolicy).toHaveBeenCalledWith("company-1", { scopeType: "company", scopeId: "company-1",
       metric: "billed_cents", windowKind: "calendar_month_utc", unpricedUsagePolicy: "allow" });
+  });
+
+  it("says why an agent that another agent created waits", async () => {
+    budgetsApiMock.agentUnpricedUsage.mockResolvedValue({ cause: "new_agent", models: [], policies: [
+      { scopeType: "company", scopeId: "company-1", scopeName: "Fifth", metric: "billed_cents", windowKind: "calendar_month_utc" },
+    ] });
+    renderNotice(makeAgent({ pauseReason: "budget_unpriced" }));
+    await vi.waitFor(() => expect(container.textContent).toContain("Dorian is paused: another agent created it, and this budget has usage with no known price."));
+    expect(container.querySelector('[data-testid="unpriced-usage-allow"]')).not.toBeNull();
   });
 
   it("explains the pause without an allow action when the budget cannot be read", async () => {
