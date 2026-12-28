@@ -15,6 +15,20 @@ export function extractModelName(modelId: string): string {
   return trimmed.slice(trimmed.indexOf("/") + 1).trim();
 }
 
+export function isOpenRouterModelId(modelId: string, provider: string | null | undefined): boolean {
+  return provider === "openrouter" || modelId.startsWith("openrouter/");
+}
+
+export function isValidManualModelId(
+  modelId: string,
+  options: { needsProvider: boolean; provider: string | null | undefined },
+): boolean {
+  if (modelId.length === 0) return false;
+  if (options.needsProvider && !/^[^/]+\/.*[^/]$/.test(modelId)) return false;
+  if (!isOpenRouterModelId(modelId, options.provider)) return true;
+  return /^openrouter\/[^/]+\/.*[^/]$/.test(modelId) && !/\s/.test(modelId);
+}
+
 /**
  * Built-in adapters whose model list arrives in a deliberate order: Claude and Codex by family
  * and version, the runner's Codex list, Gemini with `Auto` first, Grok, Kimi, OpenClaw, and the
