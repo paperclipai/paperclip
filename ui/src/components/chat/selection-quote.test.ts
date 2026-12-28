@@ -21,6 +21,12 @@ describe("normalizeQuotedSelection", () => {
     expect(out.endsWith("…")).toBe(true);
   });
 
+  it("keeps the line-cap suffix inside the character limit", () => {
+    const out = normalizeQuotedSelection(`${"x".repeat(396)}\na\nb\nc`);
+    expect(out.length).toBeLessThanOrEqual(400);
+    expect(out.endsWith("…")).toBe(true);
+  });
+
   it("returns empty text for whitespace-only selections", () => {
     expect(normalizeQuotedSelection("   \n  ")).toBe("");
   });
@@ -48,5 +54,17 @@ describe("buildQuotedBody", () => {
 
   it("passes the body through when the quote is empty", () => {
     expect(buildQuotedBody({ text: "", author: null }, "  body  ")).toBe("body");
+  });
+
+  it("escapes markdown in the selected text and author", () => {
+    expect(buildQuotedBody({ text: "*name*", author: "A*B" }, "ok")).toBe(
+      "> **A\\*B:** \\*name\\*\n\nok",
+    );
+  });
+
+  it("escapes leading block markers", () => {
+    expect(buildQuotedBody({ text: "- item\n> quoted", author: null }, "ok")).toBe(
+      "> \\- item\n> \\> quoted\n\nok",
+    );
   });
 });

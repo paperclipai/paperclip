@@ -1,22 +1,16 @@
-/**
- * Compact selection quoting for issue chat (ATL-3681).
- *
- * A text selection inside the transcript offers a small "Quote" action.
- * The excerpt rides above the reply as a compact quoted block and is sent
- * as a markdown blockquote, so agents see exactly what was referenced.
- */
-
 export interface SelectionQuote {
-  /** Compact quoted excerpt, normalized and length-capped. */
   text: string;
-  /** Author display label captured from the source row, when meaningful. */
   author: string | null;
-  /** Source message id, when the selection came from a known row. */
   messageId: string | null;
 }
 
 export const QUOTE_MAX_LINES = 3;
 export const QUOTE_MAX_CHARS = 400;
+
+function escapeMarkdownText(value: string): string {
+  const escaped = value.replace(/([\\`*_{}[\]<>#|~])/g, "\\$1");
+  return escaped.replace(/^([>+-]|\d+[.)])\s/, "\\$1 ");
+}
 
 export function normalizeQuotedSelection(
   raw: string,
@@ -31,12 +25,12 @@ export function normalizeQuotedSelection(
     .filter(Boolean);
   const droppedLines = lines.length > maxLines;
   let text = lines.slice(0, maxLines).join("\n");
-  if (text.length > maxChars) {
-    text = `${text.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-  } else if (droppedLines) {
-    text = `${text} …`;
+  const suffix = droppedLines ? " …" : "";
+  if (text.length + suffix.length > maxChars) {
+    if (maxChars <= 1) return "…";
+    return `${text.slice(0, maxChars - 1).trimEnd()}…`;
   }
-  return text;
+  return `${text}${suffix}`;
 }
 
 export function buildQuotedBody(
@@ -48,9 +42,10 @@ export function buildQuotedBody(
     .map((line) => line.trim())
     .filter(Boolean);
   if (lines.length === 0) return body.trim();
-  const prefix = quote.author ? `**${quote.author}:** ` : "";
+  const author = quote.author?.trim();
+  const prefix = author ? `**${escapeMarkdownText(author)}:** ` : "";
   const quoted = lines
-    .map((line, index) => `> ${index === 0 ? prefix : ""}${line}`)
+    .map((line, index) => `> ${index === 0 ? prefix : ""}${escapeMarkdownText(line)}`)
     .join("\n");
   const trimmed = body.trim();
   return trimmed ? `${quoted}\n\n${trimmed}` : quoted;

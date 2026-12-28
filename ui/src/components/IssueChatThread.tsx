@@ -576,10 +576,8 @@ interface IssueChatComposerProps {
   issueStatus?: string;
   issueWorkMode?: IssueWorkMode;
   onWorkModeChange?: (workMode: IssueWorkMode) => Promise<void> | void;
-  /** Compact quoted selection attached above the reply (ATL-3681). */
   quote?: SelectionQuote | null;
-  /** Clears the attached quote after a successful send or user dismissal. */
-  onClearQuote?: () => void;
+  onClearQuote?: (sent?: SelectionQuote | null) => void;
 }
 
 interface IssueChatThreadProps {
@@ -4765,6 +4763,9 @@ const IssueChatComposer = forwardRef<
   }, [draftKey]);
   const bodyRef = useRef(body);
   bodyRef.current = body;
+  const quoteAttemptRef = useRef<{ attemptId: string; quote: SelectionQuote } | null>(
+    null,
+  );
   const reconciledSubmissionRef = useRef<{ draftKey: string | undefined; attemptId: string } | null>(null);
   // Only the account that made a request may replay it.
   const draftOwner = useDraftOwner();
@@ -4920,6 +4921,11 @@ const IssueChatComposer = forwardRef<
     const { attemptId } = uncertainSubmission;
     const reconciled = reconciledSubmissionRef.current;
     if (reconciled && reconciled.draftKey === draftKey && reconciled.attemptId === attemptId) return;
+    if (quoteAttemptRef.current?.attemptId === attemptId) {
+      const settledQuote = quoteAttemptRef.current.quote;
+      quoteAttemptRef.current = null;
+      onClearQuote?.(settledQuote);
+    }
     const nextDraft = uncertainSubmission.nextDraftOffset === undefined
       ? "" : bodyRef.current.slice(uncertainSubmission.nextDraftOffset);
     const submittedIds = uncertainSubmission.submittedAttachmentIds;
@@ -4960,7 +4966,7 @@ const IssueChatComposer = forwardRef<
     setBody(nextDraft);
     bodyRef.current = nextDraft;
     setComposerAttachments(nextAttachments);
-  }, [confirmedSubmissionIds, draftKey, resentSubmissionIds, sharedDraftKey, uncertainSubmission]);
+  }, [confirmedSubmissionIds, draftKey, onClearQuote, resentSubmissionIds, sharedDraftKey, uncertainSubmission]);
 
   async function resendUncertainSubmission(): Promise<SendOutcome> {
     if (!isCurrentAccount()) return "pending";
@@ -4983,6 +4989,9 @@ const IssueChatComposer = forwardRef<
       const failure = classifySendFailure(error);
       if (failure === "rejected") {
         // A definitive answer: the text is already back in the editor.
+        if (quoteAttemptRef.current?.attemptId === submission.attemptId) {
+          quoteAttemptRef.current = null;
+        }
         if (taskKey) clearDraftSubmission(taskKey, submission.attemptId);
         if (mountedTaskKey.current === taskKey) setUncertainSubmission(null);
       }
@@ -5127,8 +5136,9 @@ const IssueChatComposer = forwardRef<
     )
       ? true
       : undefined;
+    const submittedQuote = quote;
     const submittedBody = [
-      quote ? buildQuotedBody(quote, trimmed) : trimmed,
+      submittedQuote ? buildQuotedBody(submittedQuote, trimmed) : trimmed,
       ...attachedFiles.map(
         (item) =>
           `[${item.name.replace(/[[\]]/g, "\\$&")}](${item.contentPath})`,
@@ -5175,6 +5185,7 @@ const IssueChatComposer = forwardRef<
         return;
       }
       attemptId = createUuid();
+      if (submittedQuote) quoteAttemptRef.current = { attemptId, quote: submittedQuote };
       if (requestOwner === undefined) markRequestUnbound(attemptId);
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
@@ -5200,7 +5211,8 @@ const IssueChatComposer = forwardRef<
             attachmentIds.length ? attachmentIds : undefined, attemptId);
       queueViewportRestore(viewportSnapshot);
       await sendPromise;
-      onClearQuote?.();
+      if (quoteAttemptRef.current?.attemptId === attemptId) quoteAttemptRef.current = null;
+      onClearQuote?.(submittedQuote);
       // Settle the captured task even if the user navigated away. The exact
       // attempt guard preserves any newer submission in this or another tab.
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
@@ -5228,8 +5240,10 @@ const IssueChatComposer = forwardRef<
         setUncertainSubmission(uncertain);
         if (draftKey && loadDraftSubmission(draftKey)?.attemptId === attemptId)
           saveDraftSubmission(draftKey, uncertain);
-      } else if (draftKey && attemptId)
-        clearDraftSubmission(draftKey, attemptId);
+      } else if (attemptId) {
+        if (quoteAttemptRef.current?.attemptId === attemptId) quoteAttemptRef.current = null;
+        if (draftKey) clearDraftSubmission(draftKey, attemptId);
+      }
       const restoredBody = nextDraft ? `${trimmed}\n\n${nextDraft}` : trimmed;
       if (draftKey) saveDraft(draftKey, restoredBody, attemptId ?? undefined);
       setBody(restoredBody);
@@ -5596,7 +5610,7 @@ const IssueChatComposer = forwardRef<
             aria-label="Remove quoted selection"
             title="Remove quote"
             className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={onClearQuote}
+            onClick={() => onClearQuote?.()}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -6015,9 +6029,9 @@ export function IssueChatThread({
     left: number;
     quote: SelectionQuote;
   } | null>(null);
-  const clearComposerQuote = useCallback(() => setComposerQuote(null), []);
-  // Compact quote-reply (ATL-3681): while a text selection is held inside the
-  // transcript, surface a small "Quote" action anchored just above it.
+  const clearComposerQuote = useCallback((sent?: SelectionQuote | null) => {
+    setComposerQuote((current) => (sent ? (current === sent ? null : current) : null));
+  }, []);
   useEffect(() => {
     let frame: number | null = null;
     const readSelection = () => {
@@ -6034,8 +6048,14 @@ export function IssueChatThread({
         sel.anchorNode instanceof Element
           ? sel.anchorNode
           : sel.anchorNode?.parentElement ?? null;
+      const focusEl =
+        sel.focusNode instanceof Element
+          ? sel.focusNode
+          : sel.focusNode?.parentElement ?? null;
       const row = anchorEl?.closest('[data-testid="issue-chat-message-row"]') ?? null;
-      if (!text || !viewport || !row || !viewport.contains(row)) {
+      const focusRow =
+        focusEl?.closest('[data-testid="issue-chat-message-row"]') ?? null;
+      if (!text || !viewport || !row || row !== focusRow || !viewport.contains(row)) {
         setSelectionQuoteTarget(null);
         return;
       }
@@ -6044,12 +6064,24 @@ export function IssueChatThread({
         setSelectionQuoteTarget(null);
         return;
       }
-      // Sit above the selection when there is room; flip below near the top
-      // edge, and always below on touch so the OS selection menu stays clear.
+      const BUTTON_HEIGHT = 28;
+      const GAP = 8;
       const coarse = window.matchMedia?.("(pointer: coarse)").matches ?? false;
-      const above = rect.top - 40;
+      const spaceAbove = rect.top - GAP;
+      const spaceBelow = window.innerHeight - rect.bottom - GAP;
+      const preferredTop = coarse
+        ? spaceBelow >= BUTTON_HEIGHT
+          ? rect.bottom + GAP
+          : rect.top - GAP - BUTTON_HEIGHT
+        : spaceAbove >= BUTTON_HEIGHT
+          ? rect.top - GAP - BUTTON_HEIGHT
+          : rect.bottom + GAP;
+      const top = Math.min(
+        Math.max(GAP, preferredTop),
+        Math.max(GAP, window.innerHeight - BUTTON_HEIGHT - GAP),
+      );
       setSelectionQuoteTarget({
-        top: coarse || above < 8 ? rect.bottom + 8 : above,
+        top,
         left: Math.min(
           Math.max(8, rect.left),
           Math.max(8, window.innerWidth - 150),
@@ -6066,7 +6098,6 @@ export function IssueChatThread({
       frame = window.requestAnimationFrame(readSelection);
     };
     const onViewportMove = () => {
-      // Keep the affordance glued to the selection while the transcript scrolls.
       scheduleRead();
     };
     document.addEventListener("selectionchange", scheduleRead);
