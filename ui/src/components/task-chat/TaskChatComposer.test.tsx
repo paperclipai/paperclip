@@ -4637,6 +4637,37 @@ beforeEach(() => {
       expect(onDismiss).toHaveBeenCalledTimes(1);
       expect(onSkip).not.toHaveBeenCalled();
     });
+
+    it("uses flex overflow-hidden on desktop takeover when selfScrolling is true so outer card does not double-scroll", () => {
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+          id: "decision-view-1",
+          label: "Review 5 ready social posts",
+          pendingCount: 1,
+          content: <div data-testid="self-scrolling-child">Dynamic view</div>,
+          onDismiss: vi.fn(),
+          onSkip: vi.fn(),
+          hideSkip: true,
+          selfScrolling: true,
+        },
+      });
+
+      const section = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover"]',
+      );
+      const body = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover-body"]',
+      );
+      expect(section?.className).toContain("flex");
+      expect(section?.className).toContain("flex-col");
+      expect(section?.className).toContain("overflow-hidden");
+      expect(section?.className).not.toContain("overflow-y-auto");
+      expect(body?.className).toContain("min-h-0");
+      expect(body?.className).toContain("flex-col");
+      expect(body?.className).not.toContain("overflow-y-auto");
+    });
   });
 });
 

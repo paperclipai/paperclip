@@ -494,6 +494,7 @@ export const queryKeys = {
         filters?.projectId ?? "__all-projects__",
       ] as const,
     detail: (id: string) => ["routines", "detail", id] as const,
+    accessMembers: (id: string) => ["routines", "access-members", id] as const,
     runs: (id: string) => ["routines", "runs", id] as const,
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,

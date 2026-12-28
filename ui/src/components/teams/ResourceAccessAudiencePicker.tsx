@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, Globe, Lock, Trash2, UserPlus } from "lucide-react";
 import {
   renderAccessIdentity,
@@ -385,14 +385,16 @@ export function ResourceAccessAudiencePicker({
           >
             {owners.map((owner) => (
               <div key={owner.id} className="flex items-center justify-between gap-3 py-2">
-                <div className="min-w-0 flex-1">
-                  <Identity
-                    name={owner.displayName}
-                    avatarUrl={owner.avatarUrl}
-                    size="sm"
-                  />
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <EntityRowAvatar entity={owner} />
+                  <div className="min-w-0">
+                    <div className="truncate text-sm text-foreground">{owner.displayName}</div>
+                    <div className="text-xs text-muted-foreground">{entitySubtitle(owner)}</div>
+                  </div>
                 </div>
-                <span className="shrink-0 text-xs text-muted-foreground">Owner</span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {owner.ownerLabel ?? "Owner"}
+                </span>
               </div>
             ))}
 
@@ -473,12 +475,15 @@ export function ResourceAccessAudiencePicker({
 export interface ResourceShareDialogProps extends ResourceAccessAudiencePickerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Optional banner (such as an error state with retry) rendered above the picker. */
+  headerContent?: ReactNode;
 }
 
 export function ResourceShareDialog({
   open,
   onOpenChange,
   resourceName,
+  headerContent,
   ...pickerProps
 }: ResourceShareDialogProps) {
   const isPrivate = pickerProps.hideVisibilityToggle || pickerProps.value.visibility === "private";
@@ -503,6 +508,7 @@ export function ResourceShareDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {headerContent}
         <ResourceAccessAudiencePicker resourceName={resourceName} {...pickerProps} />
       </DialogContent>
     </Dialog>

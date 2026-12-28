@@ -3726,6 +3726,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   selectedPendingInput.interaction,
                 )
               : runtimeRequestReplacesComposerSkip(selectedPendingInput.item),
+          selfScrolling:
+            selectedPendingInput.kind === "durable" &&
+            selectedPendingInput.interaction.kind === "request_decision_view",
         }
       : null;
   const expansionState = useRef(new Map<string, boolean>());
