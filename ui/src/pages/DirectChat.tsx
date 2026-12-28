@@ -177,9 +177,29 @@ function DirectChatConversation() {
       endRef.current?.scrollIntoView({ block: "end" });
     }
   }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage, earlierError]);
+  // Whether the end of the conversation is on screen, or close to it. A
+  // reader who has scrolled up to older messages keeps their place when a
+  // new message arrives.
+  const atEndRef = useRef(true);
+  const hasThread = thread.data !== undefined;
   useEffect(() => {
-    if (newestId && !seeking) endRef.current?.scrollIntoView({ block: "end" });
-    // A new newest message scrolls to it; finishing a jump does not.
+    const end = endRef.current;
+    if (!hasThread || !end || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      ([entry]) => { if (entry) atEndRef.current = entry.isIntersecting; },
+      { rootMargin: "0px 0px 160px 0px" },
+    );
+    observer.observe(end);
+    return () => observer.disconnect();
+  }, [hasThread]);
+  const openedRef = useRef(false);
+  useEffect(() => {
+    if (!newestId || seeking) return;
+    const opening = !openedRef.current;
+    openedRef.current = true;
+    // Opening the conversation, the reader's own message, and a message that
+    // arrives while the end is on screen scroll to the end. Finishing a jump does not.
+    if (opening || atEndRef.current || !newestFromOther) endRef.current?.scrollIntoView({ block: "end" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newestId]);
 
