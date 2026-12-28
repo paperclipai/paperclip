@@ -194,6 +194,21 @@ describe("instance experimental settings validators", () => {
     });
   });
 
+  it("defaults the three-column inbox off", () => {
+    const settings = instanceExperimentalSettingsSchema.parse({});
+
+    expect(settings.enableThreeColumnDecisionInbox).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableThreeColumnDecisionInbox: true }))
+      .toEqual({ enableThreeColumnDecisionInbox: true });
+  });
+
+  it("accepts employee access only in the settings response", () => {
+    const grant = { canUseThreeColumnDecisionInbox: true };
+    expect(instanceExperimentalSettingsWithManagedSchema.parse(grant)).toMatchObject(grant);
+    expect(patchInstanceExperimentalSettingsSchema.parse(grant)).toEqual({});
+    expect(instanceExperimentalSettingsSchema.safeParse(grant).success).toBe(false);
+  });
+
   it("accepts server info debug view patches", () => {
     expect(
       patchInstanceExperimentalSettingsSchema.parse({
@@ -256,6 +271,18 @@ describe("instance experimental settings validators", () => {
       enableCodeMode: false,
     });
     expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableCodeMode: "true" }).success).toBe(false);
+  });
+
+  it("defaults Dotta's Right Task off and accepts explicit boolean patches", () => {
+    expect(instanceExperimentalSettingsSchema.parse({}).enableDottasRightTask).toBe(false);
+    expect(patchInstanceExperimentalSettingsSchema.parse({})).not.toHaveProperty("enableDottasRightTask");
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDottasRightTask: true })).toEqual({
+      enableDottasRightTask: true,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableDottasRightTask: false })).toEqual({
+      enableDottasRightTask: false,
+    });
+    expect(patchInstanceExperimentalSettingsSchema.safeParse({ enableDottasRightTask: "true" }).success).toBe(false);
   });
 
   it("defaults Teams off and accepts explicit boolean patches", () => {

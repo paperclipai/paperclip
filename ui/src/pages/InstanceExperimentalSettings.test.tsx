@@ -101,6 +101,7 @@ describe("InstanceExperimentalSettings", () => {
     await vi.waitFor(() => expect(container.querySelector("#experimental-enableCodeMode")).not.toBeNull());
     expect(container.querySelector('[role="alert"]')).toBe(warning);
     expect(container.querySelector('#experimental-legacy-ui')).toBe(first);
+    expect(container.querySelector('#experimental-dec-chat-layout')).not.toBeNull();
     expect(container.querySelectorAll("h1")).toHaveLength(1);
     expect(container.querySelector("#experimental-enableStreamlinedUi")).toBeNull();
     expect(container.querySelector("#experimental-enableEnvironments")).toBeNull();

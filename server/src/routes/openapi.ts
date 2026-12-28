@@ -127,6 +127,7 @@ import {
   prepareWorkspaceRepositorySchema,
   // Project
   createProjectSchema,
+  projectContextInputSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
@@ -2193,7 +2194,7 @@ const cloudTrialInferenceStatusSchema = z.object({
   limitUsdCents: z.number().int(),
   spentUsdCents: z.number().int(),
   remainingUsdCents: z.number().int(),
-  defaultModel: z.string(),
+  defaultModel: z.string().nullable(),
   migrationTargetModels: z
     .array(
       z.object({
@@ -2286,7 +2287,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
   description:
-    "Requires an authenticated user session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+    "Requires an authenticated user session with access to companyId. Dispatches starter-inference funnel events to active server telemetry plugin subscribers (no-op when no telemetry plugin is active).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(cloudTrialTelemetryEventSchema),
@@ -2304,7 +2305,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a subscriber accepts the event or delivery times out with an uncertain result (preventing a possible duplicate browser send), and 0 when server-side delivery is inactive or refused.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },
@@ -4102,15 +4103,24 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description:
+    "Update agent configuration or pause, resume, or terminate an agent. Manage instruction files through PUT /api/agents/{id}/instructions-bundle/file.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(
+      updateAgentSchema.omit({
+        permissions: true,
+        spentMonthlyCents: true,
+        instructionsBundle: true,
+      }),
+    ),
   },
   responses: {
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+    409: r.conflict,
   },
 });
 
@@ -5315,6 +5325,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/comments/{commentId}/undo",
+  tags: ["issues"],
+  summary: "Undo your last message",
+  description: "Board users only. Removes the caller's last message and the agent replies to it from the conversation, and returns the message text and attachments so they can be sent again. Files, tasks and other changes the agent made are not reverted. Returns 409 with code undo_run_active and the runIds to cancel while an agent is still working on the task. Each undo is recorded in the activity log as issue.message_undone.",
+  request: { params: z.object({ id: z.string(), commentId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/issues/{id}/privacy-constraints",
   tags: ["issues"],
@@ -5834,6 +5854,70 @@ registry.registerPath({
     404: r.notFound,
     422: r.unprocessable,
   },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/project-context/uploads",
+  tags: ["projects"],
+  summary: "Upload a draft project context file",
+  description: "Upload a file or folder entry as a draft project context asset before creating a project. Attach the returned assetId via POST /api/companies/{companyId}/projects (context.fileUploads) or POST /api/projects/{id}/context/links.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+  },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/context",
+  tags: ["projects"],
+  summary: "List project context items",
+  description: "Returns uploaded files, linked chats/tasks, and linked artifacts attached to the project that the caller is authorized to read.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/context/files",
+  tags: ["projects"],
+  summary: "Upload and attach a file to project context",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/context/links",
+  tags: ["projects"],
+  summary: "Attach uploaded files, chats, or artifacts to project context",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(projectContextInputSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/context/folders",
+  tags: ["projects"],
+  summary: "Remove all uploaded files in a project context folder",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({ folder: z.string() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/context/{itemId}",
+  tags: ["projects"],
+  summary: "Remove a project context item",
+  request: { params: z.object({ id: z.string(), itemId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -8780,7 +8864,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Edit a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8828,7 +8912,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Delete a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8856,7 +8940,7 @@ registry.registerPath({
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid().nullable(),
       }),
     ),
   },
@@ -8876,12 +8960,12 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Steer a queued issue comment into the active native run",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid(),
       }),
     ),
   },

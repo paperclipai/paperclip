@@ -51,7 +51,7 @@ POST /api/companies/{companyId}/routines
 }
 ```
 
-**Standard-trust agents can only create routines assigned to themselves.** Users can assign to any agent. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
+**Standard-trust agents can only create routines assigned to themselves and cannot configure routine `env` bindings (`403 Forbidden`).** Users can assign to any agent and configure `env` bindings. Agents with `low_trust_review` or `denied` trust resolution cannot create, modify, trigger, or suggest routines (`403 Forbidden` on routine mutations, manual runs, `POST /api/issues/{issueId}/routine-suggestions`, and `POST /api/issues/{issueId}/automation-proposals`). Similarly, non-standard trust agents receive `[]` from `GET /api/companies/{companyId}/folders`, `404 Not Found` from `GET /api/companies/{companyId}/folders/{folderId}`, `403 Forbidden` on routine/skill folder mutations, and redacted `folderId`/`folderPath` fields on skill reads.
 
 Fields:
 
@@ -93,7 +93,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run) and cannot reassign a routine to another agent.** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run), cannot configure routine `env` bindings, and cannot reassign a routine to another agent (including when acting for a responsible person if the routine has `env` bindings, `403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -139,7 +139,7 @@ Adds or removes a `done`, `check`, `thumbs_up` or `question` reaction on a routi
 POST /api/routines/{routineId}/revisions/{revisionId}/restore
 ```
 
-Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale).
+Restores a historical routine definition by creating a new latest revision copied from the selected revision. Historical revision rows, routine run history, and activity history are preserved. If restoring a deleted webhook trigger requires recreating it, the response can include one-time replacement secret material for that trigger. Optionally pass `{ "expectedLatestRevisionId": "{latestRevisionId}" }` in the JSON body to guard against restoring over newer concurrent edits (`409 Conflict` when stale). Agent callers cannot restore a revision that changes `env` bindings or changes `assigneeAgentId` on a routine carrying `env` bindings (`403 Forbidden`).
 
 ## Add Trigger
 
@@ -223,7 +223,7 @@ POST /api/routines/{routineId}/run
 
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
-A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`.
+A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, and cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings (`403 Forbidden`).
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 
@@ -283,7 +283,7 @@ For app-webhook triggers, the sender's JSON is also copied into the execution
 task. Normal webhook intake does not apply a provider-specific field allowlist
 or a general payload scrubber. Send only data suitable for company-readable
 routine history; authentication and creation provenance do not certify the
-payload's privacy. See the [Sentry tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
+payload's privacy. See the [external error-reporter repair tutorial](../guides/board-operator/sentry-run-failure-repairs.md)
 for source-side scrubbing and setup checks.
 
 For bearer, GitHub HMAC, and unsigned triggers, send a stable `Idempotency-Key`
@@ -332,7 +332,11 @@ Timestamped HMAC always uses trigger-scoped anti-replay receipts and rejects a
 routine-scope request with `400`. Setup checks create no routine runs; their
 content-free test receipts remain associated with the setup trigger.
 
-For a worked example that uses the normal webhook with Sentry, see
+For a worked example that wires an external error reporter (using Sentry via
+Core's vendor-neutral `Symbol.for("paperclip.serverErrorReporter")` hook and
+`PAPERCLIP_RUN_FAILURE_REPORTING`; see
+[doc/observability.md#external-error-reporting-hooks](https://github.com/paperclipai/paperclip/blob/master/doc/observability.md#external-error-reporting-hooks))
+to a normal routine webhook, see
 [Repair Failed Runs from Sentry](../guides/board-operator/sentry-run-failure-repairs.md).
 
 ## List Runs

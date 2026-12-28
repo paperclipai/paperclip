@@ -291,6 +291,7 @@ export interface NativeExecutionInputV5 extends Omit<NativeExecutionInputV4, "sc
   completionSources?: NativeCompletionSources;
   /** Structured clean turn input for Microsoft Foundry remote agents, built from typed server wake/task state. */
   foundryTurnInput?: NativeAzureFoundryTurnInput;
+  directReply?: true;
 }
 
 export interface NativeExecutionInputV6 extends Omit<NativeExecutionInputV5, "schema" | "provider" | "workspace" | "session"> {
@@ -499,7 +500,7 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     ...(isV2 ? ["executionMode", "planningContext"] : []),
     ...(isV3 ? ["runtimeContext"] : []),
     ...(isV4 ? ["continuationPrompt", "resumedTaskPrompt", "initialCommunicationGuidance"] : []),
-    ...(isV5 ? ["completionSources", "foundryTurnInput"] : []),
+    ...(isV5 ? ["completionSources", "foundryTurnInput", "directReply"] : []),
     ...(isV7 ? ["homeMode"] : []),
   ], "input");
   if (!isV2 && input.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V1) {
@@ -1054,12 +1055,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     provider: parsedProvider as NativeProviderConfigV10,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   if (isV9) return {
     ...withPermissions, schema: NATIVE_EXECUTION_INPUT_SCHEMA_V9, homeMode: input.homeMode as NativeHomeMode,
     provider: parsedProvider as NativeProviderConfigV9,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
   return {
     ...withPermissions,
@@ -1067,7 +1070,14 @@ export function parseNativeExecutionInput(value: unknown): NativeExecutionInput 
     provider: parsedProvider as NativeProviderConfigV5,
     ...(input.completionSources !== undefined ? { completionSources: parseCompletionSources(input.completionSources) } : {}),
     ...(input.foundryTurnInput !== undefined ? { foundryTurnInput: parseFoundryTurnInput(input.foundryTurnInput, parsedProvider.kind) } : {}),
+    ...parseDirectReply(input.directReply),
   };
+}
+
+function parseDirectReply(value: unknown): { directReply?: true } {
+  if (value === undefined) return {};
+  if (value !== true) throw new NativeExecutionInputError("input.directReply must be true when present");
+  return { directReply: true };
 }
 
 function parseFoundryTurnInput(value: unknown, providerKind: string): NativeAzureFoundryTurnInput {

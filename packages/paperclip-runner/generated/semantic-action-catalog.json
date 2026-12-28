@@ -3489,6 +3489,138 @@
   },
   {
     "allowedModes": [
+      "standard",
+      "planning",
+      "skill_test"
+    ],
+    "description": "Add a reusable routine template to the company Routines Directory so anyone in the company can install it. Attributed to the creating agent. Requires Installable Routines.",
+    "effect": "write",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "description": "Optional category: chief-of-staff, engineering, quality-ops, support, or community.",
+          "type": "string"
+        },
+        "defaultSchedule": {
+          "additionalProperties": true,
+          "description": "Default schedule: { frequency: hourly|daily|weekdays|weekly|monthly, hour?, minute?, intervalHours?, dayOfWeek?, dayOfMonth? }. Weekly requires dayOfWeek; monthly requires dayOfMonth.",
+          "properties": {
+            "frequency": {
+              "enum": [
+                "hourly",
+                "daily",
+                "weekdays",
+                "weekly",
+                "monthly"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "frequency"
+          ],
+          "type": "object"
+        },
+        "icon": {
+          "description": "Optional icon: sunrise, git-pull-request, flask-conical, bug, message-square, life-buoy, file-text, or repeat.",
+          "type": "string"
+        },
+        "instructions": {
+          "description": "Markdown instructions for the routine. May include {{field_key}} placeholders matching setupFields.",
+          "maxLength": 50000,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "description": "Display name for the routine template in the Routines Directory.",
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "optionalConnections": {
+          "description": "Optional connection service keys.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "recommendedRole": {
+          "description": "Optional recommended agent role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendedSkills": {
+          "description": "Optional recommended skill keys.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "requiredConnections": {
+          "description": "Optional required connection service keys (e.g. github, slack).",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "setupFields": {
+          "description": "Optional setup fields: [{ key, label, type?, placeholder?, hint?, required?, default?, options? }].",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "maxItems": 20,
+          "type": "array"
+        },
+        "slug": {
+          "description": "Optional URL slug (lowercase letters, numbers, hyphens). Auto-generated from name if omitted.",
+          "maxLength": 100,
+          "minLength": 1,
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "type": "string"
+        },
+        "tagline": {
+          "description": "One-line summary shown on the Routines Directory card.",
+          "maxLength": 500,
+          "minLength": 1,
+          "type": "string"
+        },
+        "tags": {
+          "description": "Optional search tags.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 20,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "tagline",
+        "instructions",
+        "defaultSchedule"
+      ],
+      "type": "object"
+    },
+    "operationId": "create_routine_template",
+    "outputSchema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "placement": "optional",
+    "requiredClaims": [],
+    "schema": "paperclip.semantic-action.v1",
+    "title": "Create routine template",
+    "version": 1
+  },
+  {
+    "allowedModes": [
       "standard"
     ],
     "description": "Change a company skill's catalog details outside SKILL.md: its tagline (one line) and categories; send tagline, categories or both. Its name and description are SKILL.md frontmatter; change those with update_skill. Uses the skill page's edit policy.",

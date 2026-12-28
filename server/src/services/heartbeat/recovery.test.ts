@@ -43,6 +43,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 
 const native = vi.hoisted(() => ({
   closeIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
+  parkIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
   detach: vi.fn(async () => 0),
   finalizations: vi.fn(async (_db: Db, _ids?: string[], _options?: unknown) => undefined),
   cleanups: vi.fn<() => Promise<void>>(async () => undefined),
@@ -61,6 +62,7 @@ vi.mock("../hot-restart.js", async (importOriginal) => ({
 vi.mock("../native-runtime/index.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../native-runtime/index.js")>(),
   closeIdleWarmNativeSessionsForRestart: native.closeIdle,
+  parkIdleWarmNativeSessionsForShutdown: native.parkIdle,
   detachNativeSessionsForRestart: native.detach,
   reconcileNativeFinalizations: native.finalizations,
   claimNativeRestartRecoveries: native.claims,
@@ -1750,6 +1752,34 @@ describePostgres("heartbeat recovery module ownership", () => {
       expect(await finalization(run.id)).toMatchObject({ recoveryState: "awaiting_runner_reattach" });
     } finally {
       finishDetach?.();
+      await removeNativeRun(run.id);
+    }
+  });
+
+  it.each(["drains", "skips the drain"])("parks idle runners at once at a shutdown that %s, and waits for them", async mode => {
+    const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
+    const drains = mode === "drains";
+    if (!drains) hotRestart.read.mockResolvedValue({ version: 1, requestedAt: new Date().toISOString(), previousServerPid: process.pid,
+      previousServerVersion: null, drainRequired: false, requestedByRunId: null, preflightActiveRunIds: [] });
+    let finishDetach!: () => void, finishPark!: () => void;
+    if (drains) native.detach.mockImplementationOnce(() => new Promise<number>(resolve => { finishDetach = () => resolve(0); }));
+    native.parkIdle.mockClear().mockImplementationOnce(() => new Promise(resolve => { finishPark = () => resolve({ closed: 1, failed: 0 }); }));
+    try {
+      let handedOff = false;
+      const early = recovery.handOffNativeRunsForShutdown("SIGTERM").finally(() => { handedOff = true; });
+      expect(native.parkIdle).toHaveBeenCalledTimes(1);
+      if (drains) {
+        await vi.waitFor(() => expect(native.detach).toHaveBeenCalledTimes(1));
+        finishDetach();
+      }
+      await drainHasStarted();
+      expect(handedOff).toBe(false);
+      finishPark();
+      expect(await early).toEqual(drains ? [run.id] : []);
+      expect(native.detach).toHaveBeenCalledTimes(drains ? 1 : 0);
+    } finally {
+      finishDetach?.();
+      finishPark?.();
       await removeNativeRun(run.id);
     }
   });

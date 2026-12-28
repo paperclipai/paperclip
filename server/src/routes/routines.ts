@@ -295,6 +295,9 @@ export function routineRoutes(
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
     await assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    if (req.actor.type === "agent" && req.body.env !== undefined) {
+      throw forbidden("Agents cannot configure routine environment variables");
+    }
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -640,10 +643,22 @@ export function routineRoutes(
       }
       await assertBoardCanAssignTasks(req, routine.companyId);
     }
+    if (req.actor.type === "agent" && req.body.env !== undefined) {
+      throw forbidden("Agents cannot configure routine environment variables");
+    }
     if (assigneeWillChange) {
       await assertBoardCanAssignTasks(req, routine.companyId);
       // Taking a routine from another agent, or handing one on, is an assignment the person must be allowed to make.
       await assertAgentCanAssign(req, routine, false);
+      // Fast pre-check; svc.update re-enforces this against locked.env and locked.assigneeAgentId under FOR UPDATE.
+      if (
+        req.actor.type === "agent" &&
+        routine.env &&
+        typeof routine.env === "object" &&
+        Object.keys(routine.env).length > 0
+      ) {
+        throw forbidden("Agents cannot reassign routines with environment variables");
+      }
     }
     const statusWillActivate =
       req.body.status !== undefined &&
@@ -996,8 +1011,21 @@ export function routineRoutes(
       return;
     }
     await assertBoardCanAssignTasks(req, routine.companyId);
+    const effectiveAssigneeAgentId = req.body.assigneeAgentId ?? routine.assigneeAgentId;
+    const runsRoutineSelf =
+      routine.assigneeAgentId === req.actor.agentId &&
+      effectiveAssigneeAgentId === req.actor.agentId;
     // Starting another agent's routine starts that agent's work, as an assignment does.
-    await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId);
+    await assertAgentCanAssign(req, routine, runsRoutineSelf);
+    if (
+      req.actor.type === "agent" &&
+      effectiveAssigneeAgentId !== routine.assigneeAgentId &&
+      routine.env &&
+      typeof routine.env === "object" &&
+      Object.keys(routine.env).length > 0
+    ) {
+      throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+    }
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,

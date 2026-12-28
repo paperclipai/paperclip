@@ -1,4 +1,4 @@
-import type { AgentAppearance } from "@paperclipai/shared";
+import type { AgentAppearance, TeamAgentTrustPosture } from "@paperclipai/shared";
 
 export type TeamDefaultVisibility = "team_private" | "company_open";
 
@@ -38,8 +38,10 @@ export interface TeamSummary {
   description?: string | null;
   defaultVisibility: TeamDefaultVisibility;
   isLowTrustPod: boolean;
+  agentTrustPosture?: TeamAgentTrustPosture;
   humanCount: number;
   agentCount: number;
+  standardTrustAgentCount?: number;
   lowTrustAgentCount: number;
   currentActorRole?: TeamMemberRole | null;
   subjectRole?: TeamMemberRole | null;

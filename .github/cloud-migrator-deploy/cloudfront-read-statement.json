@@ -5,10 +5,10 @@
     "Service": "cloudfront.amazonaws.com"
   },
   "Action": "s3:GetObject",
-  "Resource": "arn:aws:s3:::paperclipai-runner-e2e-history-078455283791-us-east-1/cloud-migrators/v1/*",
+  "Resource": "arn:aws:s3:::<S3_BUCKET>/cloud-migrators/v1/*",
   "Condition": {
     "StringEquals": {
-      "AWS:SourceArn": "arn:aws:cloudfront::078455283791:distribution/E3GTU28BBO2SFR"
+      "AWS:SourceArn": "arn:aws:cloudfront::<AWS_ACCOUNT_ID>:distribution/<CLOUDFRONT_DISTRIBUTION_ID>"
     }
   }
 }

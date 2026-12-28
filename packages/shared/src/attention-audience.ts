@@ -12,6 +12,7 @@ export const ATTENTION_AUDIENCE_REASON_TEXT: Record<AttentionAudienceReason, str
   reviewer: "You are the reviewer",
   assignee: "Assigned to you",
   instigator: "You created the original task",
+  chat_handoff: "You started this task in a chat",
   requester: "You requested this",
   // Escalation owners (Rule 2 step 5): the project's decision owner comes
   // before the company's default decision owner; the budget owner gets budget

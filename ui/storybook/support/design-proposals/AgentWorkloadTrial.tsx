@@ -4,7 +4,7 @@ import { CirclePause, Coffee, ListChecks, SearchX, Users, Zap } from "lucide-rea
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { CollectionToolbar } from "@/components/CollectionToolbar";
 import { CommandPalette } from "@/components/CommandPalette";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { EmptyState } from "@/components/EmptyState";
 import { MetricCard } from "@/components/MetricCard";

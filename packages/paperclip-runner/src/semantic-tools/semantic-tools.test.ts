@@ -113,12 +113,13 @@ describe("Capability semantic catalog and authorization", () => {
   it("publishes a stable narrow catalog without credentials or control-plane-owned tools", () => {
     const names = CAPABILITY_SEMANTIC_TOOL_CATALOG.map((tool) => tool.operationId);
     expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(80);
+    expect(names).toHaveLength(81);
     expect(names).toEqual(
       expect.arrayContaining([
         "search_routine_templates",
         "get_routine_template",
         "recommend_routine_template",
+        "create_routine_template",
       ]),
     );
     expect(names).toEqual(

@@ -6,7 +6,9 @@ import { join } from "node:path";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
 import { resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
-import { NativeEnvironmentProbeCleanupError, probeNativeRunnerEnvironment, resolveClaudeEffort, resolveGrokEffort } from "../../vendor/paperclip-runner/index.js";
+import { NativeEnvironmentProbeCleanupError, configuredEnvironmentProjection, probeNativeRunnerEnvironment, resolveClaudeEffort, resolveGrokEffort } from "../../vendor/paperclip-runner/index.js";
+import { AI_AUTH_ENV_KEYS } from "../ai-connection-runtime.js";
+import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
 import { resolvePaperclipRunnerProviderProfile } from "./provider-profile.js";
@@ -61,24 +63,50 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
     }
     const description = environmentTaskResultSchema.parse(await task({ kind: "describe" }));
     if (description.kind !== "description" || description.launchPreparationVersion !== 1 || description.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner launch preparation v1 unavailable");
+    const harness = profile.provider === "acpx" ? profile.acpxAgent! : profile.provider;
+    const aiAuthEnvKeySet = new Set<string>(AI_AUTH_ENV_KEYS);
+    const probeConfiguredCandidates = Object.fromEntries(
+      Object.entries(environment).filter(
+        (entry): entry is [string, string] =>
+          typeof entry[1] === "string" && !(entry[1] === "" && aiAuthEnvKeySet.has(entry[0])),
+      ),
+    );
+    const taskConfiguredEnvironment = pluginTaskConfiguredEnvironment(
+      configuredEnvironmentProjection(probeConfiguredCandidates),
+      harness,
+    );
+    if (
+      harness === "codex"
+      && Boolean(environment.PAPERCLIP_AI_PROVIDER_URL?.trim())
+      && description.configuredEnvironmentVersion !== 1
+    ) {
+      throw new Error("Update the environment plugin to support configured environment v1 for routed Codex connections.");
+    }
     const credentials = await preparePluginRunnerCredentials({
-      provider: profile.provider === "acpx" ? profile.acpxAgent! : profile.provider,
+      provider: harness,
       identity: managed?.identity, accountIdentity: managed?.accountIdentity,
       home: managed?.home, environment,
     });
     const owner = createPluginRunnerTaskOwner({ ...credentials, taskId: description.taskId, projectAuthCheckVersion: description.projectAuthCheckVersion,
-      githubCredentialBrokerVersion: description.githubCredentialBrokerVersion, task, projectIds: [],
-      harness: profile.provider === "acpx" ? profile.acpxAgent! : profile.provider,
+      githubCredentialBrokerVersion: description.githubCredentialBrokerVersion,
+      configuredEnvironmentVersion: description.configuredEnvironmentVersion,
+      configuredEnvironment: taskConfiguredEnvironment,
+      task, projectIds: [],
+      harness,
       credentialIdentity: managed?.identity });
     probeStarted = true;
     const effort = context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort;
     const isAntigravity = profile.provider === "acpx" && profile.acpxAgent === "antigravity";
+    const deliveredProbeEnvironment =
+      description.configuredEnvironmentVersion === 1 && Object.keys(taskConfiguredEnvironment).length > 0
+        ? configuredEnvironmentProjection(taskConfiguredEnvironment)
+        : {};
     const result = await probeNativeRunnerEnvironment({ runtimeDirectory: root, provider: profile.provider,
       // Plugin preparation selects the physical workspace; the probe uses its own logical scope.
       model: profile.model, timeoutMs: 45_000,
       ...(isAntigravity ? { admissionOnly: true } : {}),
       ...(profile.provider === "codex" && typeof effort === "string" && effort ? { reasoningEffort: effort } : {}),
-      environment: {},
+      environment: deliveredProbeEnvironment,
       transportOptions: {
         ...owner.driver, runnerArtifact: description.runner,
         onDiagnostic: message => {

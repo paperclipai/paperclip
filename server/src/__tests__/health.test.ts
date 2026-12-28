@@ -188,7 +188,7 @@ describe("GET /health", () => {
     expect(Object.prototype.hasOwnProperty.call(res.body, "hiddenSettings")).toBe(false);
   });
 
-  it("reveals staging experiments while retaining other Cloud settings restrictions", async () => {
+  it("reveals experiments only via PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS while retaining other hidden settings restrictions", async () => {
     const env: Record<string, string | undefined> = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
       PAPERCLIP_PRIMARY_HOST: "team.paperclip.app",
@@ -201,20 +201,22 @@ describe("GET /health", () => {
     expect(production.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
 
     env.PAPERCLIP_PRIMARY_HOST = "team.staging.paperclip.app";
-    const staging = await request(app).get("/health");
-    expect(staging.body.hiddenSettings).toContain("instance.plugins");
-    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
-    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
-    expect(staging.body.hiddenSettings).toContain("instance.experimental.enableMicrosoftTeamsBot");
-    expect(staging.body.hiddenSettings).not.toContain("instance.experimental");
-    expect(staging.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+    const stagingHostnameOnly = await request(app).get("/health");
+    expect(stagingHostnameOnly.body.hiddenSettings).toEqual(production.body.hiddenSettings);
 
-    env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS = "enableMicrosoftTeamsBot";
-    const configuredStaging = await request(app).get("/health");
-    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental");
-    expect(configuredStaging.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+    env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS = "enableChatConnectors,enableMicrosoftTeamsBot";
+    const configured = await request(app).get("/health");
+    expect(configured.body.hiddenSettings).toContain("instance.plugins");
+    expect(configured.body.hiddenSettings).toContain("instance.experimental.enableManagedSandboxOnly");
+    expect(configured.body.hiddenSettings).toContain("instance.experimental.enableOwnerInstanceAdmin");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental.enableChatConnectors");
+    expect(configured.body.hiddenSettings).not.toContain("instance.experimental.enableMicrosoftTeamsBot");
+
+    env.PAPERCLIP_PRIMARY_HOST = "self-hosted.example.com";
+    expect((await request(app).get("/health")).body.hiddenSettings).toEqual(configured.body.hiddenSettings);
+
     delete env.PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS;
-
     env.PAPERCLIP_PRIMARY_HOST = "team.paperclip.app";
     expect((await request(app).get("/health")).body.hiddenSettings).toEqual(production.body.hiddenSettings);
   });

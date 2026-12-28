@@ -43,6 +43,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   // A credential, secret or access the person must share.
   "configuration_incomplete", "slack_configuration_incomplete", "signing_secret_unconfigured",
   "user_secret_missing", "user_secret_definition_missing", "user_secret_definition_inactive",
+  "secret_inactive", "version_inactive", "secret_deleted", "version_missing",
+  "secret_team_access_denied", "binding_missing", "responsible_user_missing",
   "github_access_denied", "github_app_installation_suspended", "github_repo_outside_app_installations", "github_repo_not_accessible", "github_auth_required", "project_access_denied",
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
@@ -70,6 +72,7 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
+  "secret_system_only", "secret_connection_oauth", "secret_scope_invalid",
   "ephemeral_execution_configuration_required",
   "task_workspace_binding_unavailable",
   "plugin_workspace_owner_mismatch",
