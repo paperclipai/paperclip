@@ -2030,10 +2030,7 @@ export function ConfigurationTab({
   const canAssignTasks = Boolean(agent.access?.canAssignTasks);
   const canConfigureAgentHostCommands = Boolean(agent.access?.canConfigureAgentHostCommands);
   const canRetryTasks = Boolean(agent.access?.canRetryTasks);
-  const { data: boardAccess } = useQuery({
-    queryKey: queryKeys.access.currentBoardAccess,
-    queryFn: () => accessApi.getCurrentBoardAccess(),
-  });
+  const { data: boardAccess } = useQuery(agentDetailBoardAccessQueryOptions());
   const canManageInstanceGrants =
     boardAccess?.source === "local_implicit" || boardAccess?.isInstanceAdmin === true;
   const taskAssignSource = agent.access?.taskAssignSource ?? "none";

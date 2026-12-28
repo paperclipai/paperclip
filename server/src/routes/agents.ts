@@ -239,6 +239,7 @@ import {
   type WorkspaceDiffReprojectionSkipReason,
 } from "../services/provider-trace-workspace-diff-reprojection.js";
 import {
+  adapterStartsNoHostProcess,
   detectAdapterModel,
   findActiveServerAdapter,
   findServerAdapter,
@@ -6930,7 +6931,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // An agent runs in its own environment, or else in the instance default
     // environment. With neither, or with a local one, it runs its commands on
     // the Paperclip host. Moving an agent there from an isolated place (a
-    // sandbox, plugin or SSH environment, or a provider API) needs the
+    // sandbox, plugin or SSH environment, a provider API, or an adapter that
+    // starts no host process, such as cursor_cloud or http) needs the
     // host-command grant, so a sandboxed run cannot take an agent out of its
     // sandbox. Judge the adapter config the server will save, and run this
     // before anything is saved or installed, so a refused PATCH leaves no
@@ -6939,7 +6941,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const assertAgentMayLeaveSandbox = async (nextAdapterType: string, nextAdapterConfig: Record<string, unknown>) => {
       if (req.actor.type !== "agent") return;
       const runsOnHost = async (adapterType: string, adapterConfig: Record<string, unknown>, environmentId: string | null) => {
-        if (isProviderApiPlacementAgent({ adapterType, adapterConfig })) return false;
+        if (isProviderApiPlacementAgent({ adapterType, adapterConfig }) || adapterStartsNoHostProcess(adapterType)) return false;
         const effectiveId = environmentId ?? (await instanceSettings.get()).defaultEnvironmentId ?? null;
         return effectiveId === null || (await environmentsSvc.getById(effectiveId))?.driver === "local";
       };
