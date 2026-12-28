@@ -1,0 +1,285 @@
+import { randomUUID } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  assets,
+  companies,
+  createDb,
+  documents,
+  issueAttachments,
+  issueComments,
+  issueDocuments,
+  issueWorkProducts,
+  issues,
+  projects,
+} from "@paperclipai/db";
+import { companySearchQuerySchema } from "@paperclipai/shared";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
+import { companySearchService } from "../services/company-search.js";
+import { issueService } from "../services/issues.js";
+
+const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_COMPANY_SEARCH_TEST_DATABASE_URL");
+const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+const VOCAB = [
+  "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+  "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+  "quebec", "romeo", "sierra", "tango", "uniform", "victor", "whiskey", "xray",
+  "yankee", "zulu", "worker", "queue", "stream", "buffer", "socket", "router",
+  "schema", "ledger", "metric", "signal", "policy", "budget", "runner", "plugin",
+  "thread", "branch", "commit", "review", "deploy", "window", "cursor", "offset",
+  "filter", "search", "render", "client", "server", "engine", "module", "packet",
+  "record", "status", "health", "bridge", "tunnel", "mirror", "shadow", "beacon",
+];
+
+function makeToastPayload(seed: number, wordCount: number, suffix: string): string {
+  let state = (seed * 2654435761 + 1013904223) >>> 0;
+  const words = new Array<string>(wordCount);
+  for (let i = 0; i < wordCount; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    words[i] = `${VOCAB[state % VOCAB.length]!}${(state >>> 16) % 97}`;
+  }
+  return `${words.join(" ")} ${suffix}`;
+}
+
+describeEmbeddedPostgres("search performance baseline & regression", () => {
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  let db!: ReturnType<typeof createDb>;
+  const companyId = randomUUID();
+  const agentId = randomUUID();
+  const projectId = randomUUID();
+  const totalIssues = 4000;
+
+  beforeAll(async () => {
+    if (externalDatabaseUrl) {
+      db = createDb(externalDatabaseUrl, { maxConnections: 6 });
+      await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
+    } else {
+      tempDb = await startEmbeddedPostgresTestDatabase("paperclip-search-bench-");
+      db = createDb(tempDb.connectionString, { maxConnections: 6 });
+    }
+    await db.execute(sql.raw("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
+    await db.execute(sql.raw("CREATE EXTENSION IF NOT EXISTS fuzzystrmatch"));
+
+    await db.insert(companies).values({ id: companyId, name: "Bench Co", issuePrefix: "BNCH" });
+    await db.insert(agents).values({
+      id: agentId, companyId, name: "Agent Worker", role: "engineer", status: "idle", adapterType: "process",
+    });
+    await db.insert(projects).values({
+      id: projectId, companyId, name: "Agent Platform", description: "Core agent runtime",
+    });
+
+    const baseMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const issueIds: string[] = [];
+    const issueBatch: Array<typeof issues.$inferInsert> = [];
+    for (let i = 0; i < totalIssues; i++) {
+      const id = randomUUID();
+      issueIds.push(id);
+      const updatedAt = new Date(baseMs + i * 60_000);
+      const titleMatches = i % 5 < 2;
+      const descMatches = i % 5 === 2;
+      const isRare = i === 123 || i === 456 || i === 789;
+      issueBatch.push({
+        id,
+        companyId,
+        identifier: `BNCH-${i + 1}`,
+        title: isRare
+          ? `Agent quantumflux workflow ${i}`
+          : titleMatches
+            ? `Agent workflow task ${i}`
+            : `Background job ${i}`,
+        description: makeToastPayload(i, 500, descMatches ? "agent execution summary" : "plain summary"),
+        status: i < 3200 ? "done" : i < 3800 ? "todo" : "in_progress",
+        priority: i % 4 === 0 ? "high" : "medium",
+        assigneeAgentId: agentId,
+        projectId,
+        createdAt: updatedAt,
+        updatedAt,
+      });
+    }
+    for (let i = 0; i < issueBatch.length; i += 250) {
+      await db.insert(issues).values(issueBatch.slice(i, i + 250));
+    }
+
+    const commentBatch: Array<typeof issueComments.$inferInsert> = [];
+    for (let i = 0; i < totalIssues; i++) {
+      const issueHasAgentComment = i < 1800;
+      for (let c = 0; c < 3; c++) {
+        const matches = issueHasAgentComment && (c >= 1 || i < 400);
+        const rareComment = i === 999 && c === 0;
+        commentBatch.push({
+          companyId,
+          issueId: issueIds[i]!,
+          authorAgentId: agentId,
+          body: makeToastPayload(
+            50000 + i * 3 + c,
+            450,
+            rareComment ? "agent quantumflux comment detail" : matches ? "agent progress update" : "plain status update",
+          ),
+          createdAt: new Date(baseMs + i * 60_000 + c * 1000),
+          updatedAt: new Date(baseMs + i * 60_000 + c * 1000),
+        });
+      }
+    }
+    for (let i = 0; i < commentBatch.length; i += 250) {
+      await db.insert(issueComments).values(commentBatch.slice(i, i + 250));
+    }
+
+    const docBatch: Array<typeof documents.$inferInsert> = [];
+    const issueDocBatch: Array<typeof issueDocuments.$inferInsert> = [];
+    for (let i = 0; i < 1500; i++) {
+      const docId = randomUUID();
+      const titleMatches = i % 10 === 0;
+      const bodyMatches = i % 3 === 0;
+      docBatch.push({
+        id: docId,
+        companyId,
+        title: titleMatches ? `Agent spec ${i}` : `Design note ${i}`,
+        latestBody: makeToastPayload(10000 + i, 550, bodyMatches ? "agent architecture notes" : "plain design notes"),
+        createdByAgentId: agentId,
+        updatedAt: new Date(baseMs + i * 60_000),
+      });
+      issueDocBatch.push({
+        companyId,
+        issueId: issueIds[i % 1200]!,
+        documentId: docId,
+        key: `spec-${i}`,
+      });
+    }
+    for (let i = 0; i < docBatch.length; i += 200) {
+      await db.insert(documents).values(docBatch.slice(i, i + 200));
+      await db.insert(issueDocuments).values(issueDocBatch.slice(i, i + 200));
+    }
+
+    const assetBatch: Array<typeof assets.$inferInsert> = [];
+    const attBatch: Array<typeof issueAttachments.$inferInsert> = [];
+    const wpBatch: Array<typeof issueWorkProducts.$inferInsert> = [];
+    for (let i = 0; i < 600; i++) {
+      const assetId = randomUUID();
+      const attId = randomUUID();
+      assetBatch.push({
+        id: assetId, companyId, provider: "local", objectKey: `obj-${i}`,
+        contentType: "text/plain", byteSize: 100, sha256: `sha-${i}`,
+        originalFilename: `agent-report-${i}.txt`, createdByAgentId: agentId,
+      });
+      attBatch.push({
+        id: attId, companyId, issueId: issueIds[i]!, assetId, updatedAt: new Date(baseMs + i * 60_000),
+      });
+      wpBatch.push({
+        companyId, issueId: issueIds[i]!, type: "artifact", provider: "paperclip",
+        title: `Agent output ${i}`, status: "ready", summary: `Generated by agent ${i}`,
+        metadata: i % 2 === 0 ? { attachmentId: attId } : {}, updatedAt: new Date(baseMs + i * 60_000),
+      });
+    }
+    await db.insert(assets).values(assetBatch);
+    await db.insert(issueAttachments).values(attBatch);
+    await db.insert(issueWorkProducts).values(wpBatch);
+
+    await db.execute(
+      sql.raw("VACUUM ANALYZE issues, issue_comments, documents, issue_documents, issue_work_products, issue_attachments, assets, agents, projects"),
+    );
+  }, 180_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  it("benchmarks all /search and /issues search shapes", async () => {
+    const searchSvc = companySearchService(db);
+    const issuesSvc = issueService(db);
+
+    async function bench(label: string, fn: () => Promise<unknown>) {
+      await fn();
+      const times: number[] = [];
+      let count = 0;
+      for (let r = 0; r < 3; r++) {
+        const t0 = performance.now();
+        const res = await fn();
+        times.push(performance.now() - t0);
+        if (Array.isArray(res)) count = res.length;
+        else if (res && typeof res === "object" && "results" in res) count = (res as { results: unknown[] }).results.length;
+      }
+      times.sort((a, b) => a - b);
+      console.log(`${label.padEnd(48)} median=${times[1]!.toFixed(1).padStart(7)}ms  min=${times[0]!.toFixed(1).padStart(7)}ms  rows=${count}`);
+    }
+
+    console.log("\n=== /search (companySearchService.search) ===");
+    await bench("/search q='agent' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "all", limit: 20 })));
+    await bench("/search q='agent' scope=issues", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "issues", limit: 20 })));
+    await bench("/search q='agent' scope=agents", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 })));
+    await bench("/search q='agent' scope=projects", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "projects", limit: 20 })));
+    await bench("/search q='agent' scope=artifacts", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "artifacts", limit: 20 })));
+    await bench("/search q='quantumflux' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "all", limit: 20 })));
+    await bench("/search q='agent quantumflux' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent quantumflux", scope: "all", limit: 20 })));
+    await bench("/search q='agent workflow' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "agent workflow", scope: "all", limit: 20 })));
+    await bench("/search q='BNCH-42' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "BNCH-42", scope: "all", limit: 20 })));
+    await bench("/search q='workflwo' (fuzzy) scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "workflwo", scope: "all", limit: 20 })));
+    await bench("/search q='nonexistentxyz123' scope=all", () => searchSvc.search(companyId, companySearchQuerySchema.parse({ q: "nonexistentxyz123", scope: "all", limit: 20 })));
+
+    console.log("\n=== /issues (issueService.list, limit=100, index) ===");
+    const listBase = { listProjection: "index" as const, includeRoutineExecutions: true, includeAgentCreatedTasks: true, limit: 100, offset: 0, sortField: "updated" as const, sortDir: "desc" as const };
+    await bench("/issues q='agent' (broad)", () => issuesSvc.list(companyId, { ...listBase, q: "agent" }));
+    await bench("/issues q='quantumflux' (selective)", () => issuesSvc.list(companyId, { ...listBase, q: "quantumflux" }));
+    await bench("/issues q='agent quantumflux' (multi rare)", () => issuesSvc.list(companyId, { ...listBase, q: "agent quantumflux" }));
+    await bench("/issues q='agent workflow' (multi broad)", () => issuesSvc.list(companyId, { ...listBase, q: "agent workflow" }));
+    await bench("/issues q='BNCH-42' (exact ident)", () => issuesSvc.list(companyId, { ...listBase, q: "BNCH-42" }));
+    await bench("/issues q='workflwo' (fuzzy)", () => issuesSvc.list(companyId, { ...listBase, q: "workflwo" }));
+    await bench("/issues q='nonexistentxyz123' (0 hits)", () => issuesSvc.list(companyId, { ...listBase, q: "nonexistentxyz123" }));
+    await bench("/issues q='agent' sort=created", () => issuesSvc.list(companyId, { ...listBase, q: "agent", sortField: "created" }));
+    await bench("/issues q='quantumflux' sort=created", () => issuesSvc.list(companyId, { ...listBase, q: "quantumflux", sortField: "created" }));
+
+    // Regression assertions proving the fast query paths are taken:
+    // 1. Non-issue /search scopes skip taskSearchCtes completely.
+    for (const scope of ["agents", "projects", "artifacts"] as const) {
+      const cap = await captureClientQueries(db, () =>
+        captureTransactionQueries(db, (txDb) =>
+          companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope, limit: 20 })),
+        ),
+      );
+      const allQueries = [...cap.queries, ...cap.result.queries];
+      expect(allQueries.some((q) => q.query.includes("comment_masks AS MATERIALIZED"))).toBe(false);
+      expect(cap.result.result.results.length).toBeGreaterThan(0);
+    }
+
+    // 2. Multi-token /search with a rare sibling token prunes via rare-token probe inside random_page_cost=2.0 tx.
+    const multiCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "agent quantumflux", scope: "all", limit: 20 })),
+      ),
+    );
+    const multiTxQueries = multiCap.result.queries;
+    expect(multiTxQueries.some((q) => /SET\s+LOCAL\s+random_page_cost/i.test(q.query))).toBe(true);
+    expect(multiTxQueries.some((q) => q.query.includes("comment_masks AS MATERIALIZED") && q.query.includes("issues.id = ANY("))).toBe(true);
+    expect(multiCap.result.result.countsByType.issue).toBe(3);
+    expect(multiCap.result.result.countsByType.comment).toBe(4);
+
+    // 3. Fuzzy /search and /issues set pg_trgm.word_similarity_threshold and use `<% issues.title`.
+    const fuzzyCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "workflwo", scope: "issues", limit: 20 })),
+      ),
+    );
+    expect(fuzzyCap.result.queries.some((q) => /SET\s+LOCAL\s+pg_trgm\.word_similarity_threshold/i.test(q.query))).toBe(true);
+    expect(fuzzyCap.result.queries.some((q) => q.query.includes("<% issues.title"))).toBe(true);
+    expect(fuzzyCap.result.result.results).toHaveLength(20);
+
+    // 4. Selective /issues search runs inside random_page_cost=2.0 tx and prunes candidates via rare-token probe.
+    const selectiveIssuesCap = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        issueService(txDb).list(companyId, { ...listBase, q: "quantumflux" }),
+      ),
+    );
+    expect(selectiveIssuesCap.result.queries.some((q) => /SET\s+LOCAL\s+random_page_cost/i.test(q.query))).toBe(true);
+    expect(selectiveIssuesCap.result.queries.some((q) => q.query.includes("comment_masks AS MATERIALIZED") && q.query.includes("issues.id = ANY("))).toBe(true);
+    expect(selectiveIssuesCap.result.result).toHaveLength(4);
+  }, 180_000);
+});

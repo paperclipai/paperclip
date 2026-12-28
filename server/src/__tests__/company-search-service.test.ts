@@ -1079,9 +1079,13 @@ describeEmbeddedPostgres("companySearchService", () => {
       status: "ready",
     });
 
-    const { result, queries } = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+    const captured = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+      ),
     );
+    const result = captured.result.result;
+    const queries = [...captured.queries, ...captured.result.queries];
 
     expect(result.countsByType.issue).toBe(1);
     expect(result.countsByType.agent).toBe(1);
