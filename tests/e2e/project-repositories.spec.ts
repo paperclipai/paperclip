@@ -78,9 +78,12 @@ test("a short new-project dialog keeps actions visible and rejects unavailable s
   await page.getByRole("menuitem", { name: "Add repository", exact: true }).click();
   await page.getByPlaceholder("Search all repositories…").fill("org/repo-80");
   await page.getByRole("option").filter({ hasText: "org/repo-80" }).click();
+  await expect(page.getByPlaceholder("Search all repositories…")).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Add context", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Add repository", exact: true }).click();
   await page.getByPlaceholder("Search all repositories…").fill("org/repo-79");
   await page.getByRole("option").filter({ hasText: "org/repo-79" }).click();
-  await page.getByRole("button", { name: "Done (2)", exact: true }).click();
+  await expect(page.getByPlaceholder("Search all repositories…")).toHaveCount(0);
   const submit = dialog.getByRole("button", { name: "Create project", exact: true });
   const bounds = await submit.boundingBox();
   expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(420);

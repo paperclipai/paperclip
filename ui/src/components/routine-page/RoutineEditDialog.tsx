@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CompanySecret, EnvBinding, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { Agent, CompanySecret, EnvBinding, IssueAssigneeAdapterOverrides, RoutineEnvConfig, RoutineTrigger, RoutineVariable } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
 import { GitBranch, Plus, Webhook, X } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { InlineEntitySelector } from "@/components/InlineEntitySelector";
@@ -16,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { deriveInitials } from "@/components/Identity";
 import { cn } from "@/lib/utils";
 import type { RoutinePageAgent, RoutinePageProject, RoutinePerson } from "./RoutinePage";
+import { RoutineAgentRunSettingsPicker } from "./RoutineAgentRunSettingsPicker";
 import { WEBHOOK_HEALTH_LABELS, webhookHealth, webhookTitle } from "./routine-summary";
 
 export type RoutineFormDraft = {
@@ -23,6 +25,7 @@ export type RoutineFormDraft = {
   description: string;
   projectId: string;
   assigneeAgentId: string;
+  assigneeAdapterOverrides: IssueAssigneeAdapterOverrides | null;
   responsibleUserId: string;
   /** The responsibility this routine is filed under itself; empty for none. */
   responsibilityId: string;
@@ -36,6 +39,7 @@ export const EMPTY_ROUTINE_FORM_DRAFT: RoutineFormDraft = {
   description: "",
   projectId: "",
   assigneeAgentId: "",
+  assigneeAdapterOverrides: null,
   responsibleUserId: "",
   responsibilityId: "",
   variables: [],
@@ -56,7 +60,9 @@ export type RoutineEditDialogProps = {
   onOpenChange: (open: boolean) => void;
   mode?: "edit" | "create";
   initial: RoutineFormDraft;
-  agents: readonly RoutinePageAgent[];
+  companyId?: string;
+  agents: readonly (RoutinePageAgent & Partial<Agent>)[];
+  modelOptionsOverride?: readonly (AdapterModel & { detail?: string })[];
   projects: readonly RoutinePageProject[];
   people: readonly RoutinePerson[];
   secrets: readonly CompanySecret[];
@@ -101,7 +107,9 @@ export function RoutineEditDialog({
   onOpenChange,
   mode = "edit",
   initial,
+  companyId,
   agents,
+  modelOptionsOverride,
   projects,
   people,
   secrets,
@@ -361,37 +369,58 @@ export function RoutineEditDialog({
           <div className="flex max-w-xs flex-col gap-6">
             <div className="flex min-w-0 flex-col gap-2">
               <Label>Default agent</Label>
-              <InlineEntitySelector
-                value={draft.assigneeAgentId}
-                options={agents.map((agent) => ({ id: agent.id, label: agent.name }))}
-                placeholder="Choose an agent"
-                noneLabel="No default agent"
-                searchPlaceholder="Search agents…"
-                emptyMessage="No agents found."
-                disablePortal
-                className="h-9 w-full justify-start"
-                onChange={(assigneeAgentId) => patch({ assigneeAgentId })}
-                renderTriggerValue={(option) => {
-                  const agent = option ? agentById.get(option.id) : null;
-                  return agent ? (
-                    <>
-                      <AgentAvatar agent={agent} size={20} className="shrink-0" />
-                      <span className="truncate">{agent.name}</span>
-                    </>
-                  ) : (
-                    <span className="text-muted-foreground">Choose an agent</span>
-                  );
-                }}
-                renderOption={(option) => {
-                  const agent = agentById.get(option.id);
-                  return (
-                    <>
-                      {agent ? <AgentAvatar agent={agent} size={20} className="shrink-0" /> : null}
-                      <span className="truncate">{option.label}</span>
-                    </>
-                  );
-                }}
-              />
+              {companyId && agents.every((agent): agent is Agent => typeof agent.adapterType === "string") ? (
+                <RoutineAgentRunSettingsPicker
+                  companyId={companyId}
+                  agents={agents}
+                  assigneeAgentId={draft.assigneeAgentId || null}
+                  overrides={draft.assigneeAdapterOverrides}
+                  modelOptionsOverride={modelOptionsOverride}
+                  onChange={({ assigneeAgentId, assigneeAdapterOverrides }) =>
+                    patch({
+                      assigneeAgentId: assigneeAgentId ?? "",
+                      assigneeAdapterOverrides,
+                    })
+                  }
+                />
+              ) : (
+                <InlineEntitySelector
+                  value={draft.assigneeAgentId}
+                  options={agents.map((agent) => ({ id: agent.id, label: agent.name }))}
+                  placeholder="Choose an agent"
+                  noneLabel="No default agent"
+                  searchPlaceholder="Search agents…"
+                  emptyMessage="No agents found."
+                  disablePortal
+                  className="h-9 w-full justify-start"
+                  onChange={(assigneeAgentId) =>
+                    patch({
+                      assigneeAgentId,
+                      assigneeAdapterOverrides: assigneeAgentId === draft.assigneeAgentId ? draft.assigneeAdapterOverrides : null,
+                    })
+                  }
+                  renderTriggerValue={(option) => {
+                    const agent = option ? agentById.get(option.id) : null;
+                    return agent ? (
+                      <>
+                        <AgentAvatar agent={agent} size={20} className="shrink-0" />
+                        <span className="truncate">{agent.name}</span>
+                      </>
+                    ) : (
+                      <span className="text-muted-foreground">Choose an agent</span>
+                    );
+                  }}
+                  renderOption={(option) => {
+                    const agent = agentById.get(option.id);
+                    return (
+                      <>
+                        {agent ? <AgentAvatar agent={agent} size={20} className="shrink-0" /> : null}
+                        <span className="truncate">{option.label}</span>
+                      </>
+                    );
+                  }}
+                />
+              )}
             </div>
 
             <div className="flex min-w-0 flex-col gap-2">
