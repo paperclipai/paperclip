@@ -2003,6 +2003,7 @@ describe("durable Dot Runner integration", () => {
     origin: "paperclip" | "grok" | "task" = "paperclip",
     acceptId = randomUUID(),
     includeAssignment: boolean | "default" = false,
+    accept = true,
   ) {
     const f = await fixture({ provider: "grok_bot" });
     const heartbeat = heartbeatService(db);
@@ -2092,8 +2093,10 @@ describe("durable Dot Runner integration", () => {
       }
       const assignmentId = assignment.id;
       const status = (requestId: string) => call("paperclip_grok_operation_status", { assignmentId, requestId });
-      const acceptance = await call("paperclip_grok_accept", { assignmentId, requestId: acceptId });
-      if (acceptance.status !== "accepted") {
+      const acceptance = accept
+        ? await call("paperclip_grok_accept", { assignmentId, requestId: acceptId })
+        : { status: "offered" };
+      if (accept && acceptance.status !== "accepted") {
         await vi.waitFor(async () => expect(await status(acceptId)).toMatchObject({ status: "accepted" }));
       }
 
@@ -2189,6 +2192,48 @@ describe("durable Dot Runner integration", () => {
       },
     } } };
   }
+
+  it("accepts and publishes one compact Grok direct-chat reply through the existing tool envelope", async () => {
+    const acceptRequestId = randomUUID(), finishRequestId = randomUUID(), reportRequestId = randomUUID();
+    const { heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
+      await startGrokChatAssignment("What is twenty-one plus twenty-one?", "paperclip", acceptRequestId, "default", false);
+    try {
+      expect(work).toMatchObject({ offerView: "compact_direct_chat", replyReport: { name: "paperclip_finish" } });
+      const answer = "Twenty-one plus twenty-one is forty-two.";
+      const reply = grokChatReplyInput(assignmentId, finishRequestId, reportRequestId, work, answer);
+      const input = { ...reply, name: "paperclip_grok_accept_and_reply", arguments: { ...reply.arguments, acceptRequestId } };
+      const result = await call("paperclip_grok_tool", input);
+      expect(result).toMatchObject({ phase: "finish", status: "completed" });
+      expect(await status(acceptRequestId)).toMatchObject({ status: "accepted" });
+      expect(await status(reportRequestId)).toMatchObject({ status: "completed", isError: false,
+        result: { completionReport: { summary: answer } } });
+      expect(await status(finishRequestId)).toMatchObject({ status: "completed" });
+      const altered = { ...input, arguments: { ...input.arguments, report: {
+        ...input.arguments.report, arguments: { ...input.arguments.report.arguments, summary: "A conflicting answer." },
+      } } };
+      expect((await call.send("paperclip_grok_tool", altered)).body.result).toMatchObject({ isError: true });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, assignment.runId))))
+        .toEqual([{ body: answer }]);
+      expect(await status(finishRequestId)).toMatchObject({ status: "completed" });
+    } finally { await close(); }
+  }, 30_000);
+
+  it("rejects the accept-and-reply shortcut for an assigned task and invalid reports before acceptance", async () => {
+    const { assignmentId, call, work, close } =
+      await startGrokChatAssignment("What is nineteen plus twenty-three?", "task", randomUUID(), false, false);
+    try {
+      const acceptRequestId = randomUUID(), finishRequestId = randomUUID(), reportRequestId = randomUUID();
+      const reply = grokChatReplyInput(assignmentId, finishRequestId, reportRequestId, work, "Forty-two.");
+      const input = { ...reply, name: "paperclip_grok_accept_and_reply", arguments: { ...reply.arguments, acceptRequestId } };
+      const denied = await call.send("paperclip_grok_tool", input);
+      expect(denied.body.result).toMatchObject({ isError: true });
+      expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), inArray(dotRunnerOperations.requestId,
+          [acceptRequestId, reportRequestId, finishRequestId])))).toEqual([]);
+    } finally { await close(); }
+  }, 30_000);
 
   it("returns the governed Grok report and finish through the existing tool envelope", async () => {
     const requestId = randomUUID(), reportRequestId = randomUUID();
@@ -2461,8 +2506,8 @@ describe("durable Dot Runner integration", () => {
       expect(work.instructions).toEqual(assignment.projection.instructions);
       expect(JSON.parse(work.text).completionContract).toEqual(JSON.parse(String(assignment.projection.text)).completionContract);
       expect(Buffer.byteLength(JSON.stringify(work))).toBeLessThan(16_000);
-      expect(work.completionInstructions).toContain("acceptance receipt supplies feedback status and completionInstructions");
-      expect(work.completionInstructions).toContain("no new follow_up");
+      expect(work.completionInstructions).toContain("paperclip_grok_accept_and_reply");
+      expect(work.completionInstructions).toContain("no other actions");
       expect(work.assignmentInstructions).not.toMatch(/one exact task comment/i);
       expect(work.tools).not.toContainEqual(expect.objectContaining({ operationId: "read_current_wake_comments" }));
       expect(work.deferredToolIds).toContain("create_coordinated_tasks");
