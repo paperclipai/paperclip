@@ -98,6 +98,28 @@ describe("DirectChat", () => {
     expect(api.markRead).toHaveBeenCalledWith("company-1", "user-2", shareMessage.createdAt);
   });
 
+  it("offers the share's own page when the conversation does not hold the share the link named", async () => {
+    api.getThread.mockResolvedValue(thread([{ id: "m1", authorUserId: "user-2", body: "Hello", shareId: null, share: null, createdAt: "2026-12-01T12:00:00.000Z" }]));
+    await render();
+    const notice = container.querySelector('[data-testid="direct-chat-missing-share"]')!;
+    expect(notice.querySelector("a")!.getAttribute("href")).toBe("/shares/share-1");
+  });
+
+  it("does not read a conversation opened in a background tab until the reader comes to it", async () => {
+    const state = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      api.getThread.mockResolvedValue(thread([shareMessage]));
+      await render();
+      expect(container.querySelector('[data-testid="direct-chat-share"]')).not.toBeNull();
+      expect(api.markRead).not.toHaveBeenCalled();
+      state.mockReturnValue("visible");
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(api.markRead).toHaveBeenCalledTimes(1);
+    } finally {
+      state.mockRestore();
+    }
+  });
+
   it("says so when a share can no longer be opened, and reads the visit under my own newest message", async () => {
     api.getThread.mockResolvedValue(thread([
       { ...shareMessage, share: null },
