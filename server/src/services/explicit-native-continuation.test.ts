@@ -82,7 +82,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           const execute = query.execute.bind(query);
           if (args[0] === heartbeatRuns) query.execute = async (...executeArgs: Parameters<typeof execute>) => {
             const rows = await execute(...executeArgs), statement = query.toSQL().sql;
-            if (statement.includes('"id"::text') || statement.endsWith("for update")) reads.push(rows);
+            if (admissionRead || statement.endsWith("for update")) reads.push(rows);
             return rows;
           };
           return query;

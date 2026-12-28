@@ -29,7 +29,8 @@ import {
   createAssignedMcpTools,
   registerAssignedMcpGateway,
 } from "../services/native-runtime/assigned-mcp-tools.js";
-import type { PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import type { PaperclipCloudConnector } from "../services/oauth-broker-types.js";
+import type { WebhookBrokerConnector } from "../services/webhook-broker-plugin.js";
 import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
 import { createToolCatalogPublication } from "../services/tool-access/catalog/publication.js";
 import { saveMcpNegotiation } from "../services/tool-access/mcp-protocol-config.js";
@@ -552,7 +553,7 @@ describeEmbeddedPostgres("assigned-MCP cache invalidation on transactional tool_
       leaseEvents: vi.fn(async () => ({ leaseId: `lease-${randomUUID()}`, events: leasedEvents })),
       acknowledgeEvents: vi.fn(async () => leasedEvents.length),
       acknowledgeEventsWithReceipts: vi.fn(async () => ({ acknowledged: leasedEvents.length, formReceipts: [] })),
-    } as unknown as PaperclipCloudConnector;
+    } as unknown as WebhookBrokerConnector;
     const eventsService = githubConnectionEventService(db, {
       connector: eventConnector,
       now: () => new Date("2026-01-01T12:06:00.000Z"),

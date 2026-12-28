@@ -1,6 +1,6 @@
-import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
-import { PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE } from "../execution-workspace-policy.js";
-import { TRUST_PRESET_DENY_REASONS } from "../trust-preset-resolver.js";
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
+import { HttpError } from "../../errors.js";
+import { assertLowTrustTaskWriteAllowed } from "../low-trust-privacy.js";
 import { notifyTerminalWorkspaceWork } from "../terminal-workspace-work.js";
 import { settleReattachRun } from "./run-admission.js";
 import { readNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
@@ -30,7 +30,10 @@ import {
 import {
   DETACHED_PROCESS_ERROR_CODE,
 } from "./recovery.js";
-import { isHeartbeatRunTerminalStatus } from "./terminal-status.js";
+import {
+  isHeartbeatRunRuntimeStatusActive,
+  isHeartbeatRunTerminalStatus,
+} from "./terminal-status.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import {
   type RunSessionOutcome,
@@ -144,7 +147,6 @@ import {
   buildHeartbeatRunStopMetadata,
   mergeHeartbeatRunStopMetadata,
 } from "../heartbeat-stop-metadata.js";
-import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import {
   classifyRunLiveness,
   type RunLivenessClassificationInput,
@@ -277,28 +279,7 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
   "error",
 ];
 
-export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
-  "project_access_denied",
-  "permission_denied",
-  "github_repo_not_accessible",
-  "github_auth_required",
-  "codex_auth_required",
-  "ephemeral_execution_configuration_required",
-  "task_workspace_binding_unavailable",
-  "plugin_workspace_owner_mismatch",
-  "low_trust_isolation_unavailable",
-  "low_trust_requires_isolated_workspace",
-  "low_trust_boundary_mismatch",
-  "low_trust_requires_sandbox_environment",
-  "low_trust_runtime_services_denied",
-  "binding_not_allowed",
-  ...TRUST_PRESET_DENY_REASONS,
-  "chat_failed_run_retry_not_authorized",
-  CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE,
-  PENDING_TASK_WORKSPACE_RECOVERY_HOLD_CODE,
-  // A requested /swarm that cannot run waits for the user (send /swarm again or Retry).
-  ANTIGRAVITY_SWARM_UNAVAILABLE,
-]);
+export { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES };
 
 // Error codes that mark a pre-dispatch setup failure. The adapter process never
 // started, so no agent could post an issue comment. The setup catch writes one
@@ -328,13 +309,7 @@ interface MaxTurnContinuationPolicy {
   delayMs: number;
 }
 
-export { isHeartbeatRunTerminalStatus };
-
-export function isHeartbeatRunRuntimeStatusActive(
-  status: string | null | undefined,
-): boolean {
-  return status === "queued" || status === "running";
-}
+export { isHeartbeatRunRuntimeStatusActive, isHeartbeatRunTerminalStatus };
 
 type HeartbeatRunRuntimeStatusRunLike = {
   id: string;
@@ -1670,10 +1645,39 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (existing) return;
-    await issuesSvc.addComment(input.issueId, input.comment, {
-      agentId: input.run.agentId,
-      runId: input.run.id,
-    });
+    try {
+      await issuesSvc.addComment(
+        input.issueId,
+        input.comment,
+        {
+          agentId: input.run.agentId,
+          runId: input.run.id,
+        },
+        {
+          beforeLockedWrite: async (tx) => {
+            await assertLowTrustTaskWriteAllowed(
+              tx,
+              input.run.companyId,
+              { id: input.issueId, companyId: input.run.companyId },
+              { type: "agent", agentId: input.run.agentId, runId: input.run.id },
+            );
+          },
+        },
+      );
+    } catch (err) {
+      if (
+        err instanceof HttpError &&
+        err.status === 403 &&
+        (err.details as { code?: string } | undefined)?.code === "low_trust_mixed_trust_write_blocked"
+      ) {
+        logger.warn(
+          { issueId: input.issueId, runId: input.run.id, agentId: input.run.agentId },
+          "suppressed low-trust liveness exhaustion comment on shared or open task",
+        );
+        return;
+      }
+      throw err;
+    }
   }
 
   async function handleRunLivenessContinuation(

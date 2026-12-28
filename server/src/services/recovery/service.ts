@@ -1,3 +1,4 @@
+import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -72,6 +73,7 @@ import {
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, hasLiveLegacyController, legacyControllerBootId, liveLegacyControllerExpiresAt } from "../legacy-controller-lease.js";
 import { isCompletedOnboardingHandoffWake } from "../chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../issue-timers.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "../issue-rewake-throttle.js";
 import { isWaitingConversation, settleConversationTurnForRun, deliverConversationComments } from "../agent-conversations.js";
 import {
@@ -136,6 +138,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
+import { discardedInteractionWakeExists } from "../queued-interaction-response.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
@@ -211,6 +214,7 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  buildNonRetryableContinuationNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -220,7 +224,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
@@ -292,6 +296,8 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
       runnerProfileJson: heartbeatRuns.runnerProfileJson,
       runtimeMode: heartbeatRuns.runtimeMode,
       controllerBootId: heartbeatRuns.controllerBootId,
+      nativeSessionId: heartbeatRuns.nativeSessionId,
+      runnerInstanceId: heartbeatRuns.runnerInstanceId,
     })
     .from(heartbeatRuns)
     .where(
@@ -612,6 +618,8 @@ type LatestIssueRun =
       runnerProfileJson?: unknown;
       runtimeMode?: string | null;
       controllerBootId?: string | null;
+      nativeSessionId?: string | null;
+      runnerInstanceId?: string | null;
     })
   | null;
 type SuccessfulLatestIssueRun = NonNullable<LatestIssueRun> & {
@@ -943,6 +951,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
+  WORKSPACE_PROVIDER_FAILED_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
   RUNNER_REVISION_MISMATCH_CODE,
   MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE,
@@ -1116,7 +1125,8 @@ export function classifyContinuationFailure(
     };
   }
   if (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
-      || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode))) {
+      || (errorCode && (NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)
+        || NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(errorCode)))) {
     return {
       kind: "non_retryable",
       maxAttempts: 0,
@@ -1271,14 +1281,12 @@ function isOperatorCancelledRun(
   );
 }
 
-function nonRetryableContinuationNotice() {
-  return {
-    body:
-      "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
-      "Fix the reason shown in the details, then press Retry.",
-    title: "Continuation failed",
-    tone: "danger" as const,
-  };
+function nonRetryableContinuationNotice(latestRun?: LatestIssueRun) {
+  return buildNonRetryableContinuationNoticeSeed(
+    latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+      ? readWorkspaceProviderFailure(latestRun.resultJson)
+      : null,
+  );
 }
 
 function isUnsuccessfulTerminalIssueRun(latestRun: LatestIssueRun) {
@@ -1358,7 +1366,16 @@ export function recoveryService(
      * offers such a run to `scheduleRecoveryRetry` instead of escalating it.
      */
     ownsPreparationRetry?: (
-      run: typeof heartbeatRuns.$inferSelect,
+      run: Pick<
+        typeof heartbeatRuns.$inferSelect,
+        | "status"
+        | "runtimeMode"
+        | "nativeSessionId"
+        | "runnerInstanceId"
+        | "errorCode"
+        | "resultJson"
+        | "contextSnapshot"
+      >,
     ) => boolean;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     /**
@@ -1450,6 +1467,8 @@ export function recoveryService(
         runnerProfileJson: heartbeatRuns.runnerProfileJson,
         runtimeMode: heartbeatRuns.runtimeMode,
         controllerBootId: heartbeatRuns.controllerBootId,
+        nativeSessionId: heartbeatRuns.nativeSessionId,
+        runnerInstanceId: heartbeatRuns.runnerInstanceId,
       })
       .from(heartbeatRuns)
       .where(
@@ -1583,11 +1602,26 @@ export function recoveryService(
     return run?.leaseExpiresAt ?? null;
   }
 
-  async function failedRunOwnsPreparationRetry(companyId: string, runId: string): Promise<boolean> {
-    if (!deps.ownsPreparationRetry || !deps.scheduleRecoveryRetry) return false;
-    const [run] = await db.select().from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-    return Boolean(run && deps.ownsPreparationRetry(run));
+  function latestRunOwnsPreparationRetry(
+    latestRun: NonNullable<LatestIssueRun>,
+    agentId: string,
+  ): boolean {
+    if (
+      latestRun.agentId !== agentId ||
+      !deps.ownsPreparationRetry ||
+      !deps.scheduleRecoveryRetry
+    ) {
+      return false;
+    }
+    return deps.ownsPreparationRetry({
+      status: latestRun.status,
+      runtimeMode: latestRun.runtimeMode ?? "legacy",
+      nativeSessionId: latestRun.nativeSessionId ?? null,
+      runnerInstanceId: latestRun.runnerInstanceId ?? null,
+      errorCode: latestRun.errorCode ?? null,
+      resultJson: (latestRun.resultJson ?? null) as Record<string, unknown> | null,
+      contextSnapshot: (latestRun.contextSnapshot ?? null) as Record<string, unknown> | null,
+    });
   }
 
   async function hasActiveExecutionPath(
@@ -2438,6 +2472,7 @@ export function recoveryService(
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
+        discardedWake: discardedInteractionWakeExists(companyId, issueId),
       })
       .from(issueThreadInteractions)
       .where(
@@ -3265,7 +3300,16 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : input.latestRun?.errorCode === "project_access_denied"
+                        ? parseObject(parseObject(input.latestRun.resultJson).projectAccessDenied).reason === "private_project"
+                          ? "Add this agent to the private project’s access members, then press Retry."
+                          : "Grant this agent access to the project, then press Retry."
+                        : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+                          ? (() => {
+                              const msg = workspaceProviderFailureMessage(readWorkspaceProviderFailure(input.latestRun.resultJson));
+                              return msg ? `${msg.replace(/[.!?]+$/, "")}.` : RETRY_FROM_SAVED_WORK_NEXT_ACTION;
+                            })()
+                          : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
       wakePolicy: isProviderQuotaWait
         ? {
             type: "monitor_only",
@@ -5910,7 +5954,7 @@ export function recoveryService(
           acceptedContinuationInteraction.id,
         );
 
-        if (!successfulRunSinceResolution) {
+        if (!successfulRunSinceResolution && !acceptedContinuationInteraction.discardedWake) {
           if (
             recoveryNow.getTime() - acceptedInteractionResolvedAt.getTime() <
             INTERACTION_CONTINUATION_RECOVERY_GRACE_MS
@@ -6273,7 +6317,35 @@ export function recoveryService(
           continue;
         }
 
-        if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
+        if (latestRun.agentId === agentId && isUnsuccessfulTerminalIssueRun(latestRun)) {
+          const classification = classifyContinuationFailure(latestRun);
+          if (classification.kind === "non_retryable") {
+            const preparationRetry = latestRunOwnsPreparationRetry(latestRun, agentId);
+            const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
+              && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun, companyId: issue.companyId }));
+            if (sweepOwnsFailure) {
+              result.skipped += 1;
+              continue;
+            }
+            if (!preparationRetry) {
+              const updated = await escalateStrandedAssignedIssue({
+                issue,
+                previousStatus: "todo",
+                latestRun,
+                notice: nonRetryableContinuationNotice(latestRun),
+              });
+              if (updated) {
+                result.escalated += 1;
+                result.issueIds.push(issue.id);
+              } else {
+                result.skipped += 1;
+              }
+              continue;
+            }
+          }
+        }
+
+        if (latestRun.agentId === agentId && didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
           if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;
             continue;
@@ -6301,21 +6373,21 @@ export function recoveryService(
           continue;
         }
 
-        const dispatchOutcome: { retryExhausted?: boolean } = {};
+        const dispatchOutcome: { retryExhausted?: boolean; continuationRefused?: boolean } = {};
         const queued = await enqueueStrandedIssueRecovery({
           issueId: issue.id,
           agentId,
           reason: "issue_assignment_recovery",
           retryReason: "assignment_recovery",
           source: "issue.assignment_recovery",
-          retryOfRunId: latestRun.id,
+          retryOfRunId: latestRun.agentId === agentId ? latestRun.id : undefined,
           outcome: dispatchOutcome,
         });
         if (queued) {
           result.dispatchRequeued += 1;
           result.issueIds.push(issue.id);
         } else if (
-          dispatchOutcome.retryExhausted &&
+          (dispatchOutcome.retryExhausted || dispatchOutcome.continuationRefused) &&
           !assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId) &&
           !(await hasActiveExecutionPath(issue.companyId, issue.id, null))
         ) {
@@ -6328,10 +6400,12 @@ export function recoveryService(
             issue,
             previousStatus: "todo",
             latestRun,
-            notice: buildNoRunningExecutionNoticeSeed({
-              status: "todo",
-              workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
-            }),
+            notice: dispatchOutcome.continuationRefused
+              ? nonRetryableContinuationNotice(latestRun)
+              : buildNoRunningExecutionNoticeSeed({
+                  status: "todo",
+                  workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
+                }),
           });
           if (updated) {
             result.escalated += 1;
@@ -6398,7 +6472,7 @@ export function recoveryService(
             reason: "issue_continuation_needed",
             retryReason: "issue_continuation_needed",
             source: "issue.successful_run_handoff_interrupted_retry",
-            retryOfRunId: latestRun.id,
+            retryOfRunId: latestRun.agentId === agentId ? latestRun.id : undefined,
           });
           if (retried) {
             result.successfulRunHandoffRetried += 1;
@@ -6718,8 +6792,7 @@ export function recoveryService(
         // scheduler below (one successor, the same budget); only exhaustion
         // or a refused continuation escalates it, and any other refusal
         // escalates it as before.
-        preparationRetry = latestRun!.agentId === agentId
-          && await failedRunOwnsPreparationRetry(issue.companyId, latestRun!.id);
+        preparationRetry = latestRunOwnsPreparationRetry(latestRun!, agentId);
         const sweepOwnsFailure = !preparationRetry && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)
           && !(await failedRunWorkspaceHoldRefusesStart(db, { ...latestRun!, companyId: issue.companyId }));
         if (classification.kind === "non_retryable" && sweepOwnsFailure) {
@@ -6731,7 +6804,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_progress",
             latestRun,
-            notice: nonRetryableContinuationNotice(),
+            notice: nonRetryableContinuationNotice(latestRun),
           });
           if (updated) {
             result.escalated += 1;
@@ -6827,7 +6900,7 @@ export function recoveryService(
                 workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
               })
             : recoveryOutcome.continuationRefused ? CONTINUATION_REFUSED_NOTICE
-            : nonRetryableContinuationNotice(),
+            : nonRetryableContinuationNotice(latestRun),
         });
         if (updated) {
           result.escalated += 1;
@@ -7277,13 +7350,22 @@ export function recoveryService(
       readNonEmptyString(runContext.goalControlRequestId) !== null;
     const issueId = issueIdFromRunContext(run.contextSnapshot);
     const preservesTerminalIssueReport = isTerminalSessionGoalControl ||
-      (issueId !== null && await isCompletedOnboardingHandoffWake(db, {
-        companyId: run.companyId,
-        issueId,
-        agentId: run.agentId,
-        reason: readNonEmptyString(runContext.wakeReason),
-        contextSnapshot: runContext,
-      }));
+      (issueId !== null && (
+        await isCompletedOnboardingHandoffWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        }) ||
+        await isAuthorizedIssueTimerWake(db, {
+          companyId: run.companyId,
+          issueId,
+          agentId: run.agentId,
+          reason: readNonEmptyString(runContext.wakeReason),
+          contextSnapshot: runContext,
+        })
+      ));
     let issueTerminalStatus: "succeeded" | "cancelled" | null =
       preservesTerminalIssueReport
         ? null

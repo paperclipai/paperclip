@@ -41,7 +41,6 @@ import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
 import { buildCompanyUserInlineOptions, buildCompanyUserLabelMap, buildCompanyUserProfileMap, isAgentTaskTarget } from "../../lib/company-members";
 import { ISSUE_OVERRIDE_ADAPTER_TYPES, type IssueModelLane } from "../../lib/issue-assignee-overrides";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { useProjectOrder } from "../../hooks/useProjectOrder";
 import {
@@ -138,6 +137,9 @@ import {
 import { PropertyPicker } from "./property-picker";
 import { PropertyChip, PropertyRow, PropertySection } from "./primitives";
 import { IssueContextUsageRow } from "./context-usage-row";
+import { IssuePrivacySection } from "./IssuePrivacySection";
+import { IssueTimersPropertyRow } from "../IssueTimersSurface";
+import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
 import {
   buildWorkspaceSelectionUpdate,
   currentWorkspaceSelection,
@@ -796,6 +798,35 @@ export function IssueProperties({
     () => buildCompanyUserProfileMap(companyMembers?.users),
     [companyMembers?.users],
   );
+  const privacyImplicitPrincipals = useMemo<ShareSheetImplicitPrincipal[]>(() => {
+    const list: ShareSheetImplicitPrincipal[] = [];
+    const seen = new Set<string>();
+    const pushUser = (userId: string | null | undefined, roleLabel: string) => {
+      if (!userId || seen.has(`user:${userId}`)) return;
+      seen.add(`user:${userId}`);
+      const profile = userProfileMap.get(userId);
+      list.push({
+        id: `user:${userId}`,
+        displayName: profile?.label ?? userId.slice(0, 5),
+        roleLabel,
+        avatarUrl: profile?.image ?? null,
+      });
+    };
+    const pushAgent = (agentId: string | null | undefined, roleLabel: string) => {
+      if (!agentId || seen.has(`agent:${agentId}`)) return;
+      seen.add(`agent:${agentId}`);
+      const agent = (agents ?? []).find((candidate) => candidate.id === agentId);
+      list.push({
+        id: `agent:${agentId}`,
+        displayName: agent?.name ?? agentId.slice(0, 8),
+        roleLabel,
+      });
+    };
+    pushUser(issue.responsibleUserId, "Owner");
+    pushAgent(issue.assigneeAgentId, "Assignee");
+    pushUser(issue.assigneeUserId, "Assignee");
+    return list;
+  }, [agents, issue.assigneeAgentId, issue.assigneeUserId, issue.responsibleUserId, userProfileMap]);
   const otherUserOptions = useMemo(
     () => buildCompanyUserInlineOptions(companyMembers?.users, { excludeUserIds: [currentUserId, issue.createdByUserId] }),
     [companyMembers?.users, currentUserId, issue.createdByUserId],
@@ -808,10 +839,9 @@ export function IssueProperties({
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
   const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
-  const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
-    assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
+    assigneeAdapterType && harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig)
       && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
@@ -1946,6 +1976,7 @@ export function IssueProperties({
         color={issueProject?.color ?? null}
         icon={issueProject?.icon ?? null}
         size="sm"
+        appearance="icon"
       />
       <span className="text-sm truncate min-w-0" title={projectName(issue.projectId)}>{projectName(issue.projectId)}</span>
     </>
@@ -2425,6 +2456,15 @@ export function IssueProperties({
         <IssueChannelRow issue={issue} />
       </PropertySection>
 
+      <IssuePrivacySection
+        issue={issue}
+        companyId={companyId}
+        currentUserId={currentUserId}
+        implicitPrincipals={privacyImplicitPrincipals}
+        streamlined={streamlinedPropertiesEnabled}
+        isPanelSurfaceVisible={isPanelSurfaceVisible}
+      />
+
       <PropertySection title="Relationships" streamlined={streamlinedPropertiesEnabled}>
         <PropertyPicker
           inline={inline}
@@ -2771,6 +2811,8 @@ export function IssueProperties({
         >
           {watchdogContent}
         </PropertyPicker>
+
+        <IssueTimersPropertyRow issueId={issue.id} inline={inline} />
 
         {contextUsage !== undefined
           ? contextUsage ? <PropertyRow label="Context">{contextUsage}</PropertyRow> : null

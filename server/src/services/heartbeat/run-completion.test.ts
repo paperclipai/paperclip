@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -44,13 +44,14 @@ import { GitConnectionFailureError } from "../git-connection-failure.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
-import { conflict, forbidden, unprocessable } from "../../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
 import { continuesAutomatically, continuesAutomaticallySql, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { sourceRunPersonOwnedReason } from "../fresh-continuation-fallback.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "../trust-preset-resolver.js";
 import { ACCOUNTING_CONTENTION_MESSAGE, AccountingContentionError } from "../accounting-transaction.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
-import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure } from "./run-preparation.js";
+import { createHeartbeatRunPreparation, ConfigurationIncompleteFailure, classifyManagedProjectAuthFailure, resolveExecutionRunAdapterConfig } from "./run-preparation.js";
+import { secretService } from "../secrets.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
 import { buildEffectiveRunSessionConfigMetadata, WorkspaceValidationFailure } from "./workspaces.js";
 import { createHeartbeatRunCompletion, type CompleteHeartbeatRunInput, type FailHeartbeatRunInput, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
@@ -66,7 +67,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { heartbeatService } from "../heartbeat.js";
 import { publishLiveEvent } from "../live-events.js";
 import { reportRunFailure } from "../run-failure-report.js";
-import { captureRunFailure } from "../../sentry.js";
+import { reportServerRunFailure as captureRunFailure } from "../../error-reporter.js";
 import { SshWorkspacePathUnavailableError } from "../ssh-workspace-path-reason.js";
 import { RepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
@@ -78,9 +79,9 @@ import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
-vi.mock("../../sentry.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../../sentry.js")>();
-  return { ...actual, captureRunFailure: vi.fn(actual.captureRunFailure) };
+vi.mock("../../error-reporter.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../../error-reporter.js")>();
+  return { ...actual, reportServerRunFailure: vi.fn(actual.reportServerRunFailure) };
 });
 vi.mock("../run-failure-report.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../run-failure-report.js")>();
@@ -1145,6 +1146,20 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       });
     });
 
+    it("persists the closed predecessor status behind an unconfirmed exact-resume checkpoint", async () => {
+      const f = await fixture({ runtimeMode: "native" });
+      const err = Object.assign(
+        new Error("Plugin Runner retained session is not authorized (reason: checkpoint_status_unconfirmed)"),
+        { pluginTaskCheckpointStatus: { executionStopped: false, phase: "running", detail: "private worker text" } },
+      );
+      await f.completion.failRun(f.failure(err));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted" });
+      expect((failed.resultJson as Record<string, unknown>).pluginTaskCheckpointStatus)
+        .toEqual({ executionStopped: false, phase: "running" });
+      expect(JSON.stringify(failed.resultJson)).not.toContain("private worker text");
+    });
+
     it("persists safe closed-enum pluginTaskError metadata on setup failures without leaking worker text", async () => {
       const f = await fixture();
       f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
@@ -1677,6 +1692,90 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  it.each([
+    {
+      label: "interaction continuation missing response",
+      denialReason: "question_response_missing",
+      contextSnapshot: {
+        source: "issue.interaction.respond",
+        externalChatContinuation: true,
+        interactionId: randomUUID(),
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    },
+    {
+      label: "direct external chat principal denial",
+      denialReason: "principal_denied",
+      contextSnapshot: {
+        source: "chat:slack",
+        paperclipWake: { externalChatProvider: "slack" },
+      },
+    },
+  ] as const)(
+    "does not mark ReviewedChatBindingDeniedError ($label) as a bootstrap automatic retry in TS or SQL",
+    async ({ denialReason, contextSnapshot }) => {
+      const f = await fixture({ contextSnapshot });
+      await f.completion.failRunSetup(f.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failed!)).toBe(false);
+      const [sqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.run.id));
+      expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
+
+      // A retry child that later hits a binding denial must also be terminal in TS and SQL.
+      const retryChild = await fixture(
+        {
+          retryOfRunId: f.run.id,
+          scheduledRetryReason: "interaction_continuation_infra_retry",
+          contextSnapshot: {
+            ...contextSnapshot,
+            wakeReason: "interaction_continuation_infra_retry",
+          },
+        },
+        `RC${randomUUID().slice(0, 4)}`,
+      );
+      await retryChild.completion.failRunSetup(retryChild.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failedChild = await read(retryChild.run.id);
+      expect(failedChild).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(retryChild.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(retryChild.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failedChild!)).toBe(false);
+      const [childSqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, retryChild.run.id));
+      expect(childSqlRow).toEqual({ continues: false, setupBeforeWork: false });
+    },
+  );
+
   it("keeps an answered chat interaction on its own bounded continuation retry", async () => {
     const f = await fixture({ contextSnapshot: { source: "issue.interaction.respond", externalChatContinuation: true,
       interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
@@ -1971,6 +2070,34 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         resultJson: { failureCause: "40001", nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent,
         { retryReason: "interrupted_preparation" });
+    });
+
+    it.each([
+      ["08P01", "server login has been failing, cached error: server conn crashed? (server_login_retry)"],
+      ["EPIPE", "write EPIPE"],
+    ] as const)("re-queues a setup failure on wrapped Database query failed (%s) before dispatch", async (causeCode, detail) => {
+      const f = await nativeFixture();
+      const driver = Object.assign(new Error(detail), { code: causeCode });
+      const queryErr = new Error('Failed query: select "id" from "heartbeat_runs" where "id" = $1\nparams: run-1', { cause: driver });
+      await f.completion.failRunSetup({ ...f.setup(queryErr), nativeDispatchMayHaveStarted: false });
+      expect(await read(f.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: `Database query failed (${causeCode})`,
+        resultJson: {
+          failureCause: causeCode,
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+        },
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        f.agent,
+        { retryReason: "interrupted_preparation" },
+      );
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
     });
 
     it("keeps the hold once the run's history shows a native process start", async () => {
@@ -2606,6 +2733,128 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      label: "archived secret (secret_inactive)",
+      expectedCode: "secret_inactive",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecrets).set({ status: "archived" }).where(eq(companySecrets.id, secretId));
+      },
+    },
+    {
+      label: "disabled secret version (version_inactive)",
+      expectedCode: "version_inactive",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecretVersions).set({ status: "disabled" }).where(eq(companySecretVersions.secretId, secretId));
+      },
+    },
+    {
+      label: "deleted secret (secret_deleted)",
+      expectedCode: "secret_deleted",
+      version: "latest" as const,
+      mutate: async (database: Db, secretId: string) => {
+        await database.update(companySecrets).set({ status: "deleted" }).where(eq(companySecrets.id, secretId));
+      },
+    },
+    {
+      label: "missing secret version (version_missing)",
+      expectedCode: "version_missing",
+      version: 999,
+      mutate: async () => {},
+    },
+  ] as const)("preserves real secret preflight $label instead of collapsing to setup_failed", async ({ expectedCode, version, mutate }) => {
+    const f = await fixture();
+    const secretsSvc = secretService(db);
+    const created = await secretsSvc.create(f.run.companyId, {
+      name: `preflight-secret-${randomUUID().slice(0, 8)}`,
+      provider: "local_encrypted",
+      value: "test-secret-material",
+    });
+    const env = {
+      PREFLIGHT_API_KEY: { type: "secret_ref" as const, secretId: created.id, version },
+    };
+    await secretsSvc.syncEnvBindingsForTarget(f.run.companyId, { targetType: "agent", targetId: f.agent.id }, env);
+    await mutate(db, created.id);
+
+    let thrown: unknown;
+    try {
+      await resolveExecutionRunAdapterConfig({
+        db,
+        companyId: f.run.companyId,
+        agentId: f.agent.id,
+        adapterType: f.agent.adapterType,
+        heartbeatRunId: f.run.id,
+        executionRunConfig: { env },
+        projectEnv: null,
+        secretsSvc,
+      });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(HttpError);
+    await f.completion.failRunSetup(f.setup(thrown));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const [sqlRow] = await db
+      .select({
+        continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+        setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, f.run.id));
+    expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
+  });
+
+  it.each([
+    { label: "direct secret_team_access_denied (403)", makeError: () => forbidden("Agent is not a member of the team that owns this secret", { code: "secret_team_access_denied" }), expectedCode: "secret_team_access_denied" },
+    { label: "direct secret_system_only (403)", makeError: () => forbidden("System-owned secrets require their server-only consumer", { code: "secret_system_only" }), expectedCode: "secret_system_only" },
+    { label: "direct secret_connection_oauth (403)", makeError: () => forbidden("Connection sign-in tokens are used only by their connection", { code: "secret_connection_oauth" }), expectedCode: "secret_connection_oauth" },
+    { label: "direct secret_scope_invalid (422)", makeError: () => unprocessable("User-scoped secrets must be resolved through user secret declarations", { code: "secret_scope_invalid" }), expectedCode: "secret_scope_invalid" },
+    { label: "direct binding_missing (422)", makeError: () => unprocessable("Secret is not bound", { code: "binding_missing" }), expectedCode: "binding_missing" },
+    { label: "direct responsible_user_missing (422)", makeError: () => unprocessable("Responsible user is required", { code: "responsible_user_missing" }), expectedCode: "responsible_user_missing" },
+    { label: "direct user_secret_missing (422)", makeError: () => unprocessable("User secret value is not configured", { code: "user_secret_missing" }), expectedCode: "user_secret_missing" },
+    { label: "wrapped secret_inactive (422)", makeError: () => new Error("Environment preparation failed", { cause: unprocessable("Secret is not active", { code: "secret_inactive" }) }), expectedCode: "secret_inactive" },
+    { label: "wrapped secret_deleted (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret not found", { code: "secret_deleted" }) }), expectedCode: "secret_deleted" },
+    { label: "wrapped version_missing (404)", makeError: () => new Error("Environment preparation failed", { cause: notFound("Secret version not found", { code: "version_missing" }) }), expectedCode: "version_missing" },
+  ] as const)("classifies $label as non-retryable $expectedCode with missing_access cause on recovery runs too", async ({ makeError, expectedCode }) => {
+    const f = await fixture();
+    const [priorRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      wakeupRequestId: f.wake.id,
+      status: "failed",
+      runtimeMode: "legacy",
+    }).returning();
+    const [recoveryRun] = await db.update(heartbeatRuns).set({
+      retryOfRunId: priorRun!.id,
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "issue_continuation_needed" },
+    }).where(eq(heartbeatRuns.id, f.run.id)).returning();
+
+    await f.completion.failRunSetup({ ...f.setup(makeError()), run: recoveryRun! });
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: expectedCode });
+    expect(continuesAutomatically(failed!)).toBe(false);
+    expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+
+    const [sqlRow] = await db
+      .select({
+        continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+        setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, f.run.id));
+    expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
   });
 
   it("classifies stale task workspace binding denials as non-retryable task_workspace_binding_unavailable", async () => {
@@ -3282,6 +3531,119 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({ id: existing.id, cause: "other_failure", fingerprint: "other", nextAction: "Handle the other failure.",
       attemptCount: 1, evidence: { runId: "other-run" } });
+  });
+
+  it.each([
+    {
+      label: "HTTP 502 JsonRpcCallError",
+      cause: () => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Request failed with status code 502" }),
+      expectedCategory: "overloaded",
+      expectedHttpStatus: 502,
+    },
+    {
+      label: "PLUGIN_RPC_ERROR_CODES.TIMEOUT JsonRpcCallError",
+      cause: () => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: 'RPC call "environmentSyncIn" timed out after 300000ms' }),
+      expectedCategory: "timeout",
+      expectedHttpStatus: undefined,
+    },
+  ] as const)("classifies retryable RemoteWorkspaceRestoreError wrapping $label as environment_provider_unavailable and defers Sentry reporting", async ({ cause, expectedCategory, expectedHttpStatus }) => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Restore outage task",
+      status: "blocked",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const error = new RemoteWorkspaceRestoreError("sandbox_restore", true, cause());
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "environment_provider_unavailable",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        remoteWorkspaceRestore: { step: "sandbox_restore", retryable: true },
+        providerFailure: {
+          phase: "startup",
+          category: expectedCategory,
+          retryability: "transient",
+          ...(expectedHttpStatus !== undefined ? { httpStatus: expectedHttpStatus } : {}),
+        },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(f.agent.id, "failed", expect.any(String), expect.objectContaining({ keepIdleOnFailure: true }));
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id))).toHaveLength(0);
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).toMatchObject({ phase: "setup", environmentProviderRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "environment_provider_unavailable" }),
+      expect.objectContaining({ phase: "setup", error, environmentProviderRetry: "scheduled" }),
+    );
+  });
+
+  it("keeps non-retryable RemoteWorkspaceRestoreError wrapping HTTP 502 JsonRpcCallError as remote_workspace_restore_failed without auto-retry", async () => {
+    const f = await fixture();
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Dirty restore refusal",
+      status: "blocked",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ issueId: issue.id, contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, f.run.id));
+    const rpc502 = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "Request failed with status code 502" });
+    const error = new RemoteWorkspaceRestoreError("sandbox_restore", false, rpc502);
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "remote_workspace_restore_failed",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        remoteWorkspaceRestore: { step: "sandbox_restore", retryable: false },
+      },
+    });
+    expect(failed.resultJson).not.toHaveProperty("providerFailure");
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).not.toHaveProperty("environmentProviderRetry");
+    expect(write?.[3]).not.toHaveProperty("remoteWorkspaceRestoreRetry");
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issue.id));
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ cause: "remote_workspace_restore_failed" });
+  });
+
+  it.each(["scheduled", "not_scheduled"] as const)("defers Sentry reporting for a retryable non-RPC RemoteWorkspaceRestoreError until retry is %s", async scenario => {
+    const f = await fixture();
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+      scenario === "scheduled"
+        ? ({ outcome: "scheduled" } as never)
+        : ({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 } as never),
+    );
+    const error = new RemoteWorkspaceRestoreError(
+      "sandbox_restore",
+      true,
+      new RemoteWorkspaceOperationError("remote_workspace_operation_failed: operation=restore exit=1; remote_workspace_restore_failed: stage=extract code=EIO exit=1"),
+    );
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    const write = f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed");
+    expect(write?.[3]).toMatchObject({ phase: "setup", remoteWorkspaceRestoreRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "remote_workspace_restore_failed" }),
+      expect.objectContaining({ phase: "setup", error, remoteWorkspaceRestoreRetry: scenario }),
+    );
   });
 
   it("records a lease lost before dispatch as a retryable host stop, not an opaque setup failure", async () => {
@@ -3994,6 +4356,131 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(write?.[3]).not.toHaveProperty("predecessorRetirementRetry");
   });
 
+  it("records preDispatchTaskWait and suppresses immediate recovery when predecessor fallback retry is waiting on a pending human response", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW1");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Waiting on confirmation",
+      assigneeAgentId: f.agent.id,
+      status: "in_review",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Conversation retry is waiting for a response to a pending question or approval",
+      errorCode: "issue_waiting_for_response",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: {
+        version: 1,
+        providerWorkStarted: false,
+        predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"],
+      },
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({
+      continuationScheduling: "refused",
+      preDispatchTaskWait: {
+        version: 1,
+        providerWorkStarted: false,
+        errorCode: "issue_waiting_for_response",
+      },
+    });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
+  it("does not record preDispatchTaskWait or suppress immediate recovery when predecessor fallback retry is refused for a non-wait reason", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW2");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Agent not invokable",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    const predecessorRunId = randomUUID();
+    const err = new NativePredecessorRetirementUnprovenError(predecessorRunId, "sandbox-lease-1",
+      new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"));
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Scheduled retry suppressed because the agent is not invokable",
+      errorCode: "agent_not_invokable",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(err),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: {
+        version: 1,
+        providerWorkStarted: false,
+        predecessorRunId,
+        replacedProviderLeaseIds: ["sandbox-lease-1"],
+      },
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({ continuationScheduling: "refused" });
+    expect(failed.resultJson).not.toHaveProperty("preDispatchTaskWait");
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: false }),
+    );
+  });
+
+  it("records preDispatchTaskWait and suppresses immediate recovery when a transient native pre-dispatch retry is waiting on a pending human response", async () => {
+    const f = await fixture({ runtimeMode: "native" }, "PTW3");
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Transient pre-dispatch while waiting",
+      assigneeAgentId: f.agent.id,
+      status: "in_review",
+    }).returning();
+    const dbErr = Object.assign(new Error("could not serialize access"), { code: "40001" });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Conversation retry is waiting for a response to a pending question or approval",
+      errorCode: "issue_waiting_for_response",
+      issueId: issue!.id,
+    } as never);
+
+    await f.completion.failRun({
+      ...f.failure(dbErr),
+      issueId: issue!.id,
+      legacyAdapterEntered: false,
+      nativeDispatchMayHaveStarted: false,
+      predecessorRetirementFallback: null,
+    });
+
+    const failed = await read(f.run.id);
+    expect(failed.resultJson).toMatchObject({
+      nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+      preDispatchTaskWait: {
+        version: 1,
+        providerWorkStarted: false,
+        errorCode: "issue_waiting_for_response",
+      },
+    });
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: true }),
+    );
+  });
+
   it("classifies refused plugin task resumes in failRun out of adapter_failed while preserving exact resume diagnostics", async () => {
     const interruption = {
       at: "2099-01-01T00:00:00.000Z",
@@ -4040,7 +4527,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_interrupted" });
 
     const fPermanent = await fixture({ runtimeMode: "native" }, "PT2");
-    await fPermanent.completion.failRun(fPermanent.failure(pluginTaskResumeRefused("predecessor_candidate_missing")));
+    await fPermanent.completion.failRun(fPermanent.failure(pluginTaskResumeRefused("predecessor_candidate_missing_session_not_retained")));
     const failedPermanent = await read(fPermanent.run.id);
     expect(failedPermanent).toMatchObject({
       status: "failed",
@@ -4249,6 +4736,338 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       expect(continuesAutomatically(failedSetup!)).toBe(false);
       expect(agentRunFailureCause({ errorCode: failedSetup!.errorCode, providerFailureCategory: null })).toBe(expectedCause);
       expect(fSetup.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves platform error codes instead of flattening pre-execution native failures to adapter_failed", async () => {
+    const interruption = {
+      at: "2099-01-01T00:00:00.000Z",
+      disposition: "retryable_failure",
+      reason: "native_session_interrupted",
+      providerAttempt: 1,
+      stderrTail: "runnerd exited unexpectedly",
+      providerSessionEstablished: true,
+      checkpointExists: true,
+    };
+    const cases = [
+      {
+        name: "runner_remote_process_identity_unavailable",
+        err: new Error("runner_remote_process_identity_unavailable"),
+        expectedCode: "runner_remote_process_identity_unavailable",
+        withExactResume: false,
+      },
+      {
+        name: "native_log_source_coverage_unproven",
+        err: new Error("native_log_source_coverage_unproven"),
+        expectedCode: "native_log_source_coverage_unproven",
+        withExactResume: true,
+      },
+      {
+        name: "runner_state_identity_mismatch: prior_attach_failed",
+        err: new Error("runner_state_identity_mismatch: prior_attach_failed: unknown"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: true,
+      },
+      {
+        name: "runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate",
+        err: new Error("runner_state_identity_mismatch: prior_owner_terminal_state_indeterminate; warm_recovery_refused=journal_terminal_unsettled"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: true,
+      },
+      {
+        name: "prior_owner_terminal_state_indeterminate",
+        err: new Error("prior_owner_terminal_state_indeterminate"),
+        expectedCode: "runner_harness_state_mismatch",
+        withExactResume: false,
+      },
+      {
+        name: "native_session_supervisor_busy",
+        err: new Error("wrapped", { cause: new Error("native_session_supervisor_busy") }),
+        expectedCode: "native_session_supervisor_busy",
+        withExactResume: false,
+      },
+    ] as const;
+
+    for (const scenario of cases) {
+      const f = await fixture({ runtimeMode: "native" }, `PF${randomUUID().slice(0, 4)}`);
+      const [issue] = await db.insert(issues).values({
+        companyId: f.run.companyId,
+        title: `Platform failure ${scenario.name}`,
+        assigneeAgentId: f.agent.id,
+        status: "in_progress",
+      }).returning();
+      await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunFinalizations).values({
+        runId: f.run.id,
+        companyId: f.run.companyId,
+        issueId: issue!.id,
+        phase: "observed",
+        attempt: 1,
+        leaseOwner: `runner:${randomUUID()}`,
+        leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
+        recoveryHistory: scenario.withExactResume ? [interruption] : [],
+      });
+
+      await f.completion.failRun(f.failure(scenario.err));
+      const failed = await read(f.run.id);
+      expect(failed, scenario.name).toMatchObject({ status: "failed", errorCode: scenario.expectedCode });
+      expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null }), scenario.name)
+        .toBe("platform_error");
+      if (scenario.withExactResume) {
+        expect(failed!.resultJson, scenario.name).toHaveProperty("nativeExactResumeRefusal");
+      }
+    }
+
+    // Ordinary queued-request identity mismatches keep adapter_failed for failed-run-retry compatibility.
+    const ordinary = await fixture({ runtimeMode: "native" }, `OR${randomUUID().slice(0, 4)}`);
+    await ordinary.completion.failRun(ordinary.failure(new Error("runner_state_identity_mismatch: prior_owner_active")));
+    expect(await read(ordinary.run.id)).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+  });
+
+  it("records successorRunId on the native coordinator when runner_revision_wait is scheduled", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Runner update wait",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator?.failureDetail).toMatchObject({ successorRunId: successor!.id });
+  });
+
+  it("settles an unclaimed observed native coordinator (including SIGTERM recoveryState) when runner_revision_wait is scheduled so the successor does not hang", async () => {
+    const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Pre-claim runner mismatch during shutdown",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 0,
+      leaseOwner: null,
+      controllerBootId: null,
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      recoveryState: null,
+      failureDetail: expect.objectContaining({ successorRunId: successor!.id }),
+    });
+    expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
+  });
+
+  it("settles an unclaimed observed native coordinator even when bounded retry is exhausted", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Pre-claim runner mismatch retry exhausted",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 0,
+      leaseOwner: null,
+      controllerBootId: null,
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "retry_exhausted",
+      attempt: 10,
+      maxAttempts: 10,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "terminal_failure",
+      failureCode: "runner_revision_mismatch",
+      recoveryState: null,
+    });
+    const { hasPendingRunCleanup } = await import("../execution-blocker.js");
+    expect(await hasPendingRunCleanup(db, f.run.companyId, f.run.id)).toBe(false);
+  });
+
+  it("does not overwrite a claimed native coordinator during pre-claim retry settlement", async () => {
+    const f = await fixture({ runtimeMode: "native" });
+    const [issue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Claimed coordinator stays intact",
+      assigneeAgentId: f.agent.id,
+      status: "in_progress",
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      nativeIssueId: issue!.id,
+      contextSnapshot: { issueId: issue!.id },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.insert(nativeRunFinalizations).values({
+      companyId: f.run.companyId,
+      issueId: issue!.id,
+      runId: f.run.id,
+      phase: "observed",
+      attempt: 1,
+      leaseOwner: "controller-1",
+      controllerBootId: "boot-1",
+      resultId: null,
+      recoveryState: "awaiting_runner_reattach",
+    });
+    const [successor] = await db.insert(heartbeatRuns).values({
+      companyId: f.run.companyId,
+      agentId: f.agent.id,
+      status: "scheduled_retry",
+      retryOfRunId: f.run.id,
+      scheduledRetryReason: "runner_revision_wait",
+    }).returning();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "scheduled",
+      run: successor!,
+      dueAt: new Date("2099-01-01T00:00:00.000Z"),
+      attempt: 1,
+      maxAttempts: 10,
+      reusedExisting: false,
+    });
+    const mismatch = Object.assign(
+      new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+      {
+        data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+        pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+      },
+    );
+    await f.completion.failRun(f.failure(mismatch));
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, f.run.id));
+    expect(coordinator).toMatchObject({
+      phase: "observed",
+      attempt: 1,
+      leaseOwner: "controller-1",
+      recoveryState: "awaiting_runner_reattach",
+    });
+  });
+
+  it.each(["run", "setup"] as const)(
+    "stops promising automatic runner checks once runner_revision_wait retries are exhausted or not scheduled (%s)",
+    async (phase) => {
+      for (const [outcome, expectedPhrase] of [
+        ["retry_exhausted", /exhausted|stopped|Retry/i],
+        ["not_scheduled", /not retrying automatically|Retry/i],
+      ] as const) {
+        const f = await fixture({ runtimeMode: "native" }, `RV${randomUUID().slice(0, 4)}`);
+        const mismatch = Object.assign(
+          new Error("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically."),
+          {
+            data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")),
+            pluginTaskError: { operation: "describe", errorCode: "runner_revision_mismatch" },
+          },
+        );
+        f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce(
+          outcome === "retry_exhausted"
+            ? { outcome: "retry_exhausted", attempt: 11, maxAttempts: 10 }
+            : { outcome: "not_scheduled", reason: "unsupported" } as never,
+        );
+        if (phase === "setup") {
+          await f.completion.failRunSetup(f.setup(mismatch));
+        } else {
+          await f.completion.failRun(f.failure(mismatch));
+        }
+        const failed = await read(f.run.id);
+        expect(failed, `${phase}/${outcome}`).toMatchObject({ status: "failed", errorCode: "runner_revision_mismatch" });
+        expect(failed?.error, `${phase}/${outcome}`).not.toContain("Paperclip will check again automatically.");
+        expect(failed?.error, `${phase}/${outcome}`).toMatch(expectedPhrase);
+
+        const errorEvents = await db
+          .select({ message: heartbeatRunEvents.message })
+          .from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, f.run.id), eq(heartbeatRunEvents.eventType, "error")));
+        expect(errorEvents.length).toBeGreaterThan(0);
+        for (const event of errorEvents) {
+          expect(event.message, `${phase}/${outcome} event`).not.toContain("Paperclip will check again automatically.");
+          expect(event.message, `${phase}/${outcome} event`).toMatch(expectedPhrase);
+        }
+      }
     },
   );
 });

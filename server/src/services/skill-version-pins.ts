@@ -5,6 +5,26 @@ import { noRetainedExecutionPredicate } from "./pre-dispatch-execution-evidence.
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
+export function skillRunDirectlyActiveConditionSql(alias: string) {
+  const col = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(${col("status")} not in ('succeeded', 'failed', 'timed_out', 'cancelled', 'interrupted')
+    or ${col("finished_at")} is null
+    or ${col("controller_lease_expires_at")} > now())`;
+}
+
+export function unsettledFinalizationConditionSql(alias: string) {
+  const col = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(${col("phase")} <> 'committed' or ${col("lease_owner")} is not null or ${col("recovery_state")} is not null)`;
+}
+
+export function unsettledEnvironmentLeaseConditionSql(alias: string) {
+  const col = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(${col("status")} = 'pending_cleanup' or ${col("cleanup_status")} = 'failed'
+    or ${col("metadata")} ? 'nativeWorkspaceExportResume'
+    or (${col("released_at")} is null and not coalesce(${col("status")} = 'retained'
+      and ${col("lease_policy")} = 'reuse_by_environment' and ${col("cleanup_status")} = 'success', false)))`;
+}
+
 export function skillRunNeedsFilesSql(options: { releaseBlockedFailures?: boolean } = {}) {
   const unstartedAdmission = and(
     inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]), noRetainedExecutionPredicate(),
@@ -27,14 +47,11 @@ export function skillRunNeedsFilesSql(options: { releaseBlockedFailures?: boolea
       or ${heartbeatRuns.controllerLeaseExpiresAt} > now()
       or exists (select 1 from ${nativeRunFinalizations} f
         where f.company_id = ${heartbeatRuns.companyId} and f.run_id = ${heartbeatRuns.id}
-        and (f.phase <> 'committed' or f.lease_owner is not null or f.recovery_state is not null)
+        and ${unsettledFinalizationConditionSql("f")}
         ${blockedFailureSettled})
       or exists (select 1 from ${environmentLeases} l
         where l.company_id = ${heartbeatRuns.companyId} and l.heartbeat_run_id = ${heartbeatRuns.id}
-        and (l.status = 'pending_cleanup' or l.cleanup_status = 'failed'
-          or l.metadata ? 'nativeWorkspaceExportResume'
-          or (l.released_at is null and not coalesce(l.status = 'retained'
-            and l.lease_policy = 'reuse_by_environment' and l.cleanup_status = 'success', false))))
+        and ${unsettledEnvironmentLeaseConditionSql("l")})
     )`;
 }
 

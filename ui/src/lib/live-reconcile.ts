@@ -1,6 +1,5 @@
 import type { Query, QueryClient, QueryKey } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
-import { isFreshOnlyStatusCardQueryKey } from "./status-cards-queries";
 import { isFreshOnlyToolQueryKey } from "./tools-queries";
 
 /**
@@ -22,9 +21,11 @@ export const LIVE_EVENT_FREE_QUERY_KEYS: readonly QueryKey[] = [
   queryKeys.instance.experimentalSettings,
   queryKeys.plugins.uiContributions,
   queryKeys.cloud.stacks,
-  queryKeys.stagingCommit,
   ["workspace-preferences"],
-  ["sidebar-preferences"],
+  // Company and project order. Pins are not here: another client's pin change
+  // sends a live event, so a reconnect must recover a missed one.
+  ["sidebar-preferences", "company-order"],
+  ["sidebar-preferences", "project-order"],
   // A setup checklist's prompt token and URLs: created once per setup, never changed by an event
   // (the checklist's progress has its own key and does reconcile).
   ["agent-setup-progress-handoff"],
@@ -40,7 +41,7 @@ export function startsWithQueryKey(key: QueryKey, prefix: QueryKey) {
 }
 
 function isFreshOnlyVisibilityQueryKey(key: QueryKey): boolean {
-  return isFreshOnlyStatusCardQueryKey(key) || isFreshOnlyToolQueryKey(key);
+  return isFreshOnlyToolQueryKey(key);
 }
 
 /** Whether a socket reconcile should refresh this query. */

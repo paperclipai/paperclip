@@ -29,6 +29,9 @@ function actor(req: Request): EmailActor {
     : {
         userId: req.actor.userId ?? "board",
         localImplicit: req.actor.source === "local_implicit",
+        ...(req.actor.ignoreInstanceAdmin || req.actor.isInstanceAdmin === false
+          ? { ignoreInstanceAdmin: true }
+          : {}),
       };
 }
 

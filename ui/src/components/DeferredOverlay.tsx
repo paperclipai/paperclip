@@ -1,5 +1,5 @@
 import { Component, Suspense, useState, type ErrorInfo, type ReactNode } from "react";
-import { captureBrowserException } from "../lib/sentry";
+import { reportBrowserException } from "../lib/browser-error-reporter";
 import { PaperclipLoading } from "./AnimatedPaperclipIcon";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
@@ -27,7 +27,7 @@ class OverlayErrorBoundary extends Component<DeferredOverlayProps, { failed: boo
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   componentDidCatch(error: Error, info: ErrorInfo) {
-    captureBrowserException(error, { boundary: "overlay", componentStack: info.componentStack });
+    reportBrowserException(error, { boundary: "overlay", componentStack: info.componentStack });
   }
   render() {
     if (!this.state.failed) return this.props.children;

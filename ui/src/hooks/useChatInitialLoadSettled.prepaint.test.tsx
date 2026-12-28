@@ -171,7 +171,6 @@ describe("pre-paint deferral on /:prefix/chats/:agentRef", () => {
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     mocks.getCurrentAnnouncement.mockReset().mockResolvedValue(null);
     mocks.listCompactIssues.mockReset().mockResolvedValue([]);
@@ -196,7 +195,6 @@ describe("pre-paint deferral on /:prefix/chats/:agentRef", () => {
     mocks.getSession.mockReset().mockResolvedValue({
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
 
     rafQueue = [];

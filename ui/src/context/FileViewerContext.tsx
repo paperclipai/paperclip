@@ -199,18 +199,112 @@ export function writeBrowseStateToSearch(current: string, next: Partial<FileView
   return str ? `?${str}` : "";
 }
 
+export interface EmbeddedFileViewerHandler {
+  openFile(ref: FileViewerUrlState): void;
+  openBrowse(opts?: Partial<FileViewerBrowseState>): void;
+}
+
 interface FileViewerProviderProps {
   issueId: string;
   children: ReactNode;
   enabled?: boolean;
+  /** When provided, route file/browse actions to this callback instead of URL search params. */
+  embeddedHandler?: EmbeddedFileViewerHandler;
 }
 
-export function FileViewerProvider({ issueId, children, enabled = true }: FileViewerProviderProps) {
+export function FileViewerProvider({ issueId, children, enabled = true, embeddedHandler }: FileViewerProviderProps) {
   if (!enabled) return <>{children}</>;
+  if (embeddedHandler) {
+    return (
+      <EmbeddedFileViewerProvider issueId={issueId} handler={embeddedHandler}>
+        {children}
+      </EmbeddedFileViewerProvider>
+    );
+  }
   return <EnabledFileViewerProvider issueId={issueId}>{children}</EnabledFileViewerProvider>;
 }
 
-function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProviderProps, "enabled">) {
+function EmbeddedFileViewerProvider({
+  issueId,
+  handler,
+  children,
+}: {
+  issueId: string;
+  handler: EmbeddedFileViewerHandler;
+  children: ReactNode;
+}) {
+  const availability = useWorkspaceFileAvailability(issueId);
+
+  const open = useCallback<FileViewerContextValue["open"]>(
+    (ref) => {
+      handler.openFile({
+        path: ref.path,
+        line: ref.line ?? null,
+        column: ref.column ?? null,
+        workspace: ref.workspace ?? "auto",
+        projectId: ref.projectId ?? null,
+        workspaceId: ref.workspaceId ?? null,
+      });
+    },
+    [handler],
+  );
+
+  const openBrowse = useCallback<FileViewerContextValue["openBrowse"]>(
+    (opts) => {
+      handler.openBrowse({ q: opts?.q ?? null, folderPath: null, projectId: null, workspaceId: null });
+    },
+    [handler],
+  );
+
+  const updateBrowseState = useCallback<FileViewerContextValue["updateBrowseState"]>(
+    (opts) => {
+      handler.openBrowse(opts);
+    },
+    [handler],
+  );
+
+  const openFolder = useCallback<FileViewerContextValue["openFolder"]>(
+    (ref) => {
+      handler.openBrowse({
+        q: null,
+        folderPath: ref.path,
+        projectId: ref.projectId ?? null,
+        workspaceId: ref.workspaceId ?? null,
+      });
+    },
+    [handler],
+  );
+
+  const backToFiles = useCallback(() => {
+    handler.openBrowse({});
+  }, [handler]);
+
+  const close = useCallback(() => {}, []);
+
+  const value = useMemo<FileViewerContextValue>(
+    () => ({
+      issueId,
+      availability,
+      state: null,
+      browse: false,
+      query: null,
+      browseProjectId: null,
+      browseWorkspaceId: null,
+      folderPath: null,
+      open,
+      openBrowse,
+      updateBrowseState,
+      openFolder,
+      backToFiles,
+      close,
+    }),
+    [issueId, availability, open, openBrowse, updateBrowseState, openFolder, backToFiles, close],
+  );
+
+  return <FileViewerContext.Provider value={value}>{children}</FileViewerContext.Provider>;
+}
+
+function EnabledFileViewerProvider({ issueId, children }: Omit<FileViewerProviderProps, "enabled" | "embeddedHandler">) {
   const location = useLocation();
   const navigate = useNavigate();
   const state = useMemo(() => readFileViewerStateFromSearch(location.search), [location.search]);

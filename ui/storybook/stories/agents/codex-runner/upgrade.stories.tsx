@@ -3,7 +3,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within, waitFor } from "storybook/test";
 import { Route, Routes } from "@/lib/router";
 import { AgentDetail } from "@/pages/AgentDetail";
-import { Layout } from "@/components/Layout.production";
+import { Layout } from "@/components/Layout";
 import { PluginLauncherProvider } from "@/plugins/launchers";
 import { storybookAgents } from "../../../fixtures/paperclipData";
 import { resetOnboardingFixtureState, setOnboardingFixtureState } from "../../../fixtures/onboardingEnvironment";

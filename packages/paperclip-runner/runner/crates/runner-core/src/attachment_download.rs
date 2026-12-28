@@ -1,7 +1,9 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,7 +21,8 @@ use crate::durable::{DurableRunnerError, EventPriority, PolledEvent};
 pub(crate) const DOWNLOAD_COMMAND: &str = "runner.attachment.download";
 pub(crate) const DOWNLOAD_RESULT_EVENT: &str = "runner.attachment.settled";
 const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
-const MAX_TURN_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_VIDEO_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_TURN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TURN_FILES: usize = 128;
 
 fn download_directory(state_dir: &Path) -> PathBuf {
@@ -51,11 +54,19 @@ pub(crate) struct AttachmentGrant {
 }
 
 impl AttachmentGrant {
+    fn max_bytes(&self) -> u64 {
+        if self.content_type.starts_with("video/") {
+            MAX_VIDEO_ATTACHMENT_BYTES
+        } else {
+            MAX_ATTACHMENT_BYTES
+        }
+    }
+
     fn validate(&self, active_turn: &str) -> Result<Url, DurableRunnerError> {
         let invalid = || DurableRunnerError::invalid("attachment download grant is invalid");
         let url = Url::parse(&self.url).map_err(|_| invalid())?;
         if self.turn_id != active_turn
-            || self.byte_size > MAX_ATTACHMENT_BYTES
+            || self.byte_size > self.max_bytes()
             || self.sha256.len() != 64
             || !self
                 .sha256
@@ -86,19 +97,25 @@ impl AttachmentGrant {
             "image/gif" => ".gif",
             "image/webp" => ".webp",
             "application/pdf" => ".pdf",
+            "video/mp4" => ".mp4",
+            "video/quicktime" => ".mov",
+            "video/webm" => ".webm",
+            "video/x-m4v" => ".m4v",
+            "video/3gpp" => ".3gp",
             _ => "",
         }
     }
 }
 
 pub(crate) struct DownloadedAttachment {
-    bytes: Vec<u8>,
-    extension: &'static str,
+    path: PathBuf,
+    byte_size: u64,
 }
 
 struct PendingDownload {
     id: Uuid,
     worker: JoinHandle<()>,
+    cancelled: Arc<AtomicBool>,
     result: Option<Receiver<Result<DownloadedAttachment, DurableRunnerError>>>,
 }
 
@@ -152,11 +169,41 @@ impl AttachmentDownloads {
                 "attachment download scope is closed or full",
             ));
         }
-        self.start_worker(move || fetch_attachment(url, grant))
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.result.is_none() && pending.worker.is_finished())
+        {
+            self.pending = None;
+        }
+        if self.pending.is_some() {
+            return Err(DurableRunnerError::invalid(
+                "attachment download already in progress",
+            ));
+        }
+        if !self.ready {
+            self.prepare_directory().map_err(|_| {
+                DurableRunnerError::invalid("attachment download directory unavailable")
+            })?;
+        }
+        let directory = self.directory.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        self.start_worker_with_cancel(cancelled, move || {
+            fetch_attachment(url, grant, &directory, &worker_cancelled)
+        })
     }
 
     fn start_worker(
         &mut self,
+        fetch: impl FnOnce() -> Result<DownloadedAttachment, DurableRunnerError> + Send + 'static,
+    ) -> Result<Uuid, DurableRunnerError> {
+        self.start_worker_with_cancel(Arc::new(AtomicBool::new(false)), fetch)
+    }
+
+    fn start_worker_with_cancel(
+        &mut self,
+        cancelled: Arc<AtomicBool>,
         fetch: impl FnOnce() -> Result<DownloadedAttachment, DurableRunnerError> + Send + 'static,
     ) -> Result<Uuid, DurableRunnerError> {
         if self
@@ -182,6 +229,7 @@ impl AttachmentDownloads {
         self.pending = Some(PendingDownload {
             id,
             worker,
+            cancelled,
             result: Some(receive),
         });
         Ok(id)
@@ -214,30 +262,21 @@ impl AttachmentDownloads {
     }
 
     fn store(&mut self, downloaded: DownloadedAttachment) -> io::Result<PathBuf> {
-        if !self.ready {
-            self.prepare_directory()?;
+        if !downloaded.path.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "downloaded attachment missing",
+            ));
         }
-        let path = self
-            .directory
-            .join(format!("{}{}", Uuid::new_v4(), downloaded.extension));
-        let mut options = OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&path)?;
-        if let Err(error) = file.write_all(&downloaded.bytes) {
-            drop(file);
-            fs::remove_file(&path)?;
-            return Err(error);
-        }
-        self.bytes += downloaded.bytes.len() as u64;
+        self.bytes += downloaded.byte_size;
         self.files += 1;
-        Ok(path)
+        Ok(downloaded.path)
     }
 
     pub(crate) fn close(&mut self) {
         self.closed = true;
         if let Some(pending) = &mut self.pending {
+            pending.cancelled.store(true, Ordering::SeqCst);
             pending.result = None;
             if pending.worker.is_finished() {
                 self.pending = None;
@@ -287,13 +326,23 @@ impl Drop for AttachmentDownloads {
 fn fetch_attachment(
     url: Url,
     grant: AttachmentGrant,
+    directory: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<DownloadedAttachment, DurableRunnerError> {
     let failed = || DurableRunnerError::invalid("attachment download failed");
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(failed());
+    }
+    let timeout_secs = if grant.content_type.starts_with("video/") {
+        120
+    } else {
+        15
+    };
     let client = Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(Policy::none())
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|_| failed())?;
     let response = client
@@ -301,42 +350,77 @@ fn fetch_attachment(
         .bearer_auth(&grant.token)
         .send()
         .map_err(|_| failed())?;
-    if response.status() != StatusCode::OK
+    if cancelled.load(Ordering::SeqCst)
+        || response.status() != StatusCode::OK
         || response
             .content_length()
             .is_some_and(|size| size != grant.byte_size)
     {
         return Err(failed());
     }
-    read_verified(response, &grant).map_err(|_| failed())
+    read_verified_to_disk_cancellable(response, &grant, directory, cancelled).map_err(|_| failed())
 }
 
-fn read_verified(
+#[cfg(test)]
+fn read_verified_to_disk(
+    source: impl Read,
+    grant: &AttachmentGrant,
+    directory: &Path,
+) -> io::Result<DownloadedAttachment> {
+    let cancelled = AtomicBool::new(false);
+    read_verified_to_disk_cancellable(source, grant, directory, &cancelled)
+}
+
+fn read_verified_to_disk_cancellable(
     mut source: impl Read,
     grant: &AttachmentGrant,
+    directory: &Path,
+    cancelled: &AtomicBool,
 ) -> io::Result<DownloadedAttachment> {
-    let mut bytes = Vec::with_capacity(grant.byte_size as usize);
-    let mut buffer = [0; 16 * 1024];
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let path = directory.join(format!("{}{}", Uuid::new_v4(), grant.extension()));
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path)?;
+    let mut buffer = [0; 64 * 1024];
     let mut digest = Sha256::new();
     let mut remaining = grant.byte_size;
-    loop {
-        let limit = (remaining + 1).min(buffer.len() as u64) as usize;
-        let count = source.read(&mut buffer[..limit])?;
-        if count == 0 {
-            break;
+    let write_result: io::Result<()> = (|| {
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            let limit = (remaining + 1).min(buffer.len() as u64) as usize;
+            let count = source.read(&mut buffer[..limit])?;
+            if count == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(count as u64)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            digest.update(&buffer[..count]);
+            file.write_all(&buffer[..count])?;
         }
-        remaining = remaining
-            .checked_sub(count as u64)
-            .ok_or(io::ErrorKind::InvalidData)?;
-        digest.update(&buffer[..count]);
-        bytes.extend_from_slice(&buffer[..count]);
-    }
-    if remaining != 0 || format!("{:x}", digest.finalize()) != grant.sha256 {
-        return Err(io::ErrorKind::InvalidData.into());
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        if remaining != 0 || format!("{:x}", digest.finalize()) != grant.sha256 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&path);
+        return Err(error);
     }
     Ok(DownloadedAttachment {
-        bytes,
-        extension: grant.extension(),
+        path,
+        byte_size: grant.byte_size,
     })
 }
 
@@ -387,6 +471,21 @@ mod tests {
     }
 
     #[test]
+    fn accepts_video_grants_above_10mb_and_rejects_oversized_non_videos() {
+        let mut video = grant(b"video");
+        video.content_type = "video/quicktime".into();
+        video.byte_size = MAX_ATTACHMENT_BYTES + 1;
+        assert!(video.validate("turn-a").is_ok());
+        assert_eq!(video.extension(), ".mov");
+        video.byte_size = MAX_VIDEO_ATTACHMENT_BYTES + 1;
+        assert!(video.validate("turn-a").is_err());
+
+        let mut image = grant(b"image");
+        image.byte_size = MAX_ATTACHMENT_BYTES + 1;
+        assert!(image.validate("turn-a").is_err());
+    }
+
+    #[test]
     fn verifies_files_and_clears_them_across_warm_turns() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&root).unwrap();
@@ -397,10 +496,13 @@ mod tests {
         downloads.initialize().unwrap();
         assert_eq!(fs::read_dir(&downloads.directory).unwrap().count(), 0);
         for bytes in [b"im".as_slice(), b"images", b"wrong"] {
-            assert!(read_verified(bytes, &input).is_err());
+            assert!(read_verified_to_disk(bytes, &input, &downloads.directory).is_err());
         }
+        assert_eq!(fs::read_dir(&downloads.directory).unwrap().count(), 0);
         let first = downloads
-            .store(read_verified(b"image".as_slice(), &input).unwrap())
+            .store(
+                read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap(),
+            )
             .unwrap();
         assert_eq!(first.extension().unwrap(), "png");
         assert_eq!(fs::read(&first).unwrap(), b"image");
@@ -408,8 +510,11 @@ mod tests {
         assert!(downloads.start(grant(b"image"), "turn-a").is_err());
         assert!(!first.exists());
         downloads.open_next_turn();
+        downloads.initialize().unwrap();
         let second = downloads
-            .store(read_verified(b"image".as_slice(), &input).unwrap())
+            .store(
+                read_verified_to_disk(b"image".as_slice(), &input, &downloads.directory).unwrap(),
+            )
             .unwrap();
         assert_ne!(first, second);
         drop(downloads);
@@ -421,9 +526,14 @@ mod tests {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&root).unwrap();
         let mut downloads = AttachmentDownloads::new(&root);
+        downloads.initialize().unwrap();
         let input = grant(b"image");
+        let directory = downloads.directory.clone();
         let id = downloads
-            .start_worker(move || Ok(read_verified(b"image".as_slice(), &input).unwrap()))
+            .start_worker(move || {
+                read_verified_to_disk(b"image".as_slice(), &input, &directory)
+                    .map_err(|_| DurableRunnerError::invalid("attachment download failed"))
+            })
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let event = loop {
@@ -466,7 +576,10 @@ mod tests {
         downloads.initialize().unwrap();
         let input = grant(b"fixture image");
         let path = downloads
-            .store(read_verified(b"fixture image".as_slice(), &input).unwrap())
+            .store(
+                read_verified_to_disk(b"fixture image".as_slice(), &input, &downloads.directory)
+                    .unwrap(),
+            )
             .unwrap();
         let profile = "paperclip-runner-workspace-read-only";
         let mut args = vec!["-c".to_owned(), format!("permissions.{profile}.filesystem={{\":root\"=\"none\",\":minimal\"=\"read\",\":tmpdir\"=\"none\",\"{}\"=\"read\"}}", workspace.display())];
@@ -507,13 +620,15 @@ if (printf x >> "$1") 2>/dev/null; then exit 72; fi
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         fs::create_dir(&root).unwrap();
         let mut downloads = AttachmentDownloads::new(&root);
+        downloads.initialize().unwrap();
         let (release, blocked) = std::sync::mpsc::channel();
+        let directory = downloads.directory.clone();
         downloads
             .start_worker(move || {
                 blocked.recv().unwrap();
                 Ok(DownloadedAttachment {
-                    bytes: b"image".to_vec(),
-                    extension: ".png",
+                    path: directory.join("cancelled.png"),
+                    byte_size: 5,
                 })
             })
             .unwrap();

@@ -214,3 +214,19 @@ export function isOnboardingWizardActive(params: {
 }): boolean {
   return params.onboardingOpen || !params.routeDismissed;
 }
+
+/**
+ * Whether the full-screen onboarding wizard overlay is currently covering the
+ * viewport — either opened explicitly via DialogContext or auto-opened on an
+ * onboarding route and not yet dismissed.
+ */
+export function isOnboardingOverlayVisible(params: {
+  onboardingOpen: boolean;
+  onboardingRouteDismissed: boolean;
+  pathname: string;
+}): boolean {
+  return (
+    params.onboardingOpen ||
+    (!params.onboardingRouteDismissed && isOnboardingPath(params.pathname))
+  );
+}

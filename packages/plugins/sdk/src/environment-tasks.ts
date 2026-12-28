@@ -64,6 +64,7 @@ export const ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS = {
   opencode: [
     ["OPENROUTER_API_KEY"],
     ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY"],
+    ["PAPERCLIP_AI_PROXY_BASE_URL", "PAPERCLIP_AI_PROXY_TOKEN"],
     ["PAPERCLIP_OPENROUTER_PROXY_URL", "PAPERCLIP_OPENROUTER_PROXY_TOKEN"],
     ["GEMINI_API_KEY"],
     ["GOOGLE_GENERATIVE_AI_API_KEY"],
@@ -262,7 +263,9 @@ const runnerArtifact = z.object({ version: z.string().min(1), digest: z.string()
 export const environmentTaskResultSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("missing_skill_packages"), taskId: providerId,
     missing: z.array(z.number().int().nonnegative()).nonempty() }).strict(),
-  z.object({ kind: z.literal("accepted"), taskId: providerId }).strict(),
+  z.object({ kind: z.literal("accepted"), taskId: providerId,
+    /** Diagnostic only. The effective workspace of this submission. */
+    worktreeState: z.enum(["created", "reused", "none", "recovery"]).optional() }).strict(),
   z.object({ kind: z.literal("admission_rejected"), taskId: providerId,
     reason: z.enum(["session_state_unavailable", "account_binding_mismatch"]) }).strict(),
   z.object({ kind: z.literal("released"), taskId: providerId }).strict(),

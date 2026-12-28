@@ -53,6 +53,14 @@ export const experimentalApiPaths: readonly [string, string, z.ZodTypeAny | unde
   ["get", "/api/responsibilities/{id}/status-report", undefined],
   ["post", "/api/responsibilities/{id}/status-report", sharedSchemas.writeResponsibilityStatusReportSchema],
   ["post", "/api/responsibilities/{id}/status-report/request", sharedSchemas.requestResponsibilityStatusUpdateSchema],
+  ["get", "/api/companies/{companyId}/routine-templates", undefined],
+  ["post", "/api/companies/{companyId}/routine-templates", sharedSchemas.createRoutineTemplateSchema],
+  ["get", "/api/companies/{companyId}/routine-templates/{ref}", undefined],
+  ["post", "/api/companies/{companyId}/routine-templates/{ref}/install", sharedSchemas.installRoutineTemplateSchema],
+  ["post", "/api/issues/{issueId}/routine-template-offers", sharedSchemas.createRoutineTemplateOfferSchema],
+  ["post", "/api/issues/{issueId}/routine-template-offers/{interactionId}/accept", sharedSchemas.acceptRoutineTemplateOfferSchema],
+  ["post", "/api/issues/{issueId}/routine-template-offers/{interactionId}/decline", sharedSchemas.declineRoutineTemplateOfferSchema],
+  ["post", "/api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline", undefined],
 ];
 
 // Searchable summaries for experimental reads agents need to find. Routes not
@@ -158,6 +166,22 @@ export const experimentalApiDocs: Record<string, { summary: string; description:
     description: "Requires enableResponsibilities. Board only, for the owner or a company admin, with permission to assign tasks. Opens a small task for the responsibility's reporter whose prompt carries the facts and the call, and wakes it; while one is open and unanswered, asking again changes nothing (200). Returns the same body as reading the status; 201 when a task was opened, 422 when no agent can take work." },
   "POST /api/routines/{id}/standing-check-results": { summary: "Report what a standing check found",
     description: "Requires enableResponsibilities. Only the agent that runs the standing check (the routine's agent). Send outcome (acted, or nothing_needed when the check found no work), note (one plain sentence; required when you acted) and the optional issueId of a task you created or updated. Recorded as a completed routine run with source heartbeat. 409 when the check is paused or removed." },
+  "GET /api/companies/{companyId}/routine-templates": { summary: "List installable routine templates with company context",
+    description: "Requires enableInstallableRoutines. Lists bundled and company-created routine templates enriched with creator attribution, installer avatars, company connection readiness, suggested agent, and installed copies visible to the caller (respecting routine and private-project visibility rules). Supports optional q, category, connection, role, and creator filters." },
+  "POST /api/companies/{companyId}/routine-templates": { summary: "Add a custom routine template to the company Routines Directory",
+    description: "Requires enableInstallableRoutines. Board users need tasks:assign and agents need routine mutation permission. Creates a reusable routine template in the company Routines Directory attributed to the creating agent or user, and returns 201 with the template detail." },
+  "GET /api/companies/{companyId}/routine-templates/{ref}": { summary: "Read a routine template with full instructions and setup fields",
+    description: "Requires enableInstallableRoutines. Resolves a bundled routine template by slug or URL-encoded canonical key, returning raw and rendered markdown instructions, sampleOutput, setupFields with connection-derived autoFillValue, defaultPolicies, connection readiness, suggested agent, and caller-visible installed copies." },
+  "POST /api/companies/{companyId}/routine-templates/{ref}/install": { summary: "Install a routine template as an editable routine",
+    description: "Requires enableInstallableRoutines. Board users need tasks:assign and agents need routine mutation permission. Renders the template instructions with setupValues (422 when required setup fields are missing), creates a routine with originKind catalog_template and an enabled schedule trigger (even when startPaused is true so enabling the routine later runs on schedule), and returns 201 { routine, triggerId, cadenceLabel, timezone, startPaused }." },
+  "POST /api/issues/{issueId}/routine-template-offers": { summary: "Recommend a routine template inline on a task",
+    description: "Requires enableInstallableRoutines. Posts a pending recommend_routine_template interaction card on a non-cancelled task with pre-filled setupValues, schedule, rendered instructions, and unrendered instructionTemplate (null when customizedInstructions is supplied). Idempotent by idempotencyKey and by pending (issueId, templateKey): returns 201 on create and 200 when reusing an existing offer." },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/accept": { summary: "Accept a routine template recommendation and install the routine",
+    description: "Requires enableInstallableRoutines. Board only, with tasks:assign. Atomically installs the routine and schedule trigger and records result.routineId in one database transaction so retries and concurrent accepts never install duplicates. Returns { interaction, routine, triggerId, cadenceLabel, timezone, startPaused }." },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/decline": { summary: "Decline a pending routine template recommendation",
+    description: "Requires enableInstallableRoutines. Board only. Marks the pending offer rejected with an optional reason and returns the updated interaction." },
+  "POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline": { summary: "Reopen a declined routine template recommendation",
+    description: "Requires enableInstallableRoutines. Board only. Reopens a rejected offer back to pending so it can be reviewed or accepted again." },
 };
 
 // Query contracts shared with the runtime parser where one exists.
@@ -169,4 +193,11 @@ export const experimentalApiQueries: Record<string, z.ZodObject<any>> = {
   "GET /api/companies/{companyId}/responsibilities/summary": sharedSchemas.listResponsibilitiesQuerySchema.pick({ ownerUserId: true }),
   "GET /api/companies/{companyId}/responsibilities/automation": sharedSchemas.listResponsibilitiesQuerySchema.pick({ ownerUserId: true }),
   "GET /api/companies/{companyId}/responsibilities/status-reports": sharedSchemas.listResponsibilitiesQuerySchema.pick({ ownerUserId: true }),
+  "GET /api/companies/{companyId}/routine-templates": z.object({
+    q: z.string().optional(),
+    category: sharedSchemas.routineTemplateCategorySchema.optional(),
+    connection: z.string().optional(),
+    role: z.string().optional(),
+    creator: z.string().optional(),
+  }),
 };

@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
@@ -35,6 +38,16 @@ function copiesFrom(body: string, stage: string): string[] {
 }
 
 it("copies installed dependencies and static assets as linked layers before the per-commit app files", () => {
+  const build = stageBody("build");
+  expect(
+    /^FROM deps AS build\b/m.test(build),
+    "build stage should inherit directly from deps instead of copying 2.9 GB of node_modules across stages",
+  ).toBe(true);
+  expect(
+    copiesFrom(build, "deps"),
+    "build stage should not redundantly COPY --from=deps when inheriting from deps",
+  ).toHaveLength(0);
+
   const production = stageBody("production");
   const copies = instructions(production, "COPY");
   const dependencies = copies.findIndex((line) =>
@@ -58,12 +71,28 @@ it("copies installed dependencies and static assets as linked layers before the 
 
   const appVerify = stageBody("production-app-verify");
   const verifyCopies = instructions(appVerify, "COPY");
-  const verifyAssets = verifyCopies.findIndex((line) =>
-    line.includes("--link") && line.includes("--from=build") && / \/app\/server\/provider-assets \/app\/server\/provider-assets$/.test(line));
-  const verifyApp = verifyCopies.findIndex((line) => line.includes("--from=build") && / \/app \/app$/.test(line));
-  expect(verifyAssets).toBeGreaterThanOrEqual(0);
-  expect(verifyApp).toBeGreaterThan(verifyAssets);
+  expect(
+    verifyCopies.some((line) => line.includes("/app/server/provider-assets ")),
+    "production-app-verify must not pull or unpack the 163 MB server/provider-assets layer",
+  ).toBe(false);
+  const verifyApp = verifyCopies.findIndex((line) => line.includes("--link") && line.includes("--from=build") && / \/app \/app$/.test(line));
+  expect(verifyApp).toBeGreaterThanOrEqual(0);
+  expect(verifyCopies[verifyApp]).toContain("--exclude=node_modules");
+  expect(verifyCopies[verifyApp]).toContain("--exclude=**/node_modules");
   expect(verifyCopies[verifyApp]).toContain("--exclude=server/provider-assets");
+
+  const normalizedVerify = appVerify.replace(/\\\n\s*/g, " ");
+  const prewarmIdx = normalizedVerify.search(/^RUN .*\$\{PAPERCLIP_BUILD_COMMIT\}/m);
+  const firstBuildCopyIdx = normalizedVerify.indexOf("--from=build");
+  const prodDepsModulesIdx = normalizedVerify.indexOf("--from=prod-deps /app/node_modules /app/node_modules");
+  const prodDepsPackagesIdx = normalizedVerify.indexOf("--from=prod-deps /package-modules/ /app/");
+  expect(prodDepsModulesIdx).toBeGreaterThanOrEqual(0);
+  expect(prodDepsPackagesIdx).toBeGreaterThan(prodDepsModulesIdx);
+  expect(
+    prewarmIdx,
+    "production-app-verify must trigger prod-deps extraction before any --from=build copy so it overlaps with build",
+  ).toBeGreaterThan(prodDepsPackagesIdx);
+  expect(firstBuildCopyIdx).toBeGreaterThan(prewarmIdx);
 });
 
 it("ships runtime dependencies only, never the build and test tooling", () => {
@@ -111,11 +140,131 @@ it("checks that the managed plugin runtime loader resolves from the production i
 
   const appVerify = stageBody("production-app-verify");
   expect(appVerify).toContain("scripts.paperclipai");
-  const check = instructions(appVerify, "RUN").find((line) => line.includes("resolveBundledPluginRuntimeLoader"));
-  expect(check, "the production-app-verify stage must resolve the managed plugin loader").toBeTruthy();
   const app = appVerify.indexOf("--from=build /app /app");
+  const postBuildRuns = instructions(appVerify.slice(app), "RUN");
+  expect(
+    postBuildRuns,
+    "production-app-verify must execute all post-build checks in a single container invocation",
+  ).toHaveLength(1);
+  const check = postBuildRuns[0];
+  expect(check, "the production-app-verify stage must resolve the managed plugin loader").toContain("resolveBundledPluginRuntimeLoader");
+  expect(check).toContain("scripts.paperclipai");
+  expect(check).toContain("find /app -xtype l");
+  expect(check).toContain("/out/paperclip-runner-build-inputs.json");
   expect(appVerify.indexOf("resolveBundledPluginRuntimeLoader")).toBeGreaterThan(app);
-  expect(copiesFrom(stageBody("production"), "production-app-verify").length).toBeGreaterThan(0);
+  expect(copiesFrom(stageBody("production"), "production-app-verify")).toEqual([
+    "COPY --link --chown=${USER_UID}:${USER_GID} --from=production-app-verify /out/paperclip-runner-build-inputs.json /app/packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json",
+  ]);
+});
+
+it("executes the combined production-app-verify shell check and fails closed on loader, CLI, or dangling-link errors", () => {
+  const appVerify = stageBody("production-app-verify");
+  const postBuildRun = instructions(appVerify.slice(appVerify.indexOf("--from=build /app /app")), "RUN")[0];
+  expect(postBuildRun).toBeDefined();
+  const rawScript = postBuildRun.replace(/^RUN(?:\s+--mount=\S+)*\s+/, "");
+
+  const loaderTs = readFileSync(path.join(repoRoot, "server/src/services/bundled-plugin-runtime.ts"), "utf8");
+  const loaderJs = stripTypeScriptTypes(loaderTs);
+
+  const hostFindSupportsXtype = spawnSync("find", [tmpdir(), "-maxdepth", "0", "-xtype", "l"], { stdio: "ignore" }).status === 0;
+
+  function runVerifyFixture(options: {
+    danglingLink?: boolean;
+    missingLoader?: boolean;
+    cliExitCode?: number;
+  } = {}) {
+    const root = mkdtempSync(path.join(tmpdir(), "production-app-verify-"));
+    try {
+      const appDir = path.join(root, "app");
+      const outDir = path.join(root, "out");
+      const binDir = path.join(root, "bin");
+      mkdirSync(path.join(appDir, "server/dist/services"), { recursive: true });
+      mkdirSync(path.join(appDir, "packages/paperclip-runner/node_modules/.cache"), { recursive: true });
+      mkdirSync(path.join(appDir, "cli"), { recursive: true });
+
+      writeFileSync(
+        path.join(appDir, "package.json"),
+        JSON.stringify({ name: "paperclip", scripts: { paperclipai: `"${process.execPath}" cli/entry.mjs` } }),
+      );
+      writeFileSync(path.join(appDir, "server/package.json"), JSON.stringify({ name: "@paperclipai/server" }));
+      writeFileSync(path.join(appDir, "server/dist/services/bundled-plugin-runtime.js"), loaderJs);
+      writeFileSync(
+        path.join(appDir, "cli/entry.mjs"),
+        `if (process.argv[2] !== "--version") process.exit(2); process.exit(${options.cliExitCode ?? 0});\n`,
+      );
+      writeFileSync(
+        path.join(appDir, "packages/paperclip-runner/node_modules/.cache/paperclip-runner-build-inputs.json"),
+        '{"digest":"verified"}\n',
+      );
+
+      if (!options.missingLoader) {
+        const tsxStore = path.join(appDir, "node_modules/.pnpm/tsx/dist");
+        mkdirSync(tsxStore, { recursive: true });
+        writeFileSync(path.join(tsxStore, "loader.mjs"), "export {};\n");
+        mkdirSync(path.join(appDir, "server/node_modules"), { recursive: true });
+        symlinkSync("../../node_modules/.pnpm/tsx", path.join(appDir, "server/node_modules/tsx"));
+      }
+
+      if (options.danglingLink) {
+        symlinkSync("does-not-exist", path.join(appDir, "dangling-link"));
+      }
+
+      let envPath = process.env.PATH ?? "";
+      if (!hostFindSupportsXtype) {
+        mkdirSync(binDir, { recursive: true });
+        const findShim = path.join(binDir, "find");
+        writeFileSync(
+          findShim,
+          `#!${process.execPath}\n` +
+            `const fs = require("node:fs"); const path = require("node:path");\n` +
+            `const root = process.argv[2];\n` +
+            `function walk(dir) {\n` +
+            `  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {\n` +
+            `    const full = path.join(dir, ent.name);\n` +
+            `    const st = fs.lstatSync(full);\n` +
+            `    if (st.isSymbolicLink()) { if (!fs.existsSync(full)) console.log(full); }\n` +
+            `    else if (st.isDirectory()) walk(full);\n` +
+            `  }\n` +
+            `}\n` +
+            `walk(root);\n`,
+        );
+        chmodSync(findShim, 0o755);
+        envPath = `${binDir}${path.delimiter}${envPath}`;
+      }
+
+      const script = rawScript
+        .replaceAll("/tmp/paperclip-dangling-links", path.join(root, "dangling-links"))
+        .replaceAll("/app", appDir)
+        .replaceAll("/out", outDir);
+      const result = spawnSync("sh", ["-c", script], {
+        encoding: "utf8",
+        env: { ...process.env, PATH: envPath },
+        timeout: 10_000,
+      });
+      const stampWritten = existsSync(path.join(outDir, "paperclip-runner-build-inputs.json"));
+      return { result, stampWritten };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const ok = runVerifyFixture();
+  expect(ok.result.status, ok.result.stderr).toBe(0);
+  expect(ok.stampWritten).toBe(true);
+
+  const dangling = runVerifyFixture({ danglingLink: true });
+  expect(dangling.result.status).not.toBe(0);
+  expect(dangling.result.stderr).toContain("ERROR: dangling links");
+  expect(dangling.stampWritten).toBe(false);
+
+  const noLoader = runVerifyFixture({ missingLoader: true });
+  expect(noLoader.result.status).not.toBe(0);
+  expect(noLoader.result.stderr).toContain("Managed plugin runtime loader is missing");
+  expect(noLoader.stampWritten).toBe(false);
+
+  const badCli = runVerifyFixture({ cliExitCode: 7 });
+  expect(badCli.result.status).toBe(7);
+  expect(badCli.stampWritten).toBe(false);
 });
 
 it("avoids RUN and non-linked COPY after entrypoint setup in production so cached multi-GB layers stay lazy", () => {

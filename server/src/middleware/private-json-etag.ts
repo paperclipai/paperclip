@@ -18,11 +18,13 @@ export interface PrivateJsonEtagOptions {
 export function privateJsonEtag(options: PrivateJsonEtagOptions = {}): RequestHandler {
   const cacheControl = options.cacheControl ?? "private, must-revalidate";
   const weak = options.weak ?? false;
+  const wrappedResponses = new WeakSet<object>();
   return (req, res, next) => {
-    if (req.method !== "GET") {
+    if (req.method !== "GET" || wrappedResponses.has(res)) {
       next();
       return;
     }
+    wrappedResponses.add(res);
 
     const originalSend = res.send.bind(res);
     res.send = ((body: unknown) => {

@@ -50,6 +50,7 @@ export const DEFAULT_ALLOWED_TYPES: readonly string[] = [
   "video/webm",
   "video/quicktime",
   "video/x-m4v",
+  "video/3gpp",
 ];
 
 export const DEFAULT_ATTACHMENT_CONTENT_TYPE = "application/octet-stream";
@@ -70,6 +71,7 @@ export const INLINE_ATTACHMENT_TYPES: readonly string[] = [
   "video/webm",
   "video/quicktime",
   "video/x-m4v",
+  "video/3gpp",
 ];
 
 /**
@@ -163,6 +165,7 @@ export function inferAttachmentContentTypeFromFilename(
   if (lower.endsWith(".m4v")) return "video/x-m4v";
   if (lower.endsWith(".webm")) return "video/webm";
   if (lower.endsWith(".mov") || lower.endsWith(".qt")) return "video/quicktime";
+  if (lower.endsWith(".3gp")) return "video/3gpp";
   return null;
 }
 
@@ -201,13 +204,30 @@ export function isAllowedContentType(contentType: string): boolean {
   return matchesContentType(contentType, allowedPatterns);
 }
 
+export function isVideoAttachmentContentType(contentType: string): boolean {
+  return normalizeContentType(contentType).startsWith("video/");
+}
+
 /**
  * The one attachment size ceiling for this deployment. Every upload path —
  * assets, task attachments, cases, and company import — bounds itself by this
  * value, so an operator raises or lowers the limit in exactly one place.
+ *
+ * Attachment uploads stream to disk and object storage rather than buffering
+ * in memory, so the default ceiling is 1 GB.
  */
 export const MAX_ATTACHMENT_BYTES =
-  Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 10 * 1024 * 1024;
+  Number(process.env.PAPERCLIP_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
+
+/**
+ * Video attachments on tasks (mobile screen recordings, walkthroughs, demos)
+ * stream to disk and object storage rather than buffering in memory, so their
+ * default ceiling is 100 MB (honoring `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES`,
+ * or `PAPERCLIP_ATTACHMENT_MAX_BYTES` if it was raised above 100 MB).
+ */
+export const MAX_VIDEO_ATTACHMENT_BYTES =
+  Number(process.env.PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES) ||
+  Math.max(MAX_ATTACHMENT_BYTES, 100 * 1024 * 1024);
 
 /**
  * Record attachments (images, demo videos, PDFs, archives on Record `files`
@@ -217,13 +237,34 @@ export const MAX_ATTACHMENT_BYTES =
 export const MAX_RECORD_ATTACHMENT_BYTES =
   Number(process.env.PAPERCLIP_RECORD_ATTACHMENT_MAX_BYTES) || 1024 * 1024 * 1024;
 
+/**
+ * Upper bound for attachment ingestion, forwarding, and legacy paths that still
+ * buffer whole files in Node.js memory (e.g., email send/import, external chat
+ * connectors, SSH deliverable reads, and company import). Capped at 10 MB so
+ * raising the streaming upload ceiling to 1 GB cannot exhaust server RAM, while
+ * still honoring a lower operator-configured `PAPERCLIP_ATTACHMENT_MAX_BYTES`.
+ */
+export const MAX_BUFFERED_ATTACHMENT_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+
+/**
+ * Upper bound for in-memory SVG sanitization (DOMPurify + JSDOM) so raising
+ * the deployment attachment limit to 1 GB cannot cause an OOM on huge SVGs.
+ */
+export const MAX_SVG_SANITIZATION_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 10 * 1024 * 1024);
+
+/**
+ * Upper bound for in-memory raster thumbnail generation. Larger images remain
+ * uploadable and downloadable, and bypass thumbnail resizing to stream directly.
+ */
+export const MAX_THUMBNAIL_SOURCE_BYTES = Math.min(MAX_ATTACHMENT_BYTES, 16 * 1024 * 1024);
+
 const ATTACHMENT_SIZE_UNITS: readonly string[] = ["KB", "MB", "GB"];
 
 /**
  * Render a byte count the way a person reading an error message expects it:
  * 1024-based steps under the conventional consumer labels, at most one decimal
- * place, and no trailing ".0". The default cap renders as "10 MB" rather than
- * "10485760 bytes". Sub-kilobyte values stay in bytes so a tiny configured cap
+ * place, and no trailing ".0". The default cap renders as "1 GB" rather than
+ * "1073741824 bytes". Sub-kilobyte values stay in bytes so a tiny configured cap
  * does not collapse to "0 KB".
  */
 export function formatAttachmentSize(bytes: number): string {

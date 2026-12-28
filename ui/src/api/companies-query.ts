@@ -79,6 +79,11 @@ export const experimentalSettingsQueryOptions = {
   refetchOnWindowFocus: false,
 } as const;
 
+export const focusAwareExperimentalSettingsQueryOptions = {
+  ...experimentalSettingsQueryOptions,
+  refetchOnWindowFocus: true,
+} as const;
+
 export function liveRunsQueryOptions(companyId: string) {
   return companyLiveRunsQueryOptions(companyId);
 }
