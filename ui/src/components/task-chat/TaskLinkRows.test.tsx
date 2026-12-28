@@ -6,7 +6,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MessageReplyLine } from "./MessageThreadControls";
-import { FromTaskLine, ReportedTaskRows, StartedTaskRows } from "./TaskLinkRows";
+import { MarkdownBody } from "@/components/MarkdownBody";
+import { ThemeProvider } from "@/context/ThemeContext";
+import { KnownTasksProvider } from "@/context/KnownTasksContext";
+import { FromTaskLine, FromTaskLines, ReportedTaskRows, StartedTaskRows } from "./TaskLinkRows";
 import type { TaskChatLinkedTask } from "./task-chat-model";
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -69,4 +72,26 @@ it("shows the quoted message on hover or focus", () => {
   const line = all("task-chat-reply-line")[0]!;
   act(() => line.focus());
   expect(document.querySelector('[data-slot="tooltip-content"]')?.textContent).toContain("Friday works for the whole team.");
+});
+
+it.each([
+  ["a reply", (tasks: TaskChatLinkedTask[]) => <ReportedTaskRows tasks={tasks} />, "3 tasks"],
+  ["a live turn", (tasks: TaskChatLinkedTask[]) => <FromTaskLines tasks={tasks} />, "From3 tasks"],
+])("counts several tasks above %s and lists them on click", (_name, render, label) => {
+  show(render([task("PAP-1"), task("PAP-2"), task("PAP-3")]));
+  const toggle = all("task-count-toggle")[0]!;
+  expect(toggle.textContent).toBe(label);
+  expect(all("task-link-row")).toEqual([]);
+  act(() => toggle.click());
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(all("task-link-row").map((row) => row.getAttribute("href"))).toEqual(["/issues/PAP-1", "/issues/PAP-2", "/issues/PAP-3"]);
+  act(() => toggle.click());
+  expect(all("task-link-row")).toEqual([]);
+});
+
+it("gives a task link in the text its status icon without loading the task", () => {
+  const text = "[Rewrite the hero](/PAP/issues/PAP-1) and [Something else](/PAP/issues/PAP-9)";
+  show(<ThemeProvider><KnownTasksProvider tasks={[task("PAP-1", { status: "done" })]}><MarkdownBody linkIssueReferences>{text}</MarkdownBody></KnownTasksProvider></ThemeProvider>);
+  const links = [...container.querySelectorAll('[data-mention-kind="issue"]')];
+  expect(links.map((link) => !!link.querySelector("svg"))).toEqual([true, false]);
 });

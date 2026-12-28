@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { ChevronRight } from "lucide-react";
+import { useId, useState } from "react";
+import { ChevronRight, ListTodo } from "lucide-react";
 import { StatusIcon } from "@/components/StatusIcon";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { Link } from "@/lib/router";
@@ -91,16 +92,76 @@ export function StartedTaskRows({ tasks, attached = true }: { tasks: readonly Ta
   );
 }
 
-export function ReportedTaskRows({ tasks }: { tasks: readonly TaskChatLinkedTask[] }) {
+function TaskCountToggle({ tasks, expanded, listId, onToggle, from = false }: {
+  tasks: readonly TaskChatLinkedTask[];
+  expanded: boolean;
+  listId: string;
+  onToggle: () => void;
+  from?: boolean;
+}) {
   return (
-    <ul className="-mb-1 w-full min-w-0" data-testid="reported-task-rows">
-      {tasks.map((task, index) => (
-        <li key={task.id} className="relative flex h-7 min-w-0 items-center pl-6">
-          <MessageConnector direction="down" continued={index < tasks.length - 1} />
-          <TaskLinkRow task={task} quicklookSide="top" />
-        </li>
-      ))}
-    </ul>
+    <TooltipProvider delayDuration={300}>
+      <Tooltip open={expanded ? false : undefined}>
+        <TooltipTrigger asChild>
+          <button type="button" aria-expanded={expanded} aria-controls={listId} onClick={onToggle}
+            data-testid="task-count-toggle"
+            className={cn(
+              "inline-flex min-h-7 w-fit items-center gap-1.5 rounded-sm text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              from && "px-1",
+            )}>
+            {from ? <span>From</span> : null}
+            <ListTodo className="size-4 shrink-0" aria-hidden />
+            <span className={cn(from && "text-foreground")}>{tasks.length} tasks</span>
+            <ChevronRight aria-hidden className={cn("size-3.5 shrink-0 transition-transform motion-reduce:transition-none", expanded && "rotate-90")} />
+          </button>
+        </TooltipTrigger>
+        <TooltipContent side="top" align="start" sideOffset={4} className="max-w-sm">
+          <ul className={cn("text-left", ANALYTICS_WORK_CONTENT_CLASS)}>
+            {tasks.map((task) => <li key={task.id} className="truncate">{task.title}</li>)}
+          </ul>
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
+export function ReportedTaskRows({ tasks }: { tasks: readonly TaskChatLinkedTask[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  const grouped = tasks.length > 1;
+  return (
+    <div className="-mb-1 w-full min-w-0" data-testid="reported-task-rows">
+      {grouped ? (
+        <div className="relative flex h-7 items-center pl-6">
+          <MessageConnector direction="down" continued={expanded} />
+          <TaskCountToggle tasks={tasks} expanded={expanded} listId={listId} onToggle={() => setExpanded(!expanded)} />
+        </div>
+      ) : null}
+      <ul id={listId} hidden={grouped && !expanded}>
+        {grouped && !expanded ? null : tasks.map((task, index) => (
+          <li key={task.id} className="relative flex h-7 min-w-0 items-center pl-6">
+            <MessageConnector direction="down" continued={index < tasks.length - 1} />
+            <TaskLinkRow task={task} quicklookSide="top" />
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+export function FromTaskLines({ tasks }: { tasks: readonly TaskChatLinkedTask[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  if (tasks.length < 2) return tasks[0] ? <FromTaskLine task={tasks[0]} /> : null;
+  return (
+    <div className="min-w-0" data-testid="from-task-lines">
+      <TaskCountToggle from tasks={tasks} expanded={expanded} listId={listId} onToggle={() => setExpanded(!expanded)} />
+      <ul id={listId} hidden={!expanded} className="pl-6">
+        {expanded ? tasks.map((task) => (
+          <li key={task.id} className="flex h-7 min-w-0 items-center"><TaskLinkRow task={task} quicklookSide="bottom" /></li>
+        )) : null}
+      </ul>
+    </div>
   );
 }
 

@@ -155,7 +155,8 @@ import {
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
 import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
-import { FromTaskLine, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
+import { KnownTasksProvider } from "@/context/KnownTasksContext";
+import { FromTaskLines, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
 import { useChatSourceTasks } from "@/components/task-chat/useChatSourceTasks";
 import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
 import {
@@ -899,6 +900,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const reportedTasks = useMemo(() => reportedTasksByComment(taskHandoffs.handoffs), [taskHandoffs.handoffs]);
   const sourceTasks = useChatSourceTasks(companyId, comments);
+  const knownTasks = useMemo(() => [...taskHandoffs.handoffs, ...sourceTasks.values()], [taskHandoffs.handoffs, sourceTasks]);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
@@ -4248,6 +4250,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : (
                       <SteeringReceiptLabels.Provider value={steeringReceiptLabelsById}>
                       <RunFileCardsContext.Provider value={runFileCards}>
+                      <KnownTasksProvider tasks={knownTasks}>
                       <TaskChatThreadView
                         items={initialPaintItems}
                         historyVisible={historyRevealed}
@@ -4289,7 +4292,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <>
                               {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
-                                  {reportingTasks.map((task) => <FromTaskLine key={task.id} task={task} />)}
+                                  <FromTaskLines tasks={reportingTasks} />
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!(tailOpening && renderRunnerTurn) && <TaskChatRunnerHeader
                                     runId={tailRunId}
@@ -4392,6 +4395,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}
                       />
+                      </KnownTasksProvider>
                       </RunFileCardsContext.Provider>
                       </SteeringReceiptLabels.Provider>
                     )}
