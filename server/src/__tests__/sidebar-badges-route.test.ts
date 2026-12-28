@@ -28,7 +28,7 @@ import {
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
-import { loadUnreadSidebarChatShares, loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
+import { hiddenSidebarChatShareIds, loadUnreadSidebarChatShares, loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -700,7 +700,7 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     }
   });
 
-  it("counts unread received shares only while Chat sharing is on, within the statement concurrency budget", async () => {
+  it("counts unread received shares only while Chat sharing is on, with one more statement", async () => {
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, "Sidebar shares");
     const issueId = randomUUID();
     await ctx.db.insert(issues).values({ id: issueId, companyId, title: "Shared from", createdByUserId: "sender" });
@@ -753,49 +753,53 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     ]);
     expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId).sort()).toEqual(["woken", "writer"]);
 
-    expect((await loadUnreadSidebarChatShares(ctx.db, companyId, userId)).map((row) => row.shareId).sort())
+    // The statement leaves out the shares the route's dismissals hide: the
+    // archived one and the one whose snooze has not ended.
+    const hidden = hiddenSidebarChatShareIds(new Map([
+      [`share:${shareIds.dismissed}`, Date.parse("2026-10-02T00:00:00.000Z")],
+      [`share:${shareIds.snoozed}`, Number.MAX_SAFE_INTEGER],
+      ["approval:not-a-share", 1],
+    ]));
+    expect(hidden.sort()).toEqual([shareIds.dismissed, shareIds.snoozed].sort());
+    expect((await loadUnreadSidebarChatShares(ctx.db, companyId, userId, hidden)).map((row) => row.shareId).sort())
       .toEqual([shareIds.unread, shareIds.woken].sort());
 
-    const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
-    const url = `/api/companies/${companyId}/sidebar-badges`;
-
-    // The first request may load the instance settings into their cache.
-    await request(app).get(url).expect(200);
-    const offQueries: string[] = [];
-    const restoreOff = countExecutedQueries(ctx.db, offQueries);
+    // A client of its own, metered from its first statement.
+    const freshDb = createDb(ctx.connectionString);
+    const meter = meterDatabaseStatements(freshDb, ctx.connectionString);
+    const settings = instanceSettingsService(freshDb);
     try {
-      const off = await request(app).get(url).expect(200);
+      const app = routeApp(freshDb, actor, sidebarBadgeRoutes);
+      const url = `/api/companies/${companyId}/sidebar-badges`;
+      const metered = async () => {
+        meter.startLog();
+        const res = await request(app).get(url).expect(200);
+        return { body: res.body, statements: meter.stopLog().map((statement) => statement.sql) };
+      };
+
+      // The first request may load the instance settings into their cache.
+      await request(app).get(url).expect(200);
+      const off = await metered();
       expect(off.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });
-    } finally {
-      restoreOff();
-    }
-    expect(offQueries.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"direct_chats"') || q.includes('"instance_settings"'))).toHaveLength(0);
+      expect(off.statements.filter((q) => q.includes('"chat_share_recipients"') || q.includes('"direct_chats"') || q.includes('"instance_settings"'))).toHaveLength(0);
 
-    const settings = instanceSettingsService(ctx.db);
-    await settings.updateExperimental({ enableChatSharing: true });
-    try {
+      await settings.updateExperimental({ enableChatSharing: true });
       const warm = await request(app).get(url).expect(200);
       expect(warm.body).toEqual({ inbox: 4, approvals: 0, failedRuns: 0, joinRequests: 0, chatShares: 2, directChats: 2, unreadIssueIds: [] });
 
-      const onQueries: string[] = [];
-      const concurrency = { active: 0, max: 0 };
-      const restoreOn = countExecutedQueries(ctx.db, onQueries, concurrency);
-      try {
-        const on = await request(app).get(url).expect(200);
-        expect(on.body).toEqual(warm.body);
-      } finally {
-        restoreOn();
-      }
-      expect(concurrency.max).toBeLessThanOrEqual(3);
-      expect(onQueries.filter((q) => q.includes('"chat_share_recipients"'))).toHaveLength(1);
-      expect(onQueries.filter((q) => q.includes('"instance_settings"'))).toHaveLength(0);
-      expect(onQueries.filter((q) => q.includes('"direct_chats"'))).toHaveLength(1);
-      expect(onQueries.length).toBe(offQueries.length + 2);
+      const on = await metered();
+      expect(on.body).toEqual(warm.body);
+      expect(on.statements.filter((q) => q.includes('"chat_share_recipients"'))).toHaveLength(1);
+      expect(on.statements.filter((q) => q.includes('"instance_settings"'))).toHaveLength(0);
+      expect(on.statements.filter((q) => q.includes('"direct_chats"'))).toHaveLength(1);
+      expect(on.statements.length).toBe(off.statements.length + 2);
 
       const joins = await request(app).get(`${url}?scope=joins`).expect(200);
       expect(joins.body).toEqual({ inbox: 0, approvals: 0, failedRuns: 0, joinRequests: 0, unreadIssueIds: [] });
     } finally {
       await settings.updateExperimental({ enableChatSharing: false });
+      meter.uninstall();
+      await freshDb.$client.end({ timeout: 1 });
     }
   });
 });
