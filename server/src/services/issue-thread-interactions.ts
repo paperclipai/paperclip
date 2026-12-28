@@ -6237,7 +6237,16 @@ export function issueThreadInteractionService(
               assigneeUserId: normalizedData.addresseeUserId, lock: true });
           }
           const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .select({
+              executionPolicy: issues.executionPolicy,
+              status: issues.status,
+              assigneeAgentId: issues.assigneeAgentId,
+              assigneeUserId: issues.assigneeUserId,
+              conversationAgentId: issues.conversationAgentId,
+              conversationUserId: issues.conversationUserId,
+              identifier: issues.identifier,
+              reviewPolicy: issues.reviewPolicy,
+            })
             .from(issues)
             .where(
               and(
@@ -6465,16 +6474,17 @@ export function issueThreadInteractionService(
             data.kind === "ask_user_questions"
               ? buildSupersededByNewerInteractionResult(row.id)
               : buildSupersededByNewerRequestResult(row.id);
-          const isCurrentIssueAssignee =
+          const canCrossAgentSupersede =
             Boolean(actor.agentId) &&
             issueRow.assigneeAgentId === actor.agentId &&
+            issueRow.reviewPolicy !== "not_creator" &&
             data.addresseeAgentId == null &&
             !(data.kind === "request_confirmation" && data.payload.target?.type === "issue_document");
           const siblingCondition = and(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
-            isCurrentIssueAssignee
+            canCrossAgentSupersede
               ? or(
                   eq(issueThreadInteractions.createdByAgentId, actor.agentId),
                   and(

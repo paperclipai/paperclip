@@ -1408,6 +1408,7 @@ type IssueDetailChatTabProps = {
   companyId: string;
   projectId: string | null;
   issueStatus: Issue["status"];
+  issueReviewPolicy?: Issue["reviewPolicy"];
   /** Marks cross-issue agent comments in the thread (the open cross-task write design (attribution)). */
   issueAssigneeAgentId: Issue["assigneeAgentId"];
   issueWorkMode: IssueWorkMode;
@@ -1600,6 +1601,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   projectId,
   issueWorkMode,
   issueStatus,
+  issueReviewPolicy,
   issueAssigneeAgentId,
   executionRunId,
   blockedBy,
@@ -3051,6 +3053,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           >
           <ThreadComponent
             {...(!classicTaskInterfaceEnabled ? {
+              issueReviewPolicy,
               compactHistory: !historyExpanded,
               secondaryQueriesReady: conversationMode ? secondaryQueriesReady : true,
               onExpandHistory: conversationMode ? undefined : onExpandHistory,
@@ -10029,6 +10032,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   companyId={issue.companyId}
                   projectId={issue.projectId ?? null}
                   issueStatus={issue.status}
+                  issueReviewPolicy={issue.reviewPolicy ?? null}
                   issueAssigneeAgentId={issue.assigneeAgentId}
                   assigneeAdapterOverrides={issue.assigneeAdapterOverrides}
                   issueWorkMode={issue.workMode ?? "standard"}

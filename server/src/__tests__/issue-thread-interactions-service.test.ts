@@ -2219,6 +2219,40 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(interactions.find((interaction) => interaction.id === replacement.id)?.status).toBe("pending");
   });
 
+  it("does not supersede a previous agent's required review confirmation on a not_creator issue", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Not-creator review is not cross-agent superseded");
+    const previousAgentId = randomUUID();
+    const currentAssigneeId = randomUUID();
+    await db.insert(agents).values([
+      activeCodexAgentRow(previousAgentId, companyId, "Previous agent", "engineer"),
+      activeCodexAgentRow(currentAssigneeId, companyId, "Current assignee", "engineer"),
+    ]);
+
+    const requiredReview = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: "confirmation:prev:required-review",
+      payload: { version: 1, prompt: "Review completed deliverable?" },
+    }, { agentId: previousAgentId });
+
+    await db
+      .update(issues)
+      .set({
+        assigneeAgentId: currentAssigneeId,
+        reviewPolicy: "not_creator",
+      })
+      .where(eq(issues.id, issueId));
+
+    const replacement = await interactionsSvc.create({ id: issueId, companyId }, {
+      kind: "request_confirmation",
+      idempotencyKey: "confirmation:current:other",
+      payload: { version: 1, prompt: "Follow-up confirmation?" },
+    }, { agentId: currentAssigneeId });
+
+    const interactions = await interactionsSvc.listForIssue(issueId);
+    expect(interactions.find((interaction) => interaction.id === requiredReview.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === replacement.id)?.status).toBe("pending");
+  });
+
   it("supersedes an agent's own older pending ask_user_questions without crossing agent, kind, or issue", async () => {
     const { companyId, goalId, issueId } = await seedConfirmationIssue("Question supersedes older sibling");
     const otherIssueId = randomUUID();

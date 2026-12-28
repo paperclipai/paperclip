@@ -5374,6 +5374,26 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(takeover()).not.toBeNull();
   });
 
+  it("keeps a plain confirmation reachable in the composer pending indicator on a not_creator review issue after a newer user message", async () => {
+    const plainReview = {
+      ...genericPendingRequestConfirmationInteraction,
+      id: "not-creator-review-confirmation",
+      title: "Approve deliverable",
+      createdAt: old.createdAt,
+      effectiveResolverPolicySource: "requested" as const,
+    };
+    const show = (comments = movedOn.slice(0, 0)) => render(
+      <TaskChatThread {...props} issueReviewPolicy="not_creator" comments={comments} interactions={[plainReview]} />,
+    );
+    show();
+    expect(takeover()).not.toBeNull();
+    await act(async () => show(movedOn));
+    expect(takeover()).toBeNull();
+    expect(pendingIndicator()).not.toBeNull();
+    await act(async () => pendingIndicator()!.click());
+    expect(takeover()).not.toBeNull();
+  });
+
   it.each([true, false])("keeps a new confirmation open when an earlier message finishes sending (success=%s)", async success => {
     const request = genericPendingRequestConfirmationInteraction;
     const next = { ...request, id: "new-review", title: "New review", createdAt: new Date("2026-11-06T12:00:00Z") };

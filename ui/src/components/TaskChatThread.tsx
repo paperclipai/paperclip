@@ -501,6 +501,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  issueReviewPolicy?: Issue["reviewPolicy"];
   conversationMode?: boolean;
   secondaryQueriesReady?: boolean;
   creationActivity?: ActivityEvent[];
@@ -540,7 +541,14 @@ type PendingComposerInput =
  */
 function isGovernedPendingInteraction(
   interaction: TaskChatInteractionItem["interaction"],
+  issueReviewPolicy?: Issue["reviewPolicy"],
 ): boolean {
+  if (
+    issueReviewPolicy === "not_creator" &&
+    interaction.kind !== "ask_user_questions"
+  ) {
+    return true;
+  }
   if (
     interaction.effectiveResolverPolicySource != null &&
     interaction.effectiveResolverPolicySource !== "requested"
@@ -830,6 +838,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     suggestedAssigneeValue,
     assigneeAdapterOverrides,
     issueStatus,
+    issueReviewPolicy = null,
     issueAssigneeAgentId = null,
     onAcceptInteraction,
     onRejectInteraction,
@@ -3310,12 +3319,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const currentPendingKeys = useMemo(() => new Set(currentPendingInputs.map(input => input.key)), [currentPendingInputs]);
   const pendingReminderInputs = useMemo(() => pendingComposerInputs.filter(input => {
     if (input.kind === "durable") {
-      const governed = isGovernedPendingInteraction(input.interaction);
+      const governed = isGovernedPendingInteraction(input.interaction, issueReviewPolicy);
       if (input.interaction.kind === "ask_user_questions" && !governed) return false;
       if (governed) return !input.interaction.dismissedAt;
     }
     return currentPendingKeys.has(input.key);
-  }), [pendingComposerInputs, currentPendingKeys]);
+  }), [pendingComposerInputs, currentPendingKeys, issueReviewPolicy]);
   const [takeoverMode, setTakeoverMode] = useState<"open" | "normal">("open");
   const [selectedPendingKey, setSelectedPendingKey] = useState<string | null>(
     null,
@@ -3460,7 +3469,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         await onAdd(...args);
         dismissInput(
           pendingComposerInputs
-            .filter(input => input.kind !== "durable" || !isGovernedPendingInteraction(input.interaction))
+            .filter(input => input.kind !== "durable" || !isGovernedPendingInteraction(input.interaction, issueReviewPolicy))
             .map(input => input.kind === "durable" ? input.interaction.id : input.key),
         );
       } catch (error) {
@@ -3473,7 +3482,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         throw error;
       }
     },
-    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode],
+    [beginSubmission, rejectSubmission, onAdd, pendingComposerInputs, selectedPendingInput, dismissInput, agentMap, takeoverMode, issueReviewPolicy],
   );
   // A message an MCP Apps view proposed, sent only after the viewer clicked
   // Send, through the same path as a typed message.
