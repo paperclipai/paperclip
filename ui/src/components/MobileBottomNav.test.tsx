@@ -101,6 +101,27 @@ describe("MobileBottomNav", () => {
     expect(chat.getAttribute("aria-label")).toBeNull();
   });
 
+  it("ignores unread chats for terminated or removed agents when the company agent roster is cached", () => {
+    flags.coordinator = true;
+    flags.agentChat = false;
+    client.setQueryData(queryKeys.auth.session, { user: { id: "viewer" } });
+    client.setQueryData(queryKeys.agents.list("company-1"), [
+      { id: "agent-active", status: "idle" },
+      { id: "agent-terminated", status: "terminated" },
+    ]);
+    client.setQueryData(queryKeys.agentChats.list("company-1", "viewer"), [
+      { conversationAgentId: "agent-active", isUnreadForMe: true },
+      { conversationAgentId: "agent-terminated", isUnreadForMe: true },
+      { conversationAgentId: "agent-removed", isUnreadForMe: true },
+    ]);
+    renderNav();
+
+    const chat = container.querySelector('a[href$="/chats"]')!;
+    const badge = chat.querySelector('[data-slot="mobile-nav-badge"]');
+    expect(badge?.textContent).toBe("1");
+    expect(chat.getAttribute("aria-label")).toBe("Chat, 1 unread conversation");
+  });
+
   it("leaves fetching to the existing navigation when the chat list is missing or stale", async () => {
     const fetch = vi.spyOn(globalThis, "fetch");
     try {

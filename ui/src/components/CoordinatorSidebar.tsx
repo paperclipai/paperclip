@@ -7,7 +7,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
-import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
+import { countVisibleUnreadChats, useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
 import { useRecentTaskOpenWarmup } from "@/hooks/useRecentTaskOpenWarmup";
@@ -196,7 +196,10 @@ function SidebarNavigationScrollRegion({
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
-  const unreadChatCount = chats.data?.filter(chat => chat.isUnreadForMe).length ?? 0;
+  const unreadChatCount = useMemo(
+    () => countVisibleUnreadChats(chats.data, agents.data),
+    [chats.data, agents.data],
+  );
   const pinnedNavigation = usePinnedNavigation(companyId, userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];

@@ -395,6 +395,39 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(options[1]?.textContent).toContain("Antigravity");
   });
 
+  it("sorts agents with unread badges ahead of read agents in the topNavSwitcher picker", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Mayer", title: "General", urlKey: "mayer" }),
+        makeAgent({ id: "agent-2", name: "Antigravity", title: "General", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-3", name: "Codie", title: "General", urlKey: "codie" }),
+        makeAgent({ id: "agent-4", name: "Researcher", title: "General", urlKey: "researcher" }),
+      ],
+      activeId: "agent-1",
+      pinnedAgentIds: ["agent-2", "agent-4"],
+      unreadMessageCounts: new Map([
+        ["agent-3", 1],
+        ["agent-4", 2],
+      ]),
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    const optionNames = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (option) => option.querySelector(".font-medium")?.textContent ?? "",
+    );
+    // Unread pinned first, then unread unpinned, then read pinned, then read unpinned.
+    expect(optionNames).toEqual(["Researcher", "Codie", "Antigravity", "Mayer"]);
+  });
+
   it("renders only the three-dots actions menu in topNavActions", () => {
     const onConfigureAgent = vi.fn();
     const onViewAgentTasks = vi.fn();
