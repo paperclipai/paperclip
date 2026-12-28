@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
+import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -246,6 +247,23 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(wakeup).not.toHaveBeenCalled();
     expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId)))
       .toMatchObject([{ status: "superseded" }]);
+  });
+
+  it("lists every reply that reported a task and the turn that is reporting it now", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    const [task] = await db.insert(issues).values({ companyId, title: "Hero", status: "done", assigneeAgentId: agentId }).returning();
+    await db.insert(chatTaskHandoffs).values({ companyId, taskId: task!.id, conversationId: chat.id, agentId, sessionGeneration: 0 });
+    const replies = await db.insert(issueComments).values(["Ready to review.", "Finished."].map(body =>
+      ({ companyId, issueId: chat.id, authorAgentId: agentId, body }))).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "automation" }).returning();
+    await db.insert(chatCompletionDeliveries).values([
+      ...replies.map((reply, index) => ({ companyId, taskId: task!.id, statusVersion: index + 1, status: "delivered" as const, responseCommentId: reply.id })),
+      { companyId, taskId: task!.id, statusVersion: 3, status: "queued" as const, targetRunId: run!.id },
+    ]);
+    const page = await conversationDecisionReceiptsService(db).listCreatedTasks(companyId, chat.id, {
+      actor: { type: "board", source: "local_implicit", userId: chat.conversationUserId! }, userId: chat.conversationUserId! });
+    expect(page.items).toMatchObject([{ issueId: task!.id, reportingRunId: run!.id }]);
+    expect(page.items[0]!.reportCommentIds!.toSorted()).toEqual(replies.map(reply => reply.id).toSorted());
   });
 
   it("records every stopped task once, however long ago it stopped", async () => {

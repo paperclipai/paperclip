@@ -130,9 +130,16 @@ export interface TaskChatReplyTarget {
   id: string;
   authorName: string;
   excerpt: string;
+  preview?: string;
 }
 
+export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" | "identifier" | "title" | "group" | "groupReason">
+  & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
+
 export interface TaskChatMessageItem {
+  startedTasks?: readonly TaskChatLinkedTask[];
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  sourceTask?: TaskChatLinkedTask;
   replyTo?: TaskChatReplyTarget;
   reactions?: import("@paperclipai/shared").CommentReaction[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;

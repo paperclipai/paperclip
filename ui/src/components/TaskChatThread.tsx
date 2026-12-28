@@ -34,7 +34,7 @@ import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useConnectivity } from "@/lib/connectivity";
-import { CoordinatorChatHandoffStatus, CoordinatorChatTaskHandoff, standaloneChatHandoffs, useCoordinatorChatTaskHandoffs, useLiveChatHandoffIds } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
+import { CoordinatorChatHandoffStatus, standaloneChatHandoffs, useCoordinatorChatTaskHandoffs, useLiveChatHandoffIds } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
 import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
@@ -154,6 +154,9 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
+import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
+import { FromTaskLine, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
+import { useChatSourceTasks } from "@/components/task-chat/useChatSourceTasks";
 import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
@@ -894,6 +897,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const conversationWindowStart = props.scrollingHistory?.hasMore && comments.length
     ? Math.min(...comments.map(comment => toMs(comment.createdAt))) : -Infinity;
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
+  const reportedTasks = useMemo(() => reportedTasksByComment(taskHandoffs.handoffs), [taskHandoffs.handoffs]);
+  const sourceTasks = useChatSourceTasks(companyId, comments);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
@@ -2914,14 +2919,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A running (or still settling) turn lives outside the chronological body.
   // Its task cards follow that same tail until the complete turn takes over.
   const [threadItems, tailTaskCreationItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
-    if (!coordinatorEnabled || !tailRunId) return [items, []];
+    if (!coordinatorEnabled || !tailRunId) return [linkTasksToMessages(items, reportedTasks, sourceTasks), []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
     for (const item of items) {
       (taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
-    return [body, tail];
-  }, [items, coordinatorEnabled, tailRunId]);
+    return [linkTasksToMessages(body, reportedTasks, sourceTasks), tail];
+  }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks]);
+  const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
+  const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
+  const refreshedTaskReportKey = useRef(taskReportKey);
+  const refetchTaskHandoffs = taskHandoffs.handoffs.length > 0 ? taskHandoffs.refetch : null;
+  useEffect(() => {
+    if (refreshedTaskReportKey.current === taskReportKey) return;
+    refreshedTaskReportKey.current = taskReportKey;
+    void refetchTaskHandoffs?.();
+  }, [taskReportKey, refetchTaskHandoffs]);
+  const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
+    item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
+  const reportingTasks = useMemo(
+    () => tailRunId ? taskHandoffs.handoffs.filter((handoff) => handoff.reportingRunId === tailRunId) : [],
+    [taskHandoffs.handoffs, tailRunId],
+  );
   const tailStreaming = Boolean(liveRun);
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -4269,6 +4289,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <>
                               {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
+                                  {reportingTasks.map((task) => <FromTaskLine key={task.id} task={task} />)}
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!(tailOpening && renderRunnerTurn) && <TaskChatRunnerHeader
                                     runId={tailRunId}
@@ -4357,13 +4378,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {tailTaskCreationItems.map(item => (
+                              {tailStartedTasks.length ? <StartedTaskRows tasks={tailStartedTasks} /> : null}
+                              {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
                                 <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
-                                  {item.kind === "task_handoff"
-                                    ? <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />
-                                    : item.kind === "interaction" ? renderInteraction(item) : null}
+                                  {renderInteraction(item)}
                                 </div>
-                              ))}
+                              ) : null)}
                               {bottomBlockerLinks}
                               {conversationMode ? queuedMessages : null}
                             </>
