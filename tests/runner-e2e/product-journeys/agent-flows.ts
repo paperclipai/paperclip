@@ -402,7 +402,9 @@ export async function runAgentJourney(id: AgentJourney, context: JourneyContext,
     const queue = await context.api.get<Row>(`/api/issues/${issue.id}/queued-comments`);
     check("redirect-consumed-once", queue.entries.length === 0 && final.comments.filter(row => row.id === userReply.id).length === 1);
     await open(issue); await context.page.reload();
-    await expect(context.page.getByText(marker, { exact: true }).last()).toBeVisible();
+    await expect(context.page.getByText(marker, { exact: true }).last()).toBeVisible({
+      timeout: Math.min(30_000, Math.max(1, options.deadlineAt - Date.now())),
+    });
   }
   check("configured-model-and-environment");
 }

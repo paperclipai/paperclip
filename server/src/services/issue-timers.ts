@@ -1,13 +1,17 @@
 import { agentWakeupRequests, companies, issues, issueTimers, type Db, type IssueTimerRow } from "@paperclipai/db";
 import type { CreateIssueTimerInput, IssueTimer, IssueTimerStatus, UpdateIssueTimerInput } from "@paperclipai/shared";
-import { and, asc, desc, eq, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { inTextArray, inUuidArray } from "../database-id-filter.js";
+import { isUniqueViolation as isDbUniqueViolation } from "../db-errors.js";
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { logActivitiesBatch, persistActivity, publishActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logger } from "../middleware/logger.js";
 
 const TIMER_STALE_CLAIM_MS = 2 * 60_000;
+
+/** Queue admission accepts one non-skipped wake per timer firing under this key. */
+export const ISSUE_TIMER_WAKE_INDEX = "agent_wakeup_requests_issue_timer_due_uq";
 
 export interface IssueTimerActor {
   actorType: "agent" | "user" | "system";
@@ -98,9 +102,8 @@ async function hasDurableTimerWakeReceipt(
     .where(
       and(
         eq(agentWakeupRequests.companyId, companyId),
-        eq(agentWakeupRequests.reason, "issue_timer_due"),
         eq(agentWakeupRequests.idempotencyKey, wakeIdempotencyKey),
-        notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
+        ne(agentWakeupRequests.status, "skipped"),
       ),
     )
     .limit(1);
@@ -523,19 +526,25 @@ export function issueTimerService(db: Db) {
           },
         });
       } catch (err) {
-        // If manual Run now failed before persisting a wake receipt for a future
-        // timer, release the claim so Cancel/Reschedule are not locked until fireAt.
-        if (claimed.timer.fireAt.getTime() > opts.now.getTime()) {
-          const savedReceipt = await hasDurableTimerWakeReceipt(
-            db,
-            claimed.timer.companyId,
-            wakeIdempotencyKey,
-          ).catch(() => true);
-          if (!savedReceipt) {
-            await releaseUnadmittedFutureClaim(claimed.timer, opts.claimedAt, opts.now).catch(() => {});
+        // Another concurrent dispatcher already saved this timer's wake receipt;
+        // proceed to finalize the timer as fired without delivering again.
+        if (isDbUniqueViolation(err, ISSUE_TIMER_WAKE_INDEX)) {
+          wakeResult = "duplicate";
+        } else {
+          // If manual Run now failed before persisting a wake receipt for a future
+          // timer, release the claim so Cancel/Reschedule are not locked until fireAt.
+          if (claimed.timer.fireAt.getTime() > opts.now.getTime()) {
+            const savedReceipt = await hasDurableTimerWakeReceipt(
+              db,
+              claimed.timer.companyId,
+              wakeIdempotencyKey,
+            ).catch(() => true);
+            if (!savedReceipt) {
+              await releaseUnadmittedFutureClaim(claimed.timer, opts.claimedAt, opts.now).catch(() => {});
+            }
           }
+          throw err;
         }
-        throw err;
       }
       // Do not consume the timer if wakeup admission returned null/skipped.
       if (wakeResult === null) {
@@ -781,9 +790,8 @@ export function issueTimerService(db: Db) {
       .where(
         and(
           inUuidArray(agentWakeupRequests.companyId, companyIds),
-          eq(agentWakeupRequests.reason, "issue_timer_due"),
           inTextArray(agentWakeupRequests.idempotencyKey, wakeKeys),
-          notInArray(agentWakeupRequests.status, ["skipped", "cancelled"]),
+          ne(agentWakeupRequests.status, "skipped"),
         ),
       );
     const existingWakeSet = new Set(
@@ -854,8 +862,12 @@ export function issueTimerService(db: Db) {
           toFinalize.push(claimed);
         }
       } catch (err) {
-        failed += 1;
-        logger.error({ err, timerId: claimed.id, issueId: claimed.issueId }, "issue timer tick failed");
+        if (isDbUniqueViolation(err, ISSUE_TIMER_WAKE_INDEX)) {
+          toFinalize.push(claimed);
+        } else {
+          failed += 1;
+          logger.error({ err, timerId: claimed.id, issueId: claimed.issueId }, "issue timer tick failed");
+        }
       }
     }
 
