@@ -31,6 +31,7 @@ import {
   type SlackObject,
 } from "./slack-client.js";
 import { logActivity } from "../activity-log.js";
+import { bindSlackOutboundConversation } from "./slack-outbound-conversation.js";
 import { isDefiniteSlackWriteError } from "./slack-write-errors.js";
 
 export {
@@ -205,8 +206,9 @@ export async function executeSlackWrite(
         "Slack authorization changed after this operation was queued",
         { code: "slack_authorization_changed" },
       );
-    if (name !== "slack_create_channel" && name !== "slack_open_dm")
-      await authorizeSlackWrite(db, authority, api, String(args.channel));
+    const destination = name !== "slack_create_channel" && name !== "slack_open_dm"
+      ? await authorizeSlackWrite(db, authority, api, String(args.channel))
+      : {};
     if (name === "slack_update_message" || name === "slack_delete_message") {
       const message = await slackMessage(api, args);
       if (!message || message.user !== authority.endpoint.botExternalId)
@@ -484,9 +486,14 @@ export async function executeSlackWrite(
     };
     await db.transaction(async (tx) => {
       await notifyChatPublicationWork(tx);
+      const conversationId = await bindSlackOutboundConversation(tx, authority, {
+        name, args, receipt, channel: destination,
+      });
       return tx
         .update(chatActions)
-        .set({ status: "processed", result: receipt, updatedAt: new Date() })
+        .set({ status: "processed", result: receipt, updatedAt: new Date(),
+          ...(conversationId ? { conversationId } : {}),
+        })
         .where(eq(chatActions.id, action.id));
     });
     await logActivity(db, {

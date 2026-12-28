@@ -3,6 +3,7 @@ import { and, eq, sql, inArray } from "drizzle-orm";
 import { chatActions, type Db } from "@paperclipai/db";
 import { forbidden } from "../../errors.js";
 import { authorizeSlackChannel } from "./slack-access.js";
+import { bindSlackOutboundConversation } from "./slack-outbound-conversation.js";
 import type {
   SlackTaskAuthority,
   SlackTaskBinding,
@@ -59,7 +60,7 @@ export async function slackDelivery(
   }
   const args = object(action.payload.args);
   if (action.status === "uncertain" && typeof args.channel === "string") {
-    await authorizeSlackChannel(authority, api, args.channel);
+    const channel = await authorizeSlackChannel(authority, api, args.channel);
     let receipt: Record<string, unknown> | null = null;
     if (action.payload.name === "slack_post_message") {
       let cursor = "";
@@ -113,9 +114,14 @@ export async function slackDelivery(
     if (receipt) {
       const [settled] = await db.transaction(async (tx) => {
         await notifyChatPublicationWork(tx);
+        const conversationId = await bindSlackOutboundConversation(tx, authority, {
+          name: String(action.payload.name), args, receipt, channel,
+        });
         return tx
           .update(chatActions)
-          .set({ status: "processed", result: receipt, updatedAt: new Date() })
+          .set({ status: "processed", result: receipt, updatedAt: new Date(),
+            ...(conversationId ? { conversationId } : {}),
+          })
           .where(
             and(
               eq(chatActions.id, action.id),
