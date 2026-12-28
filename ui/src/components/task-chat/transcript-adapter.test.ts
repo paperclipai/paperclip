@@ -308,6 +308,19 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     ).toBe(segments);
   });
 
+  it("lets the response own its progress messages when another message came between them", () => {
+    const answer = progress("a", "The build passed.");
+    const aside = progress("b", "Filing the report.");
+    const coda = progress("c", "Nothing else is open.");
+    const reply = "The build passed.\n\nNothing else is open.";
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside, coda]], reply)).toEqual([[aside]]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside]], reply)).toEqual([[aside]]);
+    const partial = [[progress("x", "Something else."), aside, coda]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(partial, reply)).toBe(partial);
+    const steered = [[answer], [aside, progress("d", "Still working.")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(steered, reply)).toBe(steered);
+  });
+
   it("preserves segment identity when there is no durable-response match", () => {
     const segments = [[progress("first", "Progress only")]];
     expect(

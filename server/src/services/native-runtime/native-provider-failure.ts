@@ -131,7 +131,7 @@ export interface NativeCodexTurnFailureDiagnostic {
  */
 const OPENCODE_TURN_FAILURE_RUNNER_CODES: ReadonlySet<string> = new Set([
   "opencode_server_exited", "opencode_event_stream_lost", "provider_terminal_error_missing",
-  "opencode_empty_response", "opencode_output_limit_reached",
+  "opencode_empty_response", "opencode_output_limit_reached", "opencode_steered_message_unread",
   "opencode_turn_stalled", "opencode_retry_stalled",
 ]);
 const PROVIDER_FAILURE_CATEGORIES: ReadonlySet<string> = new Set<ProviderFailure["category"]>([
@@ -337,6 +337,87 @@ export function readNativeTurnFailureDiagnostic(value: unknown): NativeTurnFailu
   } catch { return null; }
 }
 
+export const ACPX_STALLED_TOOL_ERROR_CODE = "acpx_stalled_tool";
+export const ACPX_STALLED_TOOL_FALLBACK_MESSAGE =
+  "A pending tool call had no update and Paperclip ended the hung turn.";
+const ACPX_STALLED_TOOL_MESSAGE_PATTERN =
+  /^A pending tool call \(kind (read|edit|delete|move|search|execute|think|fetch|switch_mode|other|unknown)\) had no update and the turn remained silent for (\d{1,7})s; Paperclip ended the hung turn\.$/;
+const ACPX_STALLED_TOOL_KINDS = new Set([
+  "read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other", "unknown",
+]);
+const CLOSED_ACPX_AGENT = /^[a-z0-9_-]{1,32}$/;
+
+export interface AcpxStalledToolDiagnostic {
+  provider: "acpx";
+  category: "stalled_tool";
+  agent?: string;
+  toolKind?: string;
+  silentSeconds?: number;
+}
+
+/** Reconstruct only the closed ACPX stalled-tool diagnostic vocabulary. */
+export function readNativeAcpxStalledToolDiagnostic(value: unknown): AcpxStalledToolDiagnostic | null {
+  try {
+    const entry = record(value);
+    if (entry.provider !== "acpx" || entry.category !== "stalled_tool") return null;
+    const safeAgent =
+      typeof entry.agent === "string" && CLOSED_ACPX_AGENT.test(entry.agent) ? entry.agent : undefined;
+    const safeToolKind =
+      typeof entry.toolKind === "string" && ACPX_STALLED_TOOL_KINDS.has(entry.toolKind) ? entry.toolKind : undefined;
+    const safeSilentSeconds =
+      typeof entry.silentSeconds === "number" &&
+      Number.isSafeInteger(entry.silentSeconds) &&
+      entry.silentSeconds >= 0 &&
+      entry.silentSeconds <= 9_999_999
+        ? entry.silentSeconds
+        : undefined;
+    return {
+      provider: "acpx",
+      category: "stalled_tool",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      ...(safeToolKind ? { toolKind: safeToolKind } : {}),
+      ...(safeSilentSeconds !== undefined ? { silentSeconds: safeSilentSeconds } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildAcpxStalledToolClassification(
+  message: unknown,
+  agent: string | undefined,
+): {
+  errorCode: typeof ACPX_STALLED_TOOL_ERROR_CODE;
+  errorMessage: string;
+  diagnostic: AcpxStalledToolDiagnostic;
+} {
+  const safeAgent = typeof agent === "string" && CLOSED_ACPX_AGENT.test(agent) ? agent : undefined;
+  const matched = typeof message === "string" ? ACPX_STALLED_TOOL_MESSAGE_PATTERN.exec(message) : null;
+  if (!matched) {
+    return {
+      errorCode: ACPX_STALLED_TOOL_ERROR_CODE,
+      errorMessage: ACPX_STALLED_TOOL_FALLBACK_MESSAGE,
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        ...(safeAgent ? { agent: safeAgent } : {}),
+      },
+    };
+  }
+  const silentSeconds = Number(matched[2]);
+  return {
+    errorCode: ACPX_STALLED_TOOL_ERROR_CODE,
+    errorMessage: matched[0],
+    diagnostic: {
+      provider: "acpx",
+      category: "stalled_tool",
+      ...(safeAgent ? { agent: safeAgent } : {}),
+      toolKind: matched[1],
+      ...(Number.isSafeInteger(silentSeconds) ? { silentSeconds } : {}),
+    },
+  };
+}
+
 const TRANSIENT_PROVIDER_REFUSALS: ReadonlySet<string> = new Set<ProviderFailure["category"]>(["overloaded", "rate_limit"]);
 
 /** An accepted done report outlives a later transient provider refusal in the same turn. */
@@ -365,6 +446,7 @@ export function createNativeProviderFailureObservation(
   /** A Codex API-key turn whose configured model the Responses API does not serve (404). */
   let missingModelTurnId: string | null = null;
   let overloadedTurnId: string | null = null;
+  const stalledToolTurns = new Map<string, ReturnType<typeof buildAcpxStalledToolClassification>>();
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
   /** The first typed usage limit a failed turn reported in this attempt. */
@@ -387,6 +469,10 @@ export function createNativeProviderFailureObservation(
         // it takes the same bounded capacity retry as Codex's serverOverloaded.
         if (antigravity && failure?.category === "overloaded" && failure.retryability === "transient") {
           overloadedTurnId = event.turnId;
+        }
+        const errorRecord = record(event.payload.error);
+        if (provider.kind === "acpx" && errorRecord.code === ACPX_STALLED_TOOL_ERROR_CODE) {
+          stalledToolTurns.set(event.turnId, buildAcpxStalledToolClassification(errorRecord.message, provider.agent));
         }
       }
       if ((provider.kind !== "codex" && provider.kind !== "opencode") ||
@@ -447,6 +533,8 @@ export function createNativeProviderFailureObservation(
         errorMessage: NATIVE_PROVIDER_OVERLOADED_MESSAGE,
         diagnostic: antigravity ? { provider: "antigravity", category: "server_overloaded" } : { ...NATIVE_PROVIDER_OVERLOADED_DIAGNOSTIC },
       };
+      const stalledTool = stalledToolTurns.get(turnId);
+      if (stalledTool) return stalledTool;
       // Every model rejection shares one result; only its closed diagnostic differs.
       const modelRejection = <T>(diagnostic: T, errorMessage: string = NATIVE_MODEL_REJECTION_MESSAGE) => ({
         errorCode: "native_provider_model_rejected" as const, errorMessage, diagnostic,
@@ -467,8 +555,8 @@ export function createNativeProviderFailureObservation(
     /** Diagnostics only: the failed turn that `forTerminal` did not classify. */
     unclassifiedTurnFailure(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed" ||
-          turnId === overloadedTurnId || turnId === rejectedTurnId || turnId === missingModelTurnId ||
-          modelUnavailableTurn(turnId)) return null;
+          turnId === overloadedTurnId || stalledToolTurns.has(turnId) || turnId === rejectedTurnId ||
+          turnId === missingModelTurnId || modelUnavailableTurn(turnId)) return null;
       const diagnostic = failedTurns.get(turnId);
       return diagnostic ? { ...diagnostic } : null;
     },

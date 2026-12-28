@@ -17777,6 +17777,68 @@ export function issueRoutes(
         }
       }
 
+      const leavingExecutionStatus =
+        typeof updateFields.status === "string" &&
+        updateFields.status !== existing.status &&
+        !isClosedIssueStatus(updateFields.status) &&
+        updateFields.status !== "in_progress";
+      if (
+        req.actor.type === "board" &&
+        req.actor.source !== "mcp_oauth" &&
+        !assigneeWillChange &&
+        leavingExecutionStatus &&
+        existing.executionRunId
+      ) {
+        const runToStopForStatusChange = await resolveActiveIssueRun(existing);
+        if (
+          runToStopForStatusChange &&
+          runToStopForStatusChange.id !== interruptedRunId &&
+          runToStopForStatusChange.runtimeMode === "native"
+        ) {
+          if (existing.assigneeAgentId) {
+            await stopRunnerGoalForOwnershipChange({
+              companyId: existing.companyId,
+              issueId: existing.id,
+              agentId: existing.assigneeAgentId,
+            });
+          }
+          // Leaving in_progress clears executionRunId and revokes the active
+          // native run's tool/attachment binding; retire the run first.
+          const cancelled = await heartbeat.cancelRun(
+            runToStopForStatusChange.id,
+            "Cancelled before issue status change",
+            {
+              errorCode: "operator_cancelled",
+              resultJson: {
+                statusChangeStopConfirmed: true,
+                issueMutationStopId,
+                ...(actor.actorType === "user"
+                  ? {
+                      cancelledByActorType: "user",
+                      cancelledByUserId: actor.actorId,
+                    }
+                  : {}),
+              },
+              eventMessage: "run cancelled before issue status change",
+              eventPayload: {
+                issueId: existing.id,
+                status: updateFields.status,
+              },
+            },
+          );
+          if (!cancelled || cancelled.status !== "cancelled") {
+            throw conflict(
+              "The active agent run could not be stopped before changing the issue status",
+              {
+                code: "runner_status_change_stop_unconfirmed",
+                runId: runToStopForStatusChange.id,
+              },
+            );
+          }
+          interruptedRunId = cancelled.id;
+        }
+      }
+
       const nextParentId =
         plannedParentId === undefined
           ? existing.parentId

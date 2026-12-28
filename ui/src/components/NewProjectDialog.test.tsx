@@ -143,19 +143,15 @@ it.each([true, false])(
         [...document.querySelectorAll("button")].find((btn) => btn.textContent === "Create project")!;
 
       if (requiresGitAuthorization) {
-        expect(submitBtn().disabled).toBe(true);
         expect(document.body.textContent).toContain("until you revoke access");
         await vi.waitFor(async () => {
           await act(async () => {
             await new Promise((resolve) => setTimeout(resolve, 0));
           });
-          expect(document.querySelector('option[value="grant"]')).not.toBeNull();
+          expect(document.body.textContent).toContain("octo · GitHub");
+          expect(submitBtn().disabled).toBe(false);
         });
-        const select = document.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
-        await act(async () => {
-          select.value = "grant";
-          select.dispatchEvent(new Event("change", { bubbles: true }));
-        });
+        expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
       } else {
         expect(projectsApi.gitAuthorizationOptions).not.toHaveBeenCalled();
         expect(document.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();

@@ -126,6 +126,7 @@ export function createGrokSubagentProtocolGuard(): (
   const spawnToolCallIds = new Set<string>();
   const boundSpawnToolCallIds = new Set<string>();
   const childToParentToolCall = new Map<string, string>();
+  const backgroundedCommands = new Set<string>();
 
   const rememberBoundedSet = (set: Set<string>, value: string): void => {
     if (!set.has(value) && set.size >= MAX_TRACKED_SUBAGENTS) {
@@ -319,6 +320,12 @@ export function createGrokSubagentProtocolGuard(): (
       const decodedBashOutput = decodeGrokBashRawOutput(update.rawOutput);
       if (decodedBashOutput !== null) {
         update.rawOutput = decodedBashOutput;
+      }
+      const commandId = nonEmptyString(update.toolCallId);
+      if (commandId && record(update.rawOutput).type === "BackgroundTaskStarted") {
+        rememberBoundedSet(backgroundedCommands, commandId);
+      } else if (commandId && update.status === "in_progress" && backgroundedCommands.has(commandId)) {
+        update.status = "completed";
       }
     }
 

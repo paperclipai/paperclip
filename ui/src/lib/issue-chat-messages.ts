@@ -43,6 +43,7 @@ export interface IssueChatComment extends IssueComment {
   consumedByRunId?: string | null;
   /** Same-turn PRP steering acknowledgement for this human input. */
   steeredIntoRunId?: string | null;
+  steeringAcknowledged?: boolean;
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 }

@@ -1981,6 +1981,46 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     });
   });
 
+  it("retries verifyPluginRunnerTaskReattachment on retryable pluginTaskError status failures before succeeding", async () => {
+    let attempts = 0;
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        if (attempts++ === 0) {
+          throw Object.assign(new Error("plugin rpc timeout"), {
+            pluginTaskError: {
+              operation: "status" as const,
+              rpcErrorCode: "rpc_timeout" as const,
+              cause: "rpc_timeout" as const,
+              retryable: true,
+            },
+          });
+        }
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: "running",
+          executionStopped: false,
+          sessionStateAvailable: true,
+        };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...requirements.identity,
+            lifecycle: "ready",
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    await expect(verifyPluginRunnerTaskReattachment(task, requirements.identity)).resolves.toBeUndefined();
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "status", "read_state"]);
+  });
+
   it("maps adoption activation reattachment errors through mapReattachmentError", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
@@ -2995,6 +3035,32 @@ describe("retireResumedPluginRunnerTask", () => {
     expect(ops).toEqual(["stop", "status"]);
   });
 
+  it("completes and reports stoppedState when requireRetainedSession is false and sessionStateAvailable is false", async () => {
+    const ops: string[] = [];
+    let observedState: unknown;
+    const task = vi.fn(async (op: unknown) => {
+      const kind = (op as { kind: string }).kind;
+      ops.push(kind);
+      if (kind === "status") {
+        return { kind: "status", taskId: "task-1", phase: "failed", exitCode: 1, executionStopped: true, sessionStateAvailable: false };
+      }
+      return { kind: "accepted", taskId: "task-1" };
+    });
+
+    await expect(
+      retireResumedPluginRunnerTask(task, {
+        expectedTaskId: "task-1",
+        requireRetainedSession: false,
+        onStoppedState: state => {
+          observedState = state;
+        },
+        pollMs: 1,
+      }),
+    ).resolves.toBe(true);
+    expect(ops).toEqual(["stop", "status", "complete"]);
+    expect(observedState).toMatchObject({ executionStopped: true, sessionStateAvailable: false });
+  });
+
   it("returns false and skips complete when aborted during polling", async () => {
     const ac = new AbortController();
     const ops: string[] = [];
@@ -3200,7 +3266,9 @@ describe("plugin runner task error cause preservation", () => {
       const failureError = await registration.failure.catch(error => error);
       expect((readyError as Error).message).toBe("Plugin Runner status unavailable; reconcile the saved task");
       expect((readyError as Error).cause).toBe(statusError);
-      expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+      expect((failureError as Error).message).toBe(
+        "Plugin Runner operation failed; reconcile the saved task: Plugin Runner status unavailable; reconcile the saved task",
+      );
       expect((failureError as Error).cause).toBe(readyError);
       expect(readPluginTaskError(failureError)).toEqual({
         operation: "status",
@@ -3248,7 +3316,9 @@ describe("plugin runner task error cause preservation", () => {
     const readyError = await registration.ready().catch(error => error);
     const failureError = await registration.failure.catch(error => error);
     expect(readyError).toBe(mismatchError);
-    expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+    expect((failureError as Error).message).toBe(
+      "Plugin Runner operation failed; reconcile the saved task: The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.",
+    );
     expect((failureError as Error).cause).toBe(mismatchError);
     expect(readEnvironmentTaskErrorCode(failureError)).toBe("runner_revision_mismatch");
     expect(readPluginTaskError(failureError)).toEqual({
@@ -3296,9 +3366,91 @@ describe("plugin runner task error cause preservation", () => {
       registration.activate();
 
       const failureError = await registration.failure.catch(error => error);
-      expect((failureError as Error).message).toBe("Plugin Runner operation failed; reconcile the saved task");
+      expect((failureError as Error).message).toBe(
+        "Plugin Runner operation failed; reconcile the saved task: Plugin Runner status unavailable; reconcile the saved task",
+      );
       expect(((failureError as Error).cause as Error).message).toBe("Plugin Runner status unavailable; reconcile the saved task");
       expect((((failureError as Error).cause as Error).cause as Error).message).toBe("status socket lost");
+      await registration.release("detach");
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("includes plain transport cause message in registration.failure when startup fails without pluginTaskError", async () => {
+    const { task } = provider();
+    const transportError = new Error("provider_transport_failed: submit rpc closed");
+    const owner = createPluginRunnerTaskOwner({
+      taskId: "task",
+      projectAuthCheckVersion: 1,
+      task,
+      projectIds: [],
+      harness: "codex",
+      pollMs: 1,
+      onDispatched: async () => {
+        throw transportError;
+      },
+    });
+    await prepare(owner);
+    const registration = await owner.registration({} as never, "run");
+    owner.launcher(launchSpec());
+    registration.activate();
+
+    const failureError = await registration.failure.catch(error => error);
+    expect((failureError as Error).message).toBe(
+      "Plugin Runner operation failed; reconcile the saved task: provider_transport_failed: submit rpc closed",
+    );
+    expect((failureError as Error).cause).toBe(transportError);
+    await registration.release("detach");
+  });
+
+  it("recovers launcher status after an initial 15s rpc_timeout when a retry succeeds within 45s", async () => {
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let statusAttempts = 0;
+      const rpcTimeoutError = Object.assign(new Error("plugin rpc timeout"), {
+        pluginTaskError: {
+          operation: "status" as const,
+          rpcErrorCode: "rpc_timeout" as const,
+          cause: "rpc_timeout" as const,
+          retryable: true,
+        },
+      });
+      task.mockImplementation(async operation => {
+        if (operation.kind === "submit") {
+          throw Object.assign(new Error("submit socket closed"), {
+            pluginTaskError: {
+              operation: "submit" as const,
+              rpcErrorCode: "worker_unavailable" as const,
+              cause: "upstream_transport_error" as const,
+              retryable: true,
+            },
+          });
+        }
+        if (operation.kind === "status" && statusAttempts++ === 0) {
+          clock += 15_000;
+          throw rpcTimeoutError;
+        }
+        return perform(operation);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        pollMs: 1,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      owner.launcher(launchSpec());
+      registration.activate();
+
+      await expect(registration.ready()).resolves.toBeUndefined();
+      expect(statusAttempts).toBeGreaterThanOrEqual(2);
       await registration.release("detach");
     } finally {
       now.mockRestore();

@@ -669,6 +669,7 @@ type IssueDetailComment = (IssueComment | OptimisticIssueComment) & {
   consumedByRunId?: string | null;
   consumedQueueIds?: string[];
   steeredIntoRunId?: string | null;
+  steeringAcknowledged?: boolean;
   conversationAnchorAt?: Date | string | null;
   conversationAnchorSequence?: number;
 };
@@ -2091,6 +2092,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         sequence: number;
         anchorMs: number;
         kind: "run_start" | "steer";
+        acknowledged?: boolean;
         queueIds: Set<string>;
       }
     >();
@@ -2197,6 +2199,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         sequence,
         anchorMs,
         kind: "steer",
+        acknowledged: true,
         queueIds: inputPlacementByCommentId.get(commentId)?.queueIds ?? new Set(),
       });
     }
@@ -2348,7 +2351,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               consumedByRunId: inputPlacement.runId,
               consumedQueueIds: [...inputPlacement.queueIds],
               ...(inputPlacement.kind === "steer"
-                ? { steeredIntoRunId: inputPlacement.runId }
+                ? { steeredIntoRunId: inputPlacement.runId, steeringAcknowledged: inputPlacement.acknowledged === true }
                 : {}),
               conversationAnchorAt: inputPlacement.anchorAt,
               conversationAnchorSequence: inputPlacement.sequence,

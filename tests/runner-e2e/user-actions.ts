@@ -186,3 +186,17 @@ export async function submitTaskReply(
   else await send.click();
   return submittedAtMs;
 }
+
+/**
+ * The page sends a person's message into a running turn that accepts steering.
+ * Scenarios about the saved queue refuse that automatic request, as a provider
+ * can, so the message stays queued. Requests the scenario sends itself pass.
+ */
+export async function holdAutomaticSteering(page: Page): Promise<() => Promise<void>> {
+  const steer = (url: URL) => /^\/api\/issues\/[^/]+\/queued-comments\/[^/]+\/steer$/.test(url.pathname);
+  await page.route(steer, route => route.fulfill({
+    status: 409, contentType: "application/json",
+    body: JSON.stringify({ error: "Held by the scenario", code: "steering_rejected", details: { code: "steering_rejected" } }),
+  }));
+  return () => page.unroute(steer);
+}

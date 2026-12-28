@@ -2339,6 +2339,15 @@ describe("renderPaperclipWakePrompt", () => {
     expect(commentPrompt).toContain("Only fetch the API thread");
     expect(commentPrompt).toContain("- pending comments: 1/1");
     expect(commentPrompt).toContain("- latest comment id: comment-1");
+    const conversationPrompt = renderPaperclipWakePrompt({
+      ...base,
+      reason: "issue_commented",
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+      comments: [{ id: "comment-1", body: "Please fix", authorType: "user" }],
+      latestCommentId: "comment-1",
+    }, { conversationMode: true });
+    expect(conversationPrompt).not.toContain("acknowledge the latest comment");
+    expect(conversationPrompt).toContain("Answer the pending comments directly, in order.");
 
     const fallbackPrompt = renderPaperclipWakePrompt({
       ...base,

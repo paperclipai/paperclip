@@ -4100,15 +4100,22 @@
     {
       "idx": 587,
       "version": "7",
-      "when": 1798403171344,
-      "tag": "0587_giant_nemesis",
+      "when": 1798470609433,
+      "tag": "0587_fancy_the_leader",
       "breakpoints": true
     },
     {
       "idx": 588,
       "version": "7",
-      "when": 1798419876779,
-      "tag": "0588_thin_mercury",
+      "when": 1798473539008,
+      "tag": "0588_wandering_loners",
+      "breakpoints": true
+    },
+    {
+      "idx": 589,
+      "version": "7",
+      "when": 1798474937033,
+      "tag": "0589_loose_hellfire_club",
       "breakpoints": true
     }
   ]
