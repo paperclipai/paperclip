@@ -111,4 +111,13 @@ describe("doctor", () => {
     expect(summary.warned).toBe(0);
     expect(process.env.PAPERCLIP_AGENT_JWT_SECRET).toBeTruthy();
   });
+
+  it("does not create the configured log directory, which nothing writes to", async () => {
+    const configPath = createTempConfig(await availablePort());
+    const logDir = path.join(path.dirname(configPath), "..", "runtime", "logs");
+
+    await doctor({ config: configPath, repair: true, yes: true });
+
+    expect(fs.existsSync(logDir)).toBe(false);
+  });
 });

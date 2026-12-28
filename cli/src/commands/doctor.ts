@@ -111,14 +111,10 @@ export async function doctor(opts: {
   results.push(llmResult);
   printResult(llmResult);
 
-  // 8. Log directory check
-  results.push(
-    await runRepairableCheck({
-      run: () => logCheck(config, configPath),
-      configPath,
-      opts,
-    }),
-  );
+  // 8. Server logs check
+  const logResult = await logCheck(configPath);
+  results.push(logResult);
+  printResult(logResult);
 
   // 9. Port check
   const portResult = await portCheck(config);
