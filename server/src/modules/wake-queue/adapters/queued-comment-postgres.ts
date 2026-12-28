@@ -10,7 +10,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, connectionIntentDeliveries, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -120,6 +120,15 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       await tx.update(connectionIntentDeliveries).set({ deliveredAt: now }).where(and(
         eq(connectionIntentDeliveries.interactionId, interactionId),
         eq(connectionIntentDeliveries.companyId, companyId), isNull(connectionIntentDeliveries.deliveredAt)));
+      await tx.update(issueQuestionResponseDeliveries).set({
+        status: "failed",
+        lastErrorCode: "queued_comment_discarded",
+        updatedAt: now,
+      }).where(and(
+        eq(issueQuestionResponseDeliveries.interactionId, interactionId),
+        eq(issueQuestionResponseDeliveries.companyId, companyId),
+        inArray(issueQuestionResponseDeliveries.status, ["pending", "delivering"]),
+      ));
     },
 
     async cancelWake({ wakeId, reason, now }) {

@@ -49,6 +49,7 @@ import { currentControllerProcessStamp } from "../services/controller-process-id
 import { registerControllerInstanceDb, resetControllerInstanceLeaseForTests } from "../services/controller-instance-lease.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12163,6 +12164,41 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       interactionContinuationPolicy: "wake_assignee_on_accept",
       source: "issue.interaction_continuation_recovery",
     });
+  });
+
+  it("does not requeue an answered interaction whose queued wake was discarded by the user", async () => {
+    const { companyId, agentId, issueId, interactionId, resolvedAt } =
+      await seedResolvedInteractionRecoveryFixture({ title: "Answered question discarded by user", kind: "ask_user_questions", issueStatus: "in_progress", agentName: "OpenCodeCoder" });
+
+    await db.insert(agentWakeupRequests).values({
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_commented",
+      status: "cancelled",
+      error: QUEUED_MESSAGE_DISCARD_REASON,
+      requestedByActorType: "user",
+      requestedByActorId: "responsible-user",
+      requestedAt: resolvedAt,
+      finishedAt: resolvedAt,
+      payload: {
+        issueId,
+        mutation: "interaction",
+        interactionId,
+        interactionStatus: "answered",
+      },
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+
+    expect(result.continuationRequeued).toBe(0);
+    const runs = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, agentId));
+    expect(runs).toHaveLength(0);
   });
 
   it("does not requeue an answered interaction after native recovery is board-owned", async () => {

@@ -430,6 +430,59 @@ it.each([true, false])("interleaves browser sessions with their requests and pre
   expect(anchors()).toEqual(expected);
 });
 
+it("interleaves inline timer receipts chronologically in the thread with Cancel and Reschedule actions", () => {
+  streamlinedState.enabled = true;
+  const onCancelTimer = vi.fn();
+  const onRescheduleTimer = vi.fn();
+  const comments = [0, 4].map((minute) => ({
+    id: `comment-${minute}`, companyId: "company", issueId: "issue",
+    authorType: "user" as const, authorAgentId: null, authorUserId: "board",
+    body: `Message at minute ${minute}`, presentation: null, metadata: null,
+    createdAt: new Date(`2026-09-29T12:0${minute}:00Z`), updatedAt: new Date(`2026-09-29T12:0${minute}:00Z`),
+  }));
+  const issueTimers = [
+    {
+      id: "timer-1",
+      companyId: "company",
+      issueId: "issue",
+      status: "scheduled" as const,
+      fireAt: "2026-09-29T18:00:00.000Z",
+      timezone: "America/Los_Angeles",
+      label: "Switch routine to Private",
+      prompt: "Remind me to switch the routine to Private.",
+      idempotencyKey: null,
+      createdByAgentId: "agent-1",
+      createdByUserId: null,
+      createdByRunId: null,
+      firedAt: null,
+      cancelledAt: null,
+      createdAt: "2026-09-29T12:02:00.000Z",
+      updatedAt: "2026-09-29T12:02:00.000Z",
+    },
+  ];
+  render(
+    <TaskChatThread
+      comments={comments}
+      issueTimers={issueTimers}
+      onCancelTimer={onCancelTimer}
+      onRescheduleTimer={onRescheduleTimer}
+      onAdd={async () => {}}
+    />,
+  );
+  const anchors = Array.from(container.querySelectorAll('[data-thread-anchor]')).map((el) =>
+    el.getAttribute("data-thread-anchor"),
+  );
+  expect(anchors).toEqual(["comment-0", "timer:timer-1", "comment-4"]);
+  const receipt = container.querySelector('[data-slot="issue-timer-receipt"]');
+  expect(receipt?.textContent).toContain("Switch routine to Private");
+  const cancelBtn = Array.from(receipt?.querySelectorAll("button") ?? []).find(
+    (btn) => btn.textContent?.trim() === "Cancel",
+  );
+  expect(cancelBtn).toBeDefined();
+  act(() => cancelBtn?.click());
+  expect(onCancelTimer).toHaveBeenCalledWith("timer-1");
+});
+
 it.each([true, false])("defers hidden content until history is ready and keeps it mounted through refresh (mobile=%s)", async (mobile) => {
   sidebarState.isMobile = mobile;
   const props = {

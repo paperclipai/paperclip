@@ -68,6 +68,7 @@ export {
 } from "./responsibility_reporting.js";
 export { folders } from "./folders.js";
 export { issues } from "./issues.js";
+export { issueTimers, type IssueTimerRow, type NewIssueTimerRow } from "./issue_timers.js";
 export { issueAccessGrants } from "./issue_access_grants.js";
 export { issueWatchdogs } from "./issue_watchdogs.js";
 export { issuePlanDecompositions } from "./issue_plan_decompositions.js";

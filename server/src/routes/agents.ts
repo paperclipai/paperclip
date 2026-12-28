@@ -220,6 +220,7 @@ import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../ser
 import { buildAgentSkillSnapshotPayload } from "./agent-skills-runtime-helpers.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
 import { AGENT_TERMINATED_STOP_REASON } from "../services/governance-pause-stop.js";
+import { ISSUE_TIMER_WAKE_KEY_PREFIX, ISSUE_TIMER_WAKE_REASON } from "../services/issue-timers.js";
 import {
   persistReprojectedWorkspaceDiffs,
   projectCodexWorkspaceDiffsFromTrace,
@@ -7563,6 +7564,15 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ),
       );
     }
+    if (
+      typeof req.body.idempotencyKey === "string" &&
+      req.body.idempotencyKey.trim().startsWith(ISSUE_TIMER_WAKE_KEY_PREFIX)
+    ) {
+      throw unprocessable("Wakeup idempotencyKey prefix 'issue-timer:' is reserved for task timers");
+    }
+    if (typeof req.body.reason === "string" && req.body.reason.trim() === ISSUE_TIMER_WAKE_REASON) {
+      throw unprocessable("Wakeup reason 'issue_timer_due' is reserved for task timers");
+    }
     let wakeSkipReason: string | null = null;
     const run = await heartbeat.wakeup(id, {
       failedRunId: req.body.failedRunId ?? null,
@@ -7827,6 +7837,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
       contextSnapshot,
     };
     if (typeof body.reason === "string" && body.reason.length > 0) {
+      if (body.reason.trim() === ISSUE_TIMER_WAKE_REASON) {
+        throw unprocessable("Wakeup reason 'issue_timer_due' is reserved for task timers");
+      }
       wakeOpts.reason = body.reason;
     }
     if (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)) {
@@ -7835,6 +7848,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         : body.payload as Record<string, unknown>;
     }
     if (typeof body.idempotencyKey === "string" && body.idempotencyKey.length > 0) {
+      if (body.idempotencyKey.trim().startsWith(ISSUE_TIMER_WAKE_KEY_PREFIX)) {
+        throw unprocessable("Wakeup idempotencyKey prefix 'issue-timer:' is reserved for task timers");
+      }
       wakeOpts.idempotencyKey = body.idempotencyKey;
     }
     const run = await heartbeat.wakeup(id, wakeOpts);

@@ -165,7 +165,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
-import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { captureRunIdentityWithRetry } from "../run-identity.js";
 import {
   findExistingNativeRunnerFileHandoff,
@@ -223,6 +223,8 @@ import {
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 import { measureToolPhase } from "./native-tool-trace.js";
+import { issueTimerService } from "../issue-timers.js";
+import { createIssueTimerSchema } from "@paperclipai/shared";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -233,7 +235,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "submit_complaint", "submit_suggestion",
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
   "search_api", "call_api", "hire_agent",
-  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "request_human_input",
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
@@ -245,7 +247,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
 export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "get_identity", "list_people",
   "request_human_input",
-  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "create_task", "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
@@ -861,6 +863,8 @@ export class PaperclipRunnerToolAuthority {
     else if (call.tool === "request_human_input") recovered = await this.#requestHumanInput(input, null, true);
     else if (call.tool === "reassign_task") recovered = await this.#reassignTask(input, true);
     else if (call.tool === "set_task_monitor") recovered = await this.#setTaskMonitor(input, true);
+    else if (call.tool === "schedule_timer") recovered = await this.#scheduleTimer(input, true);
+    else if (call.tool === "cancel_task_timer") recovered = await this.#cancelTaskTimer(input, true);
     else if (typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()) {
       // The other semantic mutations retain their original input and use
       // requiredString for their retry key. A null effect is receipt-only.
@@ -1723,6 +1727,9 @@ export class PaperclipRunnerToolAuthority {
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
+      case "schedule_timer": return this.#scheduleTimer(input);
+      case "list_task_timers": return this.#listTaskTimers(input, context);
+      case "cancel_task_timer": return this.#cancelTaskTimer(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
@@ -4170,6 +4177,197 @@ export class PaperclipRunnerToolAuthority {
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
+  }
+
+  async #resolveTimerTarget(
+    conn: Db,
+    targetTaskId: string | undefined,
+    opts: {
+      mode: "read" | "write";
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
+      agent: typeof agents.$inferSelect;
+    },
+  ): Promise<typeof issues.$inferSelect> {
+    const taskId = targetTaskId?.trim() || this.binding.issueId;
+    const selectQuery = conn
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId)));
+    const [target] = opts.mode === "write"
+      ? await selectQuery.for("update", { noWait: true })
+      : await selectQuery.limit(1);
+    if (!target) throw notFound("Task not found");
+
+    if (opts.mode === "write") {
+      await assertLowTrustTaskWriteAllowed(
+        conn,
+        this.binding.companyId,
+        target,
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
+    }
+
+    const actor = this.#privacyActor(opts.run);
+    const access = authorizationService(conn);
+    const actions = opts.mode === "write" ? (["issue:read", "issue:mutate"] as const) : (["issue:read"] as const);
+    for (const action of actions) {
+      const decision = await access.decide({
+        actor,
+        action,
+        resource: {
+          type: "issue",
+          companyId: this.binding.companyId,
+          issueId: target.id,
+          status: target.status,
+          assigneeAgentId: target.assigneeAgentId,
+          assigneeUserId: target.assigneeUserId,
+        },
+      });
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+
+    const project = target.projectId
+      ? (await conn.select().from(projects).where(and(eq(projects.id, target.projectId), eq(projects.companyId, this.binding.companyId))))[0] ?? null
+      : null;
+    const taskSources = { companyId: this.binding.companyId, agent: opts.agent, project, issue: target };
+    const taskTrust = resolveCoreTrustPreset(taskSources);
+    const runTrust = resolveCoreTrustPreset({
+      ...taskSources,
+      run: { companyId: this.binding.companyId, executionPolicy: opts.run.contextSnapshot?.executionPolicy },
+    });
+    if (runTrust.kind === "low_trust_review") {
+      const withinBoundary =
+        taskTrust.kind === "low_trust_review" &&
+        canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary) &&
+        (await issueWithinResolvedLowTrustBoundary({ db: conn, boundary: taskTrust.boundary, issue: target }));
+      if (!withinBoundary) {
+        throw forbidden("Target task is outside the low-trust review boundary");
+      }
+    }
+
+    if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId) {
+      throw forbidden("Timers can only be managed on tasks assigned to this agent");
+    }
+    return target;
+  }
+
+  async #scheduleTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const parsed = createIssueTimerSchema.safeParse({
+      fireAt: rawInput.fireAt,
+      label: rawInput.label,
+      prompt: rawInput.prompt,
+      timezone: rawInput.timezone ?? null,
+      idempotencyKey,
+    });
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues[0]?.message ?? "Invalid timer input");
+    }
+    let replayed = false;
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("schedule_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
+      const scheduled = await issueTimerService(tx as unknown as Db).schedule(
+        this.binding.companyId,
+        target.id,
+        parsed.data,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+        new Date(),
+        { deferActivityPublication: true },
+      );
+      replayed = scheduled.replayed;
+      publication = scheduled.activityPublication ?? null;
+      return { taskId: target.id, timer: scheduled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
+    return { ...record(result), replayed };
+  }
+
+  async #listTaskTimers(
+    rawInput: Record<string, unknown>,
+    context: {
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
+      actor: typeof agents.$inferSelect;
+    },
+  ): Promise<unknown> {
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const includeCompleted = rawInput.includeCompleted === true;
+    const target = await this.#resolveTimerTarget(this.db, taskId, {
+      mode: "read",
+      run: context.run,
+      agent: context.actor,
+    });
+    const timers = await issueTimerService(this.db).listForIssue(
+      this.binding.companyId,
+      target.id,
+      { includeCompleted },
+    );
+    return { taskId: target.id, timers };
+  }
+
+  async #cancelTaskTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const timerId = requiredString(rawInput.timerId);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    let replayed = false;
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("cancel_task_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
+      const cancelled = await issueTimerService(tx as unknown as Db).cancel(
+        this.binding.companyId,
+        target.id,
+        timerId,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+        new Date(),
+        { deferActivityPublication: true },
+      );
+      replayed = cancelled.alreadyCancelled;
+      publication = cancelled.activityPublication ?? null;
+      return { taskId: target.id, timer: cancelled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
+    return { ...record(result), replayed };
   }
 
   async #setDependencies(input: Record<string, unknown>): Promise<unknown> {
