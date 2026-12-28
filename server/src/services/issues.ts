@@ -1620,9 +1620,19 @@ export async function resolveChatOriginPublicationBindings(
           eq(agentWakeupRequests.companyId, companyId),
           eq(agentWakeupRequests.agentId, lineageAgentId!),
           eq(agentWakeupRequests.runId, originRunId),
-          eq(agentWakeupRequests.reason, "issue_children_completed"),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-          sql`${agentWakeupRequests.payload}->>'completedChildIssueId' = ${completedChildIssueId}`,
+          // A wake deferred behind an active parent run is saved as
+          // issue_execution_deferred, with the original reason only in the
+          // wake context; promotion links it to this run unchanged.
+          or(
+            eq(agentWakeupRequests.reason, "issue_children_completed"),
+            and(
+              eq(agentWakeupRequests.reason, "issue_execution_deferred"),
+              sql`(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeReason' = 'issue_children_completed'
+                or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeReasons' @> '["issue_children_completed"]'::jsonb)`,
+            ),
+          ),
+          sql`coalesce(${agentWakeupRequests.payload}->>'issueId', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'issueId') = ${issueId}`,
+          sql`coalesce(${agentWakeupRequests.payload}->>'completedChildIssueId', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'completedChildIssueId') = ${completedChildIssueId}`,
           sql`coalesce(${agentWakeupRequests.payload}->>'chatConversationId', ${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'chatConversationId') = ${conversationId}`,
         )).limit(1);
       if (!wakeReceipt) return [];
@@ -16928,7 +16938,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           createdByRun !== null &&
           isExternalChatPresentationContext(
             createdByRun.contextSnapshot,
-            readStringFromRecord(createdByRun.contextSnapshot, "source") === "tool_action_review" &&
+            // Verified origin proof for the proof-requiring sources whose
+            // bindings this run can hold, so mid-run progress stays internal
+            // and only the selected final reply publishes.
+            (readStringFromRecord(createdByRun.contextSnapshot, "source") === "tool_action_review" ||
+              readStringFromRecord(createdByRun.contextSnapshot, "source") === "issue.children_completed" ||
+              (readStringFromRecord(createdByRun.contextSnapshot, "source") === "native_status_decision" &&
+                readStringFromRecord(createdByRun.contextSnapshot, "wakeReason") ===
+                  "issue_children_completed")) &&
               (await resolveChatOriginPublicationBindings(
                 dbOrTx, issue.companyId, issueId, createdByRunId,
               )).length > 0,

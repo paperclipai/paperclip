@@ -64,7 +64,7 @@ describe.each(["scheduled_monitor_waiting", "scheduled_monitor_dispatched", "sch
 });
 
 describe("continuation origin verification", () => {
-  it.each(["native_status_decision", "issue.monitor", "tool_action_review", "issue.comment", "issue.comment.created", "issue.update", "issue.interaction.respond", "issue.interaction.accept", "issue.interaction.reject", "issue.interaction.verdicts", "issue.interaction.cancel", "issue.interaction.withdraw", "external_chat.interaction.resolve", "connection_intent.resolved"])
+  it.each(["native_status_decision", "issue.children_completed", "issue.monitor", "tool_action_review", "issue.comment", "issue.comment.created", "issue.update", "issue.interaction.respond", "issue.interaction.accept", "issue.interaction.reject", "issue.interaction.verdicts", "issue.interaction.cancel", "issue.interaction.withdraw", "external_chat.interaction.resolve", "connection_intent.resolved"])
     ("checks %s without treating candidacy as publication authority", source => {
       expect(isChatOriginPublicationCandidate({ source })).toBe(true);
       expect(isExternalChatPresentationContext({ source })).toBe(false);
