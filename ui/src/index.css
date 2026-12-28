@@ -1569,13 +1569,24 @@ html[data-fixed-task-viewport] #root {
     visibility 0s;
 }
 
-.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"] {
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"]:not([data-dock-pinned="true"]) {
   transform: translateY(calc(100% + var(--mobile-nav-height) + var(--sz-safe-bottom)));
   visibility: hidden;
   pointer-events: none;
   transition:
     transform var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit)) var(--mobile-nav-motion-ease, var(--motion-ease-standard)),
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
+}
+
+/* The selection actions stay on screen while messages are picked. With the
+   navigation bar hidden they sit at the bottom edge, and the scroll-to-bottom
+   button stays above them. */
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-composer-dock"][data-dock-pinned="true"] {
+  bottom: var(--sz-safe-bottom);
+}
+
+.paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content[data-mobile-nav="hidden"] [data-task-chat-shell] [data-testid="task-chat-thread"]:has(> [data-dock-pinned="true"]) [data-testid="task-chat-scroller"] ~ button {
+  bottom: calc(var(--task-composer-dock-height, 0px) + var(--sz-safe-bottom) + var(--spacing) * 3);
 }
 
 .paperclip-app-shell[data-mobile="true"]:not([data-keyboard-open="true"]) #main-content [data-task-chat-shell] [data-testid="task-chat-scroller"] > .paperclip-mobile-thread,
