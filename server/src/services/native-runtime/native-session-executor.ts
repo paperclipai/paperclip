@@ -7269,10 +7269,16 @@ export async function recoverPluginRunnerCheckpoint(input: {
     }
     throw error;
   }
-  if (checkpoint.kind !== "state") return deny("checkpoint_not_settled");
+  if (checkpoint.kind !== "state") {
+    if (!quarantined && allowSameProviderTask) return;
+    return deny("checkpoint_not_settled");
+  }
   const settlement = inspectPluginRunnerCheckpointSettlement(control, identity, checkpoint.state);
   if (settlement === "identity_mismatch") throw new Error("Plugin Runner checkpoint identity mismatch");
-  if (settlement !== "settled") return deny("checkpoint_not_settled");
+  if (settlement !== "settled") {
+    if (!quarantined && allowSameProviderTask) return;
+    return deny("checkpoint_not_settled");
+  }
   if (!journalUnchanged()) return deny("journal_changed");
   savePluginRunnerCheckpoint(root, checkpoint.state, identity);
   if (await verifyPriorRunnerdStateForSessionScope({ ...input, root, identity, allowVerifiedBackup: true }) !== "verified") return deny("checkpoint_unverified");
@@ -10300,8 +10306,7 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
           eq(environmentLeases.companyId, input.execution.binding.companyId),
           eq(environmentLeases.id, prior.environmentLeaseId),
         ),
-      )
-      .limit(1);
+      );
     if (
       priorLease?.metadata?.runnerTaskExecutionStopped === true &&
       priorLease.metadata?.runnerTaskSessionRetained !== true
@@ -10319,7 +10324,6 @@ export async function restoreRemoteSuspendedRunnerCheckpoint(input: {
                 eq(environmentLeases.id, target.leaseId),
               ),
             )
-            .limit(1)
         )[0]
       : undefined;
     if (
