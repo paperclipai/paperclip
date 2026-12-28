@@ -27,6 +27,7 @@ export async function createFixture(board: Board, provider: Provider, model: str
   // Task prefixes come from the first letters, and companies that share them get ever longer prefixes.
   const letters = Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join("");
   const company = await board.post("/companies", { name: `${letters} ${label} ${Date.now().toString(36)}`, description: "A small studio", budgetMonthlyCents: 5_000 });
+  await board.post(`/companies/${company.id}/budgets/policies`, { scopeType: "company", scopeId: company.id, amount: 5_000, unpricedUsagePolicy: "allow" });
   await board.put(`/companies/${company.id}/workspace-preferences/me`, { coordinatorWorkspaceEnabled: true, timeZone: "America/Chicago" });
   const secret = value ? await board.post(`/companies/${company.id}/secrets`, { name: profile.key, key: profile.key, value, description: "Model provider credential" }) : null;
   const reference = secret && { type: "secret_ref", secretId: secret.id, version: "latest" };

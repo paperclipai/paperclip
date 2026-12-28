@@ -3118,6 +3118,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       )
     ) {
       this.#lastNonTerminalToolSourceSeq = this.#sourceSequence;
+      this.#steeredAnswers.observeWork(text(part.messageID, text(part.messageId)));
       // A late part from an earlier turn keeps that turn's id, so it never
       // counts as this turn's work.
       if (turnId === this.#activeTurnId) this.#toolWorkTurnId = turnId;

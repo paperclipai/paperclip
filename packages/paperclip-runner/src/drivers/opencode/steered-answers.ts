@@ -12,23 +12,33 @@ function restates(later: string, earlier: string): boolean {
  * The answers of one OpenCode turn that took in further messages.
  *
  * OpenCode ends its response to one message with finish `stop` and then answers
- * the next message in a new response of the same turn. The chat keeps only the
- * final text of a turn, so that text has to hold each of these answers.
+ * the next message in a new response of the same turn. A response may also end
+ * with the call that reports the turn's result. The chat keeps only the final
+ * text of a turn, so that text has to hold each of these answers.
  */
 export class OpenCodeSteeredAnswers {
   #step = 0;
-  #responses = new Map<string, { step: number; stopped: boolean }>();
+  #worked = new Set<string>();
+  #responses = new Map<string, { step: number; complete: boolean }>();
 
   reset(): void {
     this.#step = 0;
     this.#responses.clear();
+    this.#worked.clear();
   }
 
   observeResponse(messageId: string, readFurtherMessage: boolean, finish: string): void {
     if (readFurtherMessage) this.#step += 1;
-    const response = this.#responses.get(messageId) ?? { step: this.#step, stopped: false };
-    if (finish) response.stopped = finish === "stop";
+    const response = this.#responses.get(messageId) ?? { step: this.#step, complete: false };
+    if (finish) response.complete = finish === "stop" || (/^tool[-_]calls$/.test(finish) && !this.#worked.has(messageId));
     this.#responses.set(messageId, response);
+  }
+
+  /** A tool call other than the turn's result makes the text before it a note. */
+  observeWork(messageId: string): void {
+    this.#worked.add(messageId);
+    const response = this.#responses.get(messageId);
+    if (response) response.complete = false;
   }
 
   /** The parts that answer the newest message among these parts. */
@@ -43,7 +53,7 @@ export class OpenCodeSteeredAnswers {
     const answers = new Map<number, { messageId: string; text: string }>();
     for (const part of parts) {
       const response = part.messageId === null ? undefined : this.#responses.get(part.messageId);
-      if (!response?.stopped || response.step >= last || !part.text.trim()) continue;
+      if (!response?.complete || response.step >= last || !part.text.trim()) continue;
       const known = answers.get(response.step);
       const text = part.text.trim();
       answers.set(response.step, { messageId: part.messageId!, text: known?.messageId === part.messageId ? `${known!.text}\n\n${text}` : text });

@@ -198,10 +198,20 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     expect(finalText(fixture.events)).toEqual(["One\n\nTwo\n\nThree"]);
   });
 
+  it("keeps an answer whose response ends with the result report", async () => {
+    const fixture = await controlled();
+    await fixture.respond("answer-1b", "user-1", "One, complete", "tool-calls");
+    await fixture.steer("Second");
+    await fixture.respond("answer-2", "user-2", "Two");
+    await fixture.idle();
+    expect(finalText(fixture.events)).toEqual(["One, complete\n\nTwo"]);
+  });
+
   it("leaves out a note before a tool call and an answer that the last one repeats", async () => {
     const fixture = await controlled();
     await fixture.steer("Second");
-    await fixture.respond("note", "user-2", "Let me look that up", "tool-calls");
+    await fixture.respond("note", "user-1", "Let me look that up", "tool-calls");
+    fixture.send("message.part.updated", { part: { id: "read", messageID: "note", type: "tool", tool: "read", callID: "call-1", state: { status: "completed", input: {}, output: "ok" } } });
     await fixture.respond("answer-2", "user-2", "Two");
     await fixture.steer("Third");
     await fixture.respond("answer-3", "user-3", "One, two and three.");
