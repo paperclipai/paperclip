@@ -3361,12 +3361,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           rateLimitState: accessDecision.rateLimitState ?? null,
         },
       }).returning();
-      // This insert share-locks its company, agent, run and issue rows. Runner
-      // authorization locks the run and then the agent FOR UPDATE, so parallel
-      // calls from one run can make it a deadlock victim, as with the
-      // invocation insert (PAPERCLIP-BACKEND-D9). A lost attempt rolled back
-      // completely and is retried under the parent locks. The legacy audit
-      // insert above references neither the agent nor the run row.
       const toolCallEventParents = [
         ...parentRows(heartbeatRuns, [runId]),
         ...parentRows(agents, [ctx.agentId]),

@@ -961,18 +961,13 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(replay.invocation.id).toBe(first.invocation.id);
   });
 
-  // One run sent a burst of parallel test calls. Each call's runner
-  // authorization locks the run row and then the agent row FOR UPDATE, while
-  // the tool inserts share-lock the company, agent, issue and run rows in that
-  // order. Runs `write` against repeated competitors in that order and returns
-  // its error, or null when it saved.
   async function writeAgainstRepeatedRunThenAgentLockers(runId: string, agentId: string, write: () => Promise<unknown>) {
     let writeSettled = false;
     let firstRunLocked!: () => void;
     const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
     // Each competitor holds the run row, waits until the insert is blocked on
     // a row lock, and then asks for the agent row. Its longer deadlock_timeout
-    // makes the insert the loser of any cycle, as in the production events.
+    // makes the insert the loser of any cycle, as in the production event.
     const competeOnce = (first: boolean) => db.transaction(async tx => {
       await tx.execute(sql`set local deadlock_timeout = '30s'`);
       const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
@@ -1019,7 +1014,6 @@ describeEmbeddedPostgres("tool access policy service", () => {
     return { company, agent, issue, run, input, svc, decision };
   }
 
-  // PAPERCLIP-BACKEND-D7: the invocation insert lost that cycle with 40P01.
   it("keeps a run's invocation insert from losing to repeated run-then-agent lockers", async () => {
     const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
     let recorded!: Awaited<ReturnType<typeof svc.recordInvocation>>;
@@ -1034,9 +1028,6 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(rows).toEqual([{ id: recorded.invocation.id }]);
   }, 60_000);
 
-  // PAPERCLIP-BACKEND-D9: the policy-decision audit's tool_call_events insert
-  // lost the same cycle with 40P01, so the test call failed with a 500 before
-  // the upstream tool ran.
   it("keeps a run's policy-decision audit from losing to repeated run-then-agent lockers", async () => {
     const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
     let audited!: Awaited<ReturnType<typeof svc.writeAudit>>;
