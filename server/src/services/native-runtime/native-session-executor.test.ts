@@ -12322,12 +12322,13 @@ describe("native session cancellation", () => {
     const started = new Promise<void>(resolve => { discoveryStarted = resolve; });
     let discoverySignal: AbortSignal | undefined;
     state.createAssignedMcpTools.mockImplementationOnce(async options => {
-      discoverySignal = options.signal as AbortSignal | undefined;
+      const signal = options.signal as AbortSignal | undefined;
+      discoverySignal = signal;
       discoveryStarted();
-      if (!discoverySignal) throw new Error("cold discovery signal missing");
+      if (!signal) throw new Error("cold discovery signal missing");
       await new Promise<void>((_resolve, reject) => {
-        if (discoverySignal.aborted) reject(discoverySignal.reason);
-        else discoverySignal.addEventListener("abort", () => reject(discoverySignal.reason), { once: true });
+        if (signal.aborted) reject(signal.reason);
+        else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
       throw new Error("aborted discovery must reject");
     });
