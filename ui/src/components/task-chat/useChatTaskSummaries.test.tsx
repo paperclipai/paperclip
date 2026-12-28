@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type ConversationTaskHandoff } from "@paperclipai/shared";
 import { afterEach, expect, it, vi } from "vitest";
 import type { IssueChatComment } from "@/lib/issue-chat-messages";
+import { queryKeys } from "@/lib/queryKeys";
 import { useChatTaskSummaries } from "./useChatTaskSummaries";
 
 const summaries = vi.hoisted(() => vi.fn());
@@ -65,5 +66,27 @@ it("reads each message of a long chat once, asks in batches and keeps results st
   await render([...messages(0, 300), ...recent]);
   await vi.waitFor(() => expect(latest.tasks.size).toBe(601));
   expect(latest.tasks.get(taskId(0))?.title).toBe(`Title ${taskId(0)}`);
+  act(() => root.unmount());
+});
+
+it("leaves the sidebar's copy of the same tasks alone", async () => {
+  summaries.mockImplementation(async (_company: string, ids: string[]) => ids.map((id) => ({ id, title: id, status: "todo" })));
+  const client = new QueryClient();
+  const sidebarKey = queryKeys.issues.summaryBatch("company-1", "user-1", ["covered"]);
+  const sidebarRows = [{ id: "covered", isRecentEligibleForMe: true }];
+  client.setQueryData(sidebarKey, sidebarRows, { updatedAt: 0 });
+  let loaded = 0;
+  const none: IssueChatComment[] = [];
+  function Reader() {
+    loaded = useChatTaskSummaries("company-1", none, handoffs).tasks.size;
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  act(() => root.render(<QueryClientProvider client={client}><Reader /></QueryClientProvider>));
+  await act(async () => { await vi.waitFor(() => expect(summaries).toHaveBeenCalled()); });
+  await vi.waitFor(() => expect(loaded).toBe(1));
+  expect(client.getQueryData(sidebarKey)).toBe(sidebarRows);
+  await client.invalidateQueries({ queryKey: sidebarKey });
+  expect(summaries).toHaveBeenCalledTimes(2);
   act(() => root.unmount());
 });

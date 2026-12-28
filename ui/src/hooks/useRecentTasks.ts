@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS, type IssueSummary } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { recentTasksApi } from "@/api/recentTasks";
-import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   RECENT_TASKS_RESYNC_EVENT,
@@ -164,10 +163,9 @@ export function useRecentTasks({
     }));
   };
   const summaryScopeUserId = userId ?? "__local_board__";
-  const summaryOptions = issueSummaryBatchQuery(companyId, userId, queryIds);
-  const summaryKey = summaryOptions.queryKey;
+  const summaryKey = queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, queryIds);
   const summaryQuery = useQuery({
-    ...summaryOptions,
+    queryKey: summaryKey,
     queryFn: ({ signal }) => fetchRecentTaskSummariesWithDelta({
       queryClient,
       companyId: companyId!,
@@ -179,6 +177,8 @@ export function useRecentTasks({
       signal,
     }),
     enabled: Boolean(companyId && queryIds.length && initialListSettled && chatChromeReady),
+    staleTime: RECENT_TASK_SUMMARY_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
     // Membership changes can keep already verified personal rows visible while
     // the new candidates load. Never carry facts across account/company scopes.
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey[1] === companyId
