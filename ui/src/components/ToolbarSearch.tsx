@@ -1,5 +1,6 @@
 import { useImperativeHandle, useRef, useState, type FocusEvent, type KeyboardEvent, type Ref } from "react";
 import { Command } from "cmdk";
+import { shouldBlurPageSearchOnEnter } from "@/lib/keyboardShortcuts";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 import { Search, X } from "lucide-react";
@@ -8,7 +9,7 @@ import { Input } from "./ui/input";
 
 /** Shared collection search field: one surface, focus ring and clear affordance.
  *  Pass `expandable` to render a ghost-until-hover search icon that animates open on click. */
-export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command, expandable = false, size = "default", className }: {
+export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, blurOnEnter, command, expandable = false, size = "default", className }: {
   query: string;
   onQueryChange: (value: string) => void;
   label: string;
@@ -18,6 +19,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
   inputType?: "text" | "search";
   maxLength?: number;
   pageSearchTarget?: boolean;
+  blurOnEnter?: boolean;
   command?: boolean;
   expandable?: boolean;
   size?: "default" | "compact";
@@ -27,6 +29,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [expanded, setExpanded] = useState(false);
   const isExpanded = !expandable || expanded || query.length > 0;
+  const shouldBlurOnEnter = blurOnEnter ?? Boolean(pageSearchTarget && !command);
   useImperativeHandle(uiRefresh || expandable ? inputRef : undefined, () => field.current!, []);
 
   function clear() {
@@ -66,6 +69,11 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
     tabIndex: isExpanded ? undefined : -1,
     "aria-hidden": !isExpanded || undefined,
     onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+      if (shouldBlurOnEnter && shouldBlurPageSearchOnEnter({ key: event.key, isComposing: event.nativeEvent.isComposing })) {
+        event.preventDefault();
+        event.currentTarget.blur();
+        return;
+      }
       if (event.key === "Escape" && !event.nativeEvent.isComposing) {
         if ((uiRefresh || expandable) && query) {
           event.stopPropagation();
@@ -97,6 +105,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
           type="button"
           data-toolbar-search-trigger
           data-toolbar-icon-bare
+          data-page-search-target={pageSearchTarget && !isExpanded ? "true" : undefined}
           aria-label={label}
           aria-expanded={isExpanded}
           title={label}
@@ -114,7 +123,7 @@ export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearL
         <Input
           {...fieldProps}
           type={inputType}
-          data-page-search-target={pageSearchTarget}
+          data-page-search-target={pageSearchTarget && isExpanded ? "true" : undefined}
           onChange={event => onQueryChange(event.target.value)}
         />
       )}
