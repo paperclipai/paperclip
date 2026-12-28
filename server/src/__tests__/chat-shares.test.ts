@@ -354,6 +354,17 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(blocked).toHaveLength(1);
     expect(blocked[0]).toMatchObject({ type: "agent", id: agent!.id });
 
+    // A reply whose agent is recorded only as the derived author is shared with that agent as its speaker.
+    const [derived] = await db
+      .insert(issueComments)
+      .values({ companyId: ctx.companyId, issueId: open.issue.id, authorUserId: ctx.sender, authorType: "user", derivedAuthorAgentId: agent!.id, body: "Drafted by the agent." })
+      .returning();
+    const shared = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: open.issue.id, items: [{ type: "comment", id: derived!.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    expect(shared.status).toBe(201);
+    expect(shared.body.items[0].snapshot).toMatchObject({ authorType: "agent", authorAgentId: agent!.id, authorUserId: null });
     // A share to an agent and a person is one record: both are listed for the
     // sender, only the person gets it in a conversation, and the agent has no read state.
     const shares = `/api/companies/${ctx.companyId}/chat-shares`;
@@ -366,9 +377,10 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
       { type: "agent", id: agent!.id, readAt: null },
       { type: "user", id: ctx.recipient, readAt: null },
     ]));
-    expect(await db.select().from(directChatMessages)).toHaveLength(1);
-    const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
-    expect(logged!.details).toMatchObject({ recipientUserIds: [ctx.recipient] });
+    // One conversation message for each of the two shares to the person, none for the agent.
+    expect(await db.select().from(directChatMessages)).toHaveLength(2);
+    const logged = await db.select().from(activityLog).where(eq(activityLog.entityId, created.body.id));
+    expect(logged.find((row) => row.action === "chat_share.created")!.details).toMatchObject({ recipientUserIds: [ctx.recipient] });
     // The private task still refuses the agent, so nothing is recorded for it.
     expect((await ctx.as(ctx.sender).post(shares).send({ issueId: closed.issue.id, items: [{ type: "comment", id: closed.comment.id }], recipients })).status).toBe(422);
   });
