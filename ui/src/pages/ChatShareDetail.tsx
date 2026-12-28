@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ChatShareItem, ReceivedChatShare } from "@paperclipai/shared";
 import { MessageSquareShare, Paperclip } from "lucide-react";
 import { authApi } from "@/api/auth";
@@ -127,7 +127,18 @@ export function ChatShareDetail() {
   }, [setBreadcrumbs, sentByMe]);
 
   // Opening a share reads it. The server holds the read state, so the Inbox
-  // row and the sidebar count follow from a refetch.
+  // row and the sidebar count follow from a refetch. A failure is shown on
+  // the page with a retry; the share stays unread until one succeeds.
+  const markRead = useMutation({
+    mutationFn: (target: { companyId: string; shareId: string }) => chatSharesApi.markRead(target.companyId, target.shareId),
+    onSuccess: ({ readAt }, { companyId, shareId: readShareId }) => {
+      queryClient.setQueryData<ReceivedChatShare>(queryKeys.chatShares.detail(companyId, readShareId), (current) =>
+        current ? { ...current, readAt } : current);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+    },
+  });
+  const sendRead = markRead.mutate;
   const markedReadRef = useRef<string | null>(null);
   useEffect(() => {
     if (!share || !selectedCompanyId || share.readAt !== null) return;
@@ -135,20 +146,8 @@ export function ChatShareDetail() {
     if (!currentUserId || !share.recipients.some((recipient) => recipient.type === "user" && recipient.id === currentUserId)) return;
     if (markedReadRef.current === share.id) return;
     markedReadRef.current = share.id;
-    const companyId = selectedCompanyId;
-    void chatSharesApi.markRead(companyId, share.id).then(
-      ({ readAt }) => {
-        queryClient.setQueryData<ReceivedChatShare>(queryKeys.chatShares.detail(companyId, share.id), (current) =>
-          current ? { ...current, readAt } : current);
-        void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-      },
-      () => {
-        // Still unread on the server; the next visit tries again.
-        markedReadRef.current = null;
-      },
-    );
-  }, [share, selectedCompanyId, currentUserId, queryClient]);
+    sendRead({ companyId: selectedCompanyId, shareId: share.id });
+  }, [share, selectedCompanyId, currentUserId, sendRead]);
 
   const notFound = <p className="text-sm text-muted-foreground">Shared messages not found.</p>;
   if (!shareId) return notFound;
@@ -173,6 +172,15 @@ export function ChatShareDetail() {
 
   return (
     <div className="space-y-6 max-w-3xl">
+      {markRead.error && share ? (
+        <QueryErrorState
+          size="inline"
+          error={markRead.error}
+          action="mark this share as read"
+          onRetry={() => selectedCompanyId && sendRead({ companyId: selectedCompanyId, shareId: share.id })}
+          retrying={markRead.isPending}
+        />
+      ) : null}
       <div className="border border-border rounded-lg p-4 space-y-3">
         <div className="flex items-center gap-2">
           <MessageSquareShare className="h-5 w-5 text-muted-foreground shrink-0" aria-hidden="true" />

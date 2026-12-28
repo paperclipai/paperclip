@@ -148,6 +148,16 @@ describe("ChatShareDetail", () => {
     expect(api.markRead).not.toHaveBeenCalled();
   });
 
+  it("shows a failed read on the page with a retry", async () => {
+    api.markRead.mockRejectedValueOnce(new Error("boom")).mockResolvedValue({ readAt: "2026-12-02T00:00:00.000Z" });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("boom"));
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => retry.click());
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(container.textContent).not.toContain("boom"));
+  });
+
   it("says not found when the server has no such share", async () => {
     api.getShare.mockRejectedValue(new ApiError("Not found", 404, { error: "Not found" }));
     await render();
