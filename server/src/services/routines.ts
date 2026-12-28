@@ -10,6 +10,7 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { inTextArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -1383,7 +1384,7 @@ export function routineService(
               eq(routineAccessMembers.companyId, routine.companyId),
               eq(routineAccessMembers.routineId, routine.id),
               eq(routineAccessMembers.subjectType, "team"),
-              inArray(routineAccessMembers.subjectId, actorTeamIds),
+              inTextArray(routineAccessMembers.subjectId, actorTeamIds),
             ),
           )
           .limit(1)
