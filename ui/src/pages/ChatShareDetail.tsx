@@ -2,9 +2,8 @@ import { useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ReceivedChatShare } from "@paperclipai/shared";
 import { MessageSquareShare } from "lucide-react";
-import { authApi } from "@/api/auth";
 import { chatSharesApi } from "@/api/chatShares";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { experimentalSettingsQueryOptions, useAccountSessionQuery } from "@/api/companies-query";
 import { ChatShareItems, chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
 import { Identity } from "@/components/Identity";
 import { PageSkeleton } from "@/components/PageSkeleton";
@@ -41,7 +40,7 @@ export function ChatShareDetail() {
     refetchOnWindowFocus: false,
   });
   const { data: share } = shareQuery;
-  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);

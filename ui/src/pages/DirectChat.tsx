@@ -3,9 +3,8 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { DirectChatMessage } from "@paperclipai/shared";
 import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "@paperclipai/shared";
 import { MessageSquareShare, SendHorizontal } from "lucide-react";
-import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { experimentalSettingsQueryOptions, useAccountSessionQuery } from "@/api/companies-query";
 import { directChatsApi } from "@/api/directChats";
 import { ChatShareItems, chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
 import { Identity } from "@/components/Identity";
@@ -83,7 +82,7 @@ function DirectChatConversation() {
   const settingsSettled = settingsQuery.data !== undefined || settingsQuery.isError;
   const enabled = settingsQuery.data?.enableChatSharing === true && !!selectedCompanyId && !!otherUserId;
 
-  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
