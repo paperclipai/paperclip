@@ -3544,13 +3544,16 @@ function createSandboxEnvironmentDriver(
         ? readString((parseEnvironmentDriverConfig(input.environment).config as SandboxEnvironmentConfig).provider)
         : null);
     const pluginId = readString(metadata.pluginId);
-    if (!providerKey || !pluginId) return false;
+    // Fail closed for plugin-backed sandbox leases whose exact plugin identity
+    // cannot be verified: never silently permit direct outbound WSS when we
+    // cannot confirm the provider's declared ingress policy.
+    if (!providerKey || !pluginId) return true;
     const resolvedDriver = await resolvePluginSandboxProviderDriverById({
       db,
       pluginId,
       driverKey: providerKey,
     });
-    if (!resolvedDriver) return false;
+    if (!resolvedDriver) return true;
     return resolveDeclaredSandboxCapabilities(resolvedDriver.driver)?.runnerWebSocketIngress === true;
   }
 

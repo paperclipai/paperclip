@@ -44,42 +44,72 @@ export function parseAllowedTestDomainSuffixes(env: NodeJS.ProcessEnv = process.
 /**
  * Parse explicitly refused shared-staging FQDNs from
  * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`.
+ *
+ * Fail closed: any malformed entry (for example a URL with a scheme or a
+ * single-label host) is reported in `invalid` so callers never drop an intended
+ * exclusion silently.
  */
-export function parseSharedStagingHosts(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+export function parseSharedStagingHosts(env: NodeJS.ProcessEnv = process.env): {
+  hosts: ReadonlySet<string>;
+  invalid: readonly string[];
+} {
   const hosts = new Set<string>();
+  const invalid: string[] = [];
   for (const entry of splitCsv(env[HOSTED_SHARED_STAGING_HOSTS_ENV])) {
-    if (MULTI_LABEL_DNS_DOMAIN.test(entry)) hosts.add(entry);
+    if (!MULTI_LABEL_DNS_DOMAIN.test(entry)) {
+      invalid.push(entry);
+      continue;
+    }
+    hosts.add(entry);
   }
-  return hosts;
+  return { hosts, invalid };
 }
 
-export function parseReservedLabels(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+/**
+ * Parse reserved leading host labels from `PAPERCLIP_HOSTED_RESERVED_LABELS`,
+ * merged with built-in defaults.
+ *
+ * Fail closed: any malformed label is reported in `invalid` so callers never
+ * silently drop an intended exclusion.
+ */
+export function parseReservedLabels(env: NodeJS.ProcessEnv = process.env): {
+  labels: ReadonlySet<string>;
+  invalid: readonly string[];
+} {
   const labels = new Set<string>(DEFAULT_RESERVED_LABELS);
+  const invalid: string[] = [];
   for (const entry of splitCsv(env[HOSTED_RESERVED_LABELS_ENV])) {
-    if (DNS_LABEL.test(entry)) labels.add(entry);
+    if (!DNS_LABEL.test(entry)) {
+      invalid.push(entry);
+      continue;
+    }
+    labels.add(entry);
   }
-  return labels;
+  return { labels, invalid };
 }
 
 /**
  * Returns true only when `host` is a single-label `<name>.<suffix>` host under a
  * validly configured test domain suffix in `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES`,
- * its leading label is not reserved, and it is not listed in
- * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`. Fails closed when unconfigured or
- * misconfigured.
+ * its leading label is not reserved, it is not listed in
+ * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`, and none of the host-guard
+ * environment variables contain malformed entries. Fails closed when
+ * unconfigured or misconfigured.
  */
 export function isAllowedTestStackHost(host: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const lower = host.trim().toLowerCase();
   if (!lower) return false;
-  if (parseSharedStagingHosts(env).has(lower)) return false;
+  const sharedStaging = parseSharedStagingHosts(env);
+  if (sharedStaging.invalid.length > 0 || sharedStaging.hosts.has(lower)) return false;
+  const reserved = parseReservedLabels(env);
+  if (reserved.invalid.length > 0) return false;
   const { suffixes, invalid } = parseAllowedTestDomainSuffixes(env);
   if (invalid.length > 0 || suffixes.length === 0) return false;
-  const reserved = parseReservedLabels(env);
   return suffixes.some((suffix) => {
     const dotted = `.${suffix}`;
     if (!lower.endsWith(dotted)) return false;
     const prefix = lower.slice(0, -dotted.length);
-    return DNS_LABEL.test(prefix) && !reserved.has(prefix);
+    return DNS_LABEL.test(prefix) && !reserved.labels.has(prefix);
   });
 }
 
@@ -108,8 +138,20 @@ export function hostedTarget(
   const host = url.hostname.toLowerCase();
   const allowed = allow.trim().toLowerCase();
   if (host !== allowed) throw new HostedTargetError(`--hosted-allow ${allowed} does not match the --hosted-base-url host ${host}`);
-  if (parseSharedStagingHosts(env).has(host)) {
+  const sharedStaging = parseSharedStagingHosts(env);
+  if (sharedStaging.invalid.length > 0) {
+    throw new HostedTargetError(
+      `${host} is refused: ${HOSTED_SHARED_STAGING_HOSTS_ENV} contains invalid host(s): ${sharedStaging.invalid.join(", ")}`,
+    );
+  }
+  if (sharedStaging.hosts.has(host)) {
     throw new HostedTargetError(`${host} is refused: the harness never writes to the shared staging instance`);
+  }
+  const reserved = parseReservedLabels(env);
+  if (reserved.invalid.length > 0) {
+    throw new HostedTargetError(
+      `${host} is refused: ${HOSTED_RESERVED_LABELS_ENV} contains invalid label(s): ${reserved.invalid.join(", ")}`,
+    );
   }
   const { suffixes, invalid } = parseAllowedTestDomainSuffixes(env);
   if (invalid.length > 0) {

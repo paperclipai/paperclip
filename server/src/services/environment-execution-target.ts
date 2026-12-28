@@ -397,8 +397,14 @@ export async function resolveEnvironmentExecutionTarget(input: {
             lease: input.lease,
           });
         } catch {
-          requireRunnerWebSocketIngress = false;
+          // Fail closed: an unverified ingress requirement must never clear
+          // `requireRunnerWebSocketIngress` and allow direct outbound fallback.
+          requireRunnerWebSocketIngress = true;
         }
+      } else if (capabilityResolutionFailed) {
+        // Fail closed when capability resolution itself failed and no ingress
+        // requirement check confirmed direct outbound is permitted.
+        requireRunnerWebSocketIngress = true;
       }
     }
 

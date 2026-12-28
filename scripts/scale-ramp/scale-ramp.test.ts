@@ -24,6 +24,27 @@ describe("target guard", () => {
     assert.equal(classifyHost("127.0.0.1", {}), "local");
     assert.equal(classifyHost("scale1.test.example.test", {}), "production");
     assert.equal(classifyHost("scale1.test.example.test", { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "*.example.test" }), "production");
+    assert.equal(
+      classifyHost("shared.staging.example.test", {
+        ...GUARD_ENV,
+        PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "https://shared.staging.example.test",
+      }),
+      "production",
+    );
+    assert.equal(
+      classifyHost("scale1.test.example.test", {
+        ...GUARD_ENV,
+        PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "https://shared.staging.example.test",
+      }),
+      "production",
+    );
+    assert.equal(
+      classifyHost("scale1.test.example.test", {
+        ...GUARD_ENV,
+        PAPERCLIP_HOSTED_RESERVED_LABELS: "admin.staging",
+      }),
+      "production",
+    );
     assert.equal(classifyHost("scale1.test.example.test", GUARD_ENV), "test-stack");
     assert.equal(classifyHost("chaos-a.staging.example.test", GUARD_ENV), "test-stack");
     assert.equal(classifyHost("shared.staging.example.test", GUARD_ENV), "shared-staging");
@@ -38,6 +59,24 @@ describe("target guard", () => {
     assert.throws(() => resolveTarget({ ...base, baseUrl: ORIGIN, kind: undefined }), /--target-kind is required/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "test-stack" }), /looks like a production host/);
     assert.throws(() => resolveTarget({ ...base, env: {}, baseUrl: ORIGIN, kind: "test-stack" }), /looks like a production host/);
+    assert.throws(
+      () => resolveTarget({
+        ...base,
+        env: { ...GUARD_ENV, PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "https://shared.staging.example.test" },
+        baseUrl: "https://shared.staging.example.test",
+        kind: "test-stack",
+      }),
+      /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+    );
+    assert.throws(
+      () => resolveTarget({
+        ...base,
+        env: { ...GUARD_ENV, PAPERCLIP_HOSTED_RESERVED_LABELS: "admin.staging" },
+        baseUrl: ORIGIN,
+        kind: "test-stack",
+      }),
+      /PAPERCLIP_HOSTED_RESERVED_LABELS/,
+    );
     assert.throws(() => resolveTarget({ ...base, baseUrl: ORIGIN, kind: "local" }), /looks like a test-stack host/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: `http://${HOST}`, kind: "test-stack" }), /must use https/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: `${ORIGIN}/api`, kind: "test-stack" }), /bare origin/);

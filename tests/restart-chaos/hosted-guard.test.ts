@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   assertSameOrigin,
+  HOSTED_RESERVED_LABELS_ENV,
   HOSTED_SHARED_STAGING_HOSTS_ENV,
   HOSTED_TEST_DOMAIN_SUFFIXES_ENV,
   hostedTarget,
@@ -27,6 +28,34 @@ describe("hosted target guard", () => {
         () => hostedTarget(`https://${approved}`, approved, { [HOSTED_TEST_DOMAIN_SUFFIXES_ENV]: bad }),
         bad,
       ).toThrow(/invalid domain suffix/);
+    }
+  });
+
+  it("fails closed when shared staging exclusions or reserved labels are malformed", () => {
+    for (const bad of [`https://${sharedStaging}`, "single-label", `*.staging.example.test`, `${sharedStaging},https://other.test`]) {
+      expect(
+        () => hostedTarget(`https://${sharedStaging}`, sharedStaging, {
+          ...testEnv,
+          [HOSTED_SHARED_STAGING_HOSTS_ENV]: bad,
+        }),
+        bad,
+      ).toThrow(/PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/);
+      expect(
+        () => hostedTarget(`https://${approved}`, approved, {
+          ...testEnv,
+          [HOSTED_SHARED_STAGING_HOSTS_ENV]: bad,
+        }),
+        bad,
+      ).toThrow(/PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/);
+    }
+    for (const bad of ["admin.staging", "*", "bad label"]) {
+      expect(
+        () => hostedTarget(`https://${approved}`, approved, {
+          ...testEnv,
+          [HOSTED_RESERVED_LABELS_ENV]: bad,
+        }),
+        bad,
+      ).toThrow(/PAPERCLIP_HOSTED_RESERVED_LABELS/);
     }
   });
 

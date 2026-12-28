@@ -1,4 +1,12 @@
-import { isAllowedTestStackHost, parseSharedStagingHosts } from "../../tests/restart-chaos/hosted-guard.ts";
+import {
+  HOSTED_RESERVED_LABELS_ENV,
+  HOSTED_SHARED_STAGING_HOSTS_ENV,
+  HOSTED_TEST_DOMAIN_SUFFIXES_ENV,
+  isAllowedTestStackHost,
+  parseAllowedTestDomainSuffixes,
+  parseReservedLabels,
+  parseSharedStagingHosts,
+} from "../../tests/restart-chaos/hosted-guard.ts";
 
 export const TARGET_KINDS = ["local", "test-stack", "shared-staging", "production"] as const;
 export type TargetKind = (typeof TARGET_KINDS)[number];
@@ -19,17 +27,41 @@ export class TargetRefused extends Error {
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 /**
- * Classify a host into a safety tier. Fails closed: when
- * `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES` is unset or invalid, every non-local
- * host (outside `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`) classifies as
- * `production`.
+ * Classify a host into a safety tier. Fails closed: when any host-guard
+ * environment variable is malformed, or when
+ * `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES` is unset, every non-local host
+ * classifies as `production` rather than dropping exclusions or permitting
+ * `test-stack` classification.
  */
 export function classifyHost(host: string, env: NodeJS.ProcessEnv = process.env): TargetKind {
   const lower = host.toLowerCase();
   if (LOCAL_HOSTS.has(lower) || lower.endsWith(".localhost")) return "local";
-  if (parseSharedStagingHosts(env).has(lower)) return "shared-staging";
+  const sharedStaging = parseSharedStagingHosts(env);
+  if (sharedStaging.invalid.length > 0) return "production";
+  if (sharedStaging.hosts.has(lower)) return "shared-staging";
   if (isAllowedTestStackHost(lower, env)) return "test-stack";
   return "production";
+}
+
+function assertValidHostedGuardEnv(host: string, env: NodeJS.ProcessEnv = process.env): void {
+  const sharedStaging = parseSharedStagingHosts(env);
+  if (sharedStaging.invalid.length > 0) {
+    throw new TargetRefused(
+      `${host} is refused: ${HOSTED_SHARED_STAGING_HOSTS_ENV} contains invalid host(s): ${sharedStaging.invalid.join(", ")}`,
+    );
+  }
+  const reserved = parseReservedLabels(env);
+  if (reserved.invalid.length > 0) {
+    throw new TargetRefused(
+      `${host} is refused: ${HOSTED_RESERVED_LABELS_ENV} contains invalid label(s): ${reserved.invalid.join(", ")}`,
+    );
+  }
+  const allowed = parseAllowedTestDomainSuffixes(env);
+  if (allowed.invalid.length > 0) {
+    throw new TargetRefused(
+      `${host} is refused: ${HOSTED_TEST_DOMAIN_SUFFIXES_ENV} contains invalid domain suffix(es): ${allowed.invalid.join(", ")}`,
+    );
+  }
 }
 
 export interface TargetInput {
@@ -56,6 +88,8 @@ export function resolveTarget(input: TargetInput): Target {
     throw new TargetRefused("The base URL must be a bare origin, with no path, query or credentials");
   }
   const host = url.hostname.toLowerCase();
+  const isLocal = LOCAL_HOSTS.has(host) || host.endsWith(".localhost");
+  if (!isLocal) assertValidHostedGuardEnv(host, input.env);
   const kind = classifyHost(host, input.env);
   if (kind !== input.kind) {
     throw new TargetRefused(`${host} looks like a ${kind} host, not ${input.kind}; refusing`);
