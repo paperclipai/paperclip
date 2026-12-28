@@ -686,14 +686,24 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
       ).toBeLessThan(60);
 
       // Now push BOTH company-wide post-cutoff comments and logs above
-      // PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP:
-      // - 350 remaining_eligible issues get canonical comments & logs in the newest window (above watermark)
-      // - 1 remaining_eligible issue ties at the watermark timestamp
-      // - 1 remaining_eligible issue sits between t_cutoff and the watermark
+      // PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP so the 10,001st row lands
+      // deterministically on `watermarkTs = at(800)` (350 eligible + 9,500 noise
+      // = 9,850 rows strictly newer than `at(800)`, plus >400 tied rows at `at(800)`):
+      // - 350 remaining_eligible issues get canonical comments & logs strictly above watermark
+      // - 2 remaining_eligible issues tie on `watermarkTs` (with UUIDs at opposite ends so ties
+      //   sit across the arbitrary LIMIT boundary at `created_at = watermarkTs`)
+      // - 1 remaining_eligible issue sits strictly between t_cutoff and the watermark
       const watermarkTs = at(800);
       const aboveWatermarkIssues = participatedIssues.slice(50, 400);
-      const tieAtWatermarkIssue = participatedIssues[40]!;
-      const belowWatermarkIssue = participatedIssues[41]!;
+      const sortedTieCandidates = participatedIssues
+        .slice(30, 45)
+        .slice()
+        .sort((a, b) => a.id.localeCompare(b.id));
+      const tieLowUuidIssue = sortedTieCandidates[0]!;
+      const tieHighUuidIssue = sortedTieCandidates[sortedTieCandidates.length - 1]!;
+      const belowWatermarkIssue = sortedTieCandidates[7]!;
+      const strictlyNewerNoiseCount = PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP - 500;
+      const totalOverflowNoiseCount = PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 200;
 
       await ctx.db.insert(issueComments).values([
         ...aboveWatermarkIssues.map((issue, idx) => ({
@@ -705,9 +715,16 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
         })),
         {
           companyId,
-          issueId: tieAtWatermarkIssue.id,
+          issueId: tieLowUuidIssue.id,
           authorUserId: otherUserId,
-          body: "tie-at-watermark comment",
+          body: "tie-at-watermark low-uuid comment",
+          createdAt: watermarkTs,
+        },
+        {
+          companyId,
+          issueId: tieHighUuidIssue.id,
+          authorUserId: otherUserId,
+          body: "tie-at-watermark high-uuid comment",
           createdAt: watermarkTs,
         },
         {
@@ -730,9 +747,9 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
           companyId,
           noiseIssues[0]!.id,
           otherUserId,
-          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP - 300,
+          strictlyNewerNoiseCount,
           watermarkTs.toISOString(),
-          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 200,
+          totalOverflowNoiseCount,
         ],
       );
 
@@ -749,7 +766,16 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
         {
           companyId,
           entityType: "issue",
-          entityId: tieAtWatermarkIssue.id,
+          entityId: tieLowUuidIssue.id,
+          actorType: "user",
+          actorId: otherUserId,
+          action: "issue.updated",
+          createdAt: watermarkTs,
+        },
+        {
+          companyId,
+          entityType: "issue",
+          entityId: tieHighUuidIssue.id,
           actorType: "user",
           actorId: otherUserId,
           action: "issue.updated",
@@ -777,13 +803,64 @@ describeEmbeddedPostgres("touchedByUserId recent candidates SQL performance", ()
           companyId,
           noiseIssues[0]!.id,
           otherUserId,
-          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP - 300,
+          strictlyNewerNoiseCount,
           watermarkTs.toISOString(),
-          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 200,
+          totalOverflowNoiseCount,
         ],
       );
 
       await ctx.db.execute(sql`ANALYZE issue_comments, activity_log`);
+
+      // Verify the actual bounded scan watermarks land strictly on `watermarkTs`
+      // with tied rows crossing the scan-cap limit boundary.
+      const [actualWatermarks] = await ctx.db.$client.unsafe<
+        Array<{
+          comment_watermark: Date | string | null;
+          comment_after_limit_ties: number | string;
+          log_watermark: Date | string | null;
+          log_after_limit_ties: number | string;
+        }>
+      >(
+        `WITH
+           c_scan AS (
+             SELECT created_at
+             FROM issue_comments
+             WHERE company_id = $1::uuid AND created_at >= $2::timestamptz
+             ORDER BY created_at DESC
+             LIMIT $3::int
+           ),
+           l_scan AS (
+             SELECT created_at
+             FROM activity_log
+             WHERE company_id = $1::uuid
+               AND entity_type = 'issue'
+               AND action NOT IN ('issue.read_marked', 'issue.read_unmarked', 'issue.inbox_archived', 'issue.inbox_unarchived')
+               AND created_at >= $2::timestamptz
+             ORDER BY created_at DESC
+             LIMIT $3::int
+           )
+         SELECT
+           (SELECT MIN(created_at) FROM c_scan) AS comment_watermark,
+           (SELECT count(*)::int FROM issue_comments WHERE company_id = $1::uuid AND created_at = $4::timestamptz)
+             - (SELECT count(*)::int FROM c_scan WHERE created_at = $4::timestamptz) AS comment_after_limit_ties,
+           (SELECT MIN(created_at) FROM l_scan) AS log_watermark,
+           (SELECT count(*)::int FROM activity_log WHERE company_id = $1::uuid AND entity_type = 'issue' AND created_at = $4::timestamptz)
+             - (SELECT count(*)::int FROM l_scan WHERE created_at = $4::timestamptz) AS log_after_limit_ties`,
+        [
+          companyId,
+          at(500).toISOString(),
+          PARTICIPATION_BOUNDED_CUTOFF_SCAN_CAP + 1,
+          watermarkTs.toISOString(),
+        ],
+      );
+      expect(new Date(actualWatermarks!.comment_watermark!).toISOString()).toBe(
+        watermarkTs.toISOString(),
+      );
+      expect(Number(actualWatermarks!.comment_after_limit_ties)).toBeGreaterThan(0);
+      expect(new Date(actualWatermarks!.log_watermark!).toISOString()).toBe(
+        watermarkTs.toISOString(),
+      );
+      expect(Number(actualWatermarks!.log_after_limit_ties)).toBeGreaterThan(0);
 
       await compareScanAndParticipation(companyId, filters);
       await compareScanAndParticipation(
