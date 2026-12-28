@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, userPresence } from "@paperclipai/db";
 import { conflict } from "../errors.js";
@@ -395,6 +395,40 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(woken).toHaveBeenCalledOnce();
       stop();
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+    });
+
+    it("counts a task as running while only its subtask runs", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
+      const moveToSubtask = async (from: typeof work) => {
+        const [part] = await db.insert(issues).values({ companyId: from.companyId, title: "Part", status: "in_progress", parentId: from.running.id }).returning();
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, from.run.id));
+        const [run] = await db.insert(heartbeatRuns).values({ companyId: from.companyId, agentId: from.agentId, status: "running", issueId: part!.id,
+          contextSnapshot: { issueId: part!.id } }).returning();
+        return run!.id;
+      };
+      const firstRun = await moveToSubtask(work);
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(await work.rows()).toMatchObject([{ status: "pending", heldFor: "away" }]);
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId: work.companyId, agentId: work.agentId, status: "running",
+        contextSnapshot: { issueId: work.chat.id, wakeReason: "chat_task_completed", conversationSessionGeneration: 0 } }).returning();
+      expect((await prepareChatCompletionTurn(db, turn!)).contextSnapshot).toMatchObject({ chatStillRunning: [{ id: work.running.id }] });
+
+      const long = await handedOffWork({ askedMinutesAgo: 40, activeMinutesAgo: 1 });
+      const secondRun = await moveToSubtask(long);
+      await long.service.sweepPending();
+      expect(await long.rows()).toMatchObject([{ taskId: long.running.id, outcome: "still_running" }]);
+      expect(long.wakeup).toHaveBeenCalledOnce();
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(inArray(heartbeatRuns.id, [firstRun, secondRun, turn!.id]));
+    });
+
+    it("wakes the queue when the person asks for more updates", async () => {
+      const work = await handedOffWork();
+      const woken = vi.fn();
+      const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatCompletion, woken);
+      await saveChatSettings(db, work.chat, { updateLevel: "results" }, "user");
+      expect(woken).toHaveBeenCalledOnce();
+      stop();
     });
 
     it("tries a check-in again when its turn ends without a reply", async () => {

@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { alias } from "drizzle-orm/pg-core";
-import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, isUuidLike, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
@@ -11,7 +11,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
-import { chatUpdateTiming, findCheckIns, loadChatPace } from "./chat-update-timing.js";
+import { chatUpdateTiming, findCheckIns, loadChatPace, loadRunningTaskIds, workRunsCondition } from "./chat-update-timing.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -177,15 +177,16 @@ async function dueStates(tx: Connection, conversation: Issue, rows: readonly Aud
   const wanted = rows.filter(row => current(row) && chatUpdateIsDue(preference?.level ?? DEFAULT_CHAT_UPDATE_LEVEL, row.delivery.outcome));
   const facts = await loadTaskGroupFacts(tx, { companyId: conversation.companyId, viewerUserId: conversation.conversationUserId,
     taskIds: wanted.filter(row => !["done", "cancelled"].includes(row.delivery.outcome)).map(row => row.task.id) });
+  const running = await loadRunningTaskIds(tx, conversation.companyId, wanted.filter(row => row.delivery.outcome === "still_running").map(row => row.task.id));
   const states = new Map(rows.map((row): [string, DueState] => [row.delivery.id, "no"]));
-  for (const row of wanted) states.set(row.delivery.id, dueState(row.delivery.outcome, facts.get(row.task.id)));
+  for (const row of wanted) states.set(row.delivery.id, dueState(row.delivery.outcome, facts.get(row.task.id), running.has(row.task.id)));
   return states;
 }
 
-function dueState(outcome: ChatTaskOutcome, facts: TaskGroupFacts | undefined): DueState {
+function dueState(outcome: ChatTaskOutcome, facts: TaskGroupFacts | undefined, running: boolean): DueState {
   if (outcome === "done" || outcome === "cancelled") return "yes";
   if (!facts || facts.request) return "no";
-  if (outcome === "still_running") return facts.run ? "yes" : "no";
+  if (outcome === "still_running") return running ? "yes" : "no";
   if (facts.run || facts.retrying) return "later";
   if (outcome === "stopped") return facts.stopped ? "yes" : "no";
   if (outcome === "blocked") return facts.openBlockers.length && !facts.openBlockers.some(blocker => blocker.cancelled) ? "no" : "yes";
@@ -353,8 +354,7 @@ async function runningHandoffs(tx: Connection, source: Issue, reportedTaskIds: s
     .innerJoin(issues, and(eq(issues.id, handoffs.taskId), eq(issues.companyId, handoffs.companyId)))
     .where(and(eq(handoffs.companyId, source.companyId), eq(handoffs.conversationId, source.id), notInArray(issues.id, reportedTaskIds),
       notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt),
-      exists(tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, source.companyId),
-        eq(heartbeatRuns.issueId, issues.id), inArray(heartbeatRuns.status, ["queued", "running"]))))))
+      workRunsCondition(issues)))
     .orderBy(asc(issues.createdAt)).limit(10);
   return rows.map(row => row.task);
 }

@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatTaskOutcome } from "@paperclipai/shared";
 import { uuidArrayParam } from "../database-id-filter.js";
@@ -62,6 +62,20 @@ export function nextCheckInAt(lastWordAt: Date, lastMessageAt: Date | null) {
   return new Date(lastWordAt.getTime() + silence);
 }
 
+export function workRunsCondition(task: { id: SQLWrapper; companyId: SQLWrapper }): SQL {
+  return sql`exists (select 1 from heartbeat_runs run where run.company_id = ${task.companyId} and run.status in ('queued', 'running')
+    and (run.issue_id = ${task.id} or run.issue_id in (select subtask.id from issues subtask
+      where subtask.company_id = ${task.companyId} and subtask.parent_id = ${task.id} and subtask.hidden_at is null)))`;
+}
+const TASK_RUNS = workRunsCondition({ id: sql`task.id`, companyId: sql`task.company_id` });
+
+export async function loadRunningTaskIds(db: Connection, companyId: string, taskIds: readonly string[]) {
+  if (!taskIds.length) return new Set<string>();
+  const rows = Array.from(await db.execute(sql`select task.id from issues task where task.company_id = ${companyId}
+    and task.id = any(${uuidArrayParam(taskIds)}) and ${TASK_RUNS}`) as unknown as Iterable<{ id: string }>);
+  return new Set(rows.map(row => row.id));
+}
+
 const dateOrNull = (value: string | Date | null) => value === null ? null : new Date(value);
 
 export async function loadChatPace(db: Connection, chat: { id: string; companyId: string; conversationUserId: string | null },
@@ -78,8 +92,7 @@ export async function loadChatPace(db: Connection, chat: { id: string; companyId
         where handoff.company_id = ${chat.companyId} and handoff.conversation_id = ${chat.id}
           and task.status not in ('done', 'cancelled') and task.hidden_at is null
           and task.id <> all(${uuidArrayParam(reportedTaskIds)})
-          and exists (select 1 from heartbeat_runs run where run.company_id = handoff.company_id and run.issue_id = task.id
-            and run.status in ('queued', 'running'))) as other_running
+          and ${TASK_RUNS}) as other_running
     from (select 1) one
     left join lateral (select comment.id, comment.created_at from issue_comments comment
       where comment.company_id = ${chat.companyId} and comment.issue_id = ${chat.id}
@@ -102,7 +115,8 @@ export async function findCheckIns(db: Connection, now: Date) {
         where handoff.company_id = chat.company_id and handoff.conversation_id = chat.id
           and delivery.status in ('pending', 'queued')) as has_news
     from (select handoff.company_id, handoff.conversation_id from heartbeat_runs run
-        join chat_task_handoffs handoff on handoff.task_id = run.issue_id and handoff.company_id = run.company_id
+        join issues task on task.id = run.issue_id and task.company_id = run.company_id
+        join chat_task_handoffs handoff on handoff.task_id = any(array[task.id, task.parent_id]) and handoff.company_id = run.company_id
         where run.status in ('queued', 'running')
       union select handoff.company_id, handoff.conversation_id from chat_task_handoffs handoff
         where handoff.created_at > ${fresh}::timestamptz) live
@@ -142,8 +156,7 @@ export async function findCheckIns(db: Connection, now: Date) {
           where subtask.company_id = task.company_id and subtask.parent_id = task.id)))::text, 'none') as event_key
       from chat_task_handoffs handoff join issues task on task.id = handoff.task_id and task.company_id = handoff.company_id
       where handoff.conversation_id = any(${uuidArrayParam(due)}) and task.status not in ('done', 'cancelled') and task.hidden_at is null
-        and exists (select 1 from heartbeat_runs run where run.company_id = task.company_id and run.issue_id = task.id
-          and run.status in ('queued', 'running'))) progress
+        and ${TASK_RUNS}) progress
   `) as unknown as Iterable<{ company_id: string; task_id: string; status_version: number; event_key: string; changed: boolean }>);
   return { tasks: tasks.filter(task => task.changed).map(task => ({ companyId: task.company_id, taskId: task.task_id, statusVersion: Number(task.status_version),
     eventKey: task.event_key })), unchangedTaskIds: tasks.filter(task => !task.changed).map(task => task.task_id), nextAt };
