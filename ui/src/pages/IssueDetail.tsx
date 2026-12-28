@@ -960,10 +960,12 @@ function AttributionAvatar({
           data-testid={`issue-${testIdLabel}-tooltip`}
         >
           {actor.kind === "agent" ? <AgentAvatar agent={actor} size={32} /> : (
-            <Avatar size="sm" className="ring-1 ring-background/30">
-              {actor.avatarUrl ? <AvatarImage src={actor.avatarUrl} alt="" /> : null}
-              <AvatarFallback>{attributionInitials(actor.name)}</AvatarFallback>
-            </Avatar>
+            <span className="grid size-8 shrink-0 place-items-center">
+              <Avatar size="sm" className="ring-1 ring-background/30">
+                {actor.avatarUrl ? <AvatarImage src={actor.avatarUrl} alt="" /> : null}
+                <AvatarFallback>{attributionInitials(actor.name)}</AvatarFallback>
+              </Avatar>
+            </span>
           )}
           <div className="min-w-0">
             <div className="text-(length:--text-nano) font-medium uppercase leading-none text-background/70">
