@@ -27,14 +27,15 @@ const stubs = {
 const compiled = await build({
   absWorkingDir: root,
   stdin: { resolveDir: uiRoot, loader: "tsx", contents: `
+    import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import React, { useState } from 'react';
     import { createRoot } from 'react-dom/client';
     import { RoutineEditDialog, EMPTY_ROUTINE_FORM_DRAFT } from './src/components/routine-page/RoutineEditDialog';
     import { RoutinePage } from './src/components/routine-page/RoutinePage';
-    const agent = { id: 'owned-agent', name: 'Owned QA agent' };
+    const agent = { adapterType:'process', id: 'owned-agent', name: 'Owned QA agent' };
     const project = { id: 'owned-project', name: 'Owned QA project' };
-    function Form() { return <RoutineEditDialog mode="create" open initial={EMPTY_ROUTINE_FORM_DRAFT}
-      onOpenChange={() => {}} agents={[{id:'other-agent',name:'Other agent'},agent]}
+    function Form() { return <RoutineEditDialog companyId="company" modelOptionsOverride={[]} mode="create" open initial={EMPTY_ROUTINE_FORM_DRAFT}
+      onOpenChange={() => {}} agents={[{adapterType:'process',id:'other-agent',name:'Other agent'},agent]}
       projects={[{id:'other-project',name:'Other project'},project]} people={[]} secrets={[]}
       onSave={draft => { window.saved = draft; window.saves++; }} />; }
     function Detail() {
@@ -47,9 +48,9 @@ const compiled = await build({
         onSetTriggerPaused={async (id, paused) => { await fetch('/api/routine-triggers/'+id,
           {method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:!paused})}); setEnabled(!paused); }} />;
     }
-    window.saves=0; window.show = mode => createRoot(document.getElementById('root')).render(mode==='form'?<Form/>:<Detail/>);
+    window.saves=0; window.show = mode => createRoot(document.getElementById('root')).render(mode==='form'?<QueryClientProvider client={new QueryClient()}><Form/></QueryClientProvider>:<Detail/>);
   ` },
-  bundle: true, write: false, format: "iife", jsx: "automatic",
+  loader: {".css":"empty"}, define: {"import.meta":"{}"}, bundle: true, write: false, format: "iife", jsx: "automatic",
   plugins: [{ name: "unrelated-ui-boundaries", setup(builder) {
     builder.onResolve({ filter: /.*/ }, args => {
       // React is owned by ui, not by the repository root in an isolated pnpm install.
@@ -67,6 +68,7 @@ const browser = await chromium.launch({ headless: true,
   ...(process.env.BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.BROWSER_EXECUTABLE_PATH } : {}) });
 try {
   const page = await browser.newPage();
+  page.on("pageerror", err => console.error(err.message));
   page.setDefaultTimeout(1500);
   await page.route('https://routine.fixture/**', route => route.fulfill({contentType:'text/html',body:'<div id="root"></div>'}));
   const mount = async mode => { await page.goto('https://routine.fixture/'); await page.addScriptTag({content:compiled.outputFiles[0].text}); await page.evaluate(mode => window.show(mode),mode); };

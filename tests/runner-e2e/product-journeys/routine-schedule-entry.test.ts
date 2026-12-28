@@ -44,6 +44,7 @@ async function fixture(fault: "body" | "document-author" | "revision-run" | "cre
     description: fault === "creation-description" ? instructions.replaceAll("`", "\\`") : instructions,
     concurrencyPolicy: "always_enqueue", triggers: triggerCreated ? [trigger] : [] });
   const locator = (name = ""): any => ({ first() { return this; }, getByRole: (_role: string, options: { name?: string } = {}) => locator(options.name),
+    getByText: (text: string) => locator(text),
     getByTestId: (id: string) => ({
       waitFor: async ({ state }: { state: string }) => {
         expect(id).toBe("lazy-markdown-editor-fallback");

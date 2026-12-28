@@ -7,11 +7,11 @@ export async function fillRoutineCreateForm(page: Page, input: {
 }) {
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "Title", exact: true }).fill(input.title);
-  // Focus is idempotent: InlineEntitySelector opens on focus, while a click
-  // can close a picker that keyboard focus has already opened.
-  await dialog.getByRole("button", { name: "Choose an agent", exact: true }).focus();
-  await dialog.getByPlaceholder("Search agents…", { exact: true }).fill(input.agentName);
-  await dialog.getByRole("button", { name: input.agentName, exact: true }).click();
+  await dialog.getByRole("button", { name: "Select assignee", exact: true }).click();
+  await page.getByRole("searchbox", { name: "Search assignees" }).fill(input.agentName);
+  // The portaled options also show role and harness. Match only the exact name.
+  await page.getByRole("listbox", { name: "Assignees" }).getByRole("option")
+    .getByText(input.agentName, { exact: true }).click();
   await dialog.getByRole("button", { name: "No project", exact: true }).focus();
   await dialog.getByPlaceholder("Search projects…", { exact: true }).fill(input.projectName);
   await dialog.getByRole("button", { name: input.projectName, exact: true }).click();
