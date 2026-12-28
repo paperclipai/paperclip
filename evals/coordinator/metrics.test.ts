@@ -32,6 +32,9 @@ describe("coordinator metrics", () => {
     trace.messages[1]!.at = 62_000;
     trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-2 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });
     expect(failed(trace)).not.toContain("no-repeated-report");
+    expect(outcomes(trace)[0]!.lagMs).toBe(10_000);
+    trace.messages.pop();
+    expect(failed(trace)).toContain("every-outcome-reported");
   });
   it("does not confuse EV-2 with EV-20", () => {
     const trace = base();

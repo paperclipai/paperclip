@@ -43,7 +43,8 @@ export function outcomes(trace: Trace) {
   return handedOff(trace).flatMap(task => {
     const last = task.statuses.at(-1);
     if (!last || !REPORTABLE.has(last.status)) return [];
-    const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task));
+    const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task) &&
+      !(message.runId && message.runId === task.createdByRunId));
     const card = last.status === "done" ? undefined : trace.cards.find(entry => entry.issueId === task.id && entry.inChat);
     const toldAt = Math.min(report?.at ?? Infinity, card?.at ?? Infinity);
     return [{ task, status: last.status, at: last.at, lagMs: toldAt === Infinity ? null : Math.max(0, toldAt - last.at) }];

@@ -1904,7 +1904,7 @@ class CodexAcpxSession implements HarnessSession {
     const fallbackItemId = `${turnId}:acp:${index}`;
     if (claudeUserInputRead(event)) {
       this.#userMessageRead = true;
-      this.#earlierAnswers.beforeNextMessage(this.#progressText);
+      this.#earlierAnswers.beforeNextMessage();
       this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
       return;
     }
@@ -1961,14 +1961,18 @@ class CodexAcpxSession implements HarnessSession {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };
         }
         if (kimiClears) {
+          this.#earlierAnswers.dropText();
           this.#assistantText = "";
           this.#progressText = "";
           this.#progressItemId = null;
         } else if (piBoundaryClearsFinal(event)) {
+          this.#earlierAnswers.dropText();
           this.#flushProgress(turnId);
           this.#assistantText = "";
         }
-        if (messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId) {
+        const startsNewMessage = Boolean(messageId && this.#assistantMessageId && messageId !== this.#assistantMessageId);
+        if (output) this.#earlierAnswers.observeText(output, startsNewMessage);
+        if (startsNewMessage) {
           if (this.#agent === "copilot" && this.#assistantText) {
             this.#emit("item.completed", { kind: "agentMessage", channel: "progress", providerPhase: "commentary", text: this.#assistantText },
               { turnId, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) });

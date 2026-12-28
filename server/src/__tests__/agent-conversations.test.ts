@@ -25,7 +25,7 @@ import {
   createDb,
   heartbeatRuns,
   issueAttachments,
-  issueComments,
+  issueCommentReactions, issueComments,
   issueTreeHolds,
   issueReferenceMentions,
   issueThreadInteractions,
@@ -342,6 +342,16 @@ import {
       expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "not an emoji" })).status).toBe(400);
       expect((await request(owner).post(reactions).send({ commentId: foreign.id, emoji: "👍" })).status).toBe(422);
       expect((await request(appAs(board(randomUUID(), []))).post(reactions).send({ commentId: answered.id, emoji: "👍" })).status).toBe(404);
+
+      const [otherTask] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+      const [note] = await db.insert(issueComments).values({ companyId, issueId: otherTask.id, authorType: "user", authorUserId: user, body: "Thanks" }).returning();
+      const react = async (runId: string, remove: boolean) => (await request(appAs(agent(runId))).post(`/api/issues/${otherTask.id}/comment-reactions`)
+        .send({ commentId: note.id, emoji: "👍", remove })).status;
+      const statuses: number[] = [];
+      for (let turn = 0; turn < 21; turn += 1) statuses.push(await react(run.id, turn % 2 === 1));
+      expect(statuses).toEqual([...Array(20).fill(200), 429]);
+      expect(await react(randomUUID(), false)).toBeGreaterThanOrEqual(400);
+      expect(await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, note.id))).toEqual([]);
 
       expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
       expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
