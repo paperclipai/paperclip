@@ -98,7 +98,8 @@ describe("AgentChatPicker", () => {
     }));
     renderPicker({ people, onSelectPerson, onOpenChange });
     // People come first, a few at a time, as options the arrow keys reach.
-    expect(optionNames().slice(0, 5)).toEqual(["Dana Sender", "Lee Okafor", "Mo Mayer", "Nia Park", "Mayer"]);
+    expect(optionNames().filter(Boolean).slice(0, 5)).toEqual(["Dana Sender", "Lee Okafor", "Mo Mayer", "Nia Park", "Mayer"]);
+    expect(document.body.textContent).toContain("Show 1 more person");
     expect(document.body.querySelector('[aria-label="2 unread messages from Dana Sender"]')).not.toBeNull();
 
     const input = document.body.querySelector<HTMLInputElement>("input")!;
@@ -113,6 +114,18 @@ describe("AgentChatPicker", () => {
     });
     expect(onSelectPerson).toHaveBeenCalledWith("user-5");
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps people reachable while agents fail to load, and reveals more on demand", () => {
+    const people = Array.from({ length: 7 }, (_unused, index) => ({
+      id: `user-${index + 1}`, name: `Person ${index + 1}`, image: null, preview: "Start a conversation", unread: 0,
+    }));
+    renderPicker({ people, error: new Error("agents down") });
+    expect(document.body.textContent).toContain("Couldn’t load agents");
+    expect(optionNames().slice(0, 4)).toEqual(["Person 1", "Person 2", "Person 3", "Person 4"]);
+    const more = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.includes("Show 3 more people"))!;
+    act(() => more.click());
+    expect(optionNames().filter(Boolean)).toHaveLength(7);
   });
 
   it("shows a failed read of the people with a retry", () => {
